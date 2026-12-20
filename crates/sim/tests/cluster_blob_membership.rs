@@ -1103,3 +1103,200 @@ fn seeded_blob_membership_chaos_preserves_every_answered_in_time_blob() {
         );
     }
 }
+
+#[test]
+fn learner_reaches_whole_then_restarts_before_promotion_and_resyncs() {
+    let cfg = calm_pool_config(2001, 3, &[3]);
+    let mut world = ClusterWorld::served_blobs(cfg, calm_blob_config());
+    world.set_blob_auto_stamp(false);
+
+    let p = wait_primary(&mut world, 2_000 * MS);
+    let body1 = make_body(0x91, 3_500);
+    let blob1 = upload_ok(&mut world, p, body1.clone(), 2_000 * MS);
+    commit_deliver(&mut world, b"alice", 1, blob1, 2_000 * MS);
+
+    let body2 = make_body(0x92, 4_200);
+    let blob2 = upload_ok(&mut world, p, body2.clone(), 2_000 * MS);
+    commit_deliver(&mut world, b"alice", 2, blob2, 2_000 * MS);
+
+    // Phase 1: Join learner 3 without promoting yet; wait until it reaches blob_whole.
+    let rec0 = world.active_record().cloned().unwrap();
+    let stint3 = world.next_stint();
+    world
+        .join_learner(3, stint3, rec0)
+        .expect("learner 3 joins");
+    let slot3 = world.slot(3).unwrap();
+    assert!(
+        !world.blob_whole(slot3),
+        "fresh learner 3 must start NotWhole"
+    );
+    let deadline = world.now() + 5_000 * MS;
+    while !world.blob_whole(slot3) && world.now() < deadline {
+        world.advance(5 * MS);
+    }
+    assert!(
+        world.blob_whole(slot3),
+        "learner 3 must reach blob_whole before restart"
+    );
+
+    // Crash learner 3 (keeping CLUSTER_BLOB_DIR intact) and verify joined.mark persisted.
+    world.crash(slot3);
+    {
+        use zr_core::BlobStore;
+        let store = zr_blob::FileBlobStore::open(
+            world.disk(slot3).dir(CLUSTER_BLOB_DIR),
+            zr_blob::BlobConfig::default(),
+        )
+        .expect("open learner blob dir while stopped");
+        assert!(
+            store.joined().expect("read joined.mark"),
+            "learner 3 must have persisted joined.mark after reaching blob_whole"
+        );
+    }
+
+    // Commit another blob while learner 3 is down so restart must re-sync it.
+    let p_live = wait_primary(&mut world, 2_000 * MS);
+    let body3 = make_body(0x93, 3_800);
+    let blob3 = upload_ok(&mut world, p_live, body3.clone(), 2_000 * MS);
+    commit_deliver(&mut world, b"bob", 3, blob3, 2_000 * MS);
+
+    // Phase 2: Restart learner 3 before promotion; it MUST boot NotWhole despite joined.mark.
+    world.restart(slot3);
+    assert!(
+        !world.blob_whole(slot3),
+        "restarted learner 3 must start NotWhole even with joined.mark present"
+    );
+    let deadline = world.now() + 5_000 * MS;
+    while !world.blob_whole(slot3) && world.now() < deadline {
+        world.advance(5 * MS);
+    }
+    assert!(
+        world.blob_whole(slot3),
+        "restarted learner 3 must re-sync to blob_whole"
+    );
+
+    // Promote learner 3 into epoch 1 and verify all committed blobs are readable on every member.
+    propose_until_accepted(
+        &mut world,
+        MemberChange::Add(ClusterConfig::member_for(3, stint3)),
+        2_000 * MS,
+    );
+    let rec1 = wait_epoch(&mut world, 1, 10_000 * MS);
+    assert_eq!(rec1.members.len(), 4);
+    world
+        .settle_blobs(10_000 * MS)
+        .expect("4-node group settles");
+    for m in rec1.members.iter() {
+        let slot = world.slot(m.node).unwrap();
+        assert!(world.blob_whole(slot), "node {} must be whole", m.node);
+        assert_eq!(load_bytes(&mut world, slot, blob1, 2_000 * MS), body1);
+        assert_eq!(load_bytes(&mut world, slot, blob2, 2_000 * MS), body2);
+        assert_eq!(load_bytes(&mut world, slot, blob3, 2_000 * MS), body3);
+    }
+    assert_active_blob_dirs_clean(&world);
+    world.check().expect("all cluster and blob rules hold");
+}
+
+#[test]
+fn sole_member_with_pin_slack_above_snapshot_every_restarts_and_scales_out() {
+    let mut cfg = calm_pool_config(2002, 1, &[1]);
+    cfg.snapshot_every = 2;
+    let bcfg = BlobWorldConfig {
+        pin_slack: 20,
+        ..calm_blob_config()
+    };
+    let mut world = ClusterWorld::served_blobs(cfg, bcfg);
+    world.set_blob_auto_stamp(false);
+
+    let p0 = wait_primary(&mut world, 2_000 * MS);
+    assert_eq!(p0, 0);
+
+    let mut committed = Vec::new();
+    for i in 0..28u8 {
+        let body = make_body(0xa0 + i, 1_500 + usize::from(i) * 64);
+        let blob = upload_ok(&mut world, 0, body.clone(), 2_000 * MS);
+        commit_deliver(&mut world, b"solo", u128::from(i) + 1, blob, 2_000 * MS);
+        committed.push((blob, body));
+    }
+
+    // Give standby time to snapshot and release log batches once the pin follower saves.
+    let deadline = world.now() + 3_000 * MS;
+    while world.replica(0).is_some_and(|r| r.base() == Lsn::ZERO) && world.now() < deadline {
+        world.advance(5 * MS);
+    }
+    let released_base = world.replica(0).expect("sole member up").base();
+    assert!(
+        released_base > Lsn::ZERO,
+        "expected sole member to snapshot and release log batches"
+    );
+
+    // Crash sole member (keeping CLUSTER_BLOB_DIR intact) and persist a lagging pin
+    // checkpoint plus stale sync mark so restart genuinely triggers `skipped == true`
+    // and exercises D668 stale-sync clearing.
+    world.crash(0);
+    {
+        use zr_core::BlobStore;
+        let mut store = zr_blob::FileBlobStore::open(
+            world.disk(0).dir(CLUSTER_BLOB_DIR),
+            zr_blob::BlobConfig::default(),
+        )
+        .expect("open sole-member blob dir while stopped");
+        store
+            .save_pinned(0, Lsn::ZERO)
+            .expect("write lagging pin checkpoint");
+        store
+            .save_sync_mark(0, released_base)
+            .expect("write stale sync mark");
+    }
+    world.restart(0);
+    assert!(
+        world.blob_whole(0),
+        "sole member (D668) must boot Whole even when pin follower skipped released batches"
+    );
+    let _ = wait_primary(&mut world, 2_000 * MS);
+
+    // Scale out {0} -> {0, 1}.
+    let rec0 = world.active_record().cloned().unwrap();
+    let stint1 = world.next_stint();
+    world
+        .join_learner(1, stint1, rec0)
+        .expect("learner 1 joins");
+    let slot1 = world.slot(1).unwrap();
+    assert!(!world.blob_whole(slot1));
+    propose_until_accepted(
+        &mut world,
+        MemberChange::Add(ClusterConfig::member_for(1, stint1)),
+        2_000 * MS,
+    );
+    let rec1 = wait_epoch(&mut world, 1, 10_000 * MS);
+    assert_eq!(rec1.members.len(), 2);
+
+    world
+        .settle_blobs(10_000 * MS)
+        .expect("scaled-out pair settles");
+    for node in [0u16, 1] {
+        let slot = world.slot(node).unwrap();
+        assert!(world.blob_whole(slot), "node {node} must be whole");
+        for (blob, body) in &committed {
+            assert_eq!(load_bytes(&mut world, slot, *blob, 2_000 * MS), *body);
+        }
+    }
+    assert_active_blob_dirs_clean(&world);
+    world.check().expect("all cluster and blob rules hold");
+
+    // Verify D668 cleared the stale sync mark on disk.
+    world.crash(0);
+    {
+        use zr_core::BlobStore;
+        let store = zr_blob::FileBlobStore::open(
+            world.disk(0).dir(CLUSTER_BLOB_DIR),
+            zr_blob::BlobConfig::default(),
+        )
+        .expect("reopen sole-member blob dir while stopped");
+        assert_eq!(
+            store.sync_mark(0).expect("read sync mark"),
+            None,
+            "sole member (D668) must have cleared stale sync-0.lsn"
+        );
+    }
+}

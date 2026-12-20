@@ -3729,6 +3729,7 @@ fn submit_replicated_migration_cmd<A: NamespaceStateSlice>(
     }
     let deadline = Instant::now() + timeout;
     let mut at = 0usize;
+    let mut followed_hint = false;
     loop {
         let out = nodes[at]
             .command_from(
@@ -3759,13 +3760,17 @@ fn submit_replicated_migration_cmd<A: NamespaceStateSlice>(
                 ));
             }
             Outcome::Refused(refusal) if is_retryable_vsr_refusal(refusal.code) => {
-                if refusal.code == RefusalCode::NotLeader
+                if !followed_hint
+                    && refusal.code == RefusalCode::NotLeader
                     && let Some(leader) = refusal.leader
                     && usize::from(leader) < nodes.len()
+                    && usize::from(leader) != at
                 {
                     at = usize::from(leader);
+                    followed_hint = true;
                 } else {
                     at = (at + 1) % nodes.len();
+                    followed_hint = false;
                 }
                 if Instant::now() >= deadline {
                     return Err(RuntimeNamespaceMigrationError::TimedOut {
@@ -3859,6 +3864,7 @@ pub fn export_runtime_namespace<A: NamespaceStateSlice>(
     }
     let deadline = Instant::now() + timeout;
     let mut at = 0usize;
+    let mut followed_hint = false;
     let after = Position {
         partition: source_partition,
         lsn: min_lsn,
@@ -3896,13 +3902,17 @@ pub fn export_runtime_namespace<A: NamespaceStateSlice>(
             {
                 // Note: `query_after` returns `BadMessage` ("no such position") on a newly
                 // promoted primary whose engine is still catching up to `min_lsn`.
-                if refusal.code == RefusalCode::NotLeader
+                if !followed_hint
+                    && refusal.code == RefusalCode::NotLeader
                     && let Some(leader) = refusal.leader
                     && usize::from(leader) < nodes.len()
+                    && usize::from(leader) != at
                 {
                     at = usize::from(leader);
+                    followed_hint = true;
                 } else {
                     at = (at + 1) % nodes.len();
+                    followed_hint = false;
                 }
                 if Instant::now() >= deadline {
                     return Err(RuntimeNamespaceMigrationError::TimedOut {

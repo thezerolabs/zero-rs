@@ -40,11 +40,13 @@ their own.
 The top-level `status` value and HTTP status code follow two rules:
 
 - **`ok` (HTTP `200`)**: `Health::is_ok()` and `ServerHealth::is_ok()` are both
-  `true`. Every partition is serving and not stalled, no follower is failing or
-  slow, no blob sweep failed, no blob worker lost its store, the stall watch is
-  running, scrub found no damage, no timer is stuck, no thread left at shutdown
-  still runs, every edge thread is alive, and no UDP socket has persistent read
-  errors. Standing warnings (`storage_not_local`, `log_cut`, `peers_refused`,
+  `true`. Every partition is serving and not stalled (and in a replication
+  group, no active held partition has been without a primary past `3 *
+  election_timeout`), no follower is failing or slow, no blob sweep failed, no
+  blob worker lost its store, the stall watch is running, scrub found no damage,
+  no timer is stuck, no thread left at shutdown still runs, every edge thread
+  is alive, and no UDP socket has persistent read errors. Standing warnings
+  (`storage_not_local`, `log_cut`, `log_retention_warnings`, `peers_refused`,
   `missing_blobs`, `run_book`, `refused`, `windows`, `unknown_messages`,
   `unreadable_messages`) leave `status` at `ok`.
 - **`degraded` (HTTP `200`)**: no partition has stopped and no edge thread has
@@ -153,6 +155,8 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 | `unreadable_messages` | `u64` | No | No | Peer messages dropped because they failed to decode at the link's negotiated peer protocol version. Unexpected from a healthy peer; investigate faulty software or network interference. |
 | `last_dropped` | `Vec<DroppedMessage>` | No | No | Newest dropped peer message per replica slot plus one unattributed slot (up to 16; `DroppedMessage`: `from`, `version`, `error`). |
 | `follower_lag` | `Vec<FollowerLag>` | Yes (when any `slow` is `true`) | Yes (`follower_lag`) | Active follower lag entries (`FollowerLag`: `partition`, `kind` [`FollowerKind`: `Snapshot`, `View`, `Sink`, `BlobPins`], `follower`, `records`, `bytes`, `since_progress`, `slow`, `cut`). |
+| `without_primary` | `Vec<(PartitionId, Duration)>` | **Yes** (`degraded` when non-empty) | Yes (`without_primary`: `{"partition":<id>,"without_primary_ms":<ms>}`, keys `partition`, `without_primary_ms`) | Active non-retired, non-stopped group partitions that have been without a serving primary for at least `3 * election_timeout` (including lone backups stuck in pre-vote after losing majority). Restore missing replicas or investigate network partitions. |
+| `log_retention_warnings` | `Vec<(PartitionId, String)>` | No | Yes (`log_retention_warnings`: `{"partition":<id>,"warning":"..."}`, keys `partition`, `warning`) | Non-fatal warning per partition when an active follower retains at least 50% of its configured lag cap, 50% of `GroupConfig::max_batches`, or 50% of available device free space. |
 | `command_latency` | `Latency` | No | No (on `/metrics`) | Merged nanosecond command latency summary across all partitions (`Latency`: `count`, `p50`, `p99`, `p999`, `max`). |
 | `blobs_whole` | `bool` | No | No | `true` when no blob store is configured, on a single node, with a group-shared store, or once a group replica has finished merging covering name lists from a quorum of other whole replicas; `false` while catching up after a lost disk or skipped pin checkpoint. |
 | `blobs_wanted` | `usize` | No | No | Distinct blobs named by committed facts that group pin followers are currently waiting on peers to supply or confirm absent. Stays elevated if fewer than a quorum of whole replicas are reachable for an unknown blob. |
@@ -190,7 +194,7 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 ## Metrics and counters
 
 `GET /metrics` (content type `text/plain; version=0.0.4; charset=utf-8`,
-`cache-control: no-store`; D454, D455) emits up to **74** Prometheus families.
+`cache-control: no-store`; D454, D455) emits up to **79** Prometheus families.
 Counter names end in `_total`; gauges do not. Caller-supplied follower labels
 escape `\`, `"`, and `\n`.
 
@@ -249,7 +253,19 @@ Emitted only when at least one partition has followers. All 5 carry labels
 | `zr_follower_lag_bytes` | gauge | bytes | Whole log-file bytes holding unread durable records (`0` when caught up). Omitted when no follower's log reader reports byte size. | Watch against free disk space and `max_follower_lag_bytes`. |
 | `zr_follower_since_progress_milliseconds` | gauge | milliseconds | Milliseconds since the follower last made progress. | Ignore when `zr_follower_lag_records == 0`; investigate when `> 0`. |
 | `zr_follower_slow` | gauge | bool (`0`/`1`) | `1` while no progress for at least `follower_slow_after` (default `30 s`) with durable records ahead; `0` otherwise. | Follow [Failing or lagging follower or sink](#failing-or-lagging-follower-or-sink). |
-| `zr_follower_cut` | gauge | bool (`0`/`1`) | `1` once a sink passed `max_follower_lag_bytes` and stopped holding the log back; `0` otherwise. | Reseed (`SinkEvent::ReseedRequired`), rebuild, or drop the sink. |
+| `zr_follower_cut` | gauge | bool (`0`/`1`) | `1` once a sink passed `max_follower_lag_bytes` or a view passed `max_view_lag_bytes` / `default_view_lag_bytes` and stopped holding the log back; `0` otherwise. | Reseed (`SinkEvent::ReseedRequired`), rebuild (`zr-ctl rebuild-view`), or drop the follower. |
+
+### Replication group Prometheus families
+
+Emitted only on replication-group nodes holding active partitions.
+
+| Metric | Type | Labels | Unit | Meaning | Action when elevated |
+|---|---|---|---|---|---|
+| `zr_group_role` | gauge | `partition` | enum (`0`–`4`) | Current replica role (`0=stopped`, `1=recovering`, `2=view_change`, `3=backup`, `4=primary`). | Sustained `1` or `2` indicates lost quorum, stalled recovery, or election churn. |
+| `zr_group_view` | gauge | `partition` | view | Current VSR view number on this replica. | Rapid growth signals repeated elections or unstable links. |
+| `zr_group_commit_lsn` | gauge | `partition` | LSN | Last position known committed (`primary_commit_hint` on backups). | Compare against `zr_partition_durable_lsn` for replication apply lag. |
+| `zr_group_replica_lag_records` | gauge | `partition` | records | Records behind known group commit not yet durable locally (`0` on primary when caught up). | Investigate slow local disk, peer bandwidth, or pending snapshot install. |
+| `zr_group_member_ack_lsn` | gauge | `partition`, `member` | LSN | Primary's latest acknowledged LSN for each voting member (emitted on the primary only). | Alert on a single member falling far behind the group commit point. |
 
 ### Latency Prometheus families
 
@@ -1174,13 +1190,15 @@ while running, `RuntimeError::Behind` on restart), or projection code changed.
   and polls `GET /admin/commands/<id>` until the rebuilt `RebuildableViewCell`
   catches up or returns a structured refusal. Where the log no longer starts
   at `1`, the node asks each peer in turn for a copy of the view, 2 s each,
-  for up to three rounds. A peer copies at most 256 MiB of keys and values
-  (counting 8 bytes more for each entry) and refuses a view larger than that:
-  it stops reading the view at the first entry past it, as it does once the
-  2 s the asker waits are up, and it refuses a view behind the position the
-  asker needs without reading it. A peer holds one request per asking node,
-  the newest, and drops one that waited 2 s. A view larger than 256 MiB is
-  rebuilt from its own backup (`zr-ctl view restore`) instead (D628).
+  for up to three rounds, streaming 256 KiB pages over the bulk lane with
+  backpressure and a 2 s **per-page progress** deadline (each delivered page
+  resets the deadline). By default a peer transfers at most 256 MiB of keys and
+  values (counting 8 bytes more for each entry; configurable via
+  `GroupConfig::with_view_transfer_max_bytes`): if a view exceeds that limit,
+  the peer stops scanning and answers immediately with a `too large` refusal
+  naming the configured limit (and `busy` if its 64-entry request queue is
+  full) rather than blaming peer health. Views above the online transfer limit
+  are rebuilt from backup (`zr-ctl view restore`) instead (D628, D786).
 - For stopped `DiskViewStore` directories, use `zr-ctl view status <DIR>`
   (strictly read-only), `zr-ctl view check <DIR>` (add `--clear-mark` with
   `--data <DIR>` or `--log <DIR>` only after verifying the view is clean),
@@ -1986,8 +2004,12 @@ zr-ctl --addr <ADMIN> forget <partition>
 zr-ctl --addr <ADMIN> forget --all-safe
 ```
 
-`zr-ctl forget` queries peers and verifies `durable_epoch` (never in-memory
-`epoch` alone) before calling `POST /admin/members/forget`. `forget` deletes the
+`zr-ctl forget` queries peers and verifies `durable_epoch` (requiring
+`state == "active"`, `role == "member"`, and matching `stint`, never in-memory
+`epoch` alone) before calling `POST /admin/members/forget`, and the retired
+node itself also verifies a durable-epoch majority over peer links before
+deleting data (refusing with `busy` if a majority cannot be confirmed, unless
+`--force` / `{"force":true}` is passed). `forget` deletes the
 retired partition's WAL, snapshots, and `learner.move`, while keeping a retired
 superblock tombstone so a late-arriving peer message or restart can never
 resurrect the old replica. Nodes with retired superblock tombstones detach the
@@ -2030,11 +2052,19 @@ partitions:
   separate fleets.
 - **`cluster_id` is an identity, not a credential:** `cluster_id` protects
   against accidental misconfiguration on plain links and pins `GroupClient`
-  against mixed-fleet seeds, but over **plain (non-TLS) peer links** any sender
-  that can reach a peer port can forge placement gossip frames, steer clients
-  following learned addresses, or pin an entry's correction count. Run plain
-  peer links strictly on an isolated, trusted private network; use mutual TLS
-  on peer and admin listeners everywhere else.
+  against mixed-fleet seeds, and over **plain (non-TLS) peer links** (or from
+  an authenticated peer holding an unrevoked certificate) any sender can craft
+  placement gossip frames. Run plain peer links strictly on an isolated, trusted
+  private network; use mutual TLS with peer CRLs (`PeerTls::with_crls` /
+  `--peer-tls-crl`) on peer and admin listeners everywhere else.
+- **Partition entry sender authority and count ceiling:** holders ignore
+  partition entries sent by non-members (recording only a bounded disagreement
+  so the primary can still heal a poisoned peer), non-holders directly linked to
+  all members of a slot refuse count-raising updates from non-members, and
+  `PlacementGossip` refuses `count == u64::MAX` from wire frames and
+  `fleet.hints` while reserving a `2^32` headroom below `u64::MAX`
+  (`entries_dropped_not_member`, `entries_dropped_count_limit` in
+  `GossipStats`).
 - **Node entries are bounded:** a node keeps a node's placement entry only
   for itself, its link peers and the members that partition entries name,
   and for at most `GossipConfig::max_nodes` nodes (default 4,096;
@@ -2073,9 +2103,11 @@ partitions:
 #### 8. Remedy for a placement entry pinned at the largest correction count
 
 Each placement table entry carries a monotonic correction counter so
-authoritative holders outrank stale hints. If a misconfigured or hostile plain
-peer injects a placement entry pinned at the maximum correction count (`u64::MAX`),
-normal primary self-correction cannot outrank it.
+authoritative holders outrank stale hints. `PlacementGossip` refuses incoming
+entries at `u64::MAX` (and unconfirmed jumps above `u64::MAX - 2^32`) from both
+the wire and `fleet.hints` (D793). If a legacy or in-memory state ever reached
+the maximum correction count (`u64::MAX`), normal primary self-correction could
+not outrank it:
 
 **Procedure:**
 

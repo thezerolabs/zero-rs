@@ -2547,3 +2547,258 @@ fn shorthand_formed_three_node_group_refuses_member_change_naming_cause_and_reme
         }
     }
 }
+
+#[test]
+fn forget_requires_durable_next_epoch_quorum_unless_forced() {
+    use zr_cluster::Role;
+
+    let root = TempDir::new("forget-quorum-234");
+    let cluster_id = 0x5100_0234;
+    let dirs: Vec<PathBuf> = (0..5).map(|i| root.sub(&format!("n{i}"))).collect();
+    let listeners: Vec<TcpListener> = (0..3).map(|_| bind_ephemeral()).collect();
+    let mut addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let formation: Vec<Member> = (0..3u16)
+        .map(|i| peer_member(i, 0, addrs[usize::from(i)]))
+        .collect();
+
+    let start_member =
+        |me: u16, addr: SocketAddr, listener: TcpListener, new_group: bool| -> Runtime<Ledger> {
+            let links = Arc::new(TcpLinks::listen(me, listener, LinkConfig::default()).unwrap());
+            let mut cfg = if new_group {
+                let mut c = GroupConfig::new(cluster_id, me, 3, SEED)
+                    .with_formation_members(formation.clone())
+                    .with_peer_address(addr.to_string());
+                c.new_group = true;
+                c
+            } else {
+                GroupConfig::node(cluster_id, me, SEED).with_peer_address(addr.to_string())
+            };
+            cfg.tune = quick;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .storage(DirStorage::open(&dirs[usize::from(me)]).unwrap())
+                .group(cfg, links)
+                .start()
+                .unwrap()
+        };
+
+    let mut nodes: Vec<Option<Runtime<Ledger>>> = listeners
+        .into_iter()
+        .enumerate()
+        .map(|(me, l)| Some(start_member(me as u16, addrs[me], l, true)))
+        .collect();
+
+    let (primary_idx, primary) = find_primary(&nodes);
+    assert!(matches!(
+        primary
+            .handle()
+            .command("acct", Command::Deposit(42))
+            .wait(),
+        Outcome::Accepted { .. }
+    ));
+    let retire_idx = (0..3).find(|&i| i != primary_idx).unwrap();
+    let keep_idx = (0..3)
+        .find(|&i| i != primary_idx && i != retire_idx)
+        .unwrap();
+
+    // Join node 3 and replace `retire_idx` with node 3.
+    let l3 = bind_ephemeral();
+    let addr3 = l3.local_addr().unwrap();
+    addrs.push(addr3);
+    let rt3 = start_member(3, addr3, l3, false);
+    let rec0 = nodes[primary_idx]
+        .as_ref()
+        .unwrap()
+        .members(0)
+        .unwrap()
+        .active()
+        .unwrap()
+        .info
+        .record
+        .clone();
+    let j3 = rt3
+        .join(
+            0,
+            rec0,
+            LearnerMove {
+                replace: Some((retire_idx as u16, 0)),
+            },
+        )
+        .unwrap();
+    nodes.push(Some(rt3));
+
+    let m3 = peer_member(3, j3.stint, addr3);
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        assert!(Instant::now() < deadline, "replace timed out");
+        let Some(p_rt) = nodes.iter().flatten().find(|rt| {
+            rt.members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| a.consensus_role == Role::Primary)
+        }) else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        match p_rt.change(
+            0,
+            MemberChange::Replace {
+                old_node: retire_idx as u16,
+                old_stint: 0,
+                new: m3.clone(),
+            },
+            DEFAULT_CHANGE_HOLD,
+        ) {
+            Ok(_) => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(15)),
+        }
+    }
+
+    wait_for("epoch 1 durable and source retired", || {
+        let active_ok = [primary_idx, keep_idx, 3].iter().all(|&i| {
+            nodes[i]
+                .as_ref()
+                .unwrap()
+                .members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| {
+                    a.info.role == MemberRole::Member
+                        && a.info.record.epoch >= 1
+                        && a.durable_epoch.is_some_and(|d| d >= 1)
+                })
+        });
+        let retired_ok = matches!(
+            nodes[retire_idx].as_ref().unwrap().members(0),
+            Ok(pm) if matches!(pm.state, PartitionSlotState::Retired { durable_epoch, .. } if durable_epoch >= 1)
+        );
+        active_ok && retired_ok
+    });
+
+    // Shut down all epoch-1 voting members so quorum is unreachable:
+    // `forget(0)` MUST refuse with Busy and preserve log/snapshot files.
+    for i in [primary_idx, keep_idx, 3] {
+        nodes[i].take().unwrap().shutdown();
+    }
+    let retired_batches = dirs[retire_idx].join("p0000/replica/batches");
+    assert!(
+        std::fs::read_dir(&retired_batches)
+            .unwrap()
+            .next()
+            .is_some(),
+        "expected batch files before forget"
+    );
+    let err = nodes[retire_idx]
+        .as_ref()
+        .unwrap()
+        .forget(0)
+        .expect_err("forget must refuse while next-epoch quorum is unreachable");
+    assert!(matches!(err, MembershipError::Busy(_)), "{err:?}");
+    assert!(
+        std::fs::read_dir(&retired_batches)
+            .unwrap()
+            .next()
+            .is_some(),
+        "refused forget must preserve log files on disk"
+    );
+
+    // Bring epoch-1 quorum back up: `forget(0)` now confirms durable epoch >= 1 and succeeds.
+    for i in [primary_idx, keep_idx, 3] {
+        nodes[i] = Some(start_member(i as u16, addrs[i], rebind(addrs[i]), false));
+    }
+    wait_for("epoch 1 quorum back online", || {
+        [primary_idx, keep_idx, 3].iter().all(|&i| {
+            nodes[i]
+                .as_ref()
+                .unwrap()
+                .members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| a.durable_epoch.is_some_and(|d| d >= 1))
+        })
+    });
+    let res = nodes[retire_idx]
+        .as_ref()
+        .unwrap()
+        .forget(0)
+        .expect("forget must succeed once next-epoch quorum confirms durable epoch");
+    assert!(res.deleted_data);
+    assert!(res.kept_tombstone);
+    assert_eq!(res.epoch, Some(1));
+
+    // Retire a second member (`keep_idx` replaced by node 4), shut down quorum,
+    // and verify `forget_forced(0)` deletes data even without quorum.
+    let l4 = bind_ephemeral();
+    let addr4 = l4.local_addr().unwrap();
+    addrs.push(addr4);
+    let rt4 = start_member(4, addr4, l4, false);
+    let rec1 = nodes[primary_idx]
+        .as_ref()
+        .unwrap()
+        .members(0)
+        .unwrap()
+        .active()
+        .unwrap()
+        .info
+        .record
+        .clone();
+    let j4 = rt4
+        .join(
+            0,
+            rec1,
+            LearnerMove {
+                replace: Some((keep_idx as u16, 0)),
+            },
+        )
+        .unwrap();
+    nodes.push(Some(rt4));
+    let m4 = peer_member(4, j4.stint, addr4);
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        assert!(Instant::now() < deadline, "second replace timed out");
+        let Some(p_rt) = nodes.iter().flatten().find(|rt| {
+            rt.members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| a.consensus_role == Role::Primary)
+        }) else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        match p_rt.change(
+            0,
+            MemberChange::Replace {
+                old_node: keep_idx as u16,
+                old_stint: 0,
+                new: m4.clone(),
+            },
+            DEFAULT_CHANGE_HOLD,
+        ) {
+            Ok(_) => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(15)),
+        }
+    }
+    wait_for("second source retired at epoch 2", || {
+        matches!(
+            nodes[keep_idx].as_ref().unwrap().members(0),
+            Ok(pm) if matches!(pm.state, PartitionSlotState::Retired { durable_epoch, .. } if durable_epoch >= 2)
+        )
+    });
+    for i in [primary_idx, 3, 4] {
+        nodes[i].take().unwrap().shutdown();
+    }
+    let forced = nodes[keep_idx]
+        .as_ref()
+        .unwrap()
+        .forget_forced(0)
+        .expect("forget_forced must succeed without quorum");
+    assert!(forced.deleted_data);
+    assert!(forced.kept_tombstone);
+    assert_eq!(forced.epoch, Some(2));
+
+    for slot in &mut nodes {
+        if let Some(rt) = slot.take() {
+            rt.shutdown();
+        }
+    }
+}

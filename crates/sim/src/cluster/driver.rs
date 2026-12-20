@@ -20,7 +20,7 @@ use zr_base::crc::crc32c;
 use zr_blob::{BlobConfig as StoreBlobConfig, FileBlobStore, verify_blobs};
 use zr_cluster::{
     AddressUse, AreaMark, BlobBody, BlobConfig as CopierBlobConfig, BlobCopier, BlobDone,
-    BlobMembers, BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStart,
+    BlobMembers, BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead,
     BlobStat as ClusterBlobStat, BlobWholeQuestion, Bounded, ChangeAccepted, ChangeError, Config,
     DEFAULT_CHANGE_HOLD, DiskDone, DiskOp, GroupArea, GroupRecord, MAX_REPLICAS,
     Member as ClusterMember, MemberChange, MemberRole, Members, Message, OpenReader, ReadOnlyFence,
@@ -37,7 +37,7 @@ use zr_engine::{
 use zr_io::{Clock, Faults, SimClock, SimDisk};
 use zr_runtime::{
     Inbound, MemberDiskSink, MemberDriver, MemberStepSink, PartitionBlobHub, PartitionBlobOutputs,
-    PeerLinks, send_retired_peer_notice,
+    PartitionBlobStartInput, PeerLinks, apply_partition_blob_start, send_retired_peer_notice,
 };
 use zr_testkit::Ledger;
 use zr_testkit::inbox::{Command as InboxCommand, Inbox, Query as InboxQuery};
@@ -1481,6 +1481,30 @@ impl<A: App> ShippedClusterWorld<A> {
         self.nodes.get(slot).is_some_and(|n| n.retired.is_some())
     }
 
+    /// Returns whether `slot`'s active blob copier(s) are currently whole.
+    pub fn blob_whole(&self, slot: usize) -> bool {
+        self.nodes
+            .get(slot)
+            .and_then(|n| n.running.as_ref())
+            .and_then(|r| r.blobs.as_ref())
+            .is_some_and(|b| b.hub.all_active_whole())
+    }
+
+    /// Returns whether `slot`'s blob store has persisted `joined.mark`.
+    pub fn blob_joined(&self, slot: usize) -> bool {
+        self.nodes
+            .get(slot)
+            .and_then(|n| n.running.as_ref())
+            .and_then(|r| r.blobs.as_ref())
+            .is_some_and(|b| {
+                b.store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .joined()
+                    .unwrap_or(false)
+            })
+    }
+
     /// Takes a completed client [`Outcome`] for `token`, if available.
     pub fn take_outcome(&mut self, token: u64) -> Option<Outcome<A>> {
         self.outcomes.remove(&token)
@@ -1606,7 +1630,9 @@ impl<A: App> ShippedClusterWorld<A> {
                 return;
             }
         };
+        let mut has_batches = false;
         for (first, frame_res) in disk.undisturbed(|| batches_on(&disk, self.cfg.store)) {
+            has_batches = true;
             if first > replica.base().0
                 && first <= replica.head().0
                 && let Ok(frame) = frame_res
@@ -1664,6 +1690,7 @@ impl<A: App> ShippedClusterWorld<A> {
             core = restored;
         }
         let standby = Standby::new(core, reader, snap_store, self.cfg.snapshot_every);
+        let newest = standby.newest();
         let member = Member::new(engine_cfg, point.clone(), open.clone());
 
         let mut init_blob_out = PartitionBlobOutputs::default();
@@ -1671,8 +1698,26 @@ impl<A: App> ShippedClusterWorld<A> {
             match FileBlobStore::open(disk.dir(CLUSTER_BLOB_DIR), self.blob_store_config()) {
                 Ok(file_store) => {
                     let swept = file_store.swept().unwrap_or(Timestamp(0));
-                    let existing_sync = file_store.sync_mark(PARTITION).ok().flatten();
-                    let joined = file_store.joined().unwrap_or(false);
+                    let existing_sync = match file_store.sync_mark(PARTITION) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            self.broke(
+                                ClusterRule::Blobs,
+                                format!("node {node_id} sync_mark read failed: {err}"),
+                            );
+                            return;
+                        }
+                    };
+                    let joined = match file_store.joined() {
+                        Ok(j) => j,
+                        Err(err) => {
+                            self.broke(
+                                ClusterRule::Blobs,
+                                format!("node {node_id} joined.mark read failed: {err}"),
+                            );
+                            return;
+                        }
+                    };
                     let shared_store: SharedBlobStore = Arc::new(Mutex::new(Box::new(file_store)));
                     let pins = Arc::new(BlobPins::new(1));
                     let wanted = Arc::new(Wanted::new(1, bc.wanted, true));
@@ -1705,45 +1750,70 @@ impl<A: App> ShippedClusterWorld<A> {
                         .unwrap_or_else(|_| {
                             BlobMembers::single([node_id]).expect("single blob member")
                         });
-                    let need_full_sync = match replica.member_role() {
-                        MemberRole::Learner => !joined,
-                        MemberRole::Member => {
-                            !joined
-                                && (is_restart
-                                    || replica.base() > Lsn::ZERO
-                                    || replica.readable() > Lsn::ZERO)
+                    let start_pin = if bc.staging {
+                        pin_follower
+                            .as_ref()
+                            .map_or(Lsn(first.0.saturating_sub(1)), |f| f.pinned_to())
+                    } else {
+                        Lsn(first.0.saturating_sub(1))
+                    };
+                    let has_data = has_batches
+                        || replica.base() > Lsn::ZERO
+                        || replica.readable() > Lsn::ZERO
+                        || replica.head() > Lsn::ZERO
+                        || newest > Lsn::ZERO;
+                    let start_input = PartitionBlobStartInput {
+                        partition: PARTITION,
+                        member_role: replica.member_role(),
+                        member_count: replica.member_list().len(),
+                        joined,
+                        is_new_group: !is_restart,
+                        has_data,
+                        staging: bc.staging,
+                        start_pin,
+                        skipped: pin_skipped,
+                        existing_sync,
+                    };
+                    let decision = {
+                        let mut guard = shared_store
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let res = apply_partition_blob_start(
+                            start_input,
+                            Some(&mut **guard),
+                            Some(wanted.as_ref()),
+                        );
+                        if let Ok(ref d) = res
+                            && start_input.member_role != MemberRole::Retired
+                            && d.sync_target.is_none()
+                            && !joined
+                            && let Err(err) = guard.mark_joined()
+                        {
+                            drop(guard);
+                            self.broke(
+                                ClusterRule::Blobs,
+                                format!("node {node_id} mark_joined failed: {err}"),
+                            );
+                            return;
                         }
-                        MemberRole::Retired => false,
+                        match res {
+                            Ok(d) => d,
+                            Err(err) => {
+                                drop(guard);
+                                self.broke(
+                                    ClusterRule::Blobs,
+                                    format!("node {node_id} blob start decision failed: {err}"),
+                                );
+                                return;
+                            }
+                        }
                     };
                     let mut synced_targets = BTreeMap::new();
-                    let start = if need_full_sync || pin_skipped || existing_sync.is_some() {
-                        let start_pin = pin_follower.as_ref().map_or(Lsn::ZERO, |f| f.pinned_to());
-                        let target = start_pin.max(existing_sync.unwrap_or(Lsn::ZERO));
-                        {
-                            let mut guard = shared_store
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let _ = guard.save_sync_mark(PARTITION, target);
-                        }
-                        wanted.record_initial_sync(PARTITION, target);
+                    if let Some(target) = decision.sync_target {
                         synced_targets.insert(PARTITION, target);
-                        BlobStart::NotWhole {
-                            pins: if bc.staging {
-                                vec![(PARTITION, target.0)]
-                            } else {
-                                Vec::new()
-                            },
-                        }
-                    } else {
-                        if !joined {
-                            let mut guard = shared_store
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let _ = guard.mark_joined();
-                        }
-                        BlobStart::Whole
-                    };
-                    let joined_dirty = matches!(start, BlobStart::NotWhole { .. });
+                    }
+                    let joined_dirty = decision.sync_target.is_some();
+                    let start = decision.start;
                     let copier_cfg = self.copier_config(node_id, copier_seed);
                     if let Ok(copier) = BlobCopier::new(copier_cfg, PARTITION, members, start) {
                         hub.add_partition(

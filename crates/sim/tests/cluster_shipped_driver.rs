@@ -461,3 +461,183 @@ fn shipped_driver_is_bit_deterministic() {
         "identical blob seed must produce bit-identical report"
     );
 }
+
+#[test]
+fn shipped_driver_learner_reaches_whole_restarts_before_promotion_and_promotes() {
+    let mut cfg = ShippedClusterConfig::calm(3001, 3, &[3]);
+    cfg.snapshot_every = u64::MAX;
+    let blob_cfg = BlobWorldConfig {
+        chunk: 1024,
+        blob_ttl: 60_000 * MS,
+        sweep_every: 2_000 * MS,
+        retry: 20 * MS,
+        pause: 80 * MS,
+        offer_timeout: 3_000 * MS,
+        load_timeout: 3_000 * MS,
+        pin_slack: 1,
+        ..BlobWorldConfig::default()
+    };
+    let mut world = ShippedClusterWorld::new_blobs(cfg, blob_cfg);
+    world.advance(100 * MS);
+
+    let body1 = make_body(0xb1, 2_800);
+    let blob1 = upload_and_deliver(&mut world, b"m0", IdemKey(1), body1.clone());
+    let body2 = make_body(0xb2, 3_200);
+    let blob2 = upload_and_deliver(&mut world, b"m0", IdemKey(2), body2.clone());
+
+    // Phase 1: Join learner 3 without promoting yet; wait until blob_whole and joined.mark.
+    let m3 = world.join_learner(3).expect("join learner 3");
+    let slot3 = world.slot_of(3).expect("learner 3 slot");
+    assert!(
+        !world.blob_whole(slot3),
+        "fresh learner 3 must start NotWhole"
+    );
+    let deadline = world.now() + 6_000 * MS;
+    while !(world.blob_whole(slot3) && world.blob_joined(slot3)) && world.now() < deadline {
+        world.advance(10 * MS);
+    }
+    assert!(
+        world.blob_whole(slot3),
+        "learner 3 must reach blob_whole before restart"
+    );
+    assert!(
+        world.blob_joined(slot3),
+        "learner 3 must persist joined.mark upon reaching blob_whole"
+    );
+
+    // Phase 2: Crash and restart learner 3 before promotion (keeping CLUSTER_BLOB_DIR intact).
+    world.restart_node(slot3);
+    assert!(
+        !world.blob_whole(slot3),
+        "restarted learner 3 must boot NotWhole even with joined.mark persisted"
+    );
+    let body3 = make_body(0xb3, 2_600);
+    let blob3 = upload_and_deliver(&mut world, b"m1", IdemKey(3), body3.clone());
+    let deadline = world.now() + 6_000 * MS;
+    while !world.blob_whole(slot3) && world.now() < deadline {
+        world.advance(10 * MS);
+    }
+    assert!(
+        world.blob_whole(slot3),
+        "restarted learner 3 must re-sync to blob_whole"
+    );
+
+    // Promote learner 3 into epoch 1 and settle.
+    world
+        .propose_change(MemberChange::Add(m3))
+        .expect("propose Add 3");
+    assert!(world.wait_epoch(1, 10_000 * MS), "epoch 1 must commit");
+    assert!(
+        world.settle(10_000 * MS),
+        "group must settle: {:?}",
+        world.settle_blocker()
+    );
+
+    for node_id in [0u16, 1, 2, 3] {
+        let slot = world.slot_of(node_id).unwrap();
+        assert!(world.blob_whole(slot), "node {node_id} must be whole");
+        for (bref, want) in [(blob1, &body1), (blob2, &body2), (blob3, &body3)] {
+            let load_id = world.load_blob(slot, bref).expect("load accepted");
+            let deadline = world.now() + 4_000 * MS;
+            let got = loop {
+                if let Some(res) = world.take_blob_loaded(load_id) {
+                    break res.expect("load succeeded");
+                }
+                assert!(world.now() < deadline, "load timed out on node {node_id}");
+                world.advance(10 * MS);
+            };
+            assert_eq!(&got, want, "node {node_id} blob mismatch for {bref:?}");
+        }
+    }
+    let report = world.check_blobs();
+    assert!(
+        report.is_ok(),
+        "learner restart test violated rules: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn shipped_driver_sole_member_pin_slack_above_snapshot_every_restarts_and_scales_out() {
+    let mut cfg = ShippedClusterConfig::calm(3002, 1, &[1]);
+    cfg.snapshot_every = 2;
+    let blob_cfg = BlobWorldConfig {
+        chunk: 1024,
+        blob_ttl: 60_000 * MS,
+        sweep_every: 2_000 * MS,
+        retry: 20 * MS,
+        pause: 80 * MS,
+        offer_timeout: 3_000 * MS,
+        load_timeout: 3_000 * MS,
+        pin_slack: 20,
+        ..BlobWorldConfig::default()
+    };
+    let mut world = ShippedClusterWorld::new_blobs(cfg, blob_cfg);
+    world.advance(100 * MS);
+
+    let mut expected = Vec::new();
+    for i in 0..12u8 {
+        let body = make_body(0xc0 + i, 1_400 + usize::from(i) * 48);
+        let bref = upload_and_deliver(
+            &mut world,
+            b"solo",
+            IdemKey(u128::from(i) + 1),
+            body.clone(),
+        );
+        expected.push((bref, body));
+    }
+
+    let deadline = world.now() + 4_000 * MS;
+    while world.replica(0).is_some_and(|r| r.base() == Lsn::ZERO) && world.now() < deadline {
+        world.advance(10 * MS);
+    }
+    assert!(
+        world.replica(0).is_some_and(|r| r.base() > Lsn::ZERO),
+        "expected sole member to snapshot and release log batches"
+    );
+
+    // Restart sole member without wiping CLUSTER_BLOB_DIR.
+    world.restart_node(0);
+    assert!(
+        world.blob_whole(0),
+        "sole member (D668) must boot Whole even after skipping released log batches"
+    );
+    let _ = wait_primary(&mut world, 3_000 * MS);
+
+    // Scale out {0} -> {0, 1}.
+    let m1 = world.join_learner(1).expect("join learner 1");
+    let slot1 = world.slot_of(1).expect("learner 1 slot");
+    assert!(!world.blob_whole(slot1));
+    world
+        .propose_change(MemberChange::Add(m1))
+        .expect("propose Add 1");
+    assert!(world.wait_epoch(1, 10_000 * MS), "epoch 1 must commit");
+    assert!(
+        world.settle(10_000 * MS),
+        "scaled-out pair must settle: {:?}",
+        world.settle_blocker()
+    );
+
+    for node_id in [0u16, 1] {
+        let slot = world.slot_of(node_id).unwrap();
+        assert!(world.blob_whole(slot), "node {node_id} must be whole");
+        for (bref, want) in &expected {
+            let load_id = world.load_blob(slot, *bref).expect("load accepted");
+            let deadline = world.now() + 4_000 * MS;
+            let got = loop {
+                if let Some(res) = world.take_blob_loaded(load_id) {
+                    break res.expect("load succeeded");
+                }
+                assert!(world.now() < deadline, "load timed out on node {node_id}");
+                world.advance(10 * MS);
+            };
+            assert_eq!(&got, want, "node {node_id} blob mismatch for {bref:?}");
+        }
+    }
+    let report = world.check_blobs();
+    assert!(
+        report.is_ok(),
+        "sole-member scale-out test violated rules: {:?}",
+        report.violations
+    );
+}

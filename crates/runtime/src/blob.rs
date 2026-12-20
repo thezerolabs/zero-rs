@@ -44,8 +44,8 @@ use bytes::Bytes;
 use zr_base::mpsc;
 use zr_cluster::{
     AddressUse, BlobCopier, BlobDone, BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput,
-    BlobRead, BlobStat as ClusterBlobStat, BlobWholeQuestion, Body, GroupArea, GroupRecord,
-    MAX_REPLICAS, MemberRole, Members, Message, Role, Versions, retired_blob_notice,
+    BlobRead, BlobStart, BlobStat as ClusterBlobStat, BlobWholeQuestion, Body, GroupArea,
+    GroupRecord, MAX_REPLICAS, MemberRole, Members, Message, Role, Versions, retired_blob_notice,
 };
 use zr_core::{
     App, BlobRef, BlobStore, Lsn, Nanos, PartitionId, Refusal, RefusalCode, RefusalRoute,
@@ -2653,6 +2653,125 @@ pub(crate) fn run_copier<A: App>(
     group.drain_all(&shared, true, &shutting_down);
 }
 
+/// Inputs used to decide whether a partition's blob copier starts whole or
+/// requires initial peer synchronization.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct PartitionBlobStartInput {
+    /// Partition identifier.
+    pub partition: PartitionId,
+    /// Local membership role of this replica.
+    pub member_role: MemberRole,
+    /// Number of members in the committed group record.
+    pub member_count: usize,
+    /// Whether `joined.mark` is durably present on the blob store.
+    pub joined: bool,
+    /// Whether this boot is forming a brand-new group or fresh learner slot.
+    pub is_new_group: bool,
+    /// Whether any local log batch, base, log head, or snapshot already exists.
+    pub has_data: bool,
+    /// Whether blob staging and pin-follower tracking are enabled.
+    pub staging: bool,
+    /// Pin position reported by the pin follower (or `first - 1` when unstaged).
+    pub start_pin: Lsn,
+    /// Whether pin-follower recovery skipped ahead of released log history.
+    pub skipped: bool,
+    /// Persisted `sync-<partition>.lsn` mark read before opening the pin follower.
+    pub existing_sync: Option<Lsn>,
+}
+
+/// Output of [`decide_partition_blob_start`].
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionBlobStartDecision {
+    /// Initial wholeness state passed to `BlobCopier::new`.
+    pub start: BlobStart,
+    /// Sync target LSN to persist and record when starting `NotWhole`.
+    pub sync_target: Option<Lsn>,
+    /// Whether any stale in-memory or on-disk sync mark should be cleared.
+    pub clear_stale_sync: bool,
+}
+
+/// Pure decision function for per-partition [`BlobStart`] initialization.
+///
+/// Matches runtime boot and D668 single-member semantics:
+/// 1. `Retired` starts `Whole` with no sync changes.
+/// 2. A sole voting `Member` (`member_count == 1`) starts `Whole` and clears
+///    any stale sync mark (`skipped || existing_sync.is_some()`).
+/// 3. All other replicas start `NotWhole` whenever they are a `Learner`, need
+///    full sync (`!joined && (!is_new_group || has_data)`), skipped history, or
+///    have an `existing_sync` mark.
+#[doc(hidden)]
+pub fn decide_partition_blob_start(input: PartitionBlobStartInput) -> PartitionBlobStartDecision {
+    if input.member_role == MemberRole::Retired {
+        return PartitionBlobStartDecision {
+            start: BlobStart::Whole,
+            sync_target: None,
+            clear_stale_sync: false,
+        };
+    }
+    if input.member_role == MemberRole::Member && input.member_count == 1 {
+        return PartitionBlobStartDecision {
+            start: BlobStart::Whole,
+            sync_target: None,
+            clear_stale_sync: input.skipped || input.existing_sync.is_some(),
+        };
+    }
+    let need_full_sync = !input.joined && (!input.is_new_group || input.has_data);
+    let needs_sync = input.member_role == MemberRole::Learner
+        || need_full_sync
+        || input.skipped
+        || input.existing_sync.is_some();
+    if needs_sync {
+        let target = input
+            .start_pin
+            .max(input.existing_sync.unwrap_or(Lsn::ZERO));
+        let pins = if input.staging {
+            vec![(input.partition, target.0)]
+        } else {
+            Vec::new()
+        };
+        PartitionBlobStartDecision {
+            start: BlobStart::NotWhole { pins },
+            sync_target: Some(target),
+            clear_stale_sync: false,
+        }
+    } else {
+        PartitionBlobStartDecision {
+            start: BlobStart::Whole,
+            sync_target: None,
+            clear_stale_sync: false,
+        }
+    }
+}
+
+/// Evaluates [`decide_partition_blob_start`] and applies its sync-mark side
+/// effects to `store` and `wanted`.
+#[doc(hidden)]
+pub fn apply_partition_blob_start(
+    input: PartitionBlobStartInput,
+    store: Option<&mut dyn BlobStore>,
+    wanted: Option<&Wanted>,
+) -> Result<PartitionBlobStartDecision, StoreError> {
+    let decision = decide_partition_blob_start(input);
+    if decision.clear_stale_sync {
+        if let Some(w) = wanted {
+            w.clear_initial_sync(input.partition);
+        }
+        if let Some(s) = store {
+            s.clear_sync_mark(input.partition)?;
+        }
+    } else if let Some(target) = decision.sync_target {
+        if let Some(s) = store {
+            s.save_sync_mark(input.partition, target)?;
+        }
+        if let Some(w) = wanted {
+            w.record_initial_sync(input.partition, target);
+        }
+    }
+    Ok(decision)
+}
+
 /// Diagnostic counters for per-partition peer blob routing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartitionBlobCounters {
@@ -3661,6 +3780,133 @@ mod tests {
         assert_eq!(LAST_BLOB_TAG, 72);
         assert!(tracks_sync(true));
         assert!(!tracks_sync(false));
+
+        let base_in = PartitionBlobStartInput {
+            partition: 2,
+            member_role: MemberRole::Member,
+            member_count: 3,
+            joined: true,
+            is_new_group: false,
+            has_data: false,
+            staging: true,
+            start_pin: Lsn(10),
+            skipped: false,
+            existing_sync: None,
+        };
+        assert_eq!(
+            decide_partition_blob_start(PartitionBlobStartInput {
+                member_role: MemberRole::Retired,
+                skipped: true,
+                existing_sync: Some(Lsn(50)),
+                ..base_in
+            }),
+            PartitionBlobStartDecision {
+                start: BlobStart::Whole,
+                sync_target: None,
+                clear_stale_sync: false,
+            }
+        );
+        // Sole member (D668) starts Whole and clears stale sync marks.
+        assert_eq!(
+            decide_partition_blob_start(PartitionBlobStartInput {
+                member_count: 1,
+                skipped: true,
+                existing_sync: Some(Lsn(25)),
+                ..base_in
+            }),
+            PartitionBlobStartDecision {
+                start: BlobStart::Whole,
+                sync_target: None,
+                clear_stale_sync: true,
+            }
+        );
+        // Learner starts NotWhole even when joined.mark is already present.
+        assert_eq!(
+            decide_partition_blob_start(PartitionBlobStartInput {
+                member_role: MemberRole::Learner,
+                joined: true,
+                existing_sync: Some(Lsn(15)),
+                ..base_in
+            }),
+            PartitionBlobStartDecision {
+                start: BlobStart::NotWhole {
+                    pins: vec![(2, 15)]
+                },
+                sync_target: Some(Lsn(15)),
+                clear_stale_sync: false,
+            }
+        );
+        // New group without data starts Whole; with data starts NotWhole.
+        assert_eq!(
+            decide_partition_blob_start(PartitionBlobStartInput {
+                joined: false,
+                is_new_group: true,
+                has_data: false,
+                ..base_in
+            }),
+            PartitionBlobStartDecision {
+                start: BlobStart::Whole,
+                sync_target: None,
+                clear_stale_sync: false,
+            }
+        );
+        assert_eq!(
+            decide_partition_blob_start(PartitionBlobStartInput {
+                joined: false,
+                is_new_group: true,
+                has_data: true,
+                staging: false,
+                ..base_in
+            }),
+            PartitionBlobStartDecision {
+                start: BlobStart::NotWhole { pins: Vec::new() },
+                sync_target: Some(Lsn(10)),
+                clear_stale_sync: false,
+            }
+        );
+        // Side effects of `apply_partition_blob_start`.
+        {
+            let mut store = zr_blob::MemBlobStore::new();
+            let wanted = Wanted::new(4, 16, true);
+            let d = apply_partition_blob_start(
+                PartitionBlobStartInput {
+                    member_role: MemberRole::Learner,
+                    start_pin: Lsn(7),
+                    existing_sync: Some(Lsn(12)),
+                    ..base_in
+                },
+                Some(&mut store),
+                Some(&wanted),
+            )
+            .unwrap();
+            assert_eq!(d.sync_target, Some(Lsn(12)));
+            assert_eq!(store.sync_mark(2).unwrap(), Some(Lsn(12)));
+            assert!(
+                wanted
+                    .take_clearable_sync(&BTreeMap::from([(2, Lsn(11))]))
+                    .is_empty()
+            );
+
+            let d_clear = apply_partition_blob_start(
+                PartitionBlobStartInput {
+                    member_count: 1,
+                    skipped: false,
+                    existing_sync: Some(Lsn(12)),
+                    ..base_in
+                },
+                Some(&mut store),
+                Some(&wanted),
+            )
+            .unwrap();
+            assert!(d_clear.clear_stale_sync);
+            assert_eq!(store.sync_mark(2).unwrap(), None);
+            assert!(!wanted.has_pending_sync());
+            assert!(
+                wanted
+                    .take_clearable_sync(&BTreeMap::from([(2, Lsn(100))]))
+                    .is_empty()
+            );
+        }
 
         let pins = BlobPins::new(3);
         pins.raise(0, Timestamp(100));

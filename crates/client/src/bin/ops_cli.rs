@@ -3369,7 +3369,7 @@ fn durable_members_for_epoch(
     psnap: &JsonVal,
     deadline: Instant,
 ) -> Vec<u16> {
-    let matches_snap = |snap: &JsonVal, expected_node: u16| -> bool {
+    let matches_snap = |snap: &JsonVal, m: &MemberEntry| -> bool {
         if snap.u32_field("partition") != Some(partition) {
             return false;
         }
@@ -3378,13 +3378,13 @@ fn durable_members_for_epoch(
         {
             return false;
         }
-        if snap.u16_field("node") != Some(expected_node) {
+        if snap.u16_field("node") != Some(m.node) {
             return false;
         }
-        if matches!(snap.str_field("state"), None | Some("empty")) {
+        if snap.str_field("state") != Some("active") || snap.str_field("role") != Some("member") {
             return false;
         }
-        if snap.str_field("role") == Some("learner") {
+        if snap.u64_field("stint") != Some(m.stint) {
             return false;
         }
         snap.u32_field("durable_epoch")
@@ -3406,11 +3406,11 @@ fn durable_members_for_epoch(
                 break;
             }
             if let Ok(msnap) = client.get_members(ma, partition, deadline)
-                && matches_snap(&msnap, m.node)
+                && matches_snap(&msnap, m)
             {
                 durable.push(m.node);
             }
-        } else if matches_snap(psnap, m.node) {
+        } else if matches_snap(psnap, m) {
             durable.push(m.node);
         }
     }
@@ -5462,5 +5462,146 @@ mod tests {
         assert!(MoveStopAfter::Commit.rank() < MoveStopAfter::Forget.rank());
         assert_eq!(step_rank(&Step::Forget), Some(MoveStopAfter::Forget.rank()));
         assert_eq!(step_rank(&Step::Done), None);
+    }
+
+    #[test]
+    fn durable_members_for_epoch_requires_active_member_matching_stint() {
+        use std::io::Read;
+        fn spawn_one_shot(body: String) -> (String, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut req = [0u8; 1024];
+                    let _ = s.read(&mut req);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            (addr, handle)
+        }
+
+        let cases = [
+            (
+                0u16,
+                5u64,
+                r#"{"partition":0,"cluster":77,"node":0,"state":"active","role":"member","stint":5,"durable_epoch":4}"#,
+                vec![0u16],
+            ),
+            (
+                1,
+                5,
+                r#"{"partition":0,"cluster":77,"node":1,"state":"retired","role":"retired","stint":5,"durable_epoch":4,"forgotten":false}"#,
+                vec![],
+            ),
+            (
+                2,
+                5,
+                r#"{"partition":0,"cluster":77,"node":2,"state":"retired","role":"retired","stint":5,"durable_epoch":4,"forgotten":true}"#,
+                vec![],
+            ),
+            (
+                3,
+                5,
+                r#"{"partition":0,"cluster":77,"node":3,"state":"active","role":"learner","stint":5,"durable_epoch":4}"#,
+                vec![],
+            ),
+            (
+                4,
+                5,
+                r#"{"partition":0,"cluster":77,"node":4,"state":"empty","role":"none","stint":5,"durable_epoch":4}"#,
+                vec![],
+            ),
+            (
+                5,
+                5,
+                r#"{"partition":0,"cluster":77,"node":5,"state":"active","role":"member","stint":6,"durable_epoch":4}"#,
+                vec![],
+            ),
+            (
+                6,
+                5,
+                r#"{"partition":0,"cluster":77,"node":6,"state":"active","role":"member","durable_epoch":4}"#,
+                vec![],
+            ),
+        ];
+
+        let client = HttpClient::build(&HttpOpts::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let empty_admins = BTreeMap::new();
+        let dummy_psnap = parse_json(b"{}").unwrap();
+        for (node, stint, payload, want) in cases {
+            let (addr, handle) = spawn_one_shot(payload.to_string());
+            let members = vec![MemberEntry {
+                node,
+                stint,
+                addresses: vec![MemberAddr {
+                    use_kind: "admin".to_string(),
+                    address: addr,
+                }],
+            }];
+            let got = durable_members_for_epoch(
+                &client,
+                0,
+                Some(77),
+                4,
+                &members,
+                &empty_admins,
+                99,
+                None,
+                &dummy_psnap,
+                deadline,
+            );
+            handle.join().unwrap();
+            assert_eq!(got, want, "unexpected result for payload {payload}");
+        }
+
+        // Fallback to `psnap` when no admin address is available also enforces the predicate.
+        let m = vec![MemberEntry {
+            node: 0,
+            stint: 5,
+            addresses: Vec::new(),
+        }];
+        let bad_psnap = parse_json(
+            br#"{"partition":0,"cluster":77,"node":0,"state":"retired","role":"retired","stint":5,"durable_epoch":4}"#,
+        )
+        .unwrap();
+        assert!(
+            durable_members_for_epoch(
+                &client,
+                0,
+                Some(77),
+                4,
+                &m,
+                &empty_admins,
+                99,
+                None,
+                &bad_psnap,
+                deadline,
+            )
+            .is_empty()
+        );
+        let good_psnap = parse_json(
+            br#"{"partition":0,"cluster":77,"node":0,"state":"active","role":"member","stint":5,"durable_epoch":4}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            durable_members_for_epoch(
+                &client,
+                0,
+                Some(77),
+                4,
+                &m,
+                &empty_admins,
+                99,
+                None,
+                &good_psnap,
+                deadline,
+            ),
+            vec![0]
+        );
     }
 }

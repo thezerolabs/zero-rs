@@ -2931,8 +2931,9 @@ fn count_durable_epoch(
             && snap.u32_field("partition") == Some(partition)
             && snap.u16_field("node") == Some(m.node)
             && cluster.is_none_or(|c| snap.u64_field("cluster") == Some(c))
-            && snap.str_field("state") != Some("empty")
-            && snap.str_field("role") != Some("learner")
+            && snap.str_field("state") == Some("active")
+            && snap.str_field("role") == Some("member")
+            && snap.u64_field("stint") == Some(m.stint)
             && snap
                 .u32_field("durable_epoch")
                 .is_some_and(|de| de >= required_epoch)
@@ -3085,7 +3086,11 @@ fn cmd_forget(
             ));
         }
     }
-    let body = format!("{{\"partition\":{partition}}}");
+    let body = if parsed.force {
+        format!("{{\"partition\":{partition},\"force\":true}}")
+    } else {
+        format!("{{\"partition\":{partition}}}")
+    };
     let res = client.submit_and_wait(addr, "/admin/members/forget", &body, deadline)?;
     if res.str_field("status") != Some("done") {
         let reason = res.str_field("reason").unwrap_or("refused");
@@ -3474,5 +3479,172 @@ mod tests {
         assert!(require_yes_if_needed(5, 4, true, "remove").is_ok());
         // Unknown --accept-two flag must be rejected as unknown option.
         assert!(parse_cli(&os(&["remove", "0", "2", "--accept-two"])).is_err());
+    }
+
+    #[test]
+    fn count_durable_epoch_requires_active_member_matching_stint() {
+        fn spawn_one_shot(body: String) -> (String, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut req = [0u8; 1024];
+                    let _ = s.read(&mut req);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            (addr, handle)
+        }
+
+        let cases = [
+            (
+                0u16,
+                7u64,
+                r#"{"partition":0,"cluster":42,"node":0,"state":"active","role":"member","stint":7,"durable_epoch":3}"#,
+                1,
+            ),
+            (
+                1,
+                7,
+                r#"{"partition":0,"cluster":42,"node":1,"state":"retired","role":"retired","stint":7,"durable_epoch":3,"forgotten":false}"#,
+                0,
+            ),
+            (
+                2,
+                7,
+                r#"{"partition":0,"cluster":42,"node":2,"state":"retired","role":"retired","stint":7,"durable_epoch":3,"forgotten":true}"#,
+                0,
+            ),
+            (
+                3,
+                7,
+                r#"{"partition":0,"cluster":42,"node":3,"state":"active","role":"learner","stint":7,"durable_epoch":3}"#,
+                0,
+            ),
+            (
+                4,
+                7,
+                r#"{"partition":0,"cluster":42,"node":4,"state":"empty","role":"none","stint":7,"durable_epoch":3}"#,
+                0,
+            ),
+            (
+                5,
+                7,
+                r#"{"partition":0,"cluster":42,"node":5,"state":"active","role":"member","stint":8,"durable_epoch":3}"#,
+                0,
+            ),
+            (
+                6,
+                7,
+                r#"{"partition":0,"cluster":42,"node":6,"state":"active","role":"member","durable_epoch":3}"#,
+                0,
+            ),
+        ];
+
+        let client = HttpClient::build(&HttpOpts::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (node, stint, payload, want) in cases {
+            let (addr, handle) = spawn_one_shot(payload.to_string());
+            let members = vec![MemberEntry {
+                node,
+                stint,
+                addresses: vec![MemberAddr {
+                    use_kind: "admin".to_string(),
+                    address: addr,
+                }],
+            }];
+            let (have, need) = count_durable_epoch(&client, 0, Some(42), 3, &members, deadline);
+            handle.join().unwrap();
+            assert_eq!(need, 1);
+            assert_eq!(have, want, "unexpected count for payload {payload}");
+        }
+    }
+
+    #[test]
+    fn cmd_forget_forwards_force_flag_only_when_set() {
+        fn run_forget_capture(force: bool) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let addr_for_srv = addr.clone();
+            let handle = std::thread::spawn(move || {
+                let mut captured = String::new();
+                let mut members_gets = 0usize;
+                for _ in 0..8 {
+                    let Ok((mut s, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let (status, body, done) = if req.starts_with("GET /admin/node ") {
+                        (
+                            "200 OK",
+                            r#"{"node":0,"cluster":42,"partitions":[{"partition":0,"role":"retired"}]}"#.to_string(),
+                            false,
+                        )
+                    } else if req.starts_with("GET /admin/members") {
+                        members_gets += 1;
+                        if members_gets == 1 {
+                            (
+                                "200 OK",
+                                format!(
+                                    r#"{{"partition":0,"cluster":42,"node":0,"state":"retired","role":"retired","stint":1,"epoch":2,"durable_epoch":2,"forgotten":false,"record":{{"epoch":2,"q":1,"hash":1,"first_view":0,"members":[{{"node":1,"stint":2,"addresses":[{{"use":"admin","address":"{addr_for_srv}"}}]}}]}}}}"#
+                                ),
+                                false,
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"partition":0,"cluster":42,"node":1,"state":"active","role":"member","stint":2,"epoch":2,"durable_epoch":2}"#.to_string(),
+                                false,
+                            )
+                        }
+                    } else if req.starts_with("POST /admin/members/forget ") {
+                        captured = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                        ("202 Accepted", r#"{"command":1}"#.to_string(), false)
+                    } else if req.starts_with("GET /admin/commands/1 ") {
+                        (
+                            "200 OK",
+                            r#"{"status":"done","outcome":{"partition":0,"deleted_data":true,"kept_tombstone":true}}"#.to_string(),
+                            true,
+                        )
+                    } else {
+                        break;
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    if done {
+                        break;
+                    }
+                }
+                captured
+            });
+
+            let mut argv = vec!["forget", "0", "--addr", &addr];
+            if force {
+                argv.push("--force");
+            }
+            let parsed = parse_cli(&os(&argv)).unwrap();
+            let client = HttpClient::build(&HttpOpts::default()).unwrap();
+            let mut out = Vec::new();
+            cmd_forget(
+                &client,
+                &parsed,
+                Instant::now() + Duration::from_secs(5),
+                &mut out,
+            )
+            .unwrap();
+            handle.join().unwrap()
+        }
+
+        assert_eq!(run_forget_capture(true), r#"{"partition":0,"force":true}"#);
+        assert_eq!(run_forget_capture(false), r#"{"partition":0}"#);
     }
 }
