@@ -30,7 +30,9 @@ use zr_state::merge::DeviceMeasureMode;
 use zr_state::{DiskStoreConfig, Settings as StateSettings};
 use zr_store::batches::{BATCH_AT, BatchStore, DOUBT_MARK, batch_file};
 use zr_store::segments::{PARK_DIR, SegmentStore, Shape};
-use zr_store::{FileViewStore, ViewConfig, latest_intact_snapshot, verify_view};
+use zr_store::{
+    DiskViewConfig, DiskViewStore, FileViewStore, ViewConfig, latest_intact_snapshot, verify_view,
+};
 use zr_testkit::ledger::{Command, Fact, Ledger, Query};
 use zr_testkit::shelf::{
     Answer as ShelfAnswer, Command as ShelfCommand, Query as ShelfQuery, Shelf,
@@ -2434,4 +2436,254 @@ fn live_backup_with_disk_state_holds_checkpoint_reclaim_and_restores_clean() {
         std::thread::sleep(Duration::from_millis(5));
     }
     rt.shutdown();
+}
+
+fn small_disk_view_config(partition: u32, projection: &str) -> DiskViewConfig {
+    DiskViewConfig {
+        table_bytes: 128 * 1024,
+        journal_segment_bytes: 64 * 16 * 1024,
+        max_batch_bytes: 256 * 1024,
+        block_bytes: 16 * 1024,
+        run_bytes: 64 * 1024,
+        partition,
+        projection: projection.to_string(),
+        cache_bytes: 0,
+        open_files: 0,
+        ..DiskViewConfig::default()
+    }
+}
+
+type DiskViewFixture = (Lsn, Vec<(Vec<u8>, Vec<u8>)>);
+
+fn build_node_with_disk_view(root: &Path) -> DiskViewFixture {
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .configure(|cfg| {
+            cfg.snapshot_every = 100;
+            cfg.publish_gap = Duration::from_millis(1);
+            cfg.publish_floor = Duration::from_millis(1);
+        })
+        .storage(DirStorage::new(
+            StdDir::open(root, StdOptions::default()).unwrap(),
+        ))
+        .start()
+        .unwrap();
+    let h = rt.handle();
+    let mut last = Lsn::ZERO;
+    for i in 0..24u64 {
+        let key = format!("k/{i:03}").into_bytes();
+        let val = vec![b'a' + (i % 26) as u8; 80];
+        match h
+            .command(
+                key.clone(),
+                ShelfCommand::Put {
+                    item: key,
+                    value: val,
+                },
+            )
+            .wait()
+        {
+            Outcome::Accepted { position, .. } => last = position.lsn,
+            other => panic!("unexpected command outcome: {other:?}"),
+        }
+    }
+    rt.shutdown();
+
+    let view_path = root.join("views").join("p0000");
+    fs::create_dir_all(&view_path).unwrap();
+    let vdir = StdDir::open(&view_path, StdOptions::default()).unwrap();
+    let mut view = DiskViewStore::open_runs(vdir, small_disk_view_config(0, "shelf")).unwrap();
+    let mut expected = Vec::new();
+    // Commit one batch exceeding `table_bytes` (128 KiB) so stepping flushes at least one run.
+    let mut puts = Vec::with_capacity(22);
+    for i in 0..22u64 {
+        let k = format!("k/{i:03}").into_bytes();
+        let v = vec![b'a' + (i % 26) as u8; 6_500];
+        puts.push((k.clone(), v.clone()));
+        expected.push((k, v));
+    }
+    let mut cp = Lsn(22);
+    view.commit(
+        &ViewBatch {
+            puts,
+            deletes: Vec::new(),
+        },
+        cp,
+    )
+    .unwrap();
+    // Trigger freeze by committing entry 23 (since the active table exceeds `table_bytes`),
+    // then step until the frozen run is flushed.
+    let k22 = b"k/022".to_vec();
+    let v22 = vec![b'w'; 80];
+    cp = Lsn(23);
+    view.commit(
+        &ViewBatch {
+            puts: vec![(k22.clone(), v22.clone())],
+            deletes: Vec::new(),
+        },
+        cp,
+    )
+    .unwrap();
+    expected.push((k22, v22));
+    for _ in 0..64 {
+        if view.stats().level_runs.iter().sum::<u64>() >= 1 {
+            break;
+        }
+        if view.step().unwrap() == 0 {
+            break;
+        }
+    }
+    assert!(
+        view.stats().level_runs.iter().sum::<u64>() >= 1,
+        "expected at least one flushed run"
+    );
+    // Commit one more small entry (and keep entry 23 as well) unflushed in the journal.
+    let k23 = b"k/023".to_vec();
+    let v23 = vec![b'x'; 80];
+    cp = Lsn(24);
+    view.commit(
+        &ViewBatch {
+            puts: vec![(k23.clone(), v23.clone())],
+            deletes: Vec::new(),
+        },
+        cp,
+    )
+    .unwrap();
+    expected.push((k23, v23));
+    assert_eq!(cp, last);
+    drop(view);
+    (cp, expected)
+}
+
+#[test]
+fn disk_view_backup_and_restore_preserves_flushed_runs_and_journal_entries() {
+    let tmp = TempDir::new("dview-backup");
+    let src = tmp.path().join("src");
+    let bak = tmp.path().join("bak");
+    let dst = tmp.path().join("dst");
+    let (cp, expected) = build_node_with_disk_view(&src);
+
+    let manifest = backup_dir(&src, &bak, &BackupOptions::default()).unwrap();
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("views/p0000/MANIFEST-"))
+    );
+    assert!(manifest.files.iter().any(|f| f.path.ends_with(".run")));
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("views/p0000/journal/") && f.path.ends_with(".jseg"))
+    );
+
+    restore_dir(&bak, &dst).unwrap();
+    let vr = verify_dir(&dst, &VerifyOptions::default()).unwrap();
+    assert!(vr.is_clean(), "{}", vr.render_text());
+    assert_eq!(vr.views.len(), 1);
+    assert_eq!(vr.views[0].report.checkpoint, Some(cp));
+    assert!(vr.views[0].report.bases_checked >= 1);
+    assert!(vr.views[0].report.journals_checked >= 1);
+    assert!(vr.views[0].report.records_checked >= 2);
+
+    let rdir = StdDir::open(dst.join("views").join("p0000"), StdOptions::default()).unwrap();
+    let reopened = DiskViewStore::open_runs(rdir, small_disk_view_config(0, "shelf")).unwrap();
+    assert_eq!(reopened.checkpoint(), cp);
+    let reader = reopened.reader().unwrap();
+    for (k, v) in expected {
+        assert_eq!(reader.get(&k).unwrap().as_deref(), Some(v.as_slice()));
+    }
+}
+
+fn flip_one_byte(path: &Path, offset: u64) {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    let mut b = [0u8; 1];
+    file.read_exact(&mut b).unwrap();
+    b[0] ^= 0xff;
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(&b).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn verify_dir_checks_disk_view_clean_corrupt_and_marked_without_writing() {
+    let tmp = TempDir::new("dview-verify");
+    let src = tmp.path().join("src");
+    let (cp, _) = build_node_with_disk_view(&src);
+
+    // 1. Clean embedded view.
+    let clean = verify_dir(&src, &VerifyOptions::default()).unwrap();
+    assert!(clean.is_clean(), "{}", clean.render_text());
+    assert_eq!(clean.views.len(), 1);
+    assert_eq!(clean.views[0].report.checkpoint, Some(cp));
+    assert!(clean.views[0].report.bases_checked >= 1);
+    assert!(clean.views[0].report.journals_checked >= 1);
+    assert!(!src.join("views/p0000/DAMAGE").exists());
+
+    // 2. Clean explicit `--view` (with no child entries added for `journal`).
+    let ext = tmp.path().join("ext-dview");
+    copy_tree(&src.join("views/p0000"), &ext);
+    let opts = VerifyOptions {
+        views: vec![ext.clone()],
+        ..VerifyOptions::default()
+    };
+    let explicit = verify_dir(&src, &opts).unwrap();
+    assert!(explicit.is_clean(), "{}", explicit.render_text());
+    assert_eq!(explicit.views.len(), 2);
+
+    // 3. Corrupted `.run` file reports finding without writing `DAMAGE`.
+    let d_run = tmp.path().join("corrupt-run");
+    copy_tree(&src, &d_run);
+    let run_file = first_matching(&d_run.join("views/p0000"), ".run");
+    flip_one_byte(&run_file, 16);
+    let rep = verify_dir(&d_run, &VerifyOptions::default()).unwrap();
+    assert!(!rep.is_clean(), "expected corrupt .run finding");
+    assert!(!d_run.join("views/p0000/DAMAGE").exists());
+
+    // 4. Corrupted `.jseg` file reports finding without writing `DAMAGE`.
+    let d_jseg = tmp.path().join("corrupt-jseg");
+    copy_tree(&src, &d_jseg);
+    let jseg_file = first_matching(&d_jseg.join("views/p0000/journal"), ".jseg");
+    flip_one_byte(&jseg_file, 16);
+    let rep = verify_dir(&d_jseg, &VerifyOptions::default()).unwrap();
+    assert!(!rep.is_clean(), "expected corrupt .jseg finding");
+    assert!(!d_jseg.join("views/p0000/DAMAGE").exists());
+
+    // 5. Corrupted `MANIFEST-*` file reports finding without writing `DAMAGE`.
+    let d_man = tmp.path().join("corrupt-man");
+    copy_tree(&src, &d_man);
+    let man_file = fs::read_dir(d_man.join("views/p0000"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("MANIFEST-"))
+        })
+        .unwrap();
+    flip_one_byte(&man_file, 16);
+    let rep = verify_dir(&d_man, &VerifyOptions::default()).unwrap();
+    assert!(!rep.is_clean(), "expected corrupt manifest finding");
+    assert!(!d_man.join("views/p0000/DAMAGE").exists());
+
+    // 6. `DAMAGE`-marked view reports DAMAGE finding without modifying directory.
+    let d_mark = tmp.path().join("marked");
+    copy_tree(&src, &d_mark);
+    let mark_path = d_mark.join("views/p0000/DAMAGE");
+    fs::write(&mark_path, b"marked").unwrap();
+    let before = fs::read(&mark_path).unwrap();
+    let rep = verify_dir(&d_mark, &VerifyOptions::default()).unwrap();
+    assert!(!rep.is_clean());
+    assert!(
+        rep.findings.iter().any(|f| f.path.ends_with("/DAMAGE")),
+        "expected DAMAGE finding, got {:?}",
+        rep.findings
+    );
+    assert_eq!(fs::read(&mark_path).unwrap(), before);
 }

@@ -2126,3 +2126,112 @@ fn a_store_written_by_0_2_opens_and_reads_every_blob() {
         "a store written by 0.2, opened with tenant keying and again without",
     );
 }
+
+#[test]
+fn out_of_space_on_temp_upload_refuses_with_full_without_stopping_store() {
+    let disk = disk(347);
+    let mut store = FileBlobStore::open(disk.dir(DIR), BlobConfig::default()).expect("open");
+
+    let keep_bytes = b"keep-me-forever".to_vec();
+    let keep = put(&mut store, &keep_bytes);
+
+    let expiring_bytes = vec![0x5au8; 4096];
+    let id = store.begin().expect("begin expiring");
+    store.write(id, &expiring_bytes).expect("write expiring");
+    let expiring = store
+        .finish_staged(id, Timestamp(10))
+        .expect("stage expiring");
+
+    let to_pin_bytes = vec![0x33u8; 128];
+    let id = store.begin().expect("begin to_pin");
+    store.write(id, &to_pin_bytes).expect("write to_pin");
+    let to_pin = store
+        .finish_staged(id, Timestamp(100))
+        .expect("stage to_pin");
+
+    // 1. Out-of-space during `write` aborts only that upload with StoreError::Full.
+    disk.set_room(Some(100));
+    let id = store.begin().expect("begin full write");
+    let err = store
+        .write(id, &vec![7u8; 4096])
+        .expect_err("write must fail full");
+    assert!(
+        matches!(err, StoreError::Full(_)),
+        "expected Full, got {err:?}"
+    );
+    assert!(
+        !store.is_failed(),
+        "StorageFull on temp write must not stop store"
+    );
+    assert!(
+        !disk
+            .dir(DIR)
+            .list()
+            .expect("list")
+            .iter()
+            .any(|n| n.starts_with("write-") && n.ends_with(".tmp")),
+        "aborted full write must clean up its temp file"
+    );
+
+    // 2. Out-of-space during `finish` pre-sync CRC/header write returns StoreError::Full.
+    let payload = vec![9u8; 1024];
+    disk.set_room(Some(HEADER as u64 + payload.len() as u64));
+    let id = store.begin().expect("begin full finish");
+    store
+        .write(id, &payload)
+        .expect("content write fits exact room");
+    let err = store
+        .finish(id)
+        .expect_err("finish CRC write must fail full");
+    assert!(
+        matches!(err, StoreError::Full(_)),
+        "expected Full, got {err:?}"
+    );
+    assert!(
+        !store.is_failed(),
+        "StorageFull on pre-sync finish write must not stop store"
+    );
+    assert!(
+        !disk
+            .dir(DIR)
+            .list()
+            .expect("list")
+            .iter()
+            .any(|n| n.starts_with("write-") && n.ends_with(".tmp")),
+        "aborted full finish must clean up its temp file"
+    );
+
+    // 3. Sweeping the expired staged blob frees space without reopening.
+    disk.set_room(Some(100));
+    assert_eq!(store.sweep(Timestamp(20), 10).expect("sweep"), 1);
+    assert!(!store.is_failed());
+    assert!(
+        disk.room().expect("room") > 3000,
+        "sweep should reclaim expired blob space"
+    );
+
+    // 4. Subsequent uploads, pin, and pin_for_key all succeed without reopening.
+    let after_bytes = b"after-recovery".to_vec();
+    let after = put(&mut store, &after_bytes);
+
+    let for_key_bytes = b"pinned-with-key".to_vec();
+    let id = store.begin().expect("begin for_key");
+    store.write(id, &for_key_bytes).expect("write for_key");
+    let for_key = store
+        .finish_staged(id, Timestamp(200))
+        .expect("stage for_key");
+
+    let mut pins = Vec::new();
+    store.pin(&[to_pin], &mut pins).expect("pin");
+    store
+        .pin_for_key(0, b"pk-1", &[for_key], &mut pins)
+        .expect("pin_for_key");
+    assert!(!store.is_failed());
+    assert!(store.contains(&keep).expect("contains keep"));
+    assert!(store.contains(&after).expect("contains after"));
+    assert!(store.contains(&to_pin).expect("contains to_pin"));
+    assert!(store.contains(&for_key).expect("contains for_key"));
+    assert!(!store.contains(&expiring).expect("contains expiring"));
+    assert_eq!(read_all(&store, &keep).expect("read keep"), keep_bytes);
+    assert_eq!(read_all(&store, &after).expect("read after"), after_bytes);
+}

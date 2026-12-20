@@ -538,6 +538,9 @@ impl ViewReader for RebuildableViewReader {
         if self.cell.is_seeding() {
             return Err(StoreError::Corrupt("view rebuild in progress".to_string()));
         }
+        if self.cell.is_out_of_service() {
+            return Err(StoreError::Corrupt("view is out of service".to_string()));
+        }
         let reader = self.cell.lock_reader().clone();
         let res = match reader {
             Some(r) => r.get(key),
@@ -560,6 +563,9 @@ impl ViewReader for RebuildableViewReader {
         }
         if self.cell.is_seeding() {
             return Err(StoreError::Corrupt("view rebuild in progress".to_string()));
+        }
+        if self.cell.is_out_of_service() {
+            return Err(StoreError::Corrupt("view is out of service".to_string()));
         }
         let reader = self.cell.lock_reader().clone();
         let res = match reader {
@@ -811,6 +817,7 @@ pub(crate) fn open_view(
             format!("out of service: {mark_text}"),
         ));
         let cell = RebuildableViewCell::new(store);
+        cell.set_forced_refusal(Some(mark_text));
         cell.set_out_of_service(true);
         let shared = SharedView::new(Box::new(RebuildableViewStore { cell: cell.clone() }));
         return Ok((shared, cell, true));
@@ -848,6 +855,7 @@ pub(crate) fn open_view(
                 format!("out of service: {reason}"),
             ));
             let cell = RebuildableViewCell::new(wrapped);
+            cell.set_forced_refusal(Some(reason));
             cell.set_out_of_service(true);
             let shared = SharedView::new(Box::new(RebuildableViewStore { cell: cell.clone() }));
             return Ok((shared, cell, true));
@@ -3442,6 +3450,19 @@ impl<A: App> PartFollowers<A> {
                         }
                     }
                     Err(err) => {
+                        if let EngineError::Log(LogError::OutOfRange(pos)) = &err
+                            && self.view_meta.iter().any(|m| m.at == at)
+                        {
+                            let first = self.log_first();
+                            if *pos < first {
+                                self.mark_out_of_service(
+                                    shared,
+                                    at,
+                                    format!("the log now starts at {first}, past {pos}"),
+                                );
+                                continue;
+                            }
+                        }
                         if !is_cut
                             && self.cut_notes[at].take().is_some()
                             && let Some(slot) = self.other_slot(at)
@@ -3768,6 +3789,15 @@ impl<A: App> PartFollowers<A> {
         min_pin
     }
 
+    fn log_first(&self) -> Lsn {
+        self.restart
+            .as_ref()
+            .map(StandbyStart::first)
+            .or_else(|| self.replica.as_ref().and_then(Replica::first))
+            .or_else(|| self.disk_standby.as_ref().and_then(DiskStandby::first))
+            .unwrap_or(Lsn::ZERO)
+    }
+
     /// Lets the log drop what no follower needs any more.
     fn release(&mut self, shared: &Shared<A>) {
         if self.left_at_shutdown(shared) {
@@ -3778,13 +3808,7 @@ impl<A: App> PartFollowers<A> {
         // lag cap, or an out-of-service view's own `settled()` position holds
         // nothing back; a standing backup pin holds whether the view is in
         // service or not.
-        let first = self
-            .restart
-            .as_ref()
-            .map(StandbyStart::first)
-            .or_else(|| self.replica.as_ref().and_then(Replica::first))
-            .or_else(|| self.disk_standby.as_ref().and_then(DiskStandby::first))
-            .unwrap_or(Lsn::ZERO);
+        let first = self.log_first();
         let min_pin = self
             .eval_view_pins(shared, first)
             .min(self.eval_observer_pins(shared, first));

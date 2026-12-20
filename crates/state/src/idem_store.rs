@@ -15,6 +15,7 @@
 //! Expired entries are reclaimed both lazily on lookup and in bounded batches
 //! via [`TtlIdempotencyStore::expire_batch`].
 
+use std::collections::HashMap;
 use std::ops::Bound;
 
 use sha2::{Digest, Sha256};
@@ -60,8 +61,8 @@ pub const DEFAULT_IDEM_RAM_CAPACITY: usize = 4_096;
 /// Default number of disjoint partitions in [`CountingBloomFilter`].
 pub const DEFAULT_BLOOM_PARTITIONS: usize = 4;
 
-/// Default number of 1-byte saturating counters per Bloom partition (64 KiB
-/// total across 4 partitions).
+/// Default number of 1-byte counters per Bloom partition (64 KiB total across
+/// 4 partitions).
 pub const DEFAULT_BLOOM_SLICE_COUNTERS: usize = 16_384;
 
 /// Binary value version for spilled idempotency entries.
@@ -238,18 +239,34 @@ fn decode_value_expiry(bytes: &[u8]) -> Option<u64> {
     ]))
 }
 
-/// Fixed-memory partitioned counting Bloom filter using 1-byte saturating
-/// counters.
+fn bloom_params(expected_keys: usize, target_fp_rate: f64) -> (usize, usize) {
+    let fp = target_fp_rate.clamp(1e-6, 0.5);
+    let n = expected_keys.max(1) as f64;
+    let partitions = ((-fp.ln() / std::f64::consts::LN_2).ceil() as usize).clamp(2, 16);
+    let p_slice = fp.powf(1.0 / partitions as f64);
+    let raw_slice = (-n / (1.0 - p_slice).ln()).ceil() as usize;
+    let mut slice_counters = raw_slice.max(64).next_power_of_two();
+    let est_fp = |m: usize| (1.0 - (-n / m as f64).exp()).powi(partitions as i32);
+    if est_fp(slice_counters) > fp {
+        slice_counters = slice_counters.saturating_mul(2);
+    }
+    (partitions, slice_counters)
+}
+
+/// Fixed-size partitioned counting Bloom filter using 1-byte counters with a
+/// sparse overflow map for slots reaching `255`.
 ///
 /// Each key hashes into one slot per disjoint partition (`0..partitions`).
-/// Counters saturate at `255` and never decrement from `255`, preserving the
-/// zero-false-negative invariant across insertions and removals.
+/// Slots below `255` live inline in the byte array; slots reaching `255` spill
+/// their exact `u32` count into an auxiliary map so removals decrement back
+/// cleanly without permanent saturation.
 #[derive(Clone, Debug)]
 pub struct CountingBloomFilter {
     partitions: usize,
     slice_len: usize,
     slice_mask: usize,
     counters: Box<[u8]>,
+    overflow: HashMap<usize, u32>,
 }
 
 impl CountingBloomFilter {
@@ -266,13 +283,22 @@ impl CountingBloomFilter {
             slice_len,
             slice_mask: slice_len - 1,
             counters,
+            overflow: HashMap::new(),
         }
     }
 
-    /// Total heap bytes occupied by the counter array.
+    /// Creates a counting Bloom filter sized for `expected_keys` at or below
+    /// `target_fp_rate` (clamped to `1e-6..=0.5`, partitions clamped to `2..=16`).
+    pub fn for_expected_keys(expected_keys: usize, target_fp_rate: f64) -> Self {
+        let (partitions, slice_counters) = bloom_params(expected_keys, target_fp_rate);
+        Self::new(partitions, slice_counters)
+    }
+
+    /// Total heap bytes occupied by the counter array and overflow map storage.
     #[inline]
     pub fn byte_len(&self) -> usize {
         self.counters.len()
+            + self.overflow.capacity() * (std::mem::size_of::<usize>() + std::mem::size_of::<u32>())
     }
 
     /// Number of disjoint hash partitions.
@@ -281,9 +307,10 @@ impl CountingBloomFilter {
         self.partitions
     }
 
-    /// Resets every counter back to zero.
+    /// Resets every counter and overflow entry back to zero.
     pub fn clear(&mut self) {
         self.counters.fill(0);
+        self.overflow.clear();
     }
 
     /// Increments the filter's counters for `(namespace_id, key_32)`.
@@ -292,12 +319,21 @@ impl CountingBloomFilter {
         for p in 0..self.partitions {
             let offset = (h1.wrapping_add((p as u64).wrapping_mul(h2)) as usize) & self.slice_mask;
             let idx = p * self.slice_len + offset;
-            self.counters[idx] = self.counters[idx].saturating_add(1);
+            let c = self.counters[idx];
+            if c < u8::MAX - 1 {
+                self.counters[idx] = c + 1;
+            } else if c == u8::MAX - 1 {
+                self.counters[idx] = u8::MAX;
+                self.overflow.insert(idx, u32::from(u8::MAX));
+            } else {
+                let entry = self.overflow.entry(idx).or_insert(u32::from(u8::MAX));
+                *entry = entry.saturating_add(1);
+            }
         }
     }
 
-    /// Decrements the filter's counters for `(namespace_id, key_32)` unless a
-    /// counter has saturated at `255`.
+    /// Decrements the filter's counters for `(namespace_id, key_32)`, using the
+    /// overflow map when a slot count is at or above `255`.
     pub fn remove(&mut self, namespace_id: NamespaceId, key_32: &[u8; 32]) {
         let (h1, h2) = hash_pair(namespace_id, key_32);
         for p in 0..self.partitions {
@@ -306,6 +342,15 @@ impl CountingBloomFilter {
             let c = self.counters[idx];
             if c > 0 && c < u8::MAX {
                 self.counters[idx] = c - 1;
+            } else if c == u8::MAX
+                && let Some(count) = self.overflow.get_mut(&idx)
+            {
+                if *count > u32::from(u8::MAX) {
+                    *count -= 1;
+                } else {
+                    self.overflow.remove(&idx);
+                    self.counters[idx] = u8::MAX - 1;
+                }
             }
         }
     }
@@ -352,7 +397,8 @@ fn hash_pair(namespace_id: NamespaceId, key_32: &[u8; 32]) -> (u64, u64) {
         key_32[31],
     ]);
     let h1 = mix64(ns_lo ^ k0 ^ k2.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15);
-    let h2 = mix64(ns_hi ^ k1 ^ k3.rotate_left(29) ^ 0x517c_c1b7_2722_0a95) | 1;
+    let h2 =
+        mix64(ns_hi ^ k1 ^ k3.rotate_left(29) ^ h1.rotate_left(31) ^ 0x517c_c1b7_2722_0a95) | 1;
     (h1, h2)
 }
 
@@ -367,8 +413,25 @@ pub struct TtlIdemConfig {
     pub ttl_ms: u64,
     /// Number of disjoint hash partitions in the counting Bloom filter.
     pub bloom_partitions: usize,
-    /// Number of 1-byte saturating counters per Bloom partition.
+    /// Number of 1-byte counters per Bloom partition.
     pub bloom_slice_counters: usize,
+}
+
+impl TtlIdemConfig {
+    /// Returns a default configuration whose counting Bloom filter is sized for
+    /// `expected_keys` at or below `target_fp_rate`.
+    pub fn for_expected_keys(expected_keys: usize, target_fp_rate: f64) -> Self {
+        Self::default().with_expected_keys(expected_keys, target_fp_rate)
+    }
+
+    /// Resizes `bloom_partitions` and `bloom_slice_counters` for
+    /// `expected_keys` at or below `target_fp_rate`.
+    pub fn with_expected_keys(mut self, expected_keys: usize, target_fp_rate: f64) -> Self {
+        let (partitions, slice_counters) = bloom_params(expected_keys, target_fp_rate);
+        self.bloom_partitions = partitions;
+        self.bloom_slice_counters = slice_counters;
+        self
+    }
 }
 
 impl Default for TtlIdemConfig {
@@ -1960,5 +2023,79 @@ mod tests {
         );
         assert_eq!(idem.spilled_count(), 4);
         assert_eq!(count_exp_keys(&store), 4);
+    }
+
+    #[test]
+    fn sizing_constructor_meets_target_fp_rate_at_ten_million_keys() {
+        let cfg = TtlIdemConfig::for_expected_keys(10_000_000, 0.05);
+        assert_eq!(
+            cfg.bloom_partitions,
+            CountingBloomFilter::for_expected_keys(10_000_000, 0.05).partitions()
+        );
+        let mut bloom = CountingBloomFilter::new(cfg.bloom_partitions, cfg.bloom_slice_counters);
+        let ns = NamespaceId::new(1);
+        for i in 0..10_000_000u64 {
+            bloom.insert(ns, &key_n(i));
+        }
+        assert!(bloom.overflow.is_empty());
+
+        let mut negatives = 0usize;
+        for i in 10_000_000..10_100_000u64 {
+            if !bloom.may_contain(ns, &key_n(i)) {
+                negatives += 1;
+            }
+        }
+        let neg_rate = negatives as f64 / 100_000.0;
+        assert!(
+            neg_rate >= 0.95,
+            "negative lookup rate {neg_rate:.5} fell below target 0.95"
+        );
+        for i in (0..10_000_000u64).step_by(10_000) {
+            assert!(bloom.may_contain(ns, &key_n(i)));
+        }
+    }
+
+    #[test]
+    fn overflow_counters_avoid_permanent_saturation_and_clear_cleanly() {
+        let ns = NamespaceId::new(2);
+
+        // Guaranteed >255 hits per slot on a compact 4x64 filter.
+        let mut small = CountingBloomFilter::new(4, 64);
+        for i in 0..25_000u64 {
+            small.insert(ns, &key_n(i));
+        }
+        assert!(
+            !small.overflow.is_empty(),
+            "expected slots above 255 in overflow map"
+        );
+        assert!(small.counters.contains(&u8::MAX));
+        assert!(small.byte_len() > small.counters.len());
+        for i in 0..25_000u64 {
+            small.remove(ns, &key_n(i));
+        }
+        assert!(small.overflow.is_empty());
+        assert!(small.counters.iter().all(|&c| c == 0));
+        for i in 25_000..26_000u64 {
+            assert!(!small.may_contain(ns, &key_n(i)));
+        }
+
+        // 10M-key rotating window on the default 64 KiB filter.
+        let window = 1_024u64;
+        let mut rotating =
+            CountingBloomFilter::new(DEFAULT_BLOOM_PARTITIONS, DEFAULT_BLOOM_SLICE_COUNTERS);
+        for i in 0..10_000_000u64 {
+            rotating.insert(ns, &key_n(i));
+            if i >= window {
+                rotating.remove(ns, &key_n(i - window));
+            }
+        }
+        for i in (10_000_000 - window)..10_000_000 {
+            rotating.remove(ns, &key_n(i));
+        }
+        assert!(rotating.overflow.is_empty());
+        assert!(rotating.counters.iter().all(|&c| c == 0));
+        for i in 10_000_000..10_010_000u64 {
+            assert!(!rotating.may_contain(ns, &key_n(i)));
+        }
     }
 }

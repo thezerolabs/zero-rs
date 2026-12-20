@@ -23,8 +23,8 @@ use zr_store::batches::{
 };
 use zr_store::segments::{PARK_DIR, segment_of, verify_segments};
 use zr_store::{
-    ReplicaLogReport, SnapshotReport, ViewReport, latest_intact_snapshot, verify_snapshots,
-    verify_view,
+    CheckFileKind, DiskViewConfig, DiskViewStore, ReplicaLogReport, SnapshotReport, StoreFinding,
+    ViewReport, latest_intact_snapshot, verify_snapshots, verify_view,
 };
 use zr_wal::{
     CopyStatus, LogSecret, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, StoreKind, SuperblockReport,
@@ -862,7 +862,18 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
     view_dirs.sort_by(|a, b| a.0.cmp(&b.0));
     for (label, path, mapped_part) in view_dirs {
         let vdir = ReadOnlyDir::open(&path)?;
-        let vr = verify_view(&*vdir)?;
+        let (vr, mapped_part) = if is_disk_view_dir(&path)? {
+            let vr = verify_disk_view_dir(&*vdir)?;
+            let mapped = mapped_part.or_else(|| {
+                read_highest_dview_manifest(&*vdir)
+                    .ok()
+                    .flatten()
+                    .map(|(_, m)| m.identity.partition)
+            });
+            (vr, mapped)
+        } else {
+            (verify_view(&*vdir)?, mapped_part)
+        };
         for f in &vr.findings {
             report.findings.push(DirFinding::new(
                 format!("{label}/{}", f.file),
@@ -2988,6 +2999,9 @@ fn backup_view_dir(
     files: &mut Vec<ManifestFile>,
 ) -> io::Result<Lsn> {
     ensure_real_dir(vsrc)?;
+    if is_disk_view_dir(vsrc)? {
+        return backup_disk_view_dir(vsrc, rel_prefix, dst, live, buf, files);
+    }
     let ro = ReadOnlyDir::open(vsrc)?;
     if !live {
         let vr = verify_view(&*ro)?;
@@ -3842,6 +3856,469 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
     out
 }
 
+fn is_jseg_name(name: &str) -> bool {
+    name.strip_suffix(".jseg")
+        .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn dir_has_jseg(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".jseg"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_disk_view_entry(name: &str, is_file: bool, is_dir: bool, path: &Path) -> io::Result<bool> {
+    if is_file {
+        if zr_store::dview::manifest::parse_manifest_name(name).is_some()
+            || zr_store::dview::manifest::is_zero_manifest_name(name)
+            || (name.starts_with("MANIFEST-") && name.ends_with(".unsynced"))
+            || name.ends_with(".run")
+            || zr_store::dview::run::parse_run_tmp_name(name).is_some()
+            || matches!(name, "DAMAGE" | "DAMAGE.tmp" | "MARKS_CLEARED" | "BACKUPS")
+        {
+            return Ok(true);
+        }
+    } else if is_dir {
+        if name == "BACKUPS" {
+            return Ok(true);
+        }
+        if name == "journal" && dir_has_jseg(path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_disk_view_dir(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let ft = entry.file_type()?;
+        if is_disk_view_entry(&name, ft.is_file(), ft.is_dir(), &entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn read_dview_manifest(
+    dir: &dyn Dir,
+    generation: u64,
+) -> io::Result<zr_store::dview::manifest::Manifest> {
+    let mname = zr_store::dview::manifest::manifest_file_name(generation);
+    let file = dir.open(&mname)?;
+    let len = file.len()?;
+    if len < zr_store::dview::manifest::MANIFEST_HEADER_BYTES as u64
+        || len > zr_store::dview::manifest::MAX_MANIFEST_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{mname}: invalid manifest size {len}"),
+        ));
+    }
+    let len_usize = usize::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{mname}: manifest size overflow"),
+        )
+    })?;
+    let mut raw = vec![0u8; len_usize];
+    let mut offset = 0usize;
+    while offset < len_usize {
+        let n = file.read_at(offset as u64, &mut raw[offset..])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{mname}: unexpected end of manifest"),
+            ));
+        }
+        offset += n;
+    }
+    zr_store::dview::manifest::Manifest::decode(&raw, Some(generation))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{mname}: {e}")))
+}
+
+fn read_highest_dview_manifest(
+    dir: &dyn Dir,
+) -> io::Result<Option<(u64, zr_store::dview::manifest::Manifest)>> {
+    let mut manifests: Vec<u64> = dir
+        .list()?
+        .iter()
+        .filter_map(|n| zr_store::dview::manifest::parse_manifest_name(n))
+        .collect();
+    manifests.sort_unstable();
+    let Some(&generation) = manifests.last() else {
+        return Ok(None);
+    };
+    let manifest = read_dview_manifest(dir, generation)?;
+    Ok(Some((generation, manifest)))
+}
+
+fn verify_disk_view_dir(vdir: &dyn Dir) -> io::Result<ViewReport> {
+    let mut vr = ViewReport::default();
+    match DiskViewStore::check_dir_read_only(vdir) {
+        Ok(cr) => {
+            vr.bases_checked = cr.runs_read;
+            vr.journals_checked = cr.journal_segments_read;
+            vr.records_checked = cr.journal_records_read;
+            vr.bytes_checked = cr.total_bytes_read;
+            vr.generation = (cr.manifest_generation > 0).then_some(cr.manifest_generation);
+            vr.checkpoint = (cr.is_clean() && !cr.already_marked).then_some(cr.checkpoint);
+            if cr.already_marked {
+                vr.findings.push(StoreFinding {
+                    file: "DAMAGE".to_string(),
+                    offset: 0,
+                    detail: "DAMAGE mark is present".to_string(),
+                });
+            }
+            if let Some(f) = cr.first_finding {
+                vr.findings.push(StoreFinding {
+                    file: f.file,
+                    offset: 0,
+                    detail: f.detail,
+                });
+            }
+        }
+        Err(e) => {
+            if vdir.exists("DAMAGE")? || vdir.exists("DAMAGE.tmp")? {
+                vr.findings.push(StoreFinding {
+                    file: "DAMAGE".to_string(),
+                    offset: 0,
+                    detail: "DAMAGE mark is present".to_string(),
+                });
+            }
+            vr.findings.push(StoreFinding {
+                file: "MANIFEST".to_string(),
+                offset: 0,
+                detail: e.to_string(),
+            });
+        }
+    }
+    Ok(vr)
+}
+
+fn dview_config_from_manifest(
+    manifest: &zr_store::dview::manifest::Manifest,
+    view_path: &Path,
+) -> io::Result<DiskViewConfig> {
+    let mut cfg = DiskViewConfig::default();
+    cfg.block_bytes = manifest.header.block_bytes as usize;
+    cfg.run_bytes = cfg.run_bytes.max(cfg.block_bytes as u64);
+    cfg.filter_key = manifest.header.filter_key;
+    let mut secret = [0u8; 8];
+    secret.copy_from_slice(&manifest.header.journal_secret[..8]);
+    cfg.journal_secret = u64::from_le_bytes(secret);
+    cfg.partition = manifest.identity.partition;
+    cfg.projection = manifest.identity.name.clone();
+    cfg.app_version = manifest.identity.app_version.clone();
+    cfg.cluster = manifest.identity.cluster;
+    cfg.reads_only_through_step = manifest.identity.declared != 0;
+    cfg.step_bytes = cfg.step_bytes.max(manifest.header.unit_bytes as usize);
+    cfg.cache_bytes = 0;
+    cfg.open_files = 0;
+    let jdir = view_path.join("journal");
+    if let Ok(entries) = fs::read_dir(&jdir) {
+        let mut first_len = None;
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if entry.file_type()?.is_file() && is_jseg_name(&name) {
+                first_len = Some(entry.metadata()?.len());
+                break;
+            }
+        }
+        if let Some(seg_bytes) = first_len {
+            cfg.journal_segment_bytes = seg_bytes;
+            let headroom = 4u64.saturating_mul(u64::from(manifest.header.unit_bytes));
+            let max_batch = seg_bytes.saturating_sub(headroom).min(usize::MAX as u64) as usize;
+            cfg.max_batch_bytes = cfg.max_batch_bytes.min(max_batch);
+        }
+    }
+    Ok(cfg)
+}
+
+fn collect_and_hash_dview_files(
+    dst: &mut TargetDir,
+    rel_prefix: &str,
+    buf: &mut [u8],
+) -> io::Result<Vec<ManifestFile>> {
+    let view_path = join_rel(&dst.root, rel_prefix);
+    let mut out = Vec::new();
+    let mut top_names = Vec::new();
+    for entry in fs::read_dir(&view_path)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if entry.file_type()?.is_file() {
+            top_names.push(name);
+        }
+    }
+    top_names.sort();
+    for name in top_names {
+        let rel = format!("{rel_prefix}/{name}");
+        dst.note_file(join_rel(&dst.root, &rel));
+        out.push(hash_file(&dst.root, &rel, buf)?);
+    }
+    let jpath = view_path.join("journal");
+    match fs::symlink_metadata(&jpath) {
+        Ok(m) if m.file_type().is_dir() => {
+            dst.ensure_subdir(&format!("{rel_prefix}/journal"))?;
+            let mut jnames = Vec::new();
+            for entry in fs::read_dir(&jpath)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if entry.file_type()?.is_file() {
+                    jnames.push(name);
+                }
+            }
+            jnames.sort();
+            for name in jnames {
+                let rel = format!("{rel_prefix}/journal/{name}");
+                dst.note_file(join_rel(&dst.root, &rel));
+                out.push(hash_file(&dst.root, &rel, buf)?);
+            }
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}/journal is not a directory"),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(out)
+}
+
+fn backup_disk_view_dir(
+    vsrc: &Path,
+    rel_prefix: &str,
+    dst: &mut TargetDir,
+    live: bool,
+    buf: &mut [u8],
+    files: &mut Vec<ManifestFile>,
+) -> io::Result<Lsn> {
+    let ro = ReadOnlyDir::open(vsrc)?;
+    if !live {
+        let cr = DiskViewStore::check_dir_read_only(&*ro).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: disk view check failed: {e}"),
+            )
+        })?;
+        if cr.already_marked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}/DAMAGE: DAMAGE mark is present"),
+            ));
+        }
+        if let Some(f) = cr.first_finding {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}/{} is damaged: {}", f.file, f.detail),
+            ));
+        }
+    }
+    let max_attempts = if live { 5 } else { 1 };
+    for attempt in 0..max_attempts {
+        let names = ro.list()?;
+        if names.iter().any(|n| n == "DAMAGE" || n == "DAMAGE.tmp") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: DAMAGE mark is present"),
+            ));
+        }
+        if !live
+            && names
+                .iter()
+                .any(|n| n.starts_with("MANIFEST-") && n.ends_with(".unsynced"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: view directory has unsettled manifest (.unsynced)"),
+            ));
+        }
+        let mut manifests: Vec<u64> = names
+            .iter()
+            .filter_map(|n| zr_store::dview::manifest::parse_manifest_name(n))
+            .collect();
+        manifests.sort_unstable();
+        let Some(&generation) = manifests.last() else {
+            let has_artifacts = names.iter().any(|n| {
+                zr_store::dview::manifest::is_zero_manifest_name(n)
+                    || n.ends_with(".run")
+                    || n == "DAMAGE"
+                    || n == "DAMAGE.tmp"
+            });
+            if !has_artifacts {
+                return Ok(Lsn::ZERO);
+            }
+            if live && attempt + 1 < max_attempts {
+                std::thread::yield_now();
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: disk view has artifacts but no valid manifest"),
+            ));
+        };
+        let mname = zr_store::dview::manifest::manifest_file_name(generation);
+        let manifest = match read_dview_manifest(&*ro, generation) {
+            Ok(m) => m,
+            Err(e) if live && e.kind() == io::ErrorKind::NotFound => {
+                if attempt + 1 < max_attempts {
+                    std::thread::yield_now();
+                    continue;
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let mut to_copy: Vec<String> = Vec::with_capacity(1 + manifest.runs.len() + 1);
+        to_copy.push(mname);
+        for run in &manifest.runs {
+            to_copy.push(zr_store::dview::run::run_file_name(run.meta.header.run));
+        }
+        if names.iter().any(|n| n == "MARKS_CLEARED") {
+            to_copy.push("MARKS_CLEARED".to_string());
+        }
+        let mut journal_files: Vec<String> = Vec::new();
+        let jsrc = vsrc.join("journal");
+        match fs::symlink_metadata(&jsrc) {
+            Ok(m) if m.file_type().is_dir() => {
+                for entry in fs::read_dir(&jsrc)? {
+                    let entry = entry?;
+                    let Ok(name) = entry.file_name().into_string() else {
+                        continue;
+                    };
+                    if entry.file_type()?.is_file() && is_jseg_name(&name) {
+                        journal_files.push(name);
+                    }
+                }
+                journal_files.sort();
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{rel_prefix}/journal is not a directory"),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        let mut copied_entries: Vec<ManifestFile> =
+            Vec::with_capacity(to_copy.len() + journal_files.len());
+        let mut vanished = false;
+        for name in &to_copy {
+            let rel = format!("{rel_prefix}/{name}");
+            match copy_file_hashed(vsrc, name, dst, &rel, buf) {
+                Ok(entry) => copied_entries.push(entry),
+                Err(e) if live && e.kind() == io::ErrorKind::NotFound => {
+                    vanished = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !vanished && !journal_files.is_empty() {
+            dst.ensure_subdir(&format!("{rel_prefix}/journal"))?;
+            for name in &journal_files {
+                let src_rel = format!("journal/{name}");
+                let dst_rel = format!("{rel_prefix}/journal/{name}");
+                match copy_file_hashed(vsrc, &src_rel, dst, &dst_rel, buf) {
+                    Ok(entry) => copied_entries.push(entry),
+                    Err(e) if live && e.kind() == io::ErrorKind::NotFound => {
+                        vanished = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if vanished {
+            for entry in &copied_entries {
+                let _ = fs::remove_file(join_rel(&dst.root, &entry.path));
+            }
+            if attempt + 1 < max_attempts {
+                std::thread::yield_now();
+            }
+            continue;
+        }
+
+        let dst_view_path = join_rel(&dst.root, rel_prefix);
+        let dst_ro = ReadOnlyDir::open(&dst_view_path)?;
+        let mut cr = DiskViewStore::check_dir_read_only(&*dst_ro).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: backup copy verification failed: {e}"),
+            )
+        })?;
+        drop(dst_ro);
+        if live
+            && !cr.already_marked
+            && cr
+                .first_finding
+                .as_ref()
+                .is_some_and(|f| f.kind == CheckFileKind::Journal)
+        {
+            let cfg = dview_config_from_manifest(&manifest, &dst_view_path)?;
+            let dst_std = StdDir::open(&dst_view_path, StdOptions::default())?;
+            let view = DiskViewStore::open_runs(dst_std, cfg).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{rel_prefix}: failed settling live backup copy: {e}"),
+                )
+            })?;
+            drop(view);
+            copied_entries = collect_and_hash_dview_files(dst, rel_prefix, buf)?;
+            let dst_ro = ReadOnlyDir::open(&dst_view_path)?;
+            cr = DiskViewStore::check_dir_read_only(&*dst_ro).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{rel_prefix}: settled backup copy verification failed: {e}"),
+                )
+            })?;
+        }
+        if cr.already_marked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: copied backup has DAMAGE mark"),
+            ));
+        }
+        if let Some(f) = cr.first_finding {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{rel_prefix}/{} in backup copy is damaged: {}",
+                    f.file, f.detail
+                ),
+            ));
+        }
+        files.extend(copied_entries);
+        return Ok(cr.checkpoint);
+    }
+    Err(io::Error::other(format!(
+        "{rel_prefix}: disk view manifest compacted repeatedly during backup; retry"
+    )))
+}
+
 fn collect_view_dirs(
     dir: &Path,
     label: &str,
@@ -3855,7 +4332,8 @@ fn collect_view_dirs(
             format!("{} is not a directory", dir.display()),
         ));
     }
-    let mut has_view_files = false;
+    let mut has_file_view = false;
+    let mut has_disk_view = false;
     let mut subdirs = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -3871,14 +4349,25 @@ fn collect_view_dirs(
                         || name.ends_with(".journal")
                         || name.ends_with(".tmp")))
             {
-                has_view_files = true;
+                has_file_view = true;
             }
-        } else if ft.is_dir() && depth < MAX_VIEW_DEPTH {
-            subdirs.push((name, entry.path()));
+            if is_disk_view_entry(&name, true, false, &entry.path())? {
+                has_disk_view = true;
+            }
+        } else if ft.is_dir() {
+            if is_disk_view_entry(&name, false, true, &entry.path())? {
+                has_disk_view = true;
+            }
+            if depth < MAX_VIEW_DEPTH {
+                subdirs.push((name, entry.path()));
+            }
         }
     }
-    if has_view_files {
+    if has_file_view || has_disk_view {
         out.push((label.to_string(), dir.to_path_buf()));
+    }
+    if has_disk_view {
+        return Ok(());
     }
     subdirs.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, path) in subdirs {

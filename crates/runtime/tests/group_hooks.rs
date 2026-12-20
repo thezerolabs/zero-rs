@@ -1418,14 +1418,35 @@ fn rebuild_view_recovers_skipped_view_from_healthy_peer_and_follows_new_writes()
     // Reconnect the lagged backup so it catches up via snapshot install, skipping its view.
     net.cut(lagged, false);
     wait_for(
-        "lagged node installs snapshot and reports skipped view in health",
+        "lagged node installs snapshot and marks skipped view out of service",
         || {
             let h = nodes[lagged].health();
-            h.followers
-                .iter()
-                .any(|(p, name, _)| *p == 0 && name == "balances")
+            h.followers.iter().any(|(p, name, note)| {
+                *p == 0 && name == "balances" && note.starts_with("out of service:")
+            })
         },
     );
+    assert_eq!(nodes[lagged].health().views_out_of_service, 1);
+
+    // Reads on the out-of-service view are refused before touching stale data.
+    let v_lagged = nodes[lagged].handle().view("balances").unwrap();
+    assert!(
+        matches!(
+            v_lagged.get(0, b"acct/alice"),
+            Err(zr_core::StoreError::Corrupt(_))
+        ),
+        "out-of-service view get must return StoreError::Corrupt"
+    );
+    let mut visited = 0usize;
+    let scan_res = v_lagged.scan(0, b"", &mut |_: &[u8], _: &[u8]| {
+        visited += 1;
+        true
+    });
+    assert!(
+        matches!(scan_res, Err(zr_core::StoreError::Corrupt(_))),
+        "out-of-service view scan must return StoreError::Corrupt"
+    );
+    assert_eq!(visited, 0, "out-of-service scan must not invoke visitor");
 
     // Wait until a healthy peer's view has caught up through `last_lsn`.
     let healthy = (lagged + 1) % 3;
@@ -1455,6 +1476,7 @@ fn rebuild_view_recovers_skipped_view_from_healthy_peer_and_follows_new_writes()
         h_after.is_ok(),
         "rebuilt view health should be ok: {h_after:?}"
     );
+    assert_eq!(h_after.views_out_of_service, 0);
     let v_healthy = nodes[healthy].handle().view("balances").unwrap();
     let v_rebuilt = nodes[lagged].handle().view("balances").unwrap();
     for key in [b"acct/alice".as_slice(), b"acct/bob", b"acct/carol"] {

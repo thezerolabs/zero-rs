@@ -42,7 +42,10 @@
 //!
 //! When a write or a sync fails, the store stops and refuses every later
 //! change with an error. It never syncs again in the hope of a better
-//! answer. The way forward is to open the store again.
+//! answer. The way forward is to open the store again. Out-of-space
+//! (`ENOSPC` / `EDQUOT`) while creating or writing an unnamed temporary
+//! upload file before its sync is the exception: that upload is aborted
+//! with [`zr_core::StoreError::Full`] and the store stays open.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
