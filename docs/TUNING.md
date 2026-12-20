@@ -407,3 +407,64 @@ and crash recovery:
 - Omit `total_bytes` on `DirStorage::open` paths to derive capacity
   automatically from `statfs` / `statvfs`, or set `with_total_bytes(...)` when
   enforcing a smaller sub-volume quota.
+
+## Intake fairness and priority admission (`drr` and `priority_admission`)
+
+Each partition (both single-node partitions and replication-group replicas)
+accepts incoming requests through its bounded intake ring (`request_queue`,
+default `16_384`) and dispatches up to `intake_burst` (default `1_024`) items
+per turn.
+
+Admission limits at the shared intake queue run before requests reach a
+partition:
+
+- `edge_share` caps how many slots of `request_queue` a single edge port may
+  occupy at once, reserving headroom so one busy edge cannot lock out other
+  edges.
+- `tenant_share` caps how many slots of `request_queue` a single tenant may
+  occupy at once, preventing one flooding tenant from exhausting the intake
+  ring before the partition drains it.
+
+Once a partition pulls requests from its intake ring, optional staging queues
+govern fair ordering and burst capacity:
+
+- **`RuntimeConfig::drr` (`DrrConfig`).** Stages requests in per-namespace
+  Deficit Round-Robin queues using `default_quantum` (default `4`),
+  `max_namespaces` (default `256`), and `per_namespace_cap` (standalone default
+  `256`). When `per_namespace_cap` is left at the default (`256`) and
+  `request_queue` exceeds it, the runtime raises `per_namespace_cap` to
+  `request_queue` and sizes the shared item slab to
+  `request_queue + max(request_queue / 4, 256)` (`20_480` at the default
+  `16_384`). A single active tenant can therefore buffer a full `request_queue`
+  burst with zero `Overloaded` refusals, while a flooding tenant beyond
+  `request_queue` hits `per_namespace_cap` and leaves reserved slab slots for
+  quiet tenants. Setting an explicit non-default `per_namespace_cap` preserves
+  that exact cap and bounds the slab to
+  `min(max_namespaces * per_namespace_cap, max(request_queue, per_namespace_cap))`.
+- **`RuntimeConfig::priority_admission` (`PriorityAdmissionConfig`).** Separates
+  latency-sensitive `Online` traffic from `BackgroundCatchUp` work (capped at
+  `background_ceiling_pct`, default `30%`, whenever online work is present or
+  unconditionally when `strict_cap` is `true`). Its defaults match
+  `RuntimeConfig::default()`:
+  - `tick_budget`: `DEFAULT_TICK_BUDGET` (`1_024`, matching `intake_burst`).
+    When left at `DEFAULT_TICK_BUDGET` and `intake_burst` is larger, each tick
+    allows up to `intake_burst` items while preserving `background_ceiling_pct`.
+    An explicit non-default `tick_budget` caps dispatch at
+    `min(tick_budget, intake_burst)`.
+  - `max_online_queue` and `max_background_queue`: `16_384` each (matching
+    `request_queue`). When left at the default and `request_queue` differs, the
+    runtime aligns them to `request_queue`.
+  - Per-tenant DRR fairness is always active inside `priority_admission`
+    (deriving `online_drr` and `background_drr` from `cfg.drr` when set, or
+    `DrrConfig::default()` otherwise). When a class's `per_namespace_cap` is at
+    the default (`256`) and its queue size is at least `256`, the runtime sets
+    `per_namespace_cap` to that queue size and adds `max(queue / 4, 256)`
+    headroom to the class slab so a single flooding tenant cannot starve quiet
+    tenants in the same class. Explicit small caps (such as `max_online_queue: 1`
+    or `per_namespace_cap: 16`) are preserved verbatim without added headroom.
+
+In both modes, each partition pulls up to
+`max(request_queue, intake_burst * 4, 64)` requests from its intake ring per
+turn into the staging queue so bursts up to `request_queue` stage immediately
+for fair scheduling, while `Unsubscribe` and `Drop` bypass queue-capacity
+refusals so subscriptions always close cleanly.

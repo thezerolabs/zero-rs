@@ -44,14 +44,17 @@ use crate::request::Request;
 /// that background catch-up work may consume whenever online traffic is active.
 pub const DEFAULT_BACKGROUND_CEILING_PCT: u8 = 30;
 
-/// Default per-tick dispatch budget used by [`PriorityAdmissionConfig::default`].
-pub const DEFAULT_TICK_BUDGET: u32 = 64;
+/// Default per-tick dispatch budget used by [`PriorityAdmissionConfig::default`],
+/// matching [`RuntimeConfig::default().intake_burst`](crate::RuntimeConfig::intake_burst).
+pub const DEFAULT_TICK_BUDGET: u32 = 1_024;
 
-/// Default maximum queued items for [`AdmissionClass::Online`].
-pub const DEFAULT_MAX_ONLINE_QUEUE: usize = 4_096;
+/// Default maximum queued items for [`AdmissionClass::Online`], matching
+/// [`RuntimeConfig::default().request_queue`](crate::RuntimeConfig::request_queue).
+pub const DEFAULT_MAX_ONLINE_QUEUE: usize = 16_384;
 
-/// Default maximum queued items for [`AdmissionClass::BackgroundCatchUp`].
-pub const DEFAULT_MAX_BACKGROUND_QUEUE: usize = 4_096;
+/// Default maximum queued items for [`AdmissionClass::BackgroundCatchUp`],
+/// matching [`RuntimeConfig::default().request_queue`](crate::RuntimeConfig::request_queue).
+pub const DEFAULT_MAX_BACKGROUND_QUEUE: usize = 16_384;
 
 /// Tenant byte prefix classifying requests into [`AdmissionClass::BackgroundCatchUp`].
 pub const BACKGROUND_TENANT_PREFIX: &[u8] = b"bg:";

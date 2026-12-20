@@ -7087,8 +7087,9 @@ struct DriverState {
     /// `DiskOp::SuperblockWithArea`, `None` for all other disk ops.
     pending_disk_areas: VecDeque<Option<u32>>,
     /// Last negotiated peer protocol version reported to
-    /// [`Replica::set_peer_version`] for each node number `< MAX_REPLICAS`.
-    last_peer_versions: [u16; MAX_REPLICAS as usize],
+    /// [`Replica::set_peer_version`] as `(node, version)` pairs for up to
+    /// `MAX_REPLICAS` active members, keyed by arbitrary `u16` node ID.
+    last_peer_versions: [(u16, u16); MAX_REPLICAS as usize],
     /// Last `(role, fence_view, loading_open_entry)` pushed to blob replication.
     last_blob_role: Option<(Role, u64, bool)>,
     /// Last `(epoch, view, nonce, missing_len)` blob-wholeness question pushed
@@ -7108,7 +7109,7 @@ impl DriverState {
             retired_out: None,
             durable_epoch,
             pending_disk_areas: VecDeque::new(),
-            last_peer_versions: [0; MAX_REPLICAS as usize],
+            last_peer_versions: [(NO_NODE, 0); MAX_REPLICAS as usize],
             last_blob_role: None,
             last_blob_whole_q: None,
             avg_log_record_bytes: 0,
@@ -7144,21 +7145,31 @@ impl DriverState {
         if version == 0 || peer == replica.config().replica || peer == NO_NODE {
             return;
         }
-        if let Some(slot) = self.last_peer_versions.get_mut(usize::from(peer)) {
-            if *slot == version {
+        let mut empty = None;
+        for (idx, (node, ver)) in self.last_peer_versions.iter_mut().enumerate() {
+            if *node == peer {
+                if *ver == version {
+                    return;
+                }
+                *ver = version;
+                replica.set_peer_version(peer, version);
                 return;
             }
-            *slot = version;
+            if empty.is_none() && *node == NO_NODE {
+                empty = Some(idx);
+            }
+        }
+        if let Some(idx) = empty {
+            self.last_peer_versions[idx] = (peer, version);
         }
         replica.set_peer_version(peer, version);
     }
 
-    /// Synchronizes peer link versions from `versions` for current members.
-    fn sync_peer_versions_from(
-        &mut self,
-        replica: &mut Replica,
-        versions: &[u16; MAX_REPLICAS as usize],
-    ) {
+    /// Reads the peer links' negotiated protocol versions for current members
+    /// via O(1) [`PeerLinks::version`] lookups, evicts departed members from
+    /// `last_peer_versions`, and forwards any changes to
+    /// [`Replica::set_peer_version`].
+    fn sync_peer_versions<L: PeerLinks + ?Sized>(&mut self, replica: &mut Replica, links: &L) {
         let me = replica.config().replica;
         let mut nodes = [NO_NODE; MAX_REPLICAS as usize];
         let mut count = 0usize;
@@ -7168,21 +7179,18 @@ impl DriverState {
                 count += 1;
             }
         }
-        for &node in &nodes[..count] {
-            if let Some(&ver) = versions.get(usize::from(node))
-                && ver != 0
-            {
+        let active = &nodes[..count];
+        for slot in &mut self.last_peer_versions {
+            if slot.0 != NO_NODE && !active.contains(&slot.0) {
+                *slot = (NO_NODE, 0);
+            }
+        }
+        for &node in active {
+            let ver = peer_version(links, node);
+            if ver != 0 {
                 self.record_peer_version(replica, node, ver);
             }
         }
-    }
-
-    /// Reads the peer links' negotiated protocol versions and forwards any
-    /// changes to [`Replica::set_peer_version`].
-    fn sync_peer_versions<L: PeerLinks + ?Sized>(&mut self, replica: &mut Replica, links: &L) {
-        let mut versions = [0u16; MAX_REPLICAS as usize];
-        links.versions(&mut versions);
-        self.sync_peer_versions_from(replica, &versions);
     }
 
     /// Reads the peer links' negotiated protocol versions and optional hello
@@ -7337,10 +7345,10 @@ impl DriverState {
                 sink.on_written(first, recs);
             });
         }
-        // The version each peer's link speaks, read once a round, at its
-        // first message: each message is encoded at its link's version.
-        let mut versions = [0u16; MAX_REPLICAS as usize];
-        let mut read = false;
+        // The version each peer's link speaks, cached on the stack once per
+        // unique recipient in this round regardless of node ID.
+        let mut round_versions = [(NO_NODE, 0u16); MAX_REPLICAS as usize];
+        let mut round_len = 0usize;
         self.send_queue.clear();
         // When stepping down out of Primary, notify the blob copier of the role
         // loss BEFORE any member/proposed update or socket send so no upload
@@ -7353,19 +7361,18 @@ impl DriverState {
         for output in out.drain(..) {
             match output {
                 Output::Send { to, mut message } => {
-                    let version = if usize::from(to) < usize::from(MAX_REPLICAS) {
-                        if !read {
-                            links.versions(&mut versions);
-                            read = true;
-                        }
-                        let v = versions[usize::from(to)];
-                        if v != 0 {
-                            v
-                        } else {
-                            Versions::RELEASED.highest()
-                        }
+                    let version = if let Some(&(_, ver)) = round_versions[..round_len]
+                        .iter()
+                        .find(|&&(node, _)| node == to)
+                    {
+                        ver
                     } else {
-                        peer_version(links, to)
+                        let ver = peer_version(links, to);
+                        if round_len < round_versions.len() {
+                            round_versions[round_len] = (to, ver);
+                            round_len += 1;
+                        }
+                        ver
                     };
                     if version >= 2
                         && let Body::PrepareOk { ref mut store, .. } = message.body
@@ -7437,7 +7444,7 @@ impl DriverState {
                     summary.publish_force = true;
                     summary.gossip_dirty = true;
                     summary.archive_meta_dirty = true;
-                    self.last_peer_versions.fill(0);
+                    self.last_peer_versions.fill((NO_NODE, 0));
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         sink.on_members(role, replica.stint(), replica.view(), rec, record);
                     }
@@ -7480,8 +7487,8 @@ impl DriverState {
         self.flush_sends(links, sink);
         self.sync_blob_hub(replica, sink, saw_proposed_drop);
         self.sync_replay_low_water(replica, sink);
-        if read {
-            self.sync_peer_versions_from(replica, &versions);
+        for &(node, ver) in &round_versions[..round_len] {
+            self.record_peer_version(replica, node, ver);
         }
         summary
     }
@@ -10159,7 +10166,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let mut now = self.now();
         let (mut taken, mut embedded) = (0, 0);
         if self.priority_admission.is_some() {
-            let pull_limit = self.shared.cfg.intake_burst.saturating_mul(4).max(64);
+            let pull_limit = self
+                .shared
+                .cfg
+                .request_queue
+                .max(self.shared.cfg.intake_burst.saturating_mul(4))
+                .max(64);
             let mut pulled = 0usize;
             while pulled < pull_limit {
                 let Some(request) = self.rx.pop() else { break };
@@ -10224,7 +10236,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             }
             worked |= pulled > 0 || taken > 0;
         } else if self.drr.is_some() {
-            let pull_limit = self.shared.cfg.intake_burst.saturating_mul(4).max(64);
+            let pull_limit = self
+                .shared
+                .cfg
+                .request_queue
+                .max(self.shared.cfg.intake_burst.saturating_mul(4))
+                .max(64);
             let mut pulled = 0usize;
             while pulled < pull_limit {
                 let Some(request) = self.rx.pop() else { break };
@@ -19596,5 +19613,137 @@ mod tests {
         lose_segment_headers(&*dirs.log);
         let active = boot_active(&group, &dirs, false, &tally);
         assert_eq!(whole(&active.boot), [1, 2]);
+    }
+
+    #[test]
+    fn driver_state_after_caches_peer_versions_per_round_for_low_and_high_node_ids() {
+        #[derive(Default)]
+        struct NoopDisk;
+        impl MemberDiskSink for NoopDisk {
+            fn give(&mut self, _op: DiskOp) -> Option<bool> {
+                Some(false)
+            }
+        }
+        #[derive(Default)]
+        struct NoopSink;
+        impl MemberStepSink for NoopSink {}
+        struct EmptyLog;
+        impl LogReader for EmptyLog {
+            fn last(&self) -> Lsn {
+                Lsn::ZERO
+            }
+            fn read(
+                &mut self,
+                from: Lsn,
+                _max: usize,
+                _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+            ) -> Result<Lsn, LogError> {
+                Ok(from)
+            }
+            fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+                Ok(())
+            }
+        }
+
+        let run_case = |nodes: [u16; 3]| -> (usize, usize, usize, Vec<(u16, Bytes)>) {
+            let me = nodes[0];
+            let p1 = nodes[1];
+            let p2 = nodes[2];
+            let members = Members::from_vec(
+                nodes
+                    .iter()
+                    .map(|&n| ClusterMember::new(n, 0, Vec::new()).unwrap())
+                    .collect(),
+            )
+            .unwrap();
+            let area = GroupArea {
+                role: MemberRole::Member,
+                mark: AreaMark::None,
+                node: me,
+                stint: 0,
+                record: GroupRecord::formation(members),
+            };
+            let mut area_bytes = Vec::new();
+            area.encode(&mut area_bytes);
+            let cfg = ReplicaConfig::new(7, 0, me, 3, 1);
+            let boot = Boot {
+                superblock: Some(zr_wal::SuperblockState {
+                    cluster_id: 7,
+                    partition: 0,
+                    view: 0,
+                    voted_view: 0,
+                    commit_lsn: Lsn::ZERO,
+                    commit_chain_hash: 0,
+                    base: Lsn::ZERO,
+                    base_chain_hash: 0,
+                    recovering: false,
+                    exposed: false,
+                    q_rec: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                    read_only_fence: Default::default(),
+                }),
+                area: Some(Arc::from(area_bytes)),
+                batches: Vec::new(),
+                repairs: true,
+            };
+            let mut out = Vec::new();
+            let mut replica = Replica::new(cfg, boot, 1_000, &mut out).unwrap();
+            out.clear();
+            let open: OpenReader = Arc::new(|| Ok(Box::new(EmptyLog)));
+            let mut member = Member::<zr_testkit::ledger::Ledger, u64>::new(
+                EngineConfig::default(),
+                ReadPoint::new(),
+                open,
+            );
+            let mut state = DriverState::new(Some(0), Vec::new(), Vec::new());
+            let links = CountingLinks::default();
+            let mut disk = NoopDisk;
+            let mut sink = NoopSink;
+
+            // Emit two messages per peer in one round; each unique recipient must
+            // trigger at most one `PeerLinks::version` lookup and zero `versions` calls.
+            for &to in &[p1, p2, p1, p2] {
+                out.push(Output::Send {
+                    to,
+                    message: Message::new(7, 0, me, 0, Body::StartViewChange),
+                });
+            }
+            state.after(
+                &mut replica,
+                &mut member,
+                &mut out,
+                1_000,
+                &links,
+                &mut disk,
+                &mut sink,
+            );
+            let after_reads = links.version_reads.load(Ordering::Relaxed);
+            assert_eq!(after_reads, 2);
+
+            // Second round caches per-round versions again while `record_peer_version`
+            // keeps deduplicating unchanged member versions for arbitrary node IDs.
+            assert_eq!(
+                state.last_peer_versions[..2],
+                [
+                    (p1, Versions::RELEASED.highest()),
+                    (p2, Versions::RELEASED.highest()),
+                ]
+            );
+            state.sync_peer_versions(&mut replica, &links);
+            let sync_reads = links.version_reads.load(Ordering::Relaxed);
+            let longest = links.longest_versions.load(Ordering::Relaxed);
+            let sent = lock(&links.sent).clone();
+            (after_reads, sync_reads, longest, sent)
+        };
+
+        let (low_after, low_sync, low_longest, low_sent) = run_case([0, 1, 2]);
+        let (high_after, high_sync, high_longest, high_sent) = run_case([1_000, 2_000, 3_000]);
+        assert_eq!(low_after, high_after);
+        assert_eq!(low_sync, high_sync);
+        assert_eq!(low_longest, 0);
+        assert_eq!(high_longest, 0);
+        assert_eq!(low_sent.len(), 4);
+        assert_eq!(high_sent.len(), 4);
     }
 }

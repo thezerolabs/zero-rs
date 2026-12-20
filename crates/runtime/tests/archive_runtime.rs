@@ -1176,7 +1176,12 @@ fn maintain_second_copy_evicts_verified_and_queues_corrupt_local_segment() {
     assert_eq!(pa_a.stats().segments_uploaded, 4);
     assert_eq!(pa_a.stats().segments_evicted, 2);
     assert_eq!(pa_a.pending_repairs(), 1);
-    assert_eq!(pa_a.health(), ArchiveFollowerHealth::Healthy);
+    assert_eq!(pa_a.stats().second_copy_errors, 1);
+    assert!(matches!(
+        pa_a.health(),
+        ArchiveFollowerHealth::Stalled { cause, ref reason }
+            if cause == ARCHIVE_CAUSE && reason.contains("second copy maintenance failed")
+    ));
     assert!(!pa_a.should_refuse_overloaded());
     assert!(!pa_a.is_stopped());
 
@@ -1210,7 +1215,12 @@ fn maintain_second_copy_evicts_verified_and_queues_corrupt_local_segment() {
         .expect_err("remote put failure must surface");
     assert!(matches!(err, ArchiveError::SecondCopy(_)));
     assert_eq!(pa_b.stats().segments_evicted, 2);
-    assert_eq!(pa_b.health(), ArchiveFollowerHealth::Healthy);
+    assert_eq!(pa_b.stats().second_copy_errors, 1);
+    assert!(matches!(
+        pa_b.health(),
+        ArchiveFollowerHealth::Stalled { cause, ref reason }
+            if cause == ARCHIVE_CAUSE && reason.contains("second copy maintenance failed")
+    ));
     assert!(!pa_b.should_refuse_overloaded());
 }
 
@@ -1839,7 +1849,11 @@ fn out_of_range_reconciliation_open_tail_fallback_remote_peer_serving_and_stalle
         ),
         (Lsn(1), Lsn(5))
     );
-    assert_eq!(backup.health(), ArchiveFollowerHealth::Healthy);
+    assert!(matches!(
+        backup.health(),
+        ArchiveFollowerHealth::Stalled { cause, ref reason }
+            if cause == ARCHIVE_CAUSE && reason.contains("trailing gap")
+    ));
 
     // Peer 1 (`source`) still has LSN 5 in an open `.part`, so right-edge probe for LSN 5
     // returns `found = false`; `backup` must fall back to probing LSN 1 on peer 1 WITHOUT
@@ -2133,4 +2147,287 @@ fn paged_archive_cursors_and_local_only_periodic_scrub_default() {
         let _ = gapped.handle_peer_reply(&rep).unwrap();
     }
     assert_eq!(gapped.sync_second_copy(&gapped_remote).unwrap(), 2);
+}
+
+#[test]
+fn runtime_health_surfaces_trailing_unknown_gap_and_second_copy_put_errors() {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::time::Instant;
+    use zero_rs_runtime::{GroupConfig, Inbound, PeerLinks, ReplicaConfig};
+    use zr_core::RoutingSeed;
+
+    const MS: u64 = 1_000_000;
+    const PATIENCE: Duration = Duration::from_secs(15);
+    const SEED: RoutingSeed = RoutingSeed::from_bytes([0x31; 16]);
+
+    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    enum Node {
+        Waiting(VecDeque<(u16, Bytes)>),
+        Running(Arc<dyn Inbound>),
+        Stopped,
+    }
+
+    struct ArchiveNet {
+        nodes: Mutex<Vec<Node>>,
+        drop_archive: AtomicBool,
+    }
+
+    impl ArchiveNet {
+        fn new(n: usize) -> Arc<Self> {
+            Arc::new(Self {
+                nodes: Mutex::new((0..n).map(|_| Node::Waiting(VecDeque::new())).collect()),
+                drop_archive: AtomicBool::new(false),
+            })
+        }
+
+        fn reset_node(&self, node: usize) {
+            lock(&self.nodes)[node] = Node::Waiting(VecDeque::new());
+        }
+
+        fn links(self: &Arc<Self>, me: u16) -> Arc<dyn PeerLinks> {
+            Arc::new(ArchiveNetLinks {
+                me,
+                net: Arc::clone(self),
+            })
+        }
+    }
+
+    struct ArchiveNetLinks {
+        me: u16,
+        net: Arc<ArchiveNet>,
+    }
+
+    impl PeerLinks for ArchiveNetLinks {
+        fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+            let waiting = {
+                let mut nodes = lock(&self.net.nodes);
+                let node = &mut nodes[usize::from(self.me)];
+                let Node::Waiting(waiting) =
+                    std::mem::replace(node, Node::Running(inbound.clone()))
+                else {
+                    return Err(io::Error::other("started twice"));
+                };
+                waiting
+            };
+            for (v, msg) in waiting {
+                inbound.deliver(v, msg);
+            }
+            Ok(())
+        }
+
+        fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+            Ok(())
+        }
+
+        fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+            if self.net.drop_archive.load(Ordering::Acquire)
+                && matches!(
+                    message.first().copied(),
+                    Some(Body::ARCHIVE_SEG_REQUEST_TAG | Body::ARCHIVE_SEG_REPLY_TAG)
+                )
+            {
+                return false;
+            }
+            let inbound = {
+                let mut nodes = lock(&self.net.nodes);
+                match nodes.get_mut(usize::from(to)) {
+                    Some(Node::Running(inbound)) => inbound.clone(),
+                    Some(Node::Waiting(waiting)) if waiting.len() < 4096 => {
+                        waiting.push_back((version, message));
+                        return true;
+                    }
+                    _ => return false,
+                }
+            };
+            inbound.deliver(version, message);
+            true
+        }
+
+        fn version(&self, _node: u16) -> u16 {
+            zr_cluster::Versions::RELEASED.highest()
+        }
+
+        fn stop(&self) {
+            lock(&self.net.nodes)[usize::from(self.me)] = Node::Stopped;
+        }
+    }
+
+    fn tune(c: &mut ReplicaConfig) {
+        c.heartbeat = 25 * MS;
+        c.election_timeout = 1_500 * MS;
+        c.request_timeout = 15 * MS;
+    }
+
+    fn send_command(nodes: &[Runtime<Ledger>], key: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        let mut at = 0usize;
+        loop {
+            assert!(Instant::now() < deadline, "timed out committing {key}");
+            match nodes[at].handle().command(key, Command::Deposit(1)).wait() {
+                Outcome::Accepted { .. } => return,
+                Outcome::Refused(r) if r.code == RefusalCode::NotLeader => {
+                    at = r.leader.map_or((at + 1) % nodes.len(), usize::from);
+                }
+                Outcome::Refused(r)
+                    if matches!(
+                        r.code,
+                        RefusalCode::Overloaded | RefusalCode::Stopped | RefusalCode::ShuttingDown
+                    ) =>
+                {
+                    at = (at + 1) % nodes.len();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                other => panic!("unexpected outcome for {key}: {other:?}"),
+            }
+        }
+    }
+
+    let cut = CutPolicy {
+        max_segment_bytes: 120,
+        max_segment_age_ns: 0,
+    };
+    let arch_cfg = ArchiveConfig::new(PARTITION, 0, cut, 10 << 20);
+    let fcfg = ArchiveFollowerConfig::new(arch_cfg, ArchiveRole::Backup);
+
+    // 1. Failing SecondCopy rejects every put -> Stalled("archive", ...), then recovers cleanly.
+    let sc_disk = sim_disk(3010);
+    let sc_dir = sc_disk.dir("arch");
+    let remote = Arc::new(FaultySecondCopy::new());
+    remote.fail_put.store(true, Ordering::Release);
+    let sc_group = GroupConfig::new(3010, 0, 1, SEED)
+        .with_archive_dirs(fcfg.clone(), {
+            let d = sc_dir.clone();
+            move |_| Ok(d.clone() as Arc<dyn Dir>)
+        })
+        .with_archive_second_copy(Arc::clone(&remote) as Arc<dyn SecondCopy>);
+    let mut sc_group = sc_group;
+    sc_group.new_group = true;
+    sc_group.tune = tune;
+    let sc_net = ArchiveNet::new(1);
+    let sc_rt = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(zero_rs_runtime::DirStorage::new(sc_disk.dir("node")))
+        .group(sc_group, sc_net.links(0))
+        .start()
+        .unwrap();
+
+    for i in 0..8 {
+        send_command(std::slice::from_ref(&sc_rt), &format!("sc-{i}"));
+    }
+    wait_until("failing second copy to surface Stalled health", || {
+        let ah = sc_rt.archive_health(0);
+        let h = sc_rt.health();
+        matches!(
+            ah,
+            Some(ArchiveFollowerHealth::Stalled { cause, ref reason })
+                if cause == ARCHIVE_CAUSE && reason.contains("injected put failure")
+        ) && h.followers.iter().any(|(p, c, msg)| {
+            *p == 0 && c == ARCHIVE_CAUSE && msg.contains("injected put failure")
+        })
+    });
+    assert!(sc_rt.archive_stats(0).unwrap().second_copy_errors >= 1);
+
+    remote.fail_put.store(false, Ordering::Release);
+    wait_until("recovered second copy to return to Healthy", || {
+        sc_rt.archive_health(0) == Some(ArchiveFollowerHealth::Healthy)
+            && sc_rt.health().followers.is_empty()
+    });
+    sc_rt.shutdown();
+
+    // 2. Trailing unknown-digest gap while new commits arrive -> Stalled("archive", ...),
+    //    then returns to Healthy once peer repair fills the gap.
+    let net = ArchiveNet::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|i| sim_disk(3011 + i)).collect();
+    let arch_dirs: Vec<Arc<dyn Dir>> = (0..3).map(|i| disks[i].dir("arch")).collect();
+    let start_node = |me: usize, new_group: bool, adir: Arc<dyn Dir>| {
+        let mut g = GroupConfig::new(3011, me as u16, 3, SEED).with_archive_dirs(fcfg.clone(), {
+            let d = adir.clone();
+            move |_| Ok(d.clone())
+        });
+        g.new_group = new_group;
+        g.tune = tune;
+        Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(zero_rs_runtime::DirStorage::new(disks[me].dir("node")))
+            .group(g, net.links(me as u16))
+            .start()
+            .unwrap()
+    };
+
+    let mut nodes: Vec<Runtime<Ledger>> = (0..3)
+        .map(|i| start_node(i, true, arch_dirs[i].clone()))
+        .collect();
+    for i in 0..8 {
+        send_command(&nodes, &format!("gap-seed-{i}"));
+    }
+    wait_until("all nodes to close at least one archive segment", || {
+        nodes
+            .iter()
+            .all(|rt| rt.archive_stats(0).is_some_and(|s| s.segments_closed >= 1))
+    });
+    let closed_lsn = nodes[1]
+        .archive_log_floor(0)
+        .expect("peer 1 has a closed segment");
+
+    // Shut down node 0 and replace its archive directory with a trailing unknown-digest gap
+    // covering `1..=closed_lsn`, while dropping archive peer messages so repair cannot finish yet.
+    let node0 = nodes.remove(0);
+    node0.shutdown();
+    net.drop_archive.store(true, Ordering::Release);
+    net.reset_node(0);
+
+    let gapped_dir: Arc<dyn Dir> = disks[0].dir("arch-gap");
+    {
+        let mut pa = PartitionArchive::open(gapped_dir.clone(), fcfg.clone()).unwrap();
+        pa.record_installed_gap(Lsn(1), closed_lsn, None).unwrap();
+    }
+    let node0 = start_node(0, false, gapped_dir);
+    nodes.insert(0, node0);
+
+    // Commit more records so durable_commit advances past `closed_lsn`.
+    for i in 0..4 {
+        send_command(&nodes, &format!("gap-more-{i}"));
+    }
+    wait_until(
+        "trailing unknown-digest gap to surface Stalled health",
+        || {
+            let ah = nodes[0].archive_health(0);
+            let h = nodes[0].health();
+            matches!(
+                ah,
+                Some(ArchiveFollowerHealth::Stalled { cause, ref reason })
+                    if cause == ARCHIVE_CAUSE && reason.contains("trailing gap")
+            ) && h
+                .followers
+                .iter()
+                .any(|(p, c, msg)| *p == 0 && c == ARCHIVE_CAUSE && msg.contains("trailing gap"))
+        },
+    );
+    assert!(nodes[0].archive_stats(0).unwrap().commit_lag > 0);
+
+    net.drop_archive.store(false, Ordering::Release);
+    wait_until(
+        "peer repair to clear trailing unknown-digest gap stall",
+        || {
+            nodes[0].archive_health(0) == Some(ArchiveFollowerHealth::Healthy)
+                && nodes[0].health().followers.is_empty()
+        },
+    );
+
+    for rt in nodes {
+        rt.shutdown();
+    }
 }

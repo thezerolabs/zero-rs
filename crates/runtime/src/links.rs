@@ -123,7 +123,9 @@ use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, T
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1036,6 +1038,66 @@ const MAX_SAID_PER_ADDRESS: usize = 2;
 const MAX_RESOLVED_ADDRS: usize = 8;
 /// Lock-free version cache size covering node numbers `0..FAST_VERSIONS`.
 const FAST_VERSIONS: usize = 16;
+/// Number of lazily allocated high-node version pages (`256 * 256 = 65_536`).
+const VERSION_PAGES: usize = 256;
+/// Number of node entries in one high-node version page.
+const VERSION_PAGE_SIZE: usize = 256;
+
+/// Lock-free two-level atomic cache of agreed peer-protocol versions for node
+/// numbers `>= FAST_VERSIONS` (`0..=65_534`).
+///
+/// The base array is allocated once per [`TcpLinks`]; each 512-byte page is
+/// initialized lazily when a peer in that `256`-node range is registered or
+/// updated, so reads take zero locks, zero hash lookups, and zero allocations.
+struct HighVersions(Box<[OnceLock<Box<[AtomicU16; VERSION_PAGE_SIZE]>>; VERSION_PAGES]>);
+
+impl Default for HighVersions {
+    fn default() -> Self {
+        let mut pages = Vec::with_capacity(VERSION_PAGES);
+        pages.resize_with(VERSION_PAGES, OnceLock::new);
+        let boxed = pages
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("allocated exactly VERSION_PAGES entries"));
+        Self(boxed)
+    }
+}
+
+impl HighVersions {
+    #[inline]
+    fn get(&self, node: u16, fallback: u16) -> u16 {
+        match self.0[usize::from(node >> 8)].get() {
+            Some(page) => page[usize::from(node & 0xFF)].load(Ordering::Relaxed),
+            None => fallback,
+        }
+    }
+
+    #[inline]
+    fn ensure_slot(&self, node: u16, default_version: u16) -> &AtomicU16 {
+        let page = self.0[usize::from(node >> 8)].get_or_init(|| {
+            let mut entries = Vec::with_capacity(VERSION_PAGE_SIZE);
+            entries.resize_with(VERSION_PAGE_SIZE, || AtomicU16::new(default_version));
+            entries
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("allocated exactly VERSION_PAGE_SIZE entries"))
+        });
+        &page[usize::from(node & 0xFF)]
+    }
+
+    #[inline]
+    fn set(&self, node: u16, version: u16, default_version: u16) {
+        self.ensure_slot(node, default_version)
+            .store(version, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn reset(&self, node: u16, default_version: u16) {
+        if let Some(page) = self.0[usize::from(node >> 8)].get() {
+            page[usize::from(node & 0xFF)].store(default_version, Ordering::Relaxed);
+        }
+    }
+}
 
 /// The identifier of the hello field that carries the listening address the
 /// dialler says (`"host:port"`, 1 to 128 ASCII bytes).
@@ -3102,6 +3164,9 @@ struct State {
     /// Lock-free cache of agreed peer-protocol versions for node numbers
     /// `0..FAST_VERSIONS`.
     fast_versions: [AtomicU16; FAST_VERSIONS],
+    /// Lock-free two-level cache of agreed peer-protocol versions for node
+    /// numbers `>= FAST_VERSIONS`.
+    high_versions: HighVersions,
     /// The newest refusals, oldest first, at most [`REFUSALS_KEPT`].
     refusals: Mutex<VecDeque<LinkRefused>>,
     /// Live sender threads (reaped as new ones start, joined at stop).
@@ -3169,21 +3234,29 @@ impl State {
 
     fn set_version(&self, to: u16, id: u64, slot: &AtomicU16, version: u16) {
         slot.store(version, Ordering::Relaxed);
+        // Hold the shared `peers` lock across the store so a concurrent
+        // removal holding the write lock cannot have its reset clobbered.
         if let Some(fast) = self.fast_versions.get(usize::from(to)) {
-            // Hold the shared `peers` lock across the store so a concurrent
-            // removal holding the write lock cannot have its reset clobbered.
             let table = read_lock(&self.peers);
             if table.entries.get(&to).is_some_and(|e| e.id == id) {
                 fast.store(version, Ordering::Relaxed);
             }
+        } else {
+            let table = read_lock(&self.peers);
+            if table.entries.get(&to).is_some_and(|e| e.id == id) {
+                self.high_versions.set(to, version, self.default_version);
+            }
         }
     }
 
-    /// Resets `fast_versions[to]` to `default_version`. Callers must hold
-    /// `self.peers` for writing so this cannot race with [`Self::set_version`].
+    /// Resets the cached version for `to` to `default_version`. Callers must
+    /// hold `self.peers` for writing so this cannot race with
+    /// [`Self::set_version`].
     fn reset_fast_version(&self, to: u16) {
         if let Some(fast) = self.fast_versions.get(usize::from(to)) {
             fast.store(self.default_version, Ordering::Relaxed);
+        } else {
+            self.high_versions.reset(to, self.default_version);
         }
     }
 
@@ -4609,14 +4682,12 @@ impl PeerLinks for TcpLinks {
             *version = self.state.fast_versions[at].load(Ordering::Relaxed);
         }
         if into.len() > FAST_VERSIONS {
-            let table = read_lock(&self.state.peers);
             let fallback = self.cfg.versions.highest();
             for (offset, version) in into[FAST_VERSIONS..].iter_mut().enumerate() {
                 let at = FAST_VERSIONS + offset;
-                *version = u16::try_from(at)
-                    .ok()
-                    .and_then(|node| table.entries.get(&node))
-                    .map_or(fallback, |entry| entry.version.load(Ordering::Relaxed));
+                *version = u16::try_from(at).map_or(fallback, |node| {
+                    self.state.high_versions.get(node, fallback)
+                });
             }
         }
     }
@@ -4625,13 +4696,9 @@ impl PeerLinks for TcpLinks {
         if let Some(fast) = self.state.fast_versions.get(usize::from(node)) {
             return fast.load(Ordering::Relaxed);
         }
-        let table = read_lock(&self.state.peers);
-        table
-            .entries
-            .get(&node)
-            .map_or(self.cfg.versions.highest(), |entry| {
-                entry.version.load(Ordering::Relaxed)
-            })
+        self.state
+            .high_versions
+            .get(node, self.cfg.versions.highest())
     }
 
     fn peer(&self, node: u16, address: Option<&str>) {
@@ -4666,6 +4733,11 @@ impl PeerLinks for TcpLinks {
                     self.state.update_replica_ip(update.old_ip, update.new_ip);
                     update.spawn
                 };
+                if usize::from(node) >= FAST_VERSIONS {
+                    self.state
+                        .high_versions
+                        .ensure_slot(node, self.state.default_version);
+                }
                 if let Some(spec) = spawn {
                     let id = spec.id;
                     if !spawn_dynamic_peer(&self.state, spec) {

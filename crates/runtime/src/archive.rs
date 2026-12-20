@@ -313,6 +313,18 @@ pub struct ArchiveFollowerStats {
     /// `ArchiveQuota::max_bytes`) against which degraded (`80%`) and primary
     /// `Overloaded` (`95%`) thresholds are evaluated.
     pub local_max_bytes: u64,
+    /// Non-latching errors encountered while polling durable commits from the
+    /// partition log or reconciling the log floor.
+    pub poll_errors: u64,
+    /// Non-latching errors encountered during second-copy upload, verification,
+    /// or eviction maintenance.
+    pub second_copy_errors: u64,
+    /// Scrub passes that encountered I/O errors or unrepairable damage
+    /// (`BrokenChain`, `Lost`).
+    pub scrub_errors: u64,
+    /// Number of durable committed records not yet persisted in closed archive
+    /// segments (`durable_commit - manifest.highest_lsn`).
+    pub commit_lag: u64,
 }
 
 /// One damaged segment or unfilled gap span queued for peer or second-copy
@@ -444,7 +456,10 @@ pub struct PartitionArchive {
     active_fetch: Option<ActivePeerFetch>,
     served_cache: Option<(Lsn, Digest, Bytes)>,
     poll_stall: Option<String>,
+    poll_stall_is_gap: bool,
     repair_stall: Option<String>,
+    second_copy_stall: Option<String>,
+    scrub_stall: Option<String>,
     stats: ArchiveFollowerStats,
 }
 
@@ -486,7 +501,10 @@ impl PartitionArchive {
             active_fetch: None,
             served_cache: None,
             poll_stall: None,
+            poll_stall_is_gap: false,
             repair_stall: None,
+            second_copy_stall: None,
+            scrub_stall: None,
             stats: ArchiveFollowerStats::default(),
         };
         this.sync_gaps_to_repair_queue();
@@ -516,9 +534,14 @@ impl PartitionArchive {
     /// Returns the monotonic follower counters and live local quota figures.
     pub fn stats(&self) -> ArchiveFollowerStats {
         let quota = self.archive.quota();
+        let commit_lag = self
+            .durable_commit
+            .0
+            .saturating_sub(self.archive.manifest().highest_lsn().0);
         ArchiveFollowerStats {
             local_bytes: quota.local_bytes,
             local_max_bytes: quota.max_bytes,
+            commit_lag,
             ..self.stats
         }
     }
@@ -558,6 +581,7 @@ impl PartitionArchive {
         }
         let closed = self.archive.append(lsn, timestamp, payload)?;
         self.poll_stall = None;
+        self.poll_stall_is_gap = false;
         self.stats.records_archived = self.stats.records_archived.saturating_add(1);
         self.stats.segments_closed = self.stats.segments_closed.saturating_add(closed as u64);
         Ok(true)
@@ -568,8 +592,19 @@ impl PartitionArchive {
     /// incomplete open `.part` staging segment and queueing any newly recorded
     /// or extended trailing [`zr_archive::GapSpan`] for peer repair.
     pub fn reconcile_log_first(&mut self, log_first: Lsn) -> Result<bool, ArchiveError> {
-        let changed = self.archive.reconcile_log_first(log_first)?;
+        let changed = match self.archive.reconcile_log_first(log_first) {
+            Ok(changed) => changed,
+            Err(err) => {
+                self.stats.poll_errors = self.stats.poll_errors.saturating_add(1);
+                if !self.archive.is_stopped() {
+                    self.poll_stall = Some(err.to_string());
+                    self.poll_stall_is_gap = false;
+                }
+                return Err(err);
+            }
+        };
         self.poll_stall = None;
+        self.poll_stall_is_gap = false;
         if changed {
             self.durable_commit = self
                 .durable_commit
@@ -621,7 +656,18 @@ impl PartitionArchive {
         if self.archive.open_record_count() == 0
             && self.archive.manifest().has_trailing_unknown_gap()
         {
+            if from <= self.durable_commit {
+                self.poll_stall = Some(format!(
+                    "trailing gap with unknown end digest blocks archiving at {from} (durable commit {})",
+                    self.durable_commit
+                ));
+                self.poll_stall_is_gap = true;
+            }
             return Ok(0);
+        }
+        if self.poll_stall_is_gap {
+            self.poll_stall = None;
+            self.poll_stall_is_gap = false;
         }
         let limit = self.durable_commit.min(reader.last());
         if from > limit {
@@ -669,10 +715,13 @@ impl PartitionArchive {
 
         if archived > 0 {
             self.poll_stall = None;
+            self.poll_stall_is_gap = false;
         }
         if let Some(err) = first_err {
+            self.stats.poll_errors = self.stats.poll_errors.saturating_add(1);
             if !self.archive.is_stopped() {
                 self.poll_stall = Some(err.to_string());
+                self.poll_stall_is_gap = false;
             }
             return Err(err);
         }
@@ -691,7 +740,9 @@ impl PartitionArchive {
             if !self.archive.is_stopped()
                 && !matches!(&err, ArchiveError::Io(io_err) if io_err.kind() == io::ErrorKind::WouldBlock)
             {
+                self.stats.poll_errors = self.stats.poll_errors.saturating_add(1);
                 self.poll_stall = Some(err.to_string());
+                self.poll_stall_is_gap = false;
             }
             return Err(err);
         }
@@ -751,7 +802,13 @@ impl PartitionArchive {
                 quota,
             };
         }
-        if let Some(reason) = self.poll_stall.as_ref().or(self.repair_stall.as_ref()) {
+        if let Some(reason) = self
+            .poll_stall
+            .as_ref()
+            .or(self.repair_stall.as_ref())
+            .or(self.second_copy_stall.as_ref())
+            .or(self.scrub_stall.as_ref())
+        {
             return ArchiveFollowerHealth::Stalled {
                 cause: ARCHIVE_CAUSE,
                 reason: reason.clone(),
@@ -1032,6 +1089,7 @@ impl PartitionArchive {
             Ok(n) => (n, None),
             Err(err) => {
                 if self.archive.is_stopped() {
+                    self.stats.second_copy_errors = self.stats.second_copy_errors.saturating_add(1);
                     return Err(err);
                 }
                 (0, Some(err))
@@ -1041,13 +1099,28 @@ impl PartitionArchive {
             && self.archive.health() != ArchiveHealth::Ok
             && !self.archive.is_stopped()
         {
-            self.evict_verified_until_healthy()?
+            match self.evict_verified_until_healthy() {
+                Ok(n) => n,
+                Err(err) => {
+                    self.stats.second_copy_errors = self.stats.second_copy_errors.saturating_add(1);
+                    if !self.archive.is_stopped() {
+                        self.second_copy_stall =
+                            Some(format!("second copy maintenance failed: {err}"));
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             0
         };
         if let Some(err) = sync_err {
+            self.stats.second_copy_errors = self.stats.second_copy_errors.saturating_add(1);
+            if !self.archive.is_stopped() {
+                self.second_copy_stall = Some(format!("second copy maintenance failed: {err}"));
+            }
             return Err(err);
         }
+        self.second_copy_stall = None;
         Ok((uploaded, evicted))
     }
 
@@ -1077,6 +1150,7 @@ impl PartitionArchive {
         self.archive
             .record_gap_with_head(effective_first, last_lsn, end_digest)?;
         self.poll_stall = None;
+        self.poll_stall_is_gap = false;
         self.durable_commit = self
             .durable_commit
             .max(self.archive.manifest().highest_lsn());
@@ -1139,6 +1213,10 @@ impl PartitionArchive {
         if !self.has_pending_repairs() {
             self.repair_stall = None;
         }
+        if self.poll_stall_is_gap && !self.archive.manifest().has_trailing_unknown_gap() {
+            self.poll_stall = None;
+            self.poll_stall_is_gap = false;
+        }
         added
     }
 
@@ -1191,6 +1269,22 @@ impl PartitionArchive {
             .stats
             .scrub_damage_found
             .saturating_add(report.damage.len() as u64);
+        if let Some(err_span) = report.damage.iter().find(|span| {
+            matches!(
+                span.kind,
+                DamageKind::IoError | DamageKind::BrokenChain | DamageKind::Lost
+            )
+        }) {
+            self.stats.scrub_errors = self.stats.scrub_errors.saturating_add(1);
+            if !self.archive.is_stopped() {
+                self.scrub_stall = Some(format!(
+                    "archive scrub failed: {} ({}..={})",
+                    err_span.detail, err_span.first_lsn, err_span.last_lsn
+                ));
+            }
+        } else {
+            self.scrub_stall = None;
+        }
 
         let mut queued_repairs = self.sync_gaps_counting();
 

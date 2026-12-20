@@ -1033,4 +1033,158 @@ fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
     for runtime in runtimes {
         runtime.shutdown();
     }
+
+    // ---- Part 3: Live 3-node Runtime with high node IDs (1_000, 2_000, 3_000) vs (0, 1, 2)
+    let measure_ids = |ids: [u16; 3], seed_base: u64| -> u64 {
+        let listeners: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind loopback peer port"))
+            .collect();
+        let addrs: Vec<SocketAddr> = listeners
+            .iter()
+            .map(|l| l.local_addr().expect("local addr"))
+            .collect();
+        let link_cfg = LinkConfig {
+            keep_alive: Duration::ZERO,
+            rdma: RdmaConfig {
+                mode: RdmaMode::Off,
+                ..RdmaConfig::default()
+            },
+            ..LinkConfig::default()
+        };
+        let members: Vec<zr_cluster::Member> = ids
+            .iter()
+            .zip(&addrs)
+            .map(|(&id, addr)| {
+                zr_cluster::Member::new(
+                    id,
+                    0,
+                    vec![
+                        zr_cluster::MemberAddress::new(
+                            zr_cluster::AddressUse::Peer,
+                            addr.to_string(),
+                        )
+                        .expect("peer addr"),
+                    ],
+                )
+                .expect("cluster member")
+            })
+            .collect();
+        let disks: Vec<SimDisk> = (0..3).map(|i| fast_disk(seed_base + i as u64)).collect();
+        let links: Vec<Arc<TcpLinks>> = listeners
+            .into_iter()
+            .enumerate()
+            .map(|(idx, listener)| {
+                let l = Arc::new(
+                    TcpLinks::listen(ids[idx], listener, link_cfg).expect("create TcpLinks"),
+                );
+                for (peer_idx, &peer_id) in ids.iter().enumerate() {
+                    if peer_idx != idx {
+                        zero_rs_runtime::PeerLinks::peer(
+                            &*l,
+                            peer_id,
+                            Some(&addrs[peer_idx].to_string()),
+                        );
+                    }
+                }
+                l
+            })
+            .collect();
+        let runtimes: Vec<Runtime<Ledger>> = (0..3)
+            .map(|idx| {
+                let mut group = GroupConfig::new(CLUSTER_ID + seed_base, ids[idx], 3, GROUP_SEED)
+                    .with_formation_members(members.clone())
+                    .with_segments()
+                    .with_segment_bytes(4 << 20)
+                    .with_reuse_segments(4);
+                group.new_group = true;
+                group.tune = tune_runtime_group;
+                Runtime::builder(Ledger)
+                    .partitions(1)
+                    .configure(configure_runtime_node)
+                    .storage(DirStorage::new(disks[idx].dir("node")))
+                    .group(group, links[idx].clone())
+                    .start()
+                    .expect("start high-id group runtime")
+            })
+            .collect();
+
+        // Find primary using arbitrary node IDs.
+        let deadline = Instant::now() + SETTLE;
+        let mut at = 0usize;
+        let primary_idx = loop {
+            assert!(
+                Instant::now() < deadline,
+                "group {ids:?} did not elect primary"
+            );
+            let outcome = runtimes[at]
+                .handle()
+                .command("probe", Command::Deposit(1))
+                .wait_timeout(PATIENCE)
+                .ok()
+                .expect("probe timed out");
+            match outcome {
+                Outcome::Accepted { .. } => break at,
+                Outcome::Refused(r) if r.code == RefusalCode::NotLeader => match r.leader {
+                    Some(leader) => {
+                        if let Some(pos) = ids.iter().position(|&id| id == leader) {
+                            at = pos;
+                        } else {
+                            at = (at + 1) % runtimes.len();
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    None => {
+                        at = (at + 1) % runtimes.len();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                },
+                Outcome::Refused(r) if r.code == RefusalCode::Overloaded => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => panic!("unexpected probe outcome: {other:?}"),
+            }
+        };
+
+        // Verify zero-allocation `PeerLinks::version` lookups for every peer ID.
+        ALLOCATOR.start_here();
+        for &peer_id in &ids {
+            let _ = zero_rs_runtime::PeerLinks::version(&*links[primary_idx], peer_id);
+        }
+        let version_lookup_allocs = ALLOCATOR.stop();
+        assert_eq!(
+            version_lookup_allocs, 0,
+            "PeerLinks::version allocated for node IDs {ids:?}"
+        );
+
+        let handle = runtimes[primary_idx].handle();
+        let mut waiting = VecDeque::with_capacity(DEPTH);
+        run_pipelined(&handle, &keys, &mut waiting, 500);
+        wait_followers_settled(&runtimes, None);
+
+        ALLOCATOR.start();
+        run_pipelined(&handle, &keys, &mut waiting, 1_000);
+        let window_allocs = ALLOCATOR.stop();
+        assert!(
+            window_allocs <= 1_000 * MAX_RUNTIME_ALLOCS_PER_CMD,
+            "group {ids:?} exceeded O(1) allocation ceiling: {window_allocs}"
+        );
+
+        drop(handle);
+        for runtime in runtimes {
+            runtime.shutdown();
+        }
+        window_allocs
+    };
+
+    let low_id_allocs = measure_ids([0, 1, 2], 700);
+    let high_id_allocs = measure_ids([1_000, 2_000, 3_000], 800);
+    println!(
+        "group_allocs [node_ids] [0,1,2]={low_id_allocs} ({:.3}/cmd) vs [1000,2000,3000]={high_id_allocs} ({:.3}/cmd)",
+        low_id_allocs as f64 / 1_000.0,
+        high_id_allocs as f64 / 1_000.0,
+    );
+    assert!(
+        high_id_allocs <= low_id_allocs.saturating_mul(2) + 4_000,
+        "high node IDs [1000,2000,3000] allocated more than [0,1,2]: {high_id_allocs} vs {low_id_allocs}"
+    );
 }
