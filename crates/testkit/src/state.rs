@@ -4,9 +4,11 @@
 //! the store do, with nothing ever out of memory: `decide` and `query` read
 //! it through [`StateRead`], and `apply` writes it through [`StateWrite`].
 //! It checks the faults the engine checks (a table not declared, a range
-//! read of a table read by key only or of counters, a count of records) and
-//! panics on them the same way. It does not check the limits of one record,
-//! nor that `apply` reads only what its fact named ahead.
+//! read of a table read by key only or of counters, a count of records),
+//! the limits of one record, and that `apply` reads only what its facts named
+//! ahead in `apply_reads`. [`MapStore::try_apply`] returns a [`Refusal`] on a
+//! limit breach and rolls back the store's tables; [`MapStore::apply`]
+//! delegates to it and panics with the refusal's detail.
 //!
 //! ```
 //! use zr_core::{StateRead, StateWrite, TableId, TableSpec};
@@ -26,8 +28,8 @@ use std::fmt;
 use std::ops::Bound;
 
 use zr_core::{
-    App, ApplyCtx, DecideCtx, KeyRange, Lsn, NotLoaded, StateRead, StateWrite, TableId, TableKind,
-    TableSpec, Timer, TimerOps, Timestamp, limits,
+    App, ApplyCtx, DecideCtx, KeyRange, Lsn, NotLoaded, ReadSet, Refusal, RefusalCode, StateRead,
+    StateWrite, TableId, TableKind, TableSpec, Timer, TimerOps, Timestamp, limits,
 };
 
 /// Where a record is: its position, its time and its routing key, as
@@ -186,7 +188,9 @@ impl MapStore {
     }
 
     /// Applies `facts` in order, as the record `at`, writing this store and
-    /// setting timers in `timers`.
+    /// setting timers in `timers`. Checks `apply_reads` limits, `named`
+    /// membership, and per-record write limits identically to the engine;
+    /// panics with the refusal detail on a limit breach.
     pub fn apply<A: App>(
         &mut self,
         app: &A,
@@ -195,10 +199,202 @@ impl MapStore {
         at: At<'_>,
         timers: &mut dyn TimerOps,
     ) {
+        if let Err(refusal) = self.try_apply(app, state, facts, at, timers) {
+            panic!("{}", refusal.detail);
+        }
+    }
+
+    /// Applies `facts` in order, as the record `at`, checking `apply_reads`
+    /// limits, `named` membership, and per-record write limits identically to
+    /// the engine. On a limit breach, rolls back this store's tables and
+    /// returns [`RefusalCode::TooLarge`]. Panics on contract violations such
+    /// as reading an unnamed key through `named` or touching an undeclared
+    /// table.
+    pub fn try_apply<A: App>(
+        &mut self,
+        app: &A,
+        state: &mut A::State,
+        facts: &[A::Fact],
+        at: At<'_>,
+        timers: &mut dyn TimerOps,
+    ) -> Result<(), Refusal> {
+        let mut named = ReadSet::new();
+        if let Some(breach) = check_names(app, facts, &mut named) {
+            return Err(Refusal::new(RefusalCode::TooLarge, breach.detail()));
+        }
+        let before = self.tables.clone();
+        let mut tally = Tally::default();
         for fact in facts {
-            let mut ctx = ApplyCtx::new(at.lsn, at.time, at.key, false, timers).with_store(self);
+            let mut writer = CountedMapWriter {
+                inner: self,
+                tally: &mut tally,
+                named: &named,
+            };
+            let mut ctx =
+                ApplyCtx::new(at.lsn, at.time, at.key, false, timers).with_store(&mut writer);
             app.apply(state, fact, &mut ctx);
         }
+        if let Some(breach) = tally.breach {
+            self.tables = before;
+            return Err(Refusal::new(RefusalCode::TooLarge, breach.detail()));
+        }
+        Ok(())
+    }
+}
+
+/// The limit a record broke, the count that broke it, and the most it allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Breach {
+    limit: &'static str,
+    count: usize,
+    most: usize,
+}
+
+impl Breach {
+    fn detail(&self) -> String {
+        format!(
+            "the record breaks its limit of {}: {} where the most is {}",
+            self.limit, self.count, self.most
+        )
+    }
+}
+
+/// Counts of one record's writes against the engine's per-record limits.
+#[derive(Default)]
+struct Tally {
+    bytes: usize,
+    entries: usize,
+    ranges: usize,
+    breach: Option<Breach>,
+}
+
+impl Tally {
+    fn mark(&mut self, limit: &'static str, count: usize, most: usize) -> bool {
+        self.breach = Some(Breach { limit, count, most });
+        false
+    }
+
+    fn take(&mut self, key: usize, value: usize, entries: usize, ranges: usize) -> bool {
+        if self.breach.is_some() {
+            return false;
+        }
+        if key > limits::KEY_BYTES {
+            return self.mark("key bytes", key, limits::KEY_BYTES);
+        }
+        if value > limits::VALUE_BYTES {
+            return self.mark("value bytes", value, limits::VALUE_BYTES);
+        }
+        self.entries += entries;
+        if self.entries > limits::RECORD_ENTRIES {
+            return self.mark("entries", self.entries, limits::RECORD_ENTRIES);
+        }
+        self.ranges += ranges;
+        if self.ranges > limits::RECORD_RANGE_DELETIONS {
+            return self.mark(
+                "range deletions",
+                self.ranges,
+                limits::RECORD_RANGE_DELETIONS,
+            );
+        }
+        if ranges == 0 {
+            self.bytes += key + value;
+            if self.bytes > limits::RECORD_BYTES {
+                return self.mark("bytes", self.bytes, limits::RECORD_BYTES);
+            }
+        }
+        true
+    }
+}
+
+/// Checks what a record's facts name for `apply` to read against
+/// [`limits::FACT_NAMED`] and [`limits::RECORD_NAMED`].
+fn check_names<A: App>(app: &A, facts: &[A::Fact], named: &mut ReadSet) -> Option<Breach> {
+    named.clear();
+    for fact in facts {
+        let before = named.len();
+        app.apply_reads(fact, named);
+        let n = named.len() - before;
+        if n > limits::FACT_NAMED {
+            return Some(Breach {
+                limit: "keys named by a fact",
+                count: n,
+                most: limits::FACT_NAMED,
+            });
+        }
+    }
+    if named.len() <= limits::RECORD_NAMED {
+        return None;
+    }
+    let mut seen: [(TableId, &[u8]); limits::RECORD_NAMED + 1] =
+        [(TableId(0), &[]); limits::RECORD_NAMED + 1];
+    let mut distinct = 0;
+    for (table, key) in named.keys() {
+        if seen[..distinct].contains(&(table, key)) {
+            continue;
+        }
+        seen[distinct] = (table, key);
+        distinct += 1;
+        if distinct > limits::RECORD_NAMED {
+            return Some(Breach {
+                limit: "keys named by a record",
+                count: distinct,
+                most: limits::RECORD_NAMED,
+            });
+        }
+    }
+    None
+}
+
+/// Writer wrapper matching the engine's `Counted` checks for [`MapStore`].
+struct CountedMapWriter<'a> {
+    inner: &'a mut MapStore,
+    tally: &'a mut Tally,
+    named: &'a ReadSet,
+}
+
+impl StateWrite for CountedMapWriter<'_> {
+    fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) {
+        if self.tally.take(key.len(), value.len(), 1, 0) {
+            self.inner.put(table, key, value);
+        }
+    }
+
+    fn delete(&mut self, table: TableId, key: &[u8]) {
+        if self.tally.take(key.len(), 0, 1, 0) {
+            self.inner.delete(table, key);
+        }
+    }
+
+    fn delete_range(&mut self, table: TableId, from: &[u8], to: &[u8]) {
+        if self.tally.take(from.len().max(to.len()), 0, 0, 1) {
+            self.inner.delete_range(table, from, to);
+        }
+    }
+
+    fn add(&mut self, table: TableId, key: &[u8], lanes: &[i128]) {
+        let width = self
+            .inner
+            .tables
+            .iter()
+            .find(|t| t.spec.id == table)
+            .map_or(lanes.len(), |t| t.spec.lanes());
+        if self.tally.take(key.len(), 16 * width, 1, 0) {
+            self.inner.add(table, key, lanes);
+        }
+    }
+
+    fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
+        if !self.named.keys().any(|(t, k)| t == table && k == key) {
+            panic!(
+                "apply read a record of table {table} through named that its fact did not name \
+                 in apply_reads"
+            );
+        }
+        self.inner.named(table, key)
+    }
+
+    fn boundary(&mut self) {
+        self.inner.boundary();
     }
 }
 
@@ -422,5 +618,200 @@ mod tests {
         assert!(log.cancel(1));
         assert!(!log.cancel(1));
         assert_eq!(log.set.len(), 1);
+    }
+
+    enum TestFact {
+        ReadNamed(Vec<u8>),
+        Put(Vec<u8>, Vec<u8>),
+        NameKeys(Vec<Vec<u8>>),
+    }
+
+    struct TestApp {
+        tables: Vec<TableSpec>,
+    }
+
+    impl App for TestApp {
+        type State = ();
+        type Command = ();
+        type Reply = ();
+        type Rejection = ();
+        type Fact = TestFact;
+        type Query = ();
+        type Answer = ();
+
+        fn init(&self, _: zr_core::PartitionId) -> Self::State {}
+
+        fn tables(&self) -> &[TableSpec] {
+            &self.tables
+        }
+
+        fn decide(
+            &self,
+            _: &Self::State,
+            _: &Self::Command,
+            _: &DecideCtx<'_>,
+            _: &mut Vec<Self::Fact>,
+        ) -> Result<Self::Reply, Self::Rejection> {
+            Ok(())
+        }
+
+        fn apply_reads(&self, fact: &Self::Fact, reads: &mut ReadSet) {
+            if let TestFact::NameKeys(keys) = fact {
+                for key in keys {
+                    reads.key(R, key);
+                }
+            }
+        }
+
+        fn apply(&self, _: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+            match fact {
+                TestFact::ReadNamed(key) => {
+                    let _ = ctx.store.named(R, key);
+                }
+                TestFact::Put(key, value) => {
+                    ctx.store.put(R, key, value);
+                }
+                TestFact::NameKeys(_) => {}
+            }
+        }
+
+        fn query(&self, _: &Self::State, _: &Self::Query, _: &zr_core::QueryCtx<'_>) {}
+
+        fn encode_fact(&self, _: &Self::Fact, _: &zr_core::CodecCtx<'_>, _: &mut Vec<u8>) {}
+
+        fn decode_fact(
+            &self,
+            _: &[u8],
+            _: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<Self::Fact>, zr_core::CodecError> {
+            Ok(zr_core::DecodeOutcome::Value(
+                TestFact::NameKeys(Vec::new()),
+            ))
+        }
+
+        fn encode_reply(&self, _: &Self::Reply, _: &zr_core::CodecCtx<'_>, _: &mut Vec<u8>) {}
+
+        fn decode_reply(
+            &self,
+            _: &[u8],
+            _: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<Self::Reply>, zr_core::CodecError> {
+            Ok(zr_core::DecodeOutcome::Value(()))
+        }
+    }
+
+    fn test_app() -> TestApp {
+        TestApp {
+            tables: vec![TableSpec::records(R, "records").read_by_apply()],
+        }
+    }
+
+    fn at_one() -> At<'static> {
+        At {
+            lsn: Lsn(1),
+            time: Timestamp(1),
+            key: b"k",
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "apply read a record of table 1 through named that its fact did not name in apply_reads"
+    )]
+    fn apply_panics_when_named_key_was_not_declared_in_apply_reads() {
+        let app = test_app();
+        let mut s = MapStore::for_app(&app);
+        let mut timers = TimerLog::default();
+        s.apply(
+            &app,
+            &mut (),
+            &[TestFact::ReadNamed(b"missing".to_vec())],
+            at_one(),
+            &mut timers,
+        );
+    }
+
+    #[test]
+    fn try_apply_rejects_oversized_value_and_rolls_back_store() {
+        let app = test_app();
+        let mut s = MapStore::for_app(&app);
+        s.put(R, b"existing", b"ok");
+        let before = s.clone();
+        let mut timers = TimerLog::default();
+        let facts = [
+            TestFact::Put(b"first".to_vec(), b"value".to_vec()),
+            TestFact::Put(b"big".to_vec(), vec![0u8; limits::VALUE_BYTES + 1]),
+        ];
+        let err = s
+            .try_apply(&app, &mut (), &facts, at_one(), &mut timers)
+            .expect_err("oversized value must be refused");
+        assert_eq!(err.code, RefusalCode::TooLarge);
+        assert!(
+            err.detail
+                .contains("the record breaks its limit of value bytes"),
+            "unexpected detail: {}",
+            err.detail
+        );
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    #[should_panic(expected = "the record breaks its limit of value bytes")]
+    fn apply_panics_on_oversized_value() {
+        let app = test_app();
+        let mut s = MapStore::for_app(&app);
+        let mut timers = TimerLog::default();
+        s.apply(
+            &app,
+            &mut (),
+            &[TestFact::Put(
+                b"big".to_vec(),
+                vec![0u8; limits::VALUE_BYTES + 1],
+            )],
+            at_one(),
+            &mut timers,
+        );
+    }
+
+    #[test]
+    fn try_apply_enforces_fact_and_record_named_limits() {
+        let app = test_app();
+        let mut s = MapStore::for_app(&app);
+        let mut timers = TimerLog::default();
+
+        let too_many_per_fact: Vec<Vec<u8>> =
+            (0..=limits::FACT_NAMED).map(|i| vec![i as u8]).collect();
+        let err = s
+            .try_apply(
+                &app,
+                &mut (),
+                &[TestFact::NameKeys(too_many_per_fact)],
+                at_one(),
+                &mut timers,
+            )
+            .expect_err("exceeding FACT_NAMED must be refused");
+        assert_eq!(err.code, RefusalCode::TooLarge);
+        assert!(
+            err.detail.contains("keys named by a fact"),
+            "{}",
+            err.detail
+        );
+
+        let mut facts = Vec::new();
+        for batch in 0..=limits::RECORD_NAMED / limits::FACT_NAMED {
+            let keys: Vec<Vec<u8>> = (0..limits::FACT_NAMED)
+                .map(|j| format!("k{}", batch * limits::FACT_NAMED + j).into_bytes())
+                .collect();
+            facts.push(TestFact::NameKeys(keys));
+        }
+        let err = s
+            .try_apply(&app, &mut (), &facts, at_one(), &mut timers)
+            .expect_err("exceeding RECORD_NAMED distinct keys must be refused");
+        assert_eq!(err.code, RefusalCode::TooLarge);
+        assert!(
+            err.detail.contains("keys named by a record"),
+            "{}",
+            err.detail
+        );
     }
 }

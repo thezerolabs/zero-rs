@@ -37,8 +37,10 @@ use zr_core::placement::{
 use zr_core::record::{put_group_record, put_var};
 use zr_core::{LogError, Lsn, Nanos, Records, RefusalCode, Timestamp};
 use zr_io::{Faults, SimClock, SimDisk};
-use zr_store::batches::{BatchStore, Held, Pending as BatchPending, batch_of};
-use zr_wal::batch::{batch_header_hash_for, batch_records, check_replica_batch_mark};
+use zr_store::batches::{
+    BATCH_AT, BatchStore, Held, Pending as BatchPending, batch_file, batch_of,
+};
+use zr_wal::batch::{BatchMark, batch_header_hash_for, batch_records, check_replica_batch_mark};
 use zr_wal::{StoreKind, Superblock, SuperblockState};
 
 use super::SIM_CLUSTER;
@@ -6464,6 +6466,64 @@ impl FleetWorld {
         Err(v)
     }
 
+    /// Truncates the committed tail of `partition` to `after` on every active
+    /// member (removing batch files starting above `after` and rewinding each
+    /// superblock's commit/base) and restarts those nodes so they all agree on
+    /// the truncated log. Intended only for negative `Agreement` oracle tests.
+    #[doc(hidden)]
+    pub fn truncate_committed_tail_for_test(&mut self, partition: u32, after: zr_core::Lsn) {
+        let members: Vec<u16> = self.partitions[partition as usize]
+            .active_record
+            .members
+            .iter()
+            .map(|m| m.node)
+            .collect();
+        let log_dir = part_log_dir(partition);
+        let meta_dir = part_meta_dir(partition);
+        for &node in &members {
+            let new_hash = if after == Lsn::ZERO {
+                Some(0)
+            } else {
+                match self.nodes[usize::from(node)].partitions.get(&partition) {
+                    Some(PartHost::Running { replica, .. }) => replica.hash_at(after),
+                    _ => None,
+                }
+            }
+            .expect("hash at truncation point must be known");
+            self.crash_node(node);
+            let disk = &self.nodes[usize::from(node)].disk;
+            disk.undisturbed(|| {
+                let dir = disk.dir(&log_dir);
+                if let Ok(names) = dir.list() {
+                    for name in names {
+                        if let Some(first) = batch_of(&name)
+                            && first > after.0
+                        {
+                            let _ = dir.remove(&name);
+                        }
+                    }
+                    let _ = dir.sync();
+                }
+                let meta = disk.dir(&meta_dir);
+                if let Ok(mut sb) = Superblock::open_with_area(meta) {
+                    let mut state = *sb.state();
+                    if state.commit_lsn > after {
+                        state.commit_lsn = after;
+                        state.commit_chain_hash = new_hash;
+                    }
+                    if state.base > after {
+                        state.base = after;
+                        state.base_chain_hash = new_hash;
+                    }
+                    sb.write(&state).expect("rewrite truncated superblock");
+                }
+            });
+        }
+        for node in members {
+            self.restart_node(node);
+        }
+    }
+
     /// Runs the full final verification across all seven fleet rules plus
     /// single-partition agreement and exact counter sum.
     pub fn check(&mut self) -> Result<FleetReport, Box<FleetFailure>> {
@@ -6565,6 +6625,206 @@ impl FleetWorld {
         }
         for (rule, p, node, detail) in step2_errs {
             self.broke(rule, Some(p), Some(node), detail);
+        }
+
+        // 2b. Verify every up active member kept all previously committed LSNs
+        // and hashes, and replay the settled primary's actual on-disk log
+        // against `expected_idem`.
+        if self.calmed {
+            let mut replay_errs: Vec<(Option<u16>, u32, String)> = Vec::new();
+            for p in 0..self.cfg.partitions {
+                let po = &self.partitions[p as usize];
+                let active = &po.active_record;
+                let max_committed_lsn =
+                    po.committed_hashes.keys().next_back().copied().unwrap_or(0);
+                for m in active.members.iter() {
+                    let n = &self.nodes[usize::from(m.node)];
+                    if n.down {
+                        continue;
+                    }
+                    if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p) {
+                        if replica.commit().0 < max_committed_lsn {
+                            replay_errs.push((
+                                Some(m.node),
+                                p,
+                                format!(
+                                    "settled active member {} commit {} regressed below recorded max committed lsn {max_committed_lsn}",
+                                    m.node,
+                                    replica.commit().0
+                                ),
+                            ));
+                        }
+                        for (&lsn, &recorded_hash) in &po.committed_hashes {
+                            if lsn <= replica.commit().0
+                                && lsn > replica.base().0
+                                && replica.hash_at(Lsn(lsn)) != Some(recorded_hash)
+                            {
+                                replay_errs.push((
+                                    Some(m.node),
+                                    p,
+                                    format!(
+                                        "settled active member {} hash mismatch at committed lsn {lsn}: {:?} != {recorded_hash:#x}",
+                                        m.node,
+                                        replica.hash_at(Lsn(lsn))
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(primary_id) = self.primary_node(p) {
+                    let pnode = &self.nodes[usize::from(primary_id)];
+                    if let Some(PartHost::Running { replica, .. }) = pnode.partitions.get(&p) {
+                        let base = replica.base().0;
+                        let commit = replica.commit().0;
+                        if base > 0 {
+                            replay_errs.push((
+                                Some(primary_id),
+                                p,
+                                format!(
+                                    "settled primary {primary_id} on p={p} has non-zero base {base} without snapshot state"
+                                ),
+                            ));
+                        } else {
+                            let mut replayed_idem = BTreeSet::new();
+                            let mut replayed_sum = 0u64;
+                            let mut covered_to = base;
+                            let log_dir = part_log_dir(p);
+                            let mut replay_ok = true;
+                            for b in replica.batches() {
+                                if b.first.0 <= base {
+                                    continue;
+                                }
+                                if b.last.0 > commit {
+                                    break;
+                                }
+                                if !b.intact {
+                                    replay_errs.push((
+                                        Some(primary_id),
+                                        p,
+                                        format!(
+                                            "settled primary {primary_id} batch {}..={} is not intact",
+                                            b.first.0, b.last.0
+                                        ),
+                                    ));
+                                    replay_ok = false;
+                                    break;
+                                }
+                                let Some(expected_hash) = b.hash else {
+                                    replay_errs.push((
+                                        Some(primary_id),
+                                        p,
+                                        format!(
+                                            "settled primary {primary_id} batch {}..={} has unknown hash",
+                                            b.first.0, b.last.0
+                                        ),
+                                    ));
+                                    replay_ok = false;
+                                    break;
+                                };
+                                if b.first.0 != covered_to + 1 {
+                                    replay_errs.push((
+                                        Some(primary_id),
+                                        p,
+                                        format!(
+                                            "settled primary {primary_id} log gap before batch {}..={} (covered through {covered_to})",
+                                            b.first.0, b.last.0
+                                        ),
+                                    ));
+                                    replay_ok = false;
+                                    break;
+                                }
+                                let file_bytes = pnode.disk.undisturbed(|| {
+                                    pnode.disk.read_file(&log_dir, &batch_file(b.first.0))
+                                });
+                                let Some(frame_bytes) = file_bytes
+                                    .as_deref()
+                                    .and_then(|bytes| bytes.get(BATCH_AT as usize..))
+                                else {
+                                    replay_errs.push((
+                                        Some(primary_id),
+                                        p,
+                                        format!(
+                                            "settled primary {primary_id} missing batch file for {}..={} on disk",
+                                            b.first.0, b.last.0
+                                        ),
+                                    ));
+                                    replay_ok = false;
+                                    break;
+                                };
+                                let Ok((hdr, mark)) = check_replica_batch_mark(frame_bytes) else {
+                                    replay_errs.push((
+                                        Some(primary_id),
+                                        p,
+                                        format!(
+                                            "settled primary {primary_id} batch {}..={} failed frame header validation",
+                                            b.first.0, b.last.0
+                                        ),
+                                    ));
+                                    replay_ok = false;
+                                    break;
+                                };
+                                let disk_hash = batch_header_hash_for(&hdr, mark);
+                                if hdr.first != b.first
+                                    || hdr.last() != b.last
+                                    || disk_hash != expected_hash
+                                {
+                                    replay_errs.push((
+                                        Some(primary_id),
+                                        p,
+                                        format!(
+                                            "settled primary {primary_id} on-disk batch {}..={} ({disk_hash:#x}) disagrees with replica state {}..={} ({expected_hash:#x})",
+                                            hdr.first.0, hdr.last().0, b.first.0, b.last.0
+                                        ),
+                                    ));
+                                    replay_ok = false;
+                                    break;
+                                }
+                                if mark == BatchMark::Plain {
+                                    for rec in batch_records(frame_bytes) {
+                                        if let Some((idem, delta)) = decode_counter_payload(rec)
+                                            && replayed_idem.insert(idem)
+                                        {
+                                            replayed_sum = replayed_sum.saturating_add(delta);
+                                        }
+                                    }
+                                }
+                                covered_to = b.last.0;
+                            }
+                            if replay_ok && covered_to != commit {
+                                replay_errs.push((
+                                    Some(primary_id),
+                                    p,
+                                    format!(
+                                        "settled primary {primary_id} replayed log ended at {covered_to}, below commit {commit}"
+                                    ),
+                                ));
+                            }
+                            if replay_ok {
+                                let expected_sum: u64 = po.expected_idem.values().sum();
+                                let missing: Vec<u64> = po
+                                    .expected_idem
+                                    .keys()
+                                    .filter(|k| !replayed_idem.contains(k))
+                                    .copied()
+                                    .collect();
+                                if !missing.is_empty() || replayed_sum != expected_sum {
+                                    replay_errs.push((
+                                        Some(primary_id),
+                                        p,
+                                        format!(
+                                            "replayed primary {primary_id} counter mismatch on p={p}: replayed_sum={replayed_sum}, expected_sum={expected_sum}, missing_idem={missing:?}"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (node, p, detail) in replay_errs {
+                self.broke(FleetRule::Agreement, Some(p), node, detail);
+            }
         }
 
         // 3. Check all non-AtLimit planted wrong entries healed (Corrected).
