@@ -681,6 +681,68 @@ impl History {
         }
     }
 
+    /// Checks [`ClusterRule::LostMemoryRule`] (`M9`) when a collector starts a
+    /// `view` without an incarnation change: at least one quorum subset `S`
+    /// (`|S| >= quorum(n)`) of the received `DoViewChange` `(q_rec, kept)` facts
+    /// must satisfy `kept(S) >= k(S)`.
+    pub fn check_start_view_memory_kept(
+        &mut self,
+        node_id: u16,
+        view: u64,
+        n: usize,
+        dvcs: &[(u8, bool)],
+    ) {
+        let Some(qm) = dvcs
+            .iter()
+            .filter(|&&(q_rec, _)| q_rec > 0)
+            .map(|&(q_rec, _)| usize::from(q_rec))
+            .min()
+        else {
+            return;
+        };
+        let q = zr_cluster::quorum(n);
+        // Check whether ANY quorum subset `S` (`|S| >= q`) of the received
+        // DVCs satisfies `kept(S) >= k(S)`: the primary may lock its view-change
+        // choice on a valid unexposed quorum before a stale lower-incarnation
+        // DVC carrying an older `q_rec` arrives.
+        let valid_quorum_exists = std::iter::once(None)
+            .chain(
+                dvcs.iter()
+                    .filter(|&&(q_rec, _)| q_rec > 0)
+                    .map(|&(q_rec, _)| Some(usize::from(q_rec))),
+            )
+            .any(|thresh| {
+                let need_k = match thresh {
+                    None => 1,
+                    Some(t) => n.saturating_sub(t).saturating_add(1).max(1),
+                };
+                let (mut eligible, mut kept_e) = (0usize, 0usize);
+                for &(q_rec, kept) in dvcs {
+                    let ok = match thresh {
+                        None => q_rec == 0,
+                        Some(t) => q_rec == 0 || usize::from(q_rec) >= t,
+                    };
+                    if ok {
+                        eligible += 1;
+                        if kept {
+                            kept_e += 1;
+                        }
+                    }
+                }
+                eligible >= q && kept_e >= need_k
+            });
+        if !valid_quorum_exists {
+            let k = n.saturating_sub(qm).saturating_add(1);
+            let kept = dvcs.iter().filter(|&&(_, kept)| kept).count();
+            self.broke(
+                ClusterRule::LostMemoryRule,
+                format!(
+                    "node {node_id} started view {view} without an incarnation change with only {kept} kept-memory DVC(s), need k={k} (n={n}, q_min={qm})"
+                ),
+            );
+        }
+    }
+
     /// Checks [`ClusterRule::BacklogBounded`]: memory-acknowledged unsynced
     /// bytes and oldest unsynced age must stay within configured bounds.
     pub fn check_backlog_bounded(
@@ -1737,6 +1799,181 @@ mod tests {
                 .filter(|v| v.rule == ClusterRule::Members)
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn memory_kept_catches_dropped_memory_committed_batch() {
+        use zr_cluster::encode_incarnation_entry_batch;
+        use zr_core::record::IncarnationBody;
+        use zr_core::{Lsn, Records, Timestamp};
+        use zr_wal::batch::{decode_replica_batch_header_mark, encode_batch};
+
+        let mut recs = Records::new();
+        let p = payload(1, 0, 4);
+        recs.push(&p);
+        let mut buf = Vec::new();
+        let b1h = encode_batch(&mut buf, Lsn(1), 1, 0, &recs);
+
+        // Case A: memory-committed batch in open incarnation 0 missing from
+        // the settled log without any closing incarnation boundary.
+        let mut h = History::new(3);
+        h.note_mem_committed(0, 1, 1, b1h);
+        h.check(&[], None);
+        assert!(
+            h.violations
+                .iter()
+                .any(|v| v.rule == ClusterRule::MemoryKept),
+            "expected MemoryKept violation for dropped open-incarnation batch, got {:?}",
+            h.violations
+        );
+
+        // Case B: automatic incarnation 1 drops a memory-committed batch even
+        // though an acknowledging member did not suffer an unclean stop.
+        let mut inc_buf = Vec::new();
+        encode_incarnation_entry_batch(
+            &mut inc_buf,
+            1,
+            2,
+            0,
+            Timestamp(10),
+            IncarnationBody {
+                incarnation: 1,
+                boundary: Lsn::ZERO,
+                hash: 0,
+                decided_at: 100,
+            },
+        )
+        .unwrap();
+        let (inc_hdr, inc_mark) = decode_replica_batch_header_mark(&inc_buf).unwrap();
+        assert_eq!(inc_mark, BatchMark::Incarnation);
+        let inc_log = vec![Batch {
+            header: inc_hdr,
+            mark: BatchMark::Incarnation,
+            bytes: inc_buf,
+        }];
+
+        let mut h2 = History::new(3);
+        h2.note_mem_committed(0, 1, 1, b1h);
+        h2.note_mem_ack(0, 0, 0, 1, b1h);
+        h2.note_incarnation_decision(&IncarnationChange {
+            partition: 0,
+            view: 2,
+            incarnation: 1,
+            boundary: Lsn::ZERO,
+            boundary_hash: 0,
+            decided_at: 100,
+            cause: IncarnationCause::Automatic,
+        });
+        h2.check(&inc_log, None);
+        assert!(
+            h2.violations
+                .iter()
+                .any(|v| v.rule == ClusterRule::MemoryKept),
+            "expected MemoryKept violation for automatic drop of kept batch, got {:?}",
+            h2.violations
+        );
+    }
+
+    #[test]
+    fn default_untouched_catches_boundary_below_durable_commit() {
+        use zr_cluster::encode_incarnation_entry_batch;
+        use zr_core::record::IncarnationBody;
+        use zr_core::{Lsn, Records, Timestamp};
+        use zr_wal::batch::{decode_replica_batch_header_mark, encode_batch};
+
+        let mut recs = Records::new();
+        let p = payload(1, 0, 4);
+        recs.push(&p);
+        let mut b1_buf = Vec::new();
+        let b1h = encode_batch(&mut b1_buf, Lsn(1), 1, 0, &recs);
+        let (b1hdr, b1mark) = decode_replica_batch_header_mark(&b1_buf).unwrap();
+
+        let mut inc_buf = Vec::new();
+        encode_incarnation_entry_batch(
+            &mut inc_buf,
+            2,
+            2,
+            b1h,
+            Timestamp(20),
+            IncarnationBody {
+                incarnation: 1,
+                boundary: Lsn(1),
+                hash: b1h,
+                decided_at: 200,
+            },
+        )
+        .unwrap();
+        let (inc_hdr, inc_mark) = decode_replica_batch_header_mark(&inc_buf).unwrap();
+        assert_eq!(inc_mark, BatchMark::Incarnation);
+        let log = vec![
+            Batch {
+                header: b1hdr,
+                mark: b1mark,
+                bytes: b1_buf,
+            },
+            Batch {
+                header: inc_hdr,
+                mark: BatchMark::Incarnation,
+                bytes: inc_buf,
+            },
+        ];
+
+        let mut h = History::new(3);
+        h.writes.push(Write {
+            op: 1,
+            node: 0,
+            first: 1,
+            last: 1,
+            hash: b1h,
+            count: 1,
+            digest: crc32c_append(0, &p),
+            invoked: 1,
+            acked: Some(2),
+            promise: Promise::Durable,
+            mem_acked: None,
+        });
+        // Durable commit reached LSN 2 in incarnation 0, while incarnation 1
+        // closed incarnation 0 at boundary 1.
+        h.note_durable_in_incarnation(0, 2);
+        h.check(&log, None);
+        assert!(
+            h.violations
+                .iter()
+                .any(|v| v.rule == ClusterRule::DefaultUntouched
+                    && v.detail.contains("below durable commit 2")),
+            "expected DefaultUntouched violation for boundary below durable commit, got {:?}",
+            h.violations
+        );
+    }
+
+    #[test]
+    fn lost_memory_rule_catches_view_start_without_kept_quorum() {
+        // Positive sanity: n=3, q_min=3 -> k=1; one kept DVC in a quorum passes.
+        let mut ok = History::new(3);
+        ok.check_start_view_memory_kept(0, 2, 3, &[(3, true), (3, false)]);
+        assert!(ok.violations.is_empty(), "{:?}", ok.violations);
+
+        // Negative case A: n=3, q_min=3 -> k=1, zero kept DVCs.
+        let mut h1 = History::new(3);
+        h1.check_start_view_memory_kept(0, 2, 3, &[(3, false), (3, false)]);
+        assert!(
+            h1.violations
+                .iter()
+                .any(|v| v.rule == ClusterRule::LostMemoryRule),
+            "expected LostMemoryRule violation for 0 kept DVCs, got {:?}",
+            h1.violations
+        );
+
+        // Negative case B: n=3, q_min=2 -> k=2, only one kept DVC.
+        let mut h2 = History::new(3);
+        h2.check_start_view_memory_kept(1, 3, 3, &[(2, true), (2, false)]);
+        assert!(
+            h2.violations
+                .iter()
+                .any(|v| v.rule == ClusterRule::LostMemoryRule && v.detail.contains("need k=2")),
+            "expected LostMemoryRule violation for kept=1 < k=2, got {:?}",
+            h2.violations
         );
     }
 }

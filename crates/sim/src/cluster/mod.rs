@@ -1033,6 +1033,12 @@ fn add_stored(sum: &mut SegmentCounters, c: &SegmentCounters) {
 /// Closed incarnation boundary `(closed_incarnation, boundary_lsn, decided_at_ms)`.
 pub(crate) type IncarnationBoundary = (u32, Lsn, u64);
 
+thread_local! {
+    /// Operator loss waiver count recorded by the most recent [`run_cluster`]
+    /// or [`run_served`] call on the current thread.
+    static LAST_OPERATOR_LOSS_WAIVERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Cached raw-mode snapshot metadata `(timestamp, closed_incarnations)`.
 type SnapshotMeta = (Timestamp, Vec<IncarnationBoundary>);
 
@@ -1094,6 +1100,9 @@ pub struct ClusterWorld {
     /// `(collector_slot, epoch, view)` tuples already checked on `StartView`
     /// emission.
     checked_start_views: BTreeSet<(usize, u32, u64)>,
+    /// Number of times an automatic simulated operator `accept_loss` waiver
+    /// fired during [`run_cluster`] or [`run_served`].
+    operator_loss_waivers: u64,
 }
 
 impl ClusterWorld {
@@ -1277,6 +1286,7 @@ impl ClusterWorld {
             known_boundaries: BTreeMap::new(),
             view_dvc_received: BTreeMap::new(),
             checked_start_views: BTreeSet::new(),
+            operator_loss_waivers: 0,
             cfg,
         };
         for i in 0..initial_active {
@@ -1290,6 +1300,19 @@ impl ClusterWorld {
     /// The configuration.
     pub fn config(&self) -> &ClusterConfig {
         &self.cfg
+    }
+
+    /// Number of automatic simulated operator `accept_loss` waivers issued on
+    /// this world.
+    pub fn operator_loss_waivers(&self) -> u64 {
+        self.operator_loss_waivers
+    }
+
+    /// Number of automatic simulated operator `accept_loss` waivers issued by
+    /// the most recent [`run_cluster`] or [`run_served`] call on the current
+    /// thread.
+    pub fn last_run_operator_loss_waivers() -> u64 {
+        LAST_OPERATOR_LOSS_WAIVERS.with(std::cell::Cell::get)
     }
 
     /// The time, in nanoseconds since the start.
@@ -2924,58 +2947,12 @@ impl ClusterWorld {
                             self.view_dvc_received
                                 .get(&(i, message.epoch, message.view))
                     {
-                        let q_min = dvcs
-                            .values()
-                            .filter(|d| d.q_rec > 0)
-                            .map(|d| usize::from(d.q_rec))
-                            .min();
-                        if let Some(qm) = q_min {
-                            let n = r.member_list().len();
-                            let q = zr_cluster::quorum(n);
-                            // Check whether ANY quorum subset `S` (`|S| >= q`)
-                            // of the received DVCs satisfies `kept(S) >= k(S)`:
-                            // the primary may lock its view-change choice on a
-                            // valid unexposed quorum before a stale lower-incarnation
-                            // DVC carrying an older `q_rec` arrives.
-                            let valid_quorum_exists = std::iter::once(None)
-                                .chain(
-                                    dvcs.values()
-                                        .filter(|d| d.q_rec > 0)
-                                        .map(|d| Some(usize::from(d.q_rec))),
-                                )
-                                .any(|thresh| {
-                                    let need_k = match thresh {
-                                        None => 1,
-                                        Some(t) => n.saturating_sub(t).saturating_add(1).max(1),
-                                    };
-                                    let (mut eligible, mut kept_e) = (0usize, 0usize);
-                                    for d in dvcs.values() {
-                                        let ok = match thresh {
-                                            None => d.q_rec == 0,
-                                            Some(t) => d.q_rec == 0 || usize::from(d.q_rec) >= t,
-                                        };
-                                        if ok {
-                                            eligible += 1;
-                                            if d.kept {
-                                                kept_e += 1;
-                                            }
-                                        }
-                                    }
-                                    eligible >= q && kept_e >= need_k
-                                });
-                            if !valid_quorum_exists {
-                                let k = n.saturating_sub(qm).saturating_add(1);
-                                let kept = dvcs.values().filter(|d| d.kept).count();
-                                let node_id = self.nodes[i].node_id;
-                                self.history.broke(
-                                    ClusterRule::LostMemoryRule,
-                                    format!(
-                                        "node {node_id} started view {} without an incarnation change with only {kept} kept-memory DVC(s), need k={k} (n={n}, q_min={qm})",
-                                        message.view
-                                    ),
-                                );
-                            }
-                        }
+                        let n = r.member_list().len();
+                        let node_id = self.nodes[i].node_id;
+                        let pairs: Vec<(u8, bool)> =
+                            dvcs.values().map(|d| (d.q_rec, d.kept)).collect();
+                        self.history
+                            .check_start_view_memory_kept(node_id, message.view, n, &pairs);
                     }
                     let _ = self.send_wire(i, to, t, &message);
                 }
@@ -5099,6 +5076,7 @@ impl ClusterWorld {
     }
 
     fn finish(&mut self) -> Result<ClusterReport, Box<ClusterFailure>> {
+        LAST_OPERATOR_LOSS_WAIVERS.with(|c| c.set(self.operator_loss_waivers));
         let report = self.report();
         if self.history.violations.is_empty() {
             Ok(report)
@@ -5106,7 +5084,12 @@ impl ClusterWorld {
             Err(Box::new(ClusterFailure {
                 seed: self.cfg.seed,
                 violations: self.history.violations.clone(),
-                tail: format!("store: {}\n{}", self.cfg.store.summary(), self.tail(120)),
+                tail: format!(
+                    "store: {}\noperator_loss_waivers: {}\n{}",
+                    self.cfg.store.summary(),
+                    self.operator_loss_waivers,
+                    self.tail(120)
+                ),
                 report,
             }))
         }
@@ -6703,6 +6686,22 @@ fn operator_loss_waiver_slots(world: &ClusterWorld) -> Option<Vec<usize>> {
         .then_some(anchored_vc)
 }
 
+fn plan_has_disk_loss_or_corruption(plan: &ClusterPlan) -> bool {
+    let active = |(num, den): (u64, u64)| num > 0 && den > 0;
+    let damaged_disk_loss = plan.damaged_disk.as_ref().is_some_and(|f| {
+        active(f.rot)
+            || active(f.lost_write)
+            || active(f.misdirected_write)
+            || active(f.crash_lose_dir)
+    });
+    plan.damaged != Some(0)
+        && (active(plan.corrupt)
+            || active(plan.damage_superblock)
+            || active(plan.lose_disk)
+            || active(plan.damage_snapshot)
+            || damaged_disk_loss)
+}
+
 fn run_group(
     mut world: ClusterWorld,
     plan: &ClusterPlan,
@@ -6730,6 +6729,7 @@ fn run_group(
     }
     let mut settled = world.settle(plan.settle_within);
     if matches!(&settled, Err(v) if v.rule == ClusterRule::Liveness)
+        && plan_has_disk_loss_or_corruption(plan)
         && let Some(anchored) = operator_loss_waiver_slots(&world)
     {
         // Under `MemoryAcks::On`, when disk corruption leaves a voting member
@@ -6738,6 +6738,11 @@ fn run_group(
         // memory, automatic waiver is forbidden (`OneDecider` / `MemoryKept`);
         // an operator must authorize `accept_loss` on the surviving anchored
         // quorum.
+        world.operator_loss_waivers += 1;
+        let waivers = world.operator_loss_waivers;
+        world.note(|| {
+            format!("operator loss waiver authorized on slots {anchored:?} (total={waivers})")
+        });
         for s in anchored {
             let _ = world.accept_loss(s);
         }

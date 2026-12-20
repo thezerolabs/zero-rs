@@ -1359,18 +1359,27 @@ fn three_member_memory_acks_chaos_batches_and_segments() {
         damage_superblock: (0, 1),
         ..ClusterPlan::default()
     };
+    let mut total_waivers = 0u64;
     for (q_idx, quorum) in [MemoryQuorum::All, MemoryQuorum::Majority]
         .into_iter()
         .enumerate()
     {
-        each(soak_seeds(3000 + q_idx as u64 * 100, 4), |seed| {
+        let waivers = each(soak_seeds(3000 + q_idx as u64 * 100, 4), |seed| {
+            let mut count = 0u64;
             for (s_idx, store) in stores(seed).into_iter().enumerate() {
                 let cfg = memory_chaos_cfg(seed + s_idx as u64 * 1000, 3, store, quorum);
                 held(run_cluster(cfg.clone(), &plan));
+                count += ClusterWorld::last_run_operator_loss_waivers();
                 held(run_served(cfg, &plan));
+                count += ClusterWorld::last_run_operator_loss_waivers();
             }
+            count
         });
+        total_waivers += waivers.into_iter().sum::<u64>();
     }
+    eprintln!(
+        "three_member_memory_acks_chaos_batches_and_segments: operator_loss_waivers={total_waivers}"
+    );
 }
 
 /// Deterministic 5-member chaos in replicated-memory mode under both `All` and
@@ -1383,16 +1392,25 @@ fn five_member_memory_acks_chaos_batches_and_segments() {
         damage_superblock: (0, 1),
         ..ClusterPlan::default()
     };
+    let mut total_waivers = 0u64;
     for (q_idx, quorum) in [MemoryQuorum::All, MemoryQuorum::Majority]
         .into_iter()
         .enumerate()
     {
-        each(soak_seeds(5000 + q_idx as u64 * 100, 2), |seed| {
+        let waivers = each(soak_seeds(5000 + q_idx as u64 * 100, 2), |seed| {
+            let mut count = 0u64;
             for (s_idx, store) in stores(seed).into_iter().enumerate() {
                 let cfg = memory_chaos_cfg(seed + s_idx as u64 * 1000, 5, store, quorum);
                 held(run_cluster(cfg.clone(), &plan));
+                count += ClusterWorld::last_run_operator_loss_waivers();
                 held(run_served(cfg, &plan));
+                count += ClusterWorld::last_run_operator_loss_waivers();
             }
+            count
         });
+        total_waivers += waivers.into_iter().sum::<u64>();
     }
+    eprintln!(
+        "five_member_memory_acks_chaos_batches_and_segments: operator_loss_waivers={total_waivers}"
+    );
 }

@@ -19,7 +19,7 @@ use zr_core::placement::{
     Address as PlacementAddress, Entry as PlacementEntry, JoinAnswer, MAX_HOPS,
     Member as PlacementMember, Routes, USE_ADMIN, USE_CLIENT, USE_PEER,
 };
-use zr_core::{Nanos, RefusalCode};
+use zr_core::{Lsn, Nanos, RefusalCode};
 use zr_io::Faults;
 
 const MS: Nanos = 1_000_000;
@@ -1032,4 +1032,37 @@ fn regression_pinned_fleet_chaos_seeds() {
             "committed counter mismatch on pinned seed {label}"
         );
     }
+}
+
+#[test]
+fn negative_rule_agreement_catches_truncated_committed_tail() {
+    let mut cfg = FleetConfig::calm(85_000_011, 5, 8, 3);
+    cfg.client_count = 3;
+    let mut world = FleetWorld::new(cfg);
+    wait_primaries(&mut world, 5_000 * MS);
+    world.settle(SETTLE).expect("initial settle");
+
+    for ci in 0..3 {
+        assert!(world.client_increment(ci, 0, 10 + ci as u64).is_some());
+    }
+    world
+        .settle(SETTLE)
+        .expect("commands committed and settled");
+    assert!(
+        world.committed_sum() > 0 && world.committed_sum() == world.expected_sum(),
+        "expected acknowledged writes on partition 0 before truncation"
+    );
+
+    // Truncate the committed tail on all active members of partition 0 so they
+    // all agree on an empty log while the oracle remembers the committed LSNs
+    // and acknowledged idempotency keys.
+    world.truncate_committed_tail_for_test(0, Lsn::ZERO);
+    world.settle(SETTLE).expect("truncated group re-settled");
+    let err = world
+        .check()
+        .expect_err("truncated committed tail must fail check");
+    assert!(
+        err.breaks(FleetRule::Agreement),
+        "expected FleetRule::Agreement, got: {err}"
+    );
 }
