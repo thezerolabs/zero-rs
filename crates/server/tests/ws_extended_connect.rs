@@ -295,7 +295,7 @@ impl<S: std::io::Read + std::io::Write> H2Client<S> {
         match kind {
             H2_SETTINGS if flags & H2_FLAG_ACK == 0 => {
                 assert_eq!(payload.len() % 6, 0, "malformed SETTINGS payload");
-                for entry in payload.chunks_exact(6) {
+                for entry in payload.as_chunks::<6>().0 {
                     let id = u16::from_be_bytes([entry[0], entry[1]]);
                     let value = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
                     self.server_settings.insert(id, value);
