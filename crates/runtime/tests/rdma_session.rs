@@ -2569,6 +2569,7 @@ fn stale_versions_are_dropped_on_rdma_as_on_tcp() {
 fn a_fallback_with_b_packed_fragments_in_flight_on_each_lane_drops_nothing() {
     let limits = ClassLimits {
         protocol_messages: 32,
+        protocol_bytes: 64 * 1024 * 1024,
         control_messages: 24,
         control_bytes: 2 * 1024 * 1024,
         control_floor_bytes: 64 * 1024,
@@ -3334,6 +3335,7 @@ fn resend_includes_messages_numbered_at_or_above_delivered() {
 fn a_held_list_is_bounded_by_class_limit_and_never_grows() {
     let limits = ClassLimits {
         protocol_messages: 16,
+        protocol_bytes: 64 * 1024 * 1024,
         control_messages: 16,
         control_bytes: 512 * 1024,
         control_floor_bytes: 64 * 1024,
@@ -4215,4 +4217,35 @@ fn link_layer_mismatch_and_missing_required_keys_are_rejected() {
         1
     );
     h2.stop_and_assert_clean();
+}
+
+#[test]
+fn protocol_queue_enforces_byte_cap_and_counts_drops() {
+    let limits = ClassLimits {
+        protocol_messages: 4_096,
+        protocol_bytes: 4 << 20,
+        ..ClassLimits::default()
+    };
+    let h = PairHarness::with_configs(212, |c0, c1| {
+        c0.class_limits = limits;
+        c1.class_limits = limits;
+    });
+    let mut msg = vec![0u8; 1 << 20];
+    msg[0] = TAG_PROTO;
+    let payload = Bytes::from(msg);
+    let q = h.shared0.queues();
+    let mut accepted = 0usize;
+    let mut dropped = 0u64;
+    for _ in 0..7 {
+        if q.try_send(1, payload.clone(), h.now) {
+            accepted += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    assert_eq!(accepted, 4);
+    assert_eq!(dropped, 3);
+    assert_eq!(q.bytes(Lane::Protocol), 4 << 20);
+    assert_eq!(q.dropped(Lane::Protocol), 3);
+    h.stop_and_assert_clean();
 }

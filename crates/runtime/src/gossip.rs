@@ -60,6 +60,15 @@ pub const DEFAULT_HINT_FLUSH_INTERVAL_NS: Nanos = 10 * DEFAULT_TABLE_INTERVAL_NS
 /// this node holds for itself, and how far below `u64::MAX` it stops: `2^32`.
 const OWN_VERSION_WINDOW: u64 = 1 << 32;
 
+/// Headroom reserved below `u64::MAX` so untrusted hints and remote gossip
+/// entries cannot exhaust correction counts and trap [`Table::correct`] at
+/// [`Merged::AtLimit`].
+const COUNT_HEADROOM: u64 = 1 << 32;
+
+/// Highest correction count accepted from untrusted hints or unsolicited remote
+/// gossip entries (`u64::MAX - 2^32`).
+const MAX_REMOTE_COUNT: u64 = u64::MAX - COUNT_HEADROOM;
+
 /// Default maximum encoded byte size of a single outbound [`Body::GossipPush`]
 /// batch (64 KiB, well below [`Body::GOSSIP_MAX_PAYLOAD_BYTES`]).
 pub const DEFAULT_PUSH_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -180,6 +189,14 @@ pub struct GossipStats {
     /// peer's own push arrives, and after this node restarts; see
     /// [`PlacementGossip::own_version_offered`].
     pub nodes_dropped_not_owner: u64,
+    /// Partition entries a peer sent that were dropped because the sender was
+    /// not an authorized member for that partition on this node (not in the
+    /// held entry's members on a holder, or not in the existing/formation
+    /// members on a non-holder directly linked to every current member).
+    pub entries_dropped_not_member: u64,
+    /// Partition entries dropped (from persisted hints or inbound gossip)
+    /// because their correction count exceeded the accepted remote limit.
+    pub entries_dropped_count_limit: u64,
 }
 
 /// One outbound peer gossip [`Message`] addressed to a specific peer node.
@@ -546,6 +563,15 @@ pub struct PlacementGossip {
     /// How many of the table's partition entries name each node as a member.
     named: BTreeMap<NodeId, u32>,
     held_partitions: BTreeSet<PartitionId>,
+    /// Authoritative entries committed locally for partitions this node holds.
+    own_entries: BTreeMap<PartitionId, Entry>,
+    /// Formation member node IDs per partition, used as secondary sender
+    /// authority when available (`from_fleet`).
+    formation_members: Vec<Vec<NodeId>>,
+    /// Highest disagreeing entry offered to a holder by a non-member (with
+    /// count clamped to `<= MAX_REMOTE_COUNT`) so `disagrees_with_own` and
+    /// `correct_own_partition` can still heal a poisoned non-holder.
+    offered_disagreement: BTreeMap<PartitionId, Entry>,
     cfg: GossipConfig,
     stats: GossipStats,
     digest_resume: BTreeMap<NodeId, u32>,
@@ -580,8 +606,43 @@ impl PlacementGossip {
         fleet.validate()?;
         let own_vec: Vec<Entry> = own_records.into_iter().collect();
         let held_partitions: BTreeSet<PartitionId> = own_vec.iter().map(Entry::partition).collect();
-        let hints = hints_dir
+        let mut own_entries: BTreeMap<PartitionId, Entry> = BTreeMap::new();
+        for entry in &own_vec {
+            let p = entry.partition();
+            match own_entries.get(&p) {
+                Some(prev) if prev >= entry => {}
+                _ => {
+                    own_entries.insert(p, entry.clone());
+                }
+            }
+        }
+        let formation_members: Vec<Vec<NodeId>> = fleet
+            .formation
+            .iter()
+            .map(|members| members.iter().map(|m| m.node_id).collect())
+            .collect();
+        let mut stats = GossipStats::default();
+        let raw_hints = hints_dir
             .and_then(|dir| load_fleet_hints(dir, fleet.cluster_id, fleet.partitions, hint_stats));
+        let hints = raw_hints.map(|hint_table| {
+            let Ok(mut clean) = Table::new(hint_table.partitions()) else {
+                return hint_table;
+            };
+            for p in 0..hint_table.partitions() {
+                if let Some(slot) = hint_table.get(p) {
+                    if slot.entry().count() > MAX_REMOTE_COUNT {
+                        stats.entries_dropped_count_limit =
+                            stats.entries_dropped_count_limit.saturating_add(1);
+                    } else {
+                        let _ = clean.merge(slot.entry().clone(), Source::Hint);
+                    }
+                }
+            }
+            for node_slot in hint_table.nodes() {
+                let _ = clean.merge_node(node_slot.entry().clone(), Source::Hint);
+            }
+            clean
+        });
         let table = seed_placement_table(fleet, own_vec, hints.as_ref())?;
         let last_saved_version = match hints.as_ref() {
             Some(h) if h.digest(0) == table.digest(0) => table.version(),
@@ -594,8 +655,11 @@ impl PlacementGossip {
             named: named_members(&table),
             table,
             held_partitions,
+            own_entries,
+            formation_members,
+            offered_disagreement: BTreeMap::new(),
             cfg,
-            stats: GossipStats::default(),
+            stats,
             own_version_offered: 0,
             digest_resume: BTreeMap::new(),
             awaiting_diff: BTreeSet::new(),
@@ -626,6 +690,9 @@ impl PlacementGossip {
             named: named_members(&table),
             table,
             held_partitions: BTreeSet::new(),
+            own_entries: BTreeMap::new(),
+            formation_members: Vec::new(),
+            offered_disagreement: BTreeMap::new(),
             cfg,
             stats: GossipStats::default(),
             own_version_offered: 0,
@@ -675,6 +742,8 @@ impl PlacementGossip {
 
     /// Replaces the set of partitions currently held locally on this node.
     pub fn set_held_partitions(&mut self, held: BTreeSet<PartitionId>) {
+        self.own_entries.retain(|p, _| held.contains(p));
+        self.offered_disagreement.retain(|p, _| held.contains(p));
         self.held_partitions = held;
     }
 
@@ -694,10 +763,15 @@ impl PlacementGossip {
         self.table.version() > self.last_saved_version
     }
 
-    /// Whether `own`'s partition slot disagrees with `own` (arms a primary's
+    /// Whether `own`'s partition slot (or a bounded disagreement offered to
+    /// this holder by a non-member) disagrees with `own` (arms a primary's
     /// confirmation check).
     pub fn disagrees_with_own(&self, own: &Entry) -> bool {
         self.table.disagrees(own)
+            || self
+                .offered_disagreement
+                .get(&own.partition())
+                .is_some_and(|offered| offered.disagrees(own))
     }
 
     /// Selects a deterministic feeder peer for an empty node (holding zero
@@ -788,7 +862,17 @@ impl PlacementGossip {
         peers: &[NodeId],
     ) -> Result<(Merged, Vec<GossipOutbound>), PlacementError> {
         let partition = entry.partition();
-        let merged = self.change_slot(partition, |table| table.write_own(entry))?;
+        let merged = self.change_slot(partition, |table| table.write_own(entry.clone()))?;
+        let stored_own = match self.table.get(partition) {
+            Some(slot) if !slot.entry().other_contents(&entry) => slot.entry().clone(),
+            _ => entry,
+        };
+        if let Some(off) = self.offered_disagreement.get(&partition)
+            && !off.disagrees(&stored_own)
+        {
+            self.offered_disagreement.remove(&partition);
+        }
+        self.own_entries.insert(partition, stored_own);
         self.held_partitions.insert(partition);
         self.record_merged(merged);
         let outbound = if merged == Merged::Adopted {
@@ -805,7 +889,8 @@ impl PlacementGossip {
     }
 
     /// Applies a confirmed primary correction for `entry` via [`Table::correct`]
-    /// (raising `count = slot.count + 1` when the slot disagrees) and returns
+    /// (raising `count = slot.count + 1` when the slot disagrees, or above any
+    /// bounded non-member disagreement recorded on this holder) and returns
     /// bounded [`Body::GossipPush`] messages for `peers` when adopted.
     pub fn correct_own_partition(
         &mut self,
@@ -813,7 +898,31 @@ impl PlacementGossip {
         peers: &[NodeId],
     ) -> Result<(Merged, Vec<GossipOutbound>), PlacementError> {
         let partition = entry.partition();
-        let merged = self.change_slot(partition, |table| table.correct(entry))?;
+        let offered = self.offered_disagreement.get(&partition).cloned();
+        let merged = self.change_slot(partition, |table| {
+            if let Some(off) = offered
+                && off.disagrees(&entry)
+            {
+                let base_count = match table.get(partition) {
+                    Some(slot) if slot.entry().disagrees(&entry) => {
+                        slot.entry().count().max(off.count())
+                    }
+                    _ => off.count(),
+                };
+                match base_count.checked_add(1) {
+                    Some(count) => table.write_own(entry.with_count(count)),
+                    None => Ok(Merged::AtLimit),
+                }
+            } else {
+                table.correct(entry.clone())
+            }
+        })?;
+        self.offered_disagreement.remove(&partition);
+        let stored_own = match self.table.get(partition) {
+            Some(slot) if !slot.entry().other_contents(&entry) => slot.entry().clone(),
+            _ => entry,
+        };
+        self.own_entries.insert(partition, stored_own);
         self.held_partitions.insert(partition);
         self.record_merged(merged);
         let outbound = if merged == Merged::Adopted {
@@ -1115,12 +1224,16 @@ impl PlacementGossip {
         }
     }
 
-    /// Merges what peer `from` sent. A partition's entry is merged as it
-    /// comes. A node's entry is merged only if the node is one the table
-    /// keeps (see [`Self::keeps_node`]), only if it is not this node's own
-    /// entry and, for a link peer, only if that peer sent it, and, for a node
-    /// without an entry yet, only below [`GossipConfig::max_nodes`]; any
-    /// other is dropped and counted, and so is not sent on.
+    /// Merges what peer `from` sent. Partition entries enforce remote count
+    /// headroom (`< u64::MAX`, and `<= MAX_REMOTE_COUNT` except for a single
+    /// `+1` correction step from an existing/formation member) and sender
+    /// membership authority on holders and non-holders directly linked to every
+    /// member of the existing entry. A node's entry is merged only if the node
+    /// is one the table keeps (see [`Self::keeps_node`]), only if it is not
+    /// this node's own entry and, for a link peer, only if that peer sent it,
+    /// and, for a node without an entry yet, only below
+    /// [`GossipConfig::max_nodes`]; any other is dropped and counted, and so is
+    /// not sent on.
     fn apply_remote_entries(
         &mut self,
         from: NodeId,
@@ -1131,10 +1244,51 @@ impl PlacementGossip {
         let mut adopted_parts = BTreeSet::new();
         let mut adopted_nodes = BTreeSet::new();
         let mut relay_node_ids = BTreeSet::new();
+        let linked = sorted_peers(if batch.entries().is_empty() && batch.nodes().is_empty() {
+            &[]
+        } else {
+            peers
+        });
 
         for entry in batch.entries() {
             let p = entry.partition();
-            if let Some(existing) = self.table.get(p)
+            if entry.count() == u64::MAX {
+                self.stats.entries_dropped_count_limit =
+                    self.stats.entries_dropped_count_limit.saturating_add(1);
+                continue;
+            }
+            if let Some(own) = self.own_entries.get(&p).cloned()
+                && !own.is_member(from)
+            {
+                self.stats.entries_dropped_not_member =
+                    self.stats.entries_dropped_not_member.saturating_add(1);
+                self.record_offered_disagreement(p, &own, entry);
+                continue;
+            }
+            let existing = self.table.get(p);
+            if entry.count() > MAX_REMOTE_COUNT {
+                let allowed_correction = existing.is_some_and(|ex| {
+                    entry.count() < u64::MAX
+                        && entry.count() == ex.entry().count().saturating_add(1)
+                        && self.is_entry_or_formation_member(p, from, ex.entry())
+                });
+                if !allowed_correction {
+                    self.stats.entries_dropped_count_limit =
+                        self.stats.entries_dropped_count_limit.saturating_add(1);
+                    continue;
+                }
+            }
+            if !self.own_entries.contains_key(&p)
+                && let Some(ex) = existing
+                && entry.count() > ex.entry().count()
+                && self.all_members_linked(ex.entry(), &linked)
+                && !self.is_entry_or_formation_member(p, from, ex.entry())
+            {
+                self.stats.entries_dropped_not_member =
+                    self.stats.entries_dropped_not_member.saturating_add(1);
+                continue;
+            }
+            if let Some(existing) = existing
                 && existing.entry().epoch() == entry.epoch()
                 && existing.entry().members() != entry.members()
             {
@@ -1157,7 +1311,6 @@ impl PlacementGossip {
 
         // The partitions' entries are merged first, so a node that one of
         // this batch's entries names for the first time is kept.
-        let linked = sorted_peers(if batch.nodes().is_empty() { &[] } else { peers });
         let max_nodes = self.cfg.max_nodes.max(1);
         for node_entry in batch.nodes() {
             let node = node_entry.node();
@@ -1240,6 +1393,50 @@ impl PlacementGossip {
         }
 
         (relay_entries, relay_nodes)
+    }
+
+    /// Whether `node` belongs to `entry`'s members or the fleet formation
+    /// member list recorded for partition `p`.
+    fn is_entry_or_formation_member(&self, p: PartitionId, node: NodeId, entry: &Entry) -> bool {
+        entry.is_member(node)
+            || self
+                .formation_members
+                .get(p as usize)
+                .is_some_and(|members| members.contains(&node))
+    }
+
+    /// Whether every member of `entry` is either this node itself or directly
+    /// present in sorted link peers `linked`.
+    fn all_members_linked(&self, entry: &Entry, linked: &[NodeId]) -> bool {
+        !linked.is_empty()
+            && entry
+                .members()
+                .iter()
+                .all(|m| m.node() == self.node_id || linked.binary_search(&m.node()).is_ok())
+    }
+
+    /// Records a bounded disagreement offered to a holder by a non-member so
+    /// `disagrees_with_own` and `correct_own_partition` can still outrank a
+    /// poisoned non-holder without adopting the entry into `self.table` or
+    /// exhausting correction count headroom.
+    fn record_offered_disagreement(&mut self, p: PartitionId, own: &Entry, entry: &Entry) {
+        if !entry.disagrees(own) {
+            return;
+        }
+        let bounded = if entry.count() > MAX_REMOTE_COUNT {
+            entry.with_count(MAX_REMOTE_COUNT)
+        } else {
+            entry.clone()
+        };
+        if !bounded.disagrees(own) {
+            return;
+        }
+        match self.offered_disagreement.get(&p) {
+            Some(prev) if prev >= &bounded => {}
+            _ => {
+                self.offered_disagreement.insert(p, bounded);
+            }
+        }
     }
 
     /// Whether the table keeps an entry for `node`: this node, a peer this

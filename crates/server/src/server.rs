@@ -1515,16 +1515,20 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             let handle = self.runtime.handle();
             let wm_handle = self.runtime.handle();
             let arch_handle = self.runtime.handle();
+            let group_handle = self.runtime.handle();
             let partitions = move || {
                 let (stats, merged) = handle.stats_with_latency();
                 (stats, merged.summary())
             };
             let watermark = move || wm_handle.storage_watermark_snapshot();
             let archives = move || arch_handle.archive_metrics_snapshot();
+            let group: Arc<dyn Fn() -> Vec<zr_runtime::GroupPartitionMetrics> + Send + Sync> =
+                Arc::new(move || group_handle.group_metrics_snapshot());
             let metrics = MetricsBinding::new(
                 partitions,
                 watermark,
                 archives,
+                group,
                 edge_stats.clone(),
                 budget.clone(),
                 certificates.clone(),

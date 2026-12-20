@@ -323,10 +323,38 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     ///
     /// Defaults to [`SinkMode::Every`]. Naming an unknown sink, or configuring
     /// [`SinkMode::LeaderOnly`] in a replication group without also setting a
-    /// lag cap via [`Builder::sink_cap`], makes [`Builder::start`] fail with
-    /// [`RuntimeError::Config`]. A single-node runtime always leads.
+    /// lag cap via [`Builder::sink_cap`] or [`Builder::default_sink_cap`],
+    /// makes [`Builder::start`] fail with [`RuntimeError::Config`]. A
+    /// single-node runtime always leads.
     pub fn sink_mode(mut self, name: impl Into<String>, mode: SinkMode) -> Self {
         self.cfg.sink_modes.insert(name.into(), mode);
+        self
+    }
+
+    /// Sets [`RuntimeConfig::max_view_lag_bytes`] for the view named `name`:
+    /// once the log storage holding durable records past the view's settled
+    /// position exceeds `max_bytes`, the view is marked out of service, stops
+    /// holding the log back, and refuses reads until rebuilt.
+    ///
+    /// None by default. Passing `0`, naming an unknown view, or setting a cap
+    /// over a log whose reader cannot measure held bytes makes
+    /// [`Builder::start`] fail with [`RuntimeError::Config`].
+    pub fn view_cap(mut self, name: impl Into<String>, max_bytes: u64) -> Self {
+        self.cfg.max_view_lag_bytes.insert(name.into(), max_bytes);
+        self
+    }
+
+    /// Sets [`RuntimeConfig::default_view_lag_bytes`] for views absent from
+    /// [`RuntimeConfig::max_view_lag_bytes`].
+    pub fn default_view_cap(mut self, max_bytes: u64) -> Self {
+        self.cfg.default_view_lag_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Sets [`RuntimeConfig::default_sink_lag_bytes`] for sinks absent from
+    /// [`RuntimeConfig::max_follower_lag_bytes`].
+    pub fn default_sink_cap(mut self, max_bytes: u64) -> Self {
+        self.cfg.default_sink_lag_bytes = Some(max_bytes);
         self
     }
 
@@ -820,6 +848,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut followers = Vec::new();
         let mut lag_tables = Vec::new();
         let mut seen_sinks = BTreeSet::new();
+        let mut seen_views = BTreeSet::new();
         let mut senders = Vec::new();
         let mut stamps = Vec::new();
         let mut halts = Vec::new();
@@ -1347,12 +1376,15 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             for (at, make) in views.iter_mut().enumerate() {
                 let (projection, store) = make(partition)?;
                 let view_name = projection.name().to_string();
-                let (store, _cell, out_of_service) = open_view(
+                seen_views.insert(view_name.clone());
+                let view_cap = cfg.effective_view_cap(&view_name);
+                let (store, cell, out_of_service) = open_view(
                     partition,
                     &view_name,
                     store,
                     first,
                     Some(open_floor.0),
+                    view_cap.is_some(),
                     &mut views_start,
                     &mut part_has_pin_capable,
                 )?;
@@ -1365,6 +1397,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                         store,
                         reader()?,
                     )),
+                    cell,
+                    view_cap,
                     out_of_service,
                     None,
                 );
@@ -1377,12 +1411,20 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 let sink = make(partition);
                 let name = sink.name().to_string();
                 seen_sinks.insert(name.clone());
-                let cap = cfg.max_follower_lag_bytes.get(&name).copied();
+                let cap = cfg.effective_sink_cap(&name);
                 // A single-node runtime always leads, even for sinks marked
                 // `SinkMode::LeaderOnly`. A sink behind `first` is offered
                 // `SinkEvent::ReseedRequired` before `Behind` is returned.
                 let follower = open_sink(partition, sink, reader()?, first, newest, None)?;
                 part.push_other(FollowerKind::Sink, Box::new(follower), cap, false);
+            }
+            if let Some(ref root) = storage_root_path {
+                part.log_free_dir = zr_io::StdDir::open(
+                    root.join(format!("p{partition:04}")),
+                    StdOptions::default(),
+                )
+                .ok()
+                .map(|d| d as Arc<dyn Dir>);
             }
             if let Some(pins) = &pins {
                 // Before the partition writes anything: a checkpoint the
@@ -1429,10 +1471,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 part.erasure_gate = Some((gate, gate_reader));
             }
             let lag = part.init_lag(reader()?, cfg.follower_slow_after, Instant::now());
-            if !cfg.max_follower_lag_bytes.is_empty() && !lag.can_measure_bytes() {
+            if cfg.has_any_lag_cap() && !lag.can_measure_bytes() {
                 return Err(RuntimeError::Config(format!(
-                    "partition {partition}: max_follower_lag_bytes requires a log reader that \
-                     reports held bytes"
+                    "partition {partition}: follower lag caps require a log reader that reports \
+                     held bytes"
                 )));
             }
             followers.push(part);
@@ -1441,6 +1483,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             stamps.push(stamp);
         }
         check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
+        check_view_caps(&cfg.max_view_lag_bytes, &seen_views)?;
         check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
 
         // Single-node run token and book: draw one non-zero nonce, test each
@@ -2988,6 +3031,21 @@ impl<A: App> Runtime<A> {
         out
     }
 
+    /// Non-blocking snapshot of replication metrics for every active group
+    /// partition on this node (empty on a single-node runtime).
+    #[doc(hidden)]
+    pub fn group_metrics_snapshot(&self) -> Vec<crate::group::GroupPartitionMetrics> {
+        let mut out = Vec::new();
+        for part in self.shared.parts.iter() {
+            if let Some(inbox) = part.group.get()
+                && let Some(metrics) = inbox.metrics()
+            {
+                out.push(metrics);
+            }
+        }
+        out
+    }
+
     /// Command latency merged across every partition's histogram, read without
     /// locking or asking the partitions.
     pub fn latency(&self) -> Histogram {
@@ -3605,6 +3663,21 @@ pub(crate) fn check_sink_caps(
     Ok(())
 }
 
+/// Refuses a configured view lag cap that names no registered view.
+pub(crate) fn check_view_caps(
+    caps: &BTreeMap<String, u64>,
+    seen: &BTreeSet<String>,
+) -> Result<(), RuntimeError> {
+    for name in caps.keys() {
+        if !seen.contains(name) {
+            return Err(RuntimeError::Config(format!(
+                "max_view_lag_bytes names unknown view {name:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a configured sink mode that names no registered sink.
 pub(crate) fn check_sink_modes(
     modes: &BTreeMap<String, SinkMode>,
@@ -3963,6 +4036,28 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         .iter()
         .flat_map(|part| part.follower_lag_snapshot(now))
         .collect();
+    let mut log_retention_warnings = Vec::new();
+    for (partition, part) in shared.parts.iter().enumerate() {
+        let table = part
+            .follower_lag
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(table) = table {
+            for warning in table.retention_warnings() {
+                log_retention_warnings.push((partition as PartitionId, warning));
+            }
+        }
+    }
+    let now_ns = shared.clock.now();
+    let mut without_primary = Vec::new();
+    for (partition, part) in shared.parts.iter().enumerate() {
+        if let Some(inbox) = part.group.get()
+            && let Some(elapsed) = inbox.without_primary_elapsed(now_ns)
+        {
+            without_primary.push((partition as PartitionId, elapsed));
+        }
+    }
     let mut incarnation_changes = 0u64;
     let mut incarnation_changes_auto = 0u64;
     let mut incarnation_changes_operator = 0u64;
@@ -4007,6 +4102,8 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         unreadable_messages,
         last_dropped,
         follower_lag,
+        log_retention_warnings,
+        without_primary,
         command_latency: merged_latency(shared).summary(),
         views_out_of_service: shared.views_out_of_service.load(Ordering::Acquire),
         view_pins_dropped: shared.view_pins_dropped.load(Ordering::Relaxed),
@@ -4236,6 +4333,15 @@ pub struct Health {
     /// uploads are staged). Any entry with [`FollowerLag::slow`] set makes
     /// [`Health::is_ok`] return `false`.
     pub follower_lag: Vec<FollowerLag>,
+    /// Non-fatal warnings emitted when an active follower holds at least `50%`
+    /// of its lag cap, `max_batches` (in group mode), or available filesystem
+    /// free space. Cleared automatically once lag drops; does not affect
+    /// [`Health::is_ok`].
+    pub log_retention_warnings: Vec<(PartitionId, String)>,
+    /// Group partitions that have gone at least `3 * election_timeout` without
+    /// a healthy primary, sorted by partition id. Makes [`Health::is_ok`]
+    /// return `false`.
+    pub without_primary: Vec<(PartitionId, Duration)>,
     /// Command latency across all partitions (merged from each partition
     /// thread's histogram), from arrival at the partition to release of the
     /// answer, in nanoseconds: sample count, p50, p99, p99.9 and maximum.
@@ -4343,6 +4449,7 @@ impl Health {
             && self.followers.is_empty()
             && self.views_out_of_service == 0
             && self.follower_lag.iter().all(|f| !f.slow)
+            && self.without_primary.is_empty()
             && self.sweep_error.is_none()
             && self.blob_workers.is_empty()
             && self.log_damage.is_empty()
@@ -5179,6 +5286,21 @@ impl<A: App> Handle<A> {
         for p in 0..count {
             if let Some(stats) = control.archive_stats(p) {
                 out.push((p, stats, control.archive_overloaded(p)));
+            }
+        }
+        out
+    }
+
+    /// Non-blocking snapshot of replication metrics for every active group
+    /// partition on this node (empty on a single-node runtime).
+    #[doc(hidden)]
+    pub fn group_metrics_snapshot(&self) -> Vec<crate::group::GroupPartitionMetrics> {
+        let mut out = Vec::new();
+        for part in self.shared.parts.iter() {
+            if let Some(inbox) = part.group.get()
+                && let Some(metrics) = inbox.metrics()
+            {
+                out.push(metrics);
             }
         }
         out

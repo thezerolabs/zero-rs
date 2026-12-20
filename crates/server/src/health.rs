@@ -211,6 +211,28 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         out.push_str(if lag.cut { "true" } else { "false" });
         out.push('}');
     }
+    out.push_str("],\"without_primary\":[");
+    for (i, (partition, waited)) in health.without_primary.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"partition\":");
+        out.push_str(&partition.to_string());
+        out.push_str(",\"without_primary_ms\":");
+        out.push_str(&waited.as_millis().to_string());
+        out.push('}');
+    }
+    out.push_str("],\"log_retention_warnings\":[");
+    for (i, (partition, warning)) in health.log_retention_warnings.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"partition\":");
+        out.push_str(&partition.to_string());
+        out.push_str(",\"warning\":");
+        json_string(&mut out, warning);
+        out.push('}');
+    }
     // Only the count of missing blobs: under shared naming a blob's name is
     // all it takes to read it, so the names are not shown.
     out.push_str("],\"missing_blobs\":");
@@ -599,7 +621,8 @@ mod tests {
         assert_eq!(
             health_json(&serving(), &server),
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
-             \"followers\":[],\"follower_lag\":[],\
+             \"followers\":[],\"follower_lag\":[],\"without_primary\":[],\
+             \"log_retention_warnings\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\
              \"peers_refused\":0,\"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
@@ -622,7 +645,8 @@ mod tests {
         assert_eq!(
             body,
             "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
-             \"followers\":[],\"follower_lag\":[],\
+             \"followers\":[],\"follower_lag\":[],\"without_primary\":[],\
+             \"log_retention_warnings\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\
              \"peers_refused\":0,\"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
@@ -738,6 +762,41 @@ mod tests {
                  {\"partition\":0,\"kind\":\"sink\",\"follower\":\"export\\\"a\",\"records\":42,\
                  \"bytes\":null,\"since_progress_ms\":1500,\"slow\":true,\"cut\":true}]"
             ),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn without_primary_degrades_and_log_retention_warnings_stay_ok() {
+        use std::time::Duration;
+
+        let server = ServerHealth {
+            edges: 1,
+            ..ServerHealth::default()
+        };
+        let mut warn = serving();
+        warn.log_retention_warnings
+            .push((1, "retention \"tight\"".to_string()));
+        assert!(warn.is_ok());
+        let warn_body = health_json(&warn, &server);
+        assert!(warn_body.starts_with("{\"status\":\"ok\","), "{warn_body}");
+        assert!(
+            warn_body.contains(
+                "\"without_primary\":[],\"log_retention_warnings\":[{\"partition\":1,\"warning\":\"retention \\\"tight\\\"\"}],"
+            ),
+            "{warn_body}"
+        );
+
+        let mut no_primary = serving();
+        no_primary
+            .without_primary
+            .push((0, Duration::from_millis(1234)));
+        assert!(!no_primary.is_ok());
+        assert!(!stopped(&no_primary, &server));
+        let body = health_json(&no_primary, &server);
+        assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
+        assert!(
+            body.contains("\"without_primary\":[{\"partition\":0,\"without_primary_ms\":1234}],"),
             "{body}"
         );
     }

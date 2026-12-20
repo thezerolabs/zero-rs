@@ -1386,6 +1386,8 @@ pub struct QueuedMessage {
 pub struct ClassLimits {
     /// Maximum messages in the protocol class queue (and pending list).
     pub protocol_messages: usize,
+    /// Maximum total bytes in the protocol class queue (and pending list).
+    pub protocol_bytes: usize,
     /// Maximum messages in the control class queue (and pending list).
     pub control_messages: usize,
     /// Maximum total bytes in the control class queue (and pending list).
@@ -1406,6 +1408,7 @@ impl Default for ClassLimits {
     fn default() -> Self {
         Self {
             protocol_messages: 4_096,
+            protocol_bytes: 64 * 1024 * 1024,
             control_messages: 2_048,
             control_bytes: 8 * 1024 * 1024,
             bulk_messages: 2_048,
@@ -1428,12 +1431,11 @@ impl ClassLimits {
         }
     }
 
-    /// Maximum bytes allowed for `lane` (`usize::MAX` for protocol, which is
-    /// bounded strictly in messages).
+    /// Maximum bytes allowed for `lane`.
     #[inline]
     pub const fn max_bytes(self, lane: Lane) -> usize {
         match lane {
-            Lane::Protocol => usize::MAX,
+            Lane::Protocol => self.protocol_bytes,
             Lane::Control => self.control_bytes,
             Lane::Bulk => self.bulk_bytes,
         }
@@ -1533,8 +1535,9 @@ impl BulkPartitionQueue {
 }
 
 /// Three bounded multi-producer single-consumer class queues for one peer:
-/// protocol (FIFO, message-bounded), control (FIFO, message- and byte-bounded),
-/// and bulk (round-robin by partition, message- and byte-bounded).
+/// protocol (FIFO, message- and byte-bounded), control (FIFO, message- and
+/// byte-bounded), and bulk (round-robin by partition, message- and
+/// byte-bounded).
 pub struct ClassQueues {
     limits: ClassLimits,
     protocol: Mutex<FifoQueue>,
@@ -1605,12 +1608,14 @@ impl ClassQueues {
         let accepted = match lane {
             Lane::Protocol => {
                 let mut q = lock_unpoisoned(&self.protocol);
+                let next_bytes = q.bytes.checked_add(item.bytes.len());
                 if self.closed.load(Ordering::Acquire)
                     || q.items.len() >= self.limits.protocol_messages
+                    || next_bytes.is_none_or(|b| b > self.limits.protocol_bytes)
                 {
                     false
                 } else {
-                    q.bytes = q.bytes.saturating_add(item.bytes.len());
+                    q.bytes = next_bytes.unwrap_or(q.bytes);
                     q.items.push_back(item);
                     self.counts[idx].store(q.items.len(), Ordering::Release);
                     true

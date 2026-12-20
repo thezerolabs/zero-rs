@@ -164,9 +164,11 @@ The default ring placement never disconnects the graph, `rebalance` refuses to
 plan a disconnecting move, and `move` rejects one without `--yes`.
 
 A node's link count is capped by `max_peers`, so total link-queue memory is
-bounded by `max_peers` times the per-peer queue byte limit (with no shared
-atomic on every partition frame). On the ring placement each node has
-`2(R - 1)` peers; after rebalancing, at most `(R - 1)` times its replica count.
+bounded by `max_peers` times `LinkConfig::protocol_max_bytes` (`64 MiB` default)
+plus `8 MiB` control and `32 MiB` bulk (with no shared atomic on every
+partition frame; `2×` on active Linux RDMA sessions). On the ring placement
+each node has `2(R - 1)` peers; after rebalancing, at most `(R - 1)` times its
+replica count.
 
 ### Empty nodes and feeder links
 
@@ -370,9 +372,15 @@ Entries are ranked by the total order:
   - *Adoption:* every holder whose own `(epoch, view)` is at least as new as a
     higher-count entry re-writes and pushes its own entry with that count so
     future legitimate updates outrank the corrected entry with no extra read.
-  - *Upper limit (`u64::MAX`):* an entry at `u64::MAX` cannot be raised further.
-    It is passed on, counted as a defect in health, and cleared only by
-    stopping every node, removing every `fleet.hints`, and restarting.
+  - *Upper limit (`u64::MAX`) and sender authority:* `PlacementGossip` refuses
+    incoming partition entries at `u64::MAX` (and unconfirmed jumps past
+    `u64::MAX - 2^32`) from wire frames and `fleet.hints`, holders ignore
+    entries from non-members while tracking a bounded disagreement to heal them,
+    and non-holders directly linked to every member of a slot reject
+    count-raising updates from non-members (`GossipStats::entries_dropped_not_member`,
+    `entries_dropped_count_limit`; D793). An entry reaching `u64::MAX` inside
+    the core table cannot be raised further and is cleared by stopping every
+    node, removing every `fleet.hints`, and restarting.
 
 **Convergence bound.** Once `p`'s primary stays in normal status in one view
 and all sharing-graph and feeder links are up (`t0`), every node holds the

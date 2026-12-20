@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use bytes::Bytes;
 use zero_rs_runtime::fleet::{
     FLEET_HINTS_NAME, FleetBlock, FleetError, FleetHintStats, FleetMember, format_fleet_block,
+    save_fleet_hints,
 };
 use zero_rs_runtime::gossip::{
     DEFAULT_TABLE_INTERVAL_NS, GossipConfig, GossipDropReason, GossipOutbound, PlacementGossip,
@@ -1385,4 +1386,281 @@ fn placement_snapshot_exports_members_lag_sources_and_node_health() {
     let basic = node.placement_snapshot_basic();
     assert_eq!(basic.entries[1].members[1].lag_batches, None);
     assert_eq!(basic.entries[1].members[1].lag_bytes, None);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Sender authority and remote u64::MAX correction-count headroom
+// ---------------------------------------------------------------------------
+
+#[test]
+fn non_member_high_and_max_count_entries_are_refused_and_primary_correction_converges() {
+    const MAX_REMOTE_COUNT: u64 = u64::MAX - (1 << 32);
+
+    let all_members = fleet_members(6);
+    let formation = vec![all_members[0..3].to_vec(); 4];
+    let fleet = FleetBlock {
+        generation: 1,
+        cluster_id: 209209,
+        node_id: 0,
+        partitions: 4,
+        routing_seed: RoutingSeed::from_bytes([0x42; 16]),
+        partition_rule: PartitionRule::WholeKey,
+        formatted_at_ms: 1_700_000_000_000,
+        formation,
+    };
+    // Explicit membership `[0, 1, 2]` for every formation partition; 3, 4, 5 are non-members.
+    let own_p0 = make_entry(0, 0, 3, Some(5), Some(0), &[0, 1, 2]);
+    let mut f0 = fleet.clone();
+    f0.node_id = 0;
+    let mut holder0 = PlacementGossip::from_fleet(
+        0,
+        &f0,
+        vec![own_p0.clone()],
+        None,
+        None,
+        GossipConfig::default(),
+    )
+    .unwrap();
+
+    // Node 3 is a 1-hop non-holder linked to all members `[0, 1, 2]` plus attacker `4`.
+    let mut f3 = fleet.clone();
+    f3.node_id = 3;
+    let mut peer3 =
+        PlacementGossip::from_fleet(3, &f3, Vec::new(), None, None, GossipConfig::default())
+            .unwrap();
+    let one_hop_peers = [0u16, 1, 2, 4];
+
+    // Node 5 is a distant empty/multi-hop node linked only to relay `3` (not all members).
+    let mut f5 = fleet.clone();
+    f5.node_id = 5;
+    let mut empty5 =
+        PlacementGossip::from_fleet(5, &f5, Vec::new(), None, None, GossipConfig::default())
+            .unwrap();
+    let empty5_peers = [3u16];
+
+    // Seed node 3 and node 5 with holder 0's valid entry.
+    let seed_msg = push_from(209209, 0, &[&own_p0], &[]);
+    let out3 = peer3.handle_peer_message(&wire_roundtrip_control(&seed_msg), 1_000, &one_hop_peers);
+    assert_eq!(out3.adopted_partitions, vec![0]);
+    let out5 = empty5.handle_peer_message(
+        &wire_roundtrip_control(&push_from(209209, 3, &[&own_p0], &[])),
+        1_000,
+        &empty5_peers,
+    );
+    assert_eq!(out5.adopted_partitions, vec![0]);
+
+    // Attacker node 4 (not a member of partition 0) pushes count = u64::MAX.
+    let at_max = make_entry(0, u64::MAX, 99, Some(1), Some(4), &[4, 5, 1]);
+    let max_push = wire_roundtrip_control(&push_from(209209, 4, &[&at_max], &[]));
+
+    let h_max = holder0.handle_peer_message(&max_push, 2_000, &[1, 2, 3, 4]);
+    assert!(h_max.adopted_partitions.is_empty());
+    assert!(h_max.outbound.is_empty());
+    assert_eq!(holder0.table().get(0).unwrap().entry(), &own_p0);
+    assert_eq!(holder0.stats().entries_dropped_count_limit, 1);
+
+    let p3_max = peer3.handle_peer_message(&max_push, 2_000, &one_hop_peers);
+    assert!(p3_max.adopted_partitions.is_empty());
+    assert!(p3_max.outbound.is_empty());
+    assert_eq!(peer3.table().get(0).unwrap().entry(), &own_p0);
+    assert_eq!(peer3.stats().entries_dropped_count_limit, 1);
+
+    let e5_max = empty5.handle_peer_message(&max_push, 2_000, &empty5_peers);
+    assert!(e5_max.adopted_partitions.is_empty());
+    assert!(e5_max.outbound.is_empty());
+    assert_eq!(empty5.table().get(0).unwrap().entry(), &own_p0);
+    assert_eq!(empty5.stats().entries_dropped_count_limit, 1);
+
+    // Attacker node 4 pushes a high count (above MAX_REMOTE_COUNT, below u64::MAX).
+    let over_headroom = make_entry(0, MAX_REMOTE_COUNT + 50, 99, Some(1), Some(4), &[4, 5, 1]);
+    let over_push = wire_roundtrip_control(&push_from(209209, 4, &[&over_headroom], &[]));
+
+    let h_over = holder0.handle_peer_message(&over_push, 3_000, &[1, 2, 3, 4]);
+    assert!(h_over.adopted_partitions.is_empty());
+    assert!(h_over.outbound.is_empty());
+    assert_eq!(holder0.table().get(0).unwrap().entry(), &own_p0);
+    assert_eq!(holder0.stats().entries_dropped_not_member, 1);
+    assert!(
+        holder0.disagrees_with_own(&own_p0),
+        "holder must record bounded disagreement offered by non-member"
+    );
+
+    let p3_over = peer3.handle_peer_message(&over_push, 3_000, &one_hop_peers);
+    assert!(p3_over.adopted_partitions.is_empty());
+    assert!(p3_over.outbound.is_empty());
+    assert_eq!(peer3.table().get(0).unwrap().entry(), &own_p0);
+    assert_eq!(peer3.stats().entries_dropped_count_limit, 2);
+
+    // Moderate forged high count from non-member 4 is also refused on holder and 1-hop peer 3.
+    let high_ok_range = make_entry(0, 50, 99, Some(1), Some(4), &[4, 5, 1]);
+    let high_push = wire_roundtrip_control(&push_from(209209, 4, &[&high_ok_range], &[]));
+    let h_high = holder0.handle_peer_message(&high_push, 3_500, &[1, 2, 3, 4]);
+    assert!(h_high.adopted_partitions.is_empty());
+    assert_eq!(holder0.table().get(0).unwrap().entry(), &own_p0);
+    assert_eq!(holder0.stats().entries_dropped_not_member, 2);
+
+    let p3_high = peer3.handle_peer_message(&high_push, 3_500, &one_hop_peers);
+    assert!(p3_high.adopted_partitions.is_empty());
+    assert_eq!(peer3.table().get(0).unwrap().entry(), &own_p0);
+    assert_eq!(peer3.stats().entries_dropped_not_member, 1);
+
+    // Multi-hop / empty-feeder node 5 still accepts valid relays up to MAX_REMOTE_COUNT.
+    let at_cap = make_entry(0, MAX_REMOTE_COUNT, 99, Some(1), Some(0), &[0, 1, 2]);
+    let e5_cap = empty5.handle_peer_message(
+        &wire_roundtrip_control(&push_from(209209, 3, &[&at_cap], &[])),
+        4_000,
+        &empty5_peers,
+    );
+    assert_eq!(e5_cap.adopted_partitions, vec![0]);
+    assert_eq!(
+        empty5.table().get(0).unwrap().entry().count(),
+        MAX_REMOTE_COUNT
+    );
+
+    // Primary correction on holder 0 raises count from bounded disagreement
+    // (`MAX_REMOTE_COUNT`) to `MAX_REMOTE_COUNT + 1` (never reaching `AtLimit`).
+    let (corr_merged, corr_pushes) = holder0
+        .correct_own_partition(own_p0.clone(), &[1, 2, 3])
+        .unwrap();
+    assert_eq!(corr_merged, Merged::Adopted);
+    let corrected = holder0.table().get(0).unwrap().entry().clone();
+    assert_eq!(corrected.count(), MAX_REMOTE_COUNT + 1);
+    assert_eq!(corrected.epoch(), own_p0.epoch());
+    assert!(!holder0.disagrees_with_own(&own_p0));
+
+    // Seed 1-hop peer 3 at MAX_REMOTE_COUNT via a member push so we verify the
+    // exact `+1` member correction at MAX_REMOTE_COUNT + 1 is accepted while a
+    // non-member sender or `+2` jump is refused.
+    let from_member_cap = wire_roundtrip_control(&push_from(209209, 0, &[&at_cap], &[]));
+    let p3_cap = peer3.handle_peer_message(&from_member_cap, 4_100, &one_hop_peers);
+    assert_eq!(p3_cap.adopted_partitions, vec![0]);
+    let bad_step = peer3.handle_peer_message(
+        &wire_roundtrip_control(&push_from(209209, 4, &[&corrected], &[])),
+        4_200,
+        &one_hop_peers,
+    );
+    assert!(bad_step.adopted_partitions.is_empty());
+    assert_eq!(peer3.stats().entries_dropped_count_limit, 3);
+    let plus_two = own_p0.with_count(MAX_REMOTE_COUNT + 2);
+    let bad_jump = peer3.handle_peer_message(
+        &wire_roundtrip_control(&push_from(209209, 0, &[&plus_two], &[])),
+        4_250,
+        &one_hop_peers,
+    );
+    assert!(bad_jump.adopted_partitions.is_empty());
+    assert_eq!(peer3.stats().entries_dropped_count_limit, 4);
+    // Primary 0 pushing MAX_REMOTE_COUNT + 1 is accepted on 1-hop peer 3.
+    let corr_to_3 = corr_pushes
+        .iter()
+        .find(|m| m.to == 3)
+        .expect("push to 1-hop peer 3");
+    let p3_corr = peer3.handle_peer_message(
+        &wire_roundtrip_control(&corr_to_3.message),
+        4_300,
+        &one_hop_peers,
+    );
+    assert_eq!(p3_corr.adopted_partitions, vec![0]);
+    assert_eq!(peer3.table().get(0).unwrap().entry(), &corrected);
+
+    // Multi-hop / empty-feeder relay convergence for normal primary correction
+    // (`count = 5 -> 6`) across a non-holder relay chain `0 -> 3 -> 5`.
+    let own_p1 = make_entry(1, 0, 2, Some(3), Some(0), &[0, 1, 2]);
+    let (m1, p1_pushes) = holder0.note_own_partition(own_p1.clone(), &[3]).unwrap();
+    assert_eq!(m1, Merged::Adopted);
+    let p3_p1 = peer3.handle_peer_message(
+        &wire_roundtrip_control(&p1_pushes[0].message),
+        5_000,
+        &[0, 1, 2, 5],
+    );
+    assert_eq!(p3_p1.adopted_partitions, vec![1]);
+    let e5_p1 = empty5.handle_peer_message(
+        &wire_roundtrip_control(&p3_p1.outbound[0].message),
+        5_000,
+        &empty5_peers,
+    );
+    assert_eq!(e5_p1.adopted_partitions, vec![1]);
+
+    // Poison empty5 and peer3 (via member 2 sending wrong high entry with count = 5).
+    let wrong_p1 = make_entry(1, 5, 9, Some(1), Some(2), &[0, 1, 2]);
+    let p3_poison = peer3.handle_peer_message(
+        &wire_roundtrip_control(&push_from(209209, 2, &[&wrong_p1], &[])),
+        5_100,
+        &[0, 1, 2, 5],
+    );
+    assert_eq!(p3_poison.adopted_partitions, vec![1]);
+    empty5.handle_peer_message(
+        &wire_roundtrip_control(&p3_poison.outbound[0].message),
+        5_100,
+        &empty5_peers,
+    );
+    // Primary 0 learns wrong_p1 from non-member 4 -> refused on holder, arms disagreement.
+    holder0.handle_peer_message(
+        &wire_roundtrip_control(&push_from(209209, 4, &[&wrong_p1], &[])),
+        5_200,
+        &[1, 2, 3, 4],
+    );
+    assert_eq!(holder0.table().get(1).unwrap().entry(), &own_p1);
+    assert!(holder0.disagrees_with_own(&own_p1));
+    let (c1, c1_pushes) = holder0.correct_own_partition(own_p1.clone(), &[3]).unwrap();
+    assert_eq!(c1, Merged::Adopted);
+    assert_eq!(holder0.table().get(1).unwrap().entry().count(), 6);
+    // Propagates cleanly 0 -> 3 -> 5 (empty multi-hop feeder).
+    let p3_healed = peer3.handle_peer_message(
+        &wire_roundtrip_control(&c1_pushes[0].message),
+        5_300,
+        &[0, 1, 2, 5],
+    );
+    assert_eq!(p3_healed.adopted_partitions, vec![1]);
+    let e5_healed = empty5.handle_peer_message(
+        &wire_roundtrip_control(&p3_healed.outbound[0].message),
+        5_300,
+        &empty5_peers,
+    );
+    assert_eq!(e5_healed.adopted_partitions, vec![1]);
+    assert_eq!(empty5.table().get(1).unwrap().entry().count(), 6);
+    assert_eq!(
+        empty5.table().get(1).unwrap().entry().epoch(),
+        own_p1.epoch()
+    );
+
+    // Dropping a held partition via set_held_partitions clears holder authority.
+    holder0.set_held_partitions(BTreeSet::new());
+    let after_release = holder0.handle_peer_message(
+        &wire_roundtrip_control(&push_from(
+            209209,
+            4,
+            &[&make_entry(1, 7, 10, Some(1), Some(4), &[4, 5])],
+            &[],
+        )),
+        6_000,
+        &[3, 4],
+    );
+    assert_eq!(after_release.adopted_partitions, vec![1]);
+
+    // Persisted fleet.hints entries above MAX_REMOTE_COUNT are dropped at load time.
+    let sim = SimDisk::new(209, SimClock::new(0));
+    let dir = sim.dir("hints");
+    let mut poisoned_hints = Table::new(fleet.partitions).unwrap();
+    let bad_hint = make_entry(2, MAX_REMOTE_COUNT + 1, 9, Some(1), Some(4), &[4, 5, 0]);
+    let good_hint = make_entry(3, 2, 4, Some(2), Some(1), &[1, 2, 3]);
+    poisoned_hints.merge(bad_hint, Source::Sent).unwrap();
+    poisoned_hints
+        .merge(good_hint.clone(), Source::Sent)
+        .unwrap();
+    save_fleet_hints(&*dir, fleet.cluster_id, &poisoned_hints).unwrap();
+
+    let loaded = PlacementGossip::from_fleet(
+        0,
+        &f0,
+        Vec::new(),
+        Some(&*dir),
+        None,
+        GossipConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(loaded.stats().entries_dropped_count_limit, 1);
+    assert_eq!(loaded.table().get(2).unwrap().source(), Source::Formation);
+    assert_eq!(loaded.table().get(3).unwrap().entry(), &good_hint);
+    assert_eq!(loaded.table().get(3).unwrap().source(), Source::Hint);
+    assert!(loaded.is_dirty());
 }
