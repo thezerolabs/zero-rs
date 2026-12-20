@@ -834,6 +834,7 @@ dependencies = [
  "zero-rs-io",
  "zero-rs-jmap",
  "zero-rs-mqtt",
+ "zero-rs-runtime",
  "zero-rs-seal",
  "zero-rs-smtp",
  "zero-rs-state",
@@ -933,6 +934,24 @@ dependencies = [
  "bytes",
  "zero-rs-core",
  "zero-rs-gateway",
+]
+
+[[package]]
+name = "zero-rs-runtime"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "getrandom 0.4.3",
+ "zero-rs-archive",
+ "zero-rs-base",
+ "zero-rs-blob",
+ "zero-rs-cluster",
+ "zero-rs-core",
+ "zero-rs-engine",
+ "zero-rs-io",
+ "zero-rs-state",
+ "zero-rs-store",
+ "zero-rs-wal",
 ]
 
 [[package]]

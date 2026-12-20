@@ -48,6 +48,9 @@ zr-jmap = { package = "zero-rs-jmap", path = "../protocols/jmap" }
 zr-auth = { package = "zero-rs-auth", path = "../ext/auth" }
 zr-seal = { package = "zero-rs-seal", path = "../ext/seal" }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+zr-runtime = { package = "zero-rs-runtime", path = "../crates/runtime" }
+
 [profile.release]
 debug = 1
 
@@ -324,6 +327,13 @@ bench = false
 [[bin]]
 name = "fuzz_archive_manifest"
 path = "fuzz_targets/fuzz_archive_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_control_frame"
+path = "fuzz_targets/fuzz_control_frame.rs"
 test = false
 doc = false
 bench = false

@@ -37,9 +37,10 @@ use std::convert::Infallible;
 use zr_base::chain::siphash24;
 use zr_core::{Lsn, Records};
 use zr_wal::segments::{
-    BatchMark, HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, Mark, ReplicaSegment, Scanned,
-    Step, check_replica_frame, check_replica_frame_with_mark, class_log, encode_replica_frame,
-    encode_replica_frame_with_mark, replica_frame_batch, scan_segment,
+    Anchor, BatchMark, Classed, HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, Mark,
+    ReplicaSegment, Scanned, Step, check_replica_frame, check_replica_frame_with_mark, class_log,
+    class_log_with, encode_replica_frame, encode_replica_frame_with_mark, replica_frame_batch,
+    scan_segment,
 };
 use zr_wal::{BatchHeader, LogSecret, encode_batch};
 
@@ -168,15 +169,55 @@ fn scan(layout: Layout, segment_units: u32, seq: u64, bodies_from: u64, bytes: &
     seen
 }
 
+/// Whether `classed.batches` covers every position in `(base + 1)..=commit_lsn`.
+fn covers_range(classed: &Classed, base: u64, commit_lsn: u64) -> bool {
+    if commit_lsn <= base {
+        return true;
+    }
+    let mut next = base.saturating_add(1);
+    for (i, batch) in classed.batches.iter().enumerate() {
+        let last = match batch.header {
+            Some(h) => h.last().0,
+            None => classed
+                .batches
+                .get(i + 1)
+                .map(|b| b.first - 1)
+                .unwrap_or_else(|| classed.last.unwrap_or(batch.first)),
+        };
+        if last < next {
+            continue;
+        }
+        if batch.first > next {
+            return false;
+        }
+        next = last.saturating_add(1);
+        if next > commit_lsn {
+            return true;
+        }
+    }
+    false
+}
+
 /// What a start makes of the files scanned: no panic, and when it does not
 /// give up, an answer that holds together.
-fn class(layout: Layout, segment_units: u32, seen: &[Scanned]) {
-    let Ok(classed) = class_log(layout, segment_units, seen) else {
+fn class(
+    layout: Layout,
+    segment_units: u32,
+    seen: &[Scanned],
+    anchor: &Anchor,
+    sound_commit: Option<u64>,
+) {
+    let result = if *anchor == Anchor::default() {
+        class_log(layout, segment_units, seen)
+    } else {
+        class_log_with(layout, segment_units, seen, anchor)
+    };
+    let Ok(classed) = result else {
         return;
     };
     let unit = layout.unit() as u64;
     let mut before = None;
-    for batch in &classed.batches {
+    for (i, batch) in classed.batches.iter().enumerate() {
         assert!(
             before.is_none_or(|b| batch.first > b),
             "the batches kept are out of order"
@@ -185,6 +226,26 @@ fn class(layout: Layout, segment_units: u32, seen: &[Scanned]) {
         assert!(batch.seg < seen.len() && batch.at >= 1);
         assert!(!batch.intact || batch.header.is_some());
         assert!(batch.header.is_none_or(|h| h.first.0 == batch.first));
+        // A batch without a header whose end reaches past `anchor.base` is
+        // relabeled to start above the floor.
+        if batch.header.is_none() {
+            let end = classed
+                .batches
+                .get(i + 1)
+                .map(|next| next.first - 1)
+                .unwrap_or_else(|| {
+                    if classed.open {
+                        u64::MAX
+                    } else {
+                        classed.last.unwrap_or(0)
+                    }
+                });
+            assert!(
+                end <= anchor.base || batch.first > anchor.base,
+                "headerless batch {batch:?} reaching {end} starts at or below base {}",
+                anchor.base
+            );
+        }
     }
     assert!(!classed.open || classed.hash.is_none());
     for step in &classed.steps {
@@ -212,6 +273,21 @@ fn class(layout: Layout, segment_units: u32, seen: &[Scanned]) {
         assert!(seg < seen.len() && (1..segment_units).contains(&at));
     }
     assert!(classed.prepared.is_none_or(|seg| seg < seen.len()));
+    assert!(classed.beyond.iter().all(|seg| *seg < seen.len()));
+    if let Some(commit_lsn) = sound_commit {
+        assert!(
+            classed.last.is_some_and(|last| last >= commit_lsn),
+            "classed log ended at {:?}, below sound commit {commit_lsn} (base {})",
+            classed.last,
+            anchor.base
+        );
+        assert!(
+            covers_range(&classed, anchor.base, commit_lsn),
+            "kept batches {:?} do not cover {}..={commit_lsn}",
+            classed.batches,
+            anchor.base.saturating_add(1)
+        );
+    }
 }
 
 // Any bytes.
@@ -220,8 +296,27 @@ fn any_bytes(input: &mut Input<'_>, layout: Layout) {
     let seq = u64::from(input.byte());
     let bodies_from = u64::from(input.byte());
     let segment_units = MIN_SEGMENT_UNITS + u32::from(input.byte() % 8);
-    let seen = scan(layout, segment_units, seq, bodies_from, input.rest());
-    class(layout, segment_units, &[seen]);
+    let rest = input.rest();
+    let seen = scan(layout, segment_units, seq, bodies_from, rest);
+    class(
+        layout,
+        segment_units,
+        std::slice::from_ref(&seen),
+        &Anchor::default(),
+        None,
+    );
+    // Also exercise `class_log_with` using an anchor derived from the prefix
+    // without shifting the bytes scanned above.
+    let base = seq % 5;
+    let base_hash = (bodies_from & 1 == 0).then_some(bodies_from);
+    let commit = (bodies_from & 2 != 0)
+        .then_some((base.saturating_add(1 + u64::from(segment_units % 4)), seq));
+    let anchor = Anchor {
+        base,
+        base_hash,
+        commit,
+    };
+    class(layout, segment_units, &[seen], &anchor, None);
 }
 
 // The segment header.
@@ -449,12 +544,27 @@ enum Head {
     Unknown,
 }
 
+/// A frame recorded while building a synthetic log, used to construct sound
+/// [`Anchor`] values from the actual chain.
+#[derive(Copy, Clone)]
+struct BuiltChainFrame {
+    seg: usize,
+    at: u32,
+    first: u64,
+    last: u64,
+    hash: u64,
+}
+
 /// A file built here: its bytes, its first unit, and the units after it
 /// up to the first whose reading is not known here.
 struct BuiltFile {
     bytes: Vec<u8>,
     head: Head,
     units: Vec<Built>,
+    frames: Vec<BuiltChainFrame>,
+    /// Whether every header, mark, and non-frame unit written into this file
+    /// stays consistent with the log chain built so far.
+    consistent: bool,
 }
 
 fn build_file(
@@ -462,6 +572,7 @@ fn build_file(
     layout: Layout,
     segment_units: u32,
     seq: u64,
+    seg_idx: usize,
     end: &mut End,
 ) -> BuiltFile {
     let unit = layout.unit();
@@ -474,6 +585,7 @@ fn build_file(
         prev_chain_hash: end.hash,
     };
     let mut bytes = Vec::new();
+    let mut consistent = true;
     let mut head = match input.byte() % 4 {
         0 | 1 => {
             named.encode(layout, &mut bytes);
@@ -485,6 +597,7 @@ fn build_file(
         }
         _ => {
             // A header that says something else, with a byte changed.
+            consistent = false;
             let other = ReplicaSegment {
                 seq: seq.wrapping_add(u64::from(input.byte() % 2)),
                 first: Lsn(input.u64().max(1)),
@@ -497,6 +610,7 @@ fn build_file(
         }
     };
     let mut units = vec![Built::Inside];
+    let mut chain_frames = Vec::new();
     // How many units are known: all of them until something is written
     // whose reading is not known here.
     let mut known: Option<usize> = None;
@@ -517,6 +631,7 @@ fn build_file(
             }
             1 => {
                 // Bytes of the input's own.
+                consistent = false;
                 known.get_or_insert(units.len());
                 let noise = input.piece();
                 let noise = &noise[..noise.len().min(unit)];
@@ -530,14 +645,19 @@ fn build_file(
                 for _ in 0..1 + input.below(3) {
                     records.push(input.piece());
                 }
-                let first = match input.byte() % 4 {
+                let first_choice = input.byte() % 4;
+                let first = match first_choice {
                     0 => input.u64(),
                     _ => end.pos.saturating_add(1),
                 };
-                let parent = match input.byte() % 4 {
+                let parent_choice = input.byte() % 4;
+                let parent = match parent_choice {
                     0 => input.u64(),
                     _ => end.hash,
                 };
+                if first_choice == 0 || parent_choice == 0 {
+                    consistent = false;
+                }
                 let view = u64::from(input.byte());
                 if first == 0 || first.checked_add(records.len() as u64).is_none() {
                     continue;
@@ -580,16 +700,27 @@ fn build_file(
                     header,
                     mark: BatchMark::Plain,
                 });
+                chain_frames.push(BuiltChainFrame {
+                    seg: seg_idx,
+                    at,
+                    first: header.first.0,
+                    last: header.last().0,
+                    hash: header.hash(),
+                });
                 bytes.extend_from_slice(&frame);
                 end.pos = header.last().0;
                 end.hash = header.hash();
             }
             5 | 6 => {
                 let open = input.byte().is_multiple_of(8);
-                let through = match input.byte() % 4 {
+                let through_choice = input.byte() % 4;
+                let through = match through_choice {
                     0 => input.u64().min(u64::MAX - 1),
                     _ => end.pos,
                 };
+                if through_choice == 0 {
+                    consistent = false;
+                }
                 let ends = match input.byte() % 4 {
                     0 => size,
                     1 => place + (1 + input.below(room) as u64) * unit as u64,
@@ -610,6 +741,7 @@ fn build_file(
             }
             7 => {
                 // A whole mark of another place.
+                consistent = false;
                 let (seq, at) = if input.bool() {
                     (seq.wrapping_add(1), place)
                 } else {
@@ -641,6 +773,7 @@ fn build_file(
             bytes.resize(whole * unit, 0);
         }
         _ => {
+            consistent = false;
             let cut = input.below(bytes.len() + 1);
             bytes.truncate(cut);
         }
@@ -662,8 +795,18 @@ fn build_file(
     units.truncate(known);
     if bytes.len() < unit {
         head = Head::Unknown;
+        consistent = false;
     }
-    BuiltFile { bytes, head, units }
+    if bytes.len() != segment_units as usize * unit {
+        consistent = false;
+    }
+    BuiltFile {
+        bytes,
+        head,
+        units,
+        frames: chain_frames,
+        consistent,
+    }
 }
 
 /// Checks that the scan saw each unit known here as it was built.
@@ -718,19 +861,120 @@ fn built_log(input: &mut Input<'_>, layout: Layout) {
     let files = 1 + input.below(3);
     let first_seq = u64::from(input.byte() % 4);
     let bodies_from = u64::from(input.byte() % 8);
+    let start_pos = u64::from(input.byte() % 4);
+    let start_hash = u64::from(input.byte());
     let mut end = End {
-        pos: u64::from(input.byte() % 4),
-        hash: u64::from(input.byte()),
+        pos: start_pos,
+        hash: start_hash,
     };
     let mut seen = Vec::new();
+    let mut chain = Vec::new();
+    let mut consistent = true;
     for i in 0..files {
         let seq = first_seq + i as u64;
-        let file = build_file(input, layout, segment_units, seq, &mut end);
+        let file = build_file(input, layout, segment_units, seq, i, &mut end);
         let scanned = scan(layout, segment_units, seq, bodies_from, &file.bytes);
         agree(&scanned, &file, bodies_from);
+        consistent &= file.consistent;
+        chain.extend(file.frames);
         seen.push(scanned);
     }
-    class(layout, segment_units, &seen);
+    // Always keep `class_log` (`Anchor::default()`) exercised.
+    class(layout, segment_units, &seen, &Anchor::default(), None);
+
+    // Build an extra `Anchor` from trailing bytes so existing seeds stay valid.
+    if input.is_empty() {
+        return;
+    }
+    let mode = input.byte() % 5;
+    let is_whole_in_seen = |f: &BuiltChainFrame| {
+        seen[f.seg].items.iter().any(|item| {
+            item.at == f.at
+                && matches!(
+                    item.kind,
+                    ItemKind::Frame {
+                        header,
+                        whole: true,
+                        ..
+                    } if header.last().0 == f.last && header.hash() == f.hash
+                )
+        })
+    };
+    let is_present_in_seen = |f: &BuiltChainFrame| {
+        seen[f.seg].items.iter().any(|item| {
+            item.at <= f.at && f.at < item.at + item.units && item.kind != ItemKind::Zero
+        })
+    };
+    let (anchor, sound_commit) = match mode {
+        0 => (Anchor::default(), None),
+        1 => {
+            let base = 1 + u64::from(input.byte());
+            let base_hash = input.bool().then(|| input.u64());
+            (
+                Anchor {
+                    base,
+                    base_hash,
+                    commit: None,
+                },
+                None,
+            )
+        }
+        2 => {
+            let base = 1 + u64::from(input.byte());
+            let base_hash = input.bool().then(|| input.u64());
+            let c = input.u64();
+            let hc = input.u64();
+            (
+                Anchor {
+                    base,
+                    base_hash,
+                    commit: Some((c, hc)),
+                },
+                None,
+            )
+        }
+        3 | 4 => {
+            let whole_frames: Vec<&BuiltChainFrame> =
+                chain.iter().filter(|f| is_whole_in_seen(f)).collect();
+            let Some(commit_frame) = whole_frames
+                .get(input.below(whole_frames.len().max(1)))
+                .copied()
+            else {
+                return;
+            };
+            let (base, base_hash, base_aligned) = if mode == 4 && input.bool() {
+                // Non-zero base from an earlier chain frame strictly below commit.
+                let earlier: Vec<&BuiltChainFrame> = chain
+                    .iter()
+                    .filter(|f| f.last < commit_frame.last)
+                    .collect();
+                if let Some(b) = earlier.get(input.below(earlier.len().max(1))).copied() {
+                    (b.last, Some(b.hash), true)
+                } else {
+                    (start_pos, Some(start_hash), true)
+                }
+            } else if mode == 4 {
+                let b = 1 + u64::from(input.byte());
+                (b, input.bool().then(|| input.u64()), false)
+            } else {
+                (start_pos, Some(start_hash), true)
+            };
+            let anchor = Anchor {
+                base,
+                base_hash,
+                commit: Some((commit_frame.last, commit_frame.hash)),
+            };
+            let no_zero_hole = chain
+                .iter()
+                .filter(|f| f.last > base && f.first <= commit_frame.first)
+                .all(is_present_in_seen);
+            let sound = (consistent && base_aligned && commit_frame.last > base && no_zero_hole)
+                .then_some(commit_frame.last);
+            (anchor, sound)
+        }
+        _ => unreachable!(),
+    };
+    class(layout, segment_units, &seen, &anchor, sound_commit);
 }
 
 // Seeds.
@@ -898,11 +1142,58 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let mut s = Script::new();
     s.byte(0).byte(0).byte(1).byte(0).byte(0).raw(&file);
     seeds.push(s.build());
+
+    // Anchor seed: non-zero `base` with `base_hash` on a valid two-frame log.
+    let mut s = log_script(0, 10, 1);
+    s.byte(0);
+    mark_script(&mut s, 2, false);
+    frame_script(&mut s, &small, 2);
+    mark_script(&mut s, 1, true);
+    mark_script(&mut s, 2, false);
+    frame_script(&mut s, &small, 2);
+    mark_script(&mut s, 1, true);
+    s.byte(8).byte(1);
+    // mode = 1, base = 2 (1 + 1), base_hash = Some(0x1234)
+    s.byte(1).byte(1).byte(1).u64(0x1234);
+    seeds.push(s.build());
+
+    // Anchor seed: `commit_claim` tail where frame 3 is whole past a damaged
+    // frame 2 and zero unit U, so `class_log` stops open at pos 2 while
+    // `anchor.commit` recovers through frame 3.
+    let mut s = log_script(0, 10, 1);
+    s.byte(0);
+    mark_script(&mut s, 2, false);
+    frame_script(&mut s, &small, 2); // unit 2: pos 1 (whole)
+    mark_script(&mut s, 2, true); // unit 3: through=1, end=unit 5 (so U=unit 5)
+    frame_script(&mut s, &small, 0).u16(700).byte(3); // unit 4: pos 2 (body damaged)
+    s.byte(0).byte(0); // unit 5: zero run of length 1 (U is zero)
+    frame_script(&mut s, &small, 2); // unit 6: pos 3 (whole, beyond U)
+    s.byte(8).byte(1);
+    // mode = 3, commit_idx = 1 (second whole frame: pos 3)
+    s.byte(3).byte(1);
+    seeds.push(s.build());
+
+    // Anchor seed: open mark at/below a trusted `base` with `anchor.commit`
+    // set and non-zero bytes after it (exercises the base-floor clear path).
+    let mut s = log_script(0, 10, 1);
+    s.byte(0);
+    mark_script(&mut s, 2, false);
+    frame_script(&mut s, &small, 2); // unit 2: pos 1 (whole)
+    // unit 3: open mark (through=1, end=unit 4)
+    s.byte(5).byte(0).byte(1).byte(1).byte(0).byte(0);
+    // unit 4: non-zero bytes after the open mark
+    s.byte(1).piece(b"stray bytes after open mark");
+    s.byte(8).byte(1);
+    // mode = 2, base = 1 (1 + 0), base_hash = Some(0x55), commit = Some((1, 0x999))
+    s.byte(2).byte(0).byte(1).u64(0x55).u64(1).u64(0x999);
+    seeds.push(s.build());
     seeds
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn every_seed_runs_and_the_seeds_reach_every_kind_of_input() {
         let seeds = super::seeds();
@@ -916,5 +1207,127 @@ mod tests {
         for seed in &seeds {
             super::run(seed);
         }
+    }
+
+    #[test]
+    fn anchor_seeds_reach_commit_claim_and_open_mark_below_base() {
+        let layout = Layout::new(UNITS[0], LogSecret::new(SECRET)).expect("valid unit");
+        let small = vec![0x5a; 900];
+        let mut records = Records::new();
+        records.push(&small);
+        let mut b1 = Vec::new();
+        encode_batch(&mut b1, Lsn(1), 1, 0, &records);
+        let mut f1 = Vec::new();
+        let h1 = encode_replica_frame(&mut f1, layout, &b1).expect("frame 1");
+        let mut b2 = Vec::new();
+        encode_batch(&mut b2, Lsn(2), 1, h1.hash(), &records);
+        let mut f2 = Vec::new();
+        let h2 = encode_replica_frame(&mut f2, layout, &b2).expect("frame 2");
+        let mut b3 = Vec::new();
+        encode_batch(&mut b3, Lsn(3), 1, h2.hash(), &records);
+        let mut f3 = Vec::new();
+        let h3 = encode_replica_frame(&mut f3, layout, &b3).expect("frame 3");
+
+        // Verify commit_claim recovers frame 3 past damaged frame 2 and zero U.
+        let unit = layout.unit() as u64;
+        let seg_units = 10u32;
+        let mut bytes = Vec::new();
+        ReplicaSegment {
+            seq: 1,
+            first: Lsn(1),
+            size: u64::from(seg_units) * unit,
+            cluster_id: CLUSTER,
+            prev_chain_hash: 0,
+        }
+        .encode(layout, &mut bytes);
+        Mark {
+            through: 0,
+            hash: 0,
+            open: false,
+            seq: 1,
+            at: unit,
+            end: 3 * unit,
+            copies: Vec::new(),
+        }
+        .encode(layout, &mut bytes);
+        bytes.extend_from_slice(&f1);
+        Mark {
+            through: 1,
+            hash: h1.hash(),
+            open: false,
+            seq: 1,
+            at: 3 * unit,
+            end: 5 * unit,
+            copies: Vec::new(),
+        }
+        .encode(layout, &mut bytes);
+        f2[700] ^= 0xff;
+        bytes.extend_from_slice(&f2);
+        bytes.resize(bytes.len() + layout.unit(), 0); // zero U at unit 5
+        bytes.extend_from_slice(&f3);
+        bytes.resize(seg_units as usize * layout.unit(), 0);
+        let scanned = scan(layout, seg_units, 1, 0, &bytes);
+        let without = class_log(layout, seg_units, std::slice::from_ref(&scanned)).expect("ok");
+        assert_eq!(without.last, Some(2));
+        assert!(without.open);
+        let anchor = Anchor {
+            base: 0,
+            base_hash: Some(0),
+            commit: Some((3, h3.hash())),
+        };
+        let with = class_log_with(layout, seg_units, &[scanned], &anchor).expect("ok");
+        assert_eq!(with.last, Some(3));
+        assert!(!with.open);
+        assert!(covers_range(&with, 0, 3));
+
+        // Verify open mark at/below trusted base with non-zero bytes clears from mark.
+        let mut bytes2 = Vec::new();
+        ReplicaSegment {
+            seq: 1,
+            first: Lsn(1),
+            size: u64::from(seg_units) * unit,
+            cluster_id: CLUSTER,
+            prev_chain_hash: 0,
+        }
+        .encode(layout, &mut bytes2);
+        Mark {
+            through: 0,
+            hash: 0,
+            open: false,
+            seq: 1,
+            at: unit,
+            end: 3 * unit,
+            copies: Vec::new(),
+        }
+        .encode(layout, &mut bytes2);
+        bytes2.extend_from_slice(&f1);
+        Mark {
+            through: 1,
+            hash: 0,
+            open: true,
+            seq: 1,
+            at: 3 * unit,
+            end: 4 * unit,
+            copies: Vec::new(),
+        }
+        .encode(layout, &mut bytes2);
+        let stray_at = bytes2.len();
+        bytes2.resize(stray_at + layout.unit(), 0);
+        bytes2[stray_at] = 0x7e;
+        bytes2.resize(seg_units as usize * layout.unit(), 0);
+        let scanned2 = scan(layout, seg_units, 1, 0, &bytes2);
+        let anchor2 = Anchor {
+            base: 1,
+            base_hash: Some(h1.hash()),
+            commit: Some((1, h1.hash())),
+        };
+        let with2 = class_log_with(layout, seg_units, &[scanned2], &anchor2).expect("ok");
+        assert_eq!(with2.last, Some(1));
+        assert!(
+            with2
+                .steps
+                .iter()
+                .any(|s| matches!(s, Step::Shorten { seg: 0, units: 3 }))
+        );
     }
 }

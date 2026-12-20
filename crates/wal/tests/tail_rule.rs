@@ -43,8 +43,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use zr_core::{Lsn, Records};
 
 use zero_rs_wal::segments::{
-    BatchMark, Classed, HeaderCopy, Item, ItemKind, Layout, Mark, ReplicaSegment, Scanned, Step,
-    class_log, encode_replica_frame, frame_fits, scan_segment,
+    Anchor, BatchMark, Classed, HeaderCopy, Item, ItemKind, Layout, Mark, ReplicaSegment, Scanned,
+    Step, class_log, class_log_with, encode_replica_frame, frame_fits, scan_segment,
 };
 use zero_rs_wal::{BatchHeader, LogSecret, encode_batch};
 
@@ -1101,6 +1101,117 @@ impl Run {
         held
     }
 
+    /// Whether `classed.batches` covers every position in `(base + 1)..=commit_lsn`.
+    fn covers_range(classed: &Classed, base: u64, commit_lsn: u64) -> bool {
+        if commit_lsn <= base {
+            return true;
+        }
+        let mut next = base.saturating_add(1);
+        for (i, batch) in classed.batches.iter().enumerate() {
+            let last = match batch.header {
+                Some(h) => h.last().0,
+                None => classed
+                    .batches
+                    .get(i + 1)
+                    .map(|b| b.first - 1)
+                    .unwrap_or_else(|| classed.last.unwrap_or(batch.first)),
+            };
+            if last < next {
+                continue;
+            }
+            if batch.first > next {
+                return false;
+            }
+            next = last.saturating_add(1);
+            if next > commit_lsn {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluates the same state via `class_log_with` using the trusted
+    /// superblock `Anchor` the store would hold (`commit` at the owed
+    /// committed batch, plus a non-zero `base`/`base_hash` when at least two
+    /// committed batches exist), checking that committed batches up to
+    /// `committed_lsn` are never lost.
+    fn check_anchored(&self, w: &World, scans: &[Scanned]) {
+        let truth = &w.truth;
+        let owed = truth
+            .cut
+            .map_or(truth.answered, |keep| keep.min(truth.answered));
+        if owed == 0 {
+            return;
+        }
+        let commit_frame = &self.book.frames[truth.log[owed - 1] as usize];
+        let committed_lsn = commit_frame.header.last().0;
+        let committed_hash = commit_frame.header.hash();
+        let anchor0 = Anchor {
+            base: 0,
+            base_hash: Some(0),
+            commit: Some((committed_lsn, committed_hash)),
+        };
+        let classed0 = match class_log_with(layout(), self.n, scans, &anchor0) {
+            Ok(c) => c,
+            Err(unsound) => self.fail(
+                w,
+                &format!("start with commit anchor {anchor0:?} gives up: {unsound}"),
+            ),
+        };
+        let held0 = self.check(w, &classed0);
+        if held0 < owed {
+            self.fail(
+                w,
+                &format!("anchor {anchor0:?} kept {held0} batches, below committed {owed}"),
+            );
+        }
+        if !Self::covers_range(&classed0, 0, committed_lsn) {
+            self.fail(
+                w,
+                &format!(
+                    "anchor {anchor0:?} lost positions in 1..={committed_lsn}: {:?}",
+                    classed0.batches
+                ),
+            );
+        }
+        if owed >= 2 {
+            let base_frame = &self.book.frames[truth.log[0] as usize];
+            let base = base_frame.header.last().0;
+            let base_hash = base_frame.header.hash();
+            let anchor = Anchor {
+                base,
+                base_hash: Some(base_hash),
+                commit: Some((committed_lsn, committed_hash)),
+            };
+            let classed = match class_log_with(layout(), self.n, scans, &anchor) {
+                Ok(c) => c,
+                Err(unsound) => self.fail(
+                    w,
+                    &format!("start with base anchor {anchor:?} gives up: {unsound}"),
+                ),
+            };
+            if classed.last.is_none_or(|last| last < committed_lsn) {
+                self.fail(
+                    w,
+                    &format!(
+                        "anchor {anchor:?} ended at {:?}, below committed {committed_lsn}",
+                        classed.last
+                    ),
+                );
+            }
+            if !Self::covers_range(&classed, base, committed_lsn) {
+                self.fail(
+                    w,
+                    &format!(
+                        "anchor {anchor:?} lost positions in {}..={committed_lsn}: {:?}",
+                        base + 1,
+                        classed.batches
+                    ),
+                );
+            }
+        }
+    }
+
     /// What a start does after classing, as steps, and the store it is
     /// left with.
     fn plan_start(&mut self, scans: &[Scanned], classed: &Classed) -> (Vec<Io>, Store) {
@@ -1242,6 +1353,7 @@ impl Run {
     fn stopped(&mut self, w: &World) {
         let (scans, classed) = self.class(w);
         let held = self.check(w, &classed);
+        self.check_anchored(w, &scans);
         // One damaged unit can leave one batch that is not whole, and it
         // stays so until it is written again or cut away.
         let hurt = classed.batches.iter().filter(|b| !b.intact).count();
@@ -1364,6 +1476,7 @@ impl Run {
         }
         let (scans, classed) = self.class(w);
         let held = self.check(w, &classed);
+        self.check_anchored(w, &scans);
         let (ios, store) = self.plan_start(&scans, &classed);
         let mut up = w.clone();
         for io in &ios {
@@ -1501,6 +1614,7 @@ impl Run {
                 starts += 1;
                 let (scans, classed) = self.class(&torn);
                 let held = self.check(&torn, &classed);
+                self.check_anchored(&torn, &scans);
                 let (ios, store) = self.plan_start(&scans, &classed);
                 if !ios.is_empty() && rng.one_in(4) {
                     let i = rng.below(ios.len());
