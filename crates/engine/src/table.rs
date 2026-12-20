@@ -657,6 +657,8 @@ impl Table {
         self.index_insert(id);
         if self.kinds[kind].ordered {
             self.order_insert(kind, id);
+        } else {
+            self.list_insert(kind, id);
         }
         if let Some(tags) = &self.tags {
             tags.slot(self.entries[id as usize].hash)
@@ -719,6 +721,8 @@ impl Table {
         let kind = e.table as usize;
         if self.kinds[kind].ordered {
             self.order_remove(kind, id);
+        } else {
+            self.list_remove(kind, id);
         }
         self.detach_ops(id);
         self.index_remove(id);
@@ -754,6 +758,33 @@ impl Table {
         e.lsn = lsn.0;
         self.pins.push((id, lsn.0));
         self.clock[id as usize].set(true);
+    }
+
+    // ---- the resident list: a doubly-linked list for unordered tables
+
+    fn list_insert(&mut self, kind: usize, id: u32) {
+        let head = self.kinds[kind].root;
+        self.entries[id as usize].left = NONE;
+        self.entries[id as usize].right = head;
+        if head != NONE {
+            self.entries[head as usize].left = id;
+        }
+        self.kinds[kind].root = id;
+    }
+
+    fn list_remove(&mut self, kind: usize, id: u32) {
+        let prev = self.entries[id as usize].left;
+        let next = self.entries[id as usize].right;
+        if prev != NONE {
+            self.entries[prev as usize].right = next;
+        } else {
+            self.kinds[kind].root = next;
+        }
+        if next != NONE {
+            self.entries[next as usize].left = prev;
+        }
+        self.entries[id as usize].left = NONE;
+        self.entries[id as usize].right = NONE;
     }
 
     // ---- the ordered index: a treap for each table read by range
@@ -1162,7 +1193,7 @@ impl Table {
 
     /// Deletes `from..to`: what is resident in it goes, and the range is
     /// listed with its position until R passes it. A table with no ordered
-    /// index is swept slot by slot.
+    /// index is swept over its resident list.
     pub(crate) fn delete_range(&mut self, table: TableId, from: &[u8], to: &[u8], lsn: Lsn) {
         let kind = self.kind(table);
         if from >= to {
@@ -1186,13 +1217,14 @@ impl Table {
                 }
             }
         } else {
-            for id in 0..self.entries.len() as u32 {
-                if self.entries[id as usize].table as usize == kind && {
-                    let k = self.key(id);
-                    from <= k && k < to
-                } {
-                    self.remove(id);
+            let mut cur = self.kinds[kind].root;
+            while cur != NONE {
+                let next = self.entries[cur as usize].right;
+                let k = self.key(cur);
+                if from <= k && k < to {
+                    self.remove(cur);
                 }
+                cur = next;
             }
         }
         assert!(
@@ -2789,5 +2821,61 @@ mod tests {
         for key in &keys {
             assert_eq!(t.get(T2, key), Look::Known(Some(&b"v"[..])));
         }
+    }
+
+    #[test]
+    fn unordered_delete_range_is_proportional_to_resident_entries_not_table_slots() {
+        let sizes = Sizes {
+            bytes: 256 << 20,
+            pin_bytes: 0,
+            range_slots: 64,
+        };
+        let mut t = Table::new(&specs(), sizes);
+        assert!(
+            t.entries.len() >= 1 << 20,
+            "expected default 1M+ entry slots"
+        );
+
+        // Fill the ordered table with thousands of resident entries so slot scans would be costly.
+        for i in 0..8_000u32 {
+            let k = format!("other/{i:05}");
+            t.put(T1, k.as_bytes(), b"keep", Lsn(1));
+        }
+
+        // Populate a few entries in both unordered tables (`point_only` records and `counters`).
+        for i in 0..32u32 {
+            let k = format!("k/{i:03}");
+            t.put(T2, k.as_bytes(), b"val", Lsn(2));
+            t.add(T3, k.as_bytes(), &[i64::from(i).into(), 1], Lsn(2));
+        }
+
+        let start = std::time::Instant::now();
+        for band in 0..8u32 {
+            let from = format!("k/{:03}", band * 2);
+            let to = format!("k/{:03}", band * 2 + 1);
+            t.delete_range(T2, from.as_bytes(), to.as_bytes(), Lsn(3));
+            t.delete_range(T3, from.as_bytes(), to.as_bytes(), Lsn(3));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "16 unordered delete_range calls took {elapsed:?}"
+        );
+
+        let kind_t3 = t.kind(T3);
+        let mut lanes = [0i128; 2];
+        for i in 0..32u32 {
+            let k = format!("k/{i:03}");
+            let deleted = i < 16 && i % 2 == 0;
+            if deleted {
+                assert_eq!(t.get(T2, k.as_bytes()), Look::Known(None));
+                assert_eq!(t.count(T3, k.as_bytes(), &mut lanes), Look::Known(false));
+                assert!(t.find(kind_t3, k.as_bytes()).is_none());
+            } else {
+                assert_eq!(t.get(T2, k.as_bytes()), Look::Known(Some(&b"val"[..])));
+                assert!(t.find(kind_t3, k.as_bytes()).is_some());
+            }
+        }
+        assert_eq!(t.get(T1, b"other/04000"), Look::Known(Some(&b"keep"[..])));
     }
 }

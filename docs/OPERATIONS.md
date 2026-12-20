@@ -1845,10 +1845,15 @@ enumerated safely.
   `1,024`). Single-blob content corruption in a replication group quarantines
   only the affected blob (`BlobStore::quarantine`), increments
   `Health::blob_damage`, and repairs it from healthy peers without stopping blob
-  workers (`D654`), whereas directory I/O failures (`StoreError::Io`) or a
-  store panic stop the affected store/worker and appear in `/healthz`
-  `blob_workers` (detail in `Health::blob_workers`). Restart the node after
-  diagnosing; if every worker stops, all blob requests fail.
+  workers (`D654`). Out-of-space (`ENOSPC`/`EDQUOT`) while creating or writing
+  an unnamed temporary upload file (`write-*.tmp`) before its sync aborts only
+  that upload with `StoreError::Full` without stopping the store, so sweeping
+  expired staged blobs or freeing space lets subsequent uploads, pins, and
+  sweeps proceed without reopening. By contrast, a failed sync, post-naming or
+  mark-file failure, other directory I/O failure (`StoreError::Io`), or store
+  panic stops the affected store/worker and appears in `/healthz` `blob_workers`
+  (detail in `Health::blob_workers`). Restart the node after diagnosing; if
+  every worker stops, all blob requests fail.
 
 ### Fleet placement, membership, and move operations
 

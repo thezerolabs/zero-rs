@@ -274,8 +274,11 @@
 //! or `save_pinned` fails, the store stops, on every handle: that call and
 //! every later one of those return an error, `contains` returns an error
 //! because the store can no longer vouch for what is durable, and no new
-//! name is given. `read` keeps working. Opening the store again starts from
-//! what the directory really holds.
+//! name is given. Out-of-space (`ENOSPC` / `EDQUOT`) while creating or
+//! writing an unnamed temporary upload file (`write-*.tmp`) before its sync
+//! is the exception: that upload is aborted with [`StoreError::Full`] and
+//! the store stays open. `read` keeps working. Opening the store again
+//! starts from what the directory really holds.
 
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
@@ -537,6 +540,22 @@ fn stopped() -> StoreError {
     StoreError::Io(io::Error::other(
         "the blob store stopped after an earlier storage error and must be opened again",
     ))
+}
+
+/// Whether `e` reports that storage has no space or quota left (`ENOSPC` / `EDQUOT`).
+fn is_space_full(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
+fn write_temp_err(e: io::Error) -> PublishError {
+    if is_space_full(&e) {
+        PublishError::Full(e.to_string())
+    } else {
+        PublishError::Io(e)
+    }
 }
 
 fn unknown(id: BlobWriteId) -> StoreError {
@@ -2024,7 +2043,9 @@ impl FileBlobStore {
                     }
                     check = crc32c_append(check, &self.frame);
                     let crc = chunk_crc(header_crc, index, &self.frame);
-                    written.write_at(at + size as u64, &crc.to_le_bytes())?;
+                    written
+                        .write_at(at + size as u64, &crc.to_le_bytes())
+                        .map_err(write_temp_err)?;
                     done += size as u64;
                 }
                 if check != *written_crc {
@@ -2046,12 +2067,14 @@ impl FileBlobStore {
                         Some(chunk) => after_a_chunk.join(before, *chunk),
                         None => Zeros::of(size).join(before, *part),
                     };
-                    written.write_at(file_offset(done) + size, &crc.to_le_bytes())?;
+                    written
+                        .write_at(file_offset(done) + size, &crc.to_le_bytes())
+                        .map_err(write_temp_err)?;
                     done += size;
                 }
             }
         }
-        written.write_at(0, &head)?;
+        written.write_at(0, &head).map_err(write_temp_err)?;
         written.sync()?;
         Ok(())
     }
@@ -2928,6 +2951,10 @@ impl BlobStore for FileBlobStore {
             let room = CHUNK - (at % CHUNK as u64) as usize;
             let (piece, tail) = rest.split_at(room.min(rest.len()));
             if let Err(e) = writing.file.write_at(file_offset(at), piece) {
+                if is_space_full(&e) {
+                    self.abort(id);
+                    return Err(StoreError::Full(e.to_string()));
+                }
                 self.shared.stop();
                 return Err(e.into());
             }
@@ -3041,6 +3068,9 @@ impl BlobStore for FileBlobStore {
             Err(e) => {
                 shared.writing().remove(&id);
                 shared.open_writes.fetch_sub(1, Ordering::SeqCst);
+                if is_space_full(&e) {
+                    return Err(StoreError::Full(e.to_string()));
+                }
                 shared.stop();
                 return Err(e.into());
             }

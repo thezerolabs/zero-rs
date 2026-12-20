@@ -827,6 +827,15 @@ impl DiskViewStore {
         check::check_view_dir_with_clock(dir, clock)
     }
 
+    /// Runs a strictly read-only full offline uncached check on a stopped view
+    /// directory without writing a `DAMAGE` mark.
+    ///
+    /// Existing `DAMAGE` or `DAMAGE.tmp` marks are still reported via
+    /// [`CheckReport::already_marked`].
+    pub fn check_dir_read_only(dir: &dyn Dir) -> Result<CheckReport, StoreError> {
+        check::check_view_dir_inner(dir, &SystemClock::new(), false)
+    }
+
     /// Runs a full uncached check over a backup directory (manifest, `BACKUP`
     /// record, and every block of every named run). Never writes `DAMAGE`.
     pub fn check_backup(backup_dir: &dyn Dir) -> Result<CheckReport, StoreError> {
