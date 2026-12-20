@@ -92,7 +92,7 @@ What each release brought, newest first:
     allocations per command once warm.
   - **Operations and verification:** live TLS/CRL and token key rotation,
     `/healthz`, `/metrics`, `/admin/*`, `zr-ctl` live and offline tools, WAL
-    and blob scrubbing, automated API compatibility checks, 39 fuzz targets
+    and blob scrubbing, automated API compatibility checks, 40 fuzz targets
     (seed-checked on every gate and fuzzed nightly; 12 initial targets recorded
     past 1M inputs in D471), Miri checks, `cargo-deny`, and deterministic
     fault-injection simulators.

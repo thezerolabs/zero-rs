@@ -342,7 +342,7 @@ Each one plugs into an interface that is already there: a check slot, an
   groups of replicas over a simulated network, with partitions, crashes,
   lost disks and damaged snapshot chunks, and holds every replica's log and
   every snapshot to the log the group committed (D374).
-- **`fuzz/`** (`zero-rs-fuzz`) holds 39 fuzz targets, covering the protocol
+- **`fuzz/`** (`zero-rs-fuzz`) holds 40 fuzz targets, covering the protocol
   parsers, wire frames, WAL records and envelopes, superblocks, state-store runs
   and manifests, archive segments and manifests, placement tables, RDMA
   frames, and snapshot, blob and view files, in a workspace of its own (D459).
@@ -362,7 +362,7 @@ crates/     core base io wal state store archive blob engine cluster runtime
 protocols/  http h1 web hcodec h2 h3 mqtt smtp jmap
 ext/        auth tenancy seal sinks
 bench/      zero-rs-bench: benchmarks and sample server/cluster runner
-fuzz/       zero-rs-fuzz: 39 fuzz targets, in a workspace of its own
+fuzz/       zero-rs-fuzz: 40 fuzz targets, in a workspace of its own
 docs/       ARCHITECTURE.md (this file), API.md, ARCHIVE.md, BENCHMARKS.md,
             COMPARISON.md, DECISIONS.md, ERASURE.md, FORMATS.md, GUARANTEES.md,
             OPERATIONS.md, PLACEMENT.md, PROTOCOLS.md, RELEASING.md, SIZING.md,
