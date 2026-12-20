@@ -324,8 +324,9 @@ impl Message {
     }
 
     /// What the checks see of a request to store a blob: a command named
-    /// [`BLOB_STORE`], with no key and no payload. The carrier gives it the
-    /// credential and the early-data mark the request came with.
+    /// [`BLOB_STORE`], with no payload and an empty key by default. The carrier
+    /// gives it the credential, the early-data mark, and optionally a key
+    /// (such as an account id) the request came with.
     pub fn store_blob(request: RequestId) -> Message {
         Message {
             name: Bytes::from_static(BLOB_STORE.as_bytes()),
@@ -334,8 +335,10 @@ impl Message {
     }
 
     /// What the checks see of a request to load a blob: a query named
-    /// [`BLOB_LOAD`], with no key and no payload. The carrier gives it the
-    /// credential and the early-data mark the request came with.
+    /// [`BLOB_LOAD`], with an empty key by default. The carrier gives it the
+    /// credential, the early-data mark, and optionally a key (such as an
+    /// account id) the request came with; the gateway sets its payload to the
+    /// canonical blob id (`<hex>-<len>`) before running checks.
     pub fn load_blob(request: RequestId) -> Message {
         Message {
             name: Bytes::from_static(BLOB_LOAD.as_bytes()),

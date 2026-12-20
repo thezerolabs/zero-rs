@@ -178,6 +178,8 @@ enum Ask {
     },
     /// A blob to be loaded for a download.
     Download {
+        /// The account the URL names.
+        account: String,
         /// The media type the client asked for.
         media_type: String,
         /// The file name the URL names.
@@ -471,7 +473,7 @@ impl JmapBinding {
 
     /// Starts on a download: the blob the URL names is loaded.
     fn download(&self, request: &HttpRequest) -> Step {
-        let Some((blob, name)) = download_target(request.path_str()) else {
+        let Some((account, blob, name)) = download_target(request.path_str()) else {
             return not_found();
         };
         let method = request.method_str();
@@ -481,6 +483,7 @@ impl JmapBinding {
         let accept = request.query_param("accept");
         let media_type = accept.as_deref().and_then(media_type_of);
         let ask = Ask::Download {
+            account,
             media_type: media_type.unwrap_or(OCTETS).to_string(),
             name,
         };
@@ -533,13 +536,16 @@ impl JmapBinding {
                 body.push(b'}');
                 HttpResponse::json(201, body)
             }
-            (Ask::Download { media_type, name }, Reply::Blob { body, .. }) => {
-                HttpResponse::new(200)
-                    .header("content-type", media_type)
-                    .header("content-disposition", disposition(&name))
-                    .header("cache-control", BLOB_CACHING)
-                    .body(body)
-            }
+            (
+                Ask::Download {
+                    media_type, name, ..
+                },
+                Reply::Blob { body, .. },
+            ) => HttpResponse::new(200)
+                .header("content-type", media_type)
+                .header("content-disposition", disposition(&name))
+                .header("cache-control", BLOB_CACHING)
+                .body(body),
             _ => {
                 let detail = "The server gave a reply that does not answer the request.";
                 error::problem(500, error::PLAIN, detail)
@@ -894,6 +900,15 @@ impl HttpBinding for JmapBinding {
     fn held(&self, state: &State) -> usize {
         state.downcast_ref::<Exchange>().map_or(0, Exchange::holds)
     }
+
+    fn blob_key(&self, state: &State) -> Bytes {
+        match state.downcast_ref::<Ask>() {
+            Some(Ask::Upload { account, .. } | Ask::Download { account, .. }) => {
+                Bytes::copy_from_slice(account.as_bytes())
+            }
+            _ => Bytes::new(),
+        }
+    }
 }
 
 /// The largest `maxSizeRequest` advertised for a connection whose guaranteed
@@ -1090,19 +1105,24 @@ fn upload_account(path: &str) -> Option<String> {
     (!account.is_empty()).then_some(account)
 }
 
-/// The blob and the file name of a download URL: an account, a blob id and
-/// a name after [`DOWNLOAD_PATH`]. `None` if there are not three parts, the
-/// account is empty, or the blob id is not one this binding writes.
-fn download_target(path: &str) -> Option<(BlobRef, String)> {
+/// The percent-decoded account, the blob, and the file name of a download URL:
+/// an account, a blob id and a name after [`DOWNLOAD_PATH`]. `None` if there
+/// are not three parts, the account is empty or not UTF-8, or the blob id is
+/// not one this binding writes.
+fn download_target(path: &str) -> Option<(String, BlobRef, String)> {
     let rest = path.strip_prefix(DOWNLOAD_PATH)?;
     let mut parts = rest.split('/');
     let (account, id, name) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() || account.is_empty() {
         return None;
     }
+    let account = String::from_utf8(percent_decode(account.as_bytes(), false).into_owned()).ok()?;
+    if account.is_empty() {
+        return None;
+    }
     let blob = parse_blob_id(id.as_bytes())?;
     let name = String::from_utf8_lossy(&percent_decode(name.as_bytes(), false)).into_owned();
-    Some((blob, name))
+    Some((account, blob, name))
 }
 
 /// The id of a blob, as uploads report it and download URLs carry it: the
@@ -1402,14 +1422,17 @@ mod tests {
             assert_eq!(upload_account(path), None, "{path}");
         }
         let hex = "ab".repeat(32);
-        let (blob, name) =
-            download_target(&format!("/jmap/download/A1/{hex}-3/a%2Fb.txt")).unwrap();
+        let (account, blob, name) =
+            download_target(&format!("/jmap/download/A%2F1/{hex}-3/a%2Fb.txt")).unwrap();
+        assert_eq!(account, "A/1");
         assert_eq!((blob.hex(), blob.len), (hex.clone(), 3));
         assert_eq!(name, "a/b.txt");
-        let (_, name) = download_target(&format!("/jmap/download/A1/{hex}-3/")).unwrap();
+        let (account, _, name) = download_target(&format!("/jmap/download/A1/{hex}-3/")).unwrap();
+        assert_eq!(account, "A1");
         assert_eq!(name, "");
         for path in [
             format!("/jmap/download//{hex}-3/n"),
+            format!("/jmap/download/%ff/{hex}-3/n"),
             format!("/jmap/download/A1/{hex}-3"),
             format!("/jmap/download/A1/{hex}-3/n/m"),
             format!("/jmap/download/A1/{hex}/n"),

@@ -101,17 +101,21 @@ pub const ROUTING_SEED: RoutingSeed = RoutingSeed::from_bytes(*b"zero-rs bench 0
 pub struct Report {
     /// What was run.
     pub name: String,
-    /// Commands answered.
+    /// Commands accepted.
     pub ops: u64,
-    /// Commands that were refused or rejected.
+    /// Commands that were not accepted (refused, rejected, or unanswered).
     pub failed: u64,
     /// The commands that were not accepted, counted by the reason: the
-    /// refusal code, or `Rejected`. Empty where the reason is not known.
+    /// refusal code, `Rejected`, or `unanswered`. Empty where the reason is
+    /// not known.
     pub refused: BTreeMap<String, u64>,
     /// How long the run took.
     pub elapsed: Duration,
-    /// Latencies, in nanoseconds.
+    /// Latencies of accepted commands, in nanoseconds.
     pub latency: Histogram,
+    /// Latencies of commands that were not accepted (refused, rejected, or
+    /// failed), in nanoseconds.
+    pub refused_latency: Histogram,
     /// The most commands the run has on their way at a time: its callers
     /// times what each keeps on its way. `None` for the open loop, which
     /// sends at its rate however many are on their way.
@@ -119,9 +123,15 @@ pub struct Report {
 }
 
 impl Report {
-    /// Commands answered per second.
+    /// Commands accepted per second.
     pub fn rate(&self) -> f64 {
         self.ops as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// Whether this run had zero failed (refused, rejected, or unanswered)
+    /// commands, making its throughput and latency comparable.
+    pub fn comparable(&self) -> bool {
+        self.failed == 0
     }
 
     /// The mean latency, in seconds, times the commands answered per
@@ -163,6 +173,9 @@ impl fmt::Display for Report {
                 .map(|(reason, n)| format!("{reason} {n}"))
                 .collect();
             write!(f, " ({})", why.join(", "))?;
+        }
+        if !self.comparable() {
+            write!(f, " [not comparable]")?;
         }
         writeln!(f)?;
         writeln!(
@@ -240,9 +253,10 @@ fn tally(outcome: &Outcome<Ledger>, refused: &mut BTreeMap<String, u64>) {
     *refused.entry(why).or_default() += 1;
 }
 
-/// What one caller or client of a run measured: commands answered, commands
-/// that failed, latencies, and why commands failed where that is known.
-type ClientShare = (u64, u64, Histogram, BTreeMap<String, u64>);
+/// What one caller or client of a run measured: commands accepted, commands
+/// that failed, accepted latencies, non-accepted latencies, and why commands
+/// failed where that is known.
+type ClientShare = (u64, u64, Histogram, Histogram, BTreeMap<String, u64>);
 
 /// One caller of a closed loop: keeps `depth` commands on their way, and
 /// never less than one, until `deadline`, and then waits for the last of
@@ -264,6 +278,7 @@ fn keep_on_their_way_from<S>(
     mut answered: impl FnMut(S, &Outcome<Ledger>),
 ) -> ClientShare {
     let mut latency = Histogram::new();
+    let mut refused_latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut refused = BTreeMap::new();
     let mut waiting: VecDeque<(Instant, S, Call<Outcome<Ledger>>)> = VecDeque::new();
@@ -282,16 +297,19 @@ fn keep_on_their_way_from<S>(
             break;
         };
         let outcome = call.wait();
-        latency.record(sent.elapsed().as_nanos() as u64);
-        ops += 1;
-        if !accepted(&outcome) {
+        let took = sent.elapsed().as_nanos() as u64;
+        if accepted(&outcome) {
+            latency.record(took);
+            ops += 1;
+        } else {
+            refused_latency.record(took);
             failed += 1;
             tally(&outcome, &mut refused);
         }
         answered(about, &outcome);
         now = Instant::now();
     }
-    (ops, failed, latency, refused)
+    (ops, failed, latency, refused_latency, refused)
 }
 
 /// The most commands that `callers` callers have on their way when each
@@ -345,13 +363,16 @@ pub fn closed_loop(
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        refused_latency: Histogram::new(),
         at_most: Some(on_their_way_at_most(threads, depth)),
     };
     for worker in workers {
-        let (ops, failed, latency, refused) = worker.join().expect("a benchmark thread panicked");
+        let (ops, failed, latency, refused_latency, refused) =
+            worker.join().expect("a benchmark thread panicked");
         report.ops += ops;
         report.failed += failed;
         report.latency.merge(&latency);
+        report.refused_latency.merge(&refused_latency);
         for (why, n) in refused {
             *report.refused.entry(why).or_default() += n;
         }
@@ -486,6 +507,7 @@ pub fn open_loop(
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        refused_latency: Histogram::new(),
         at_most: None,
     };
     for share in shares {
@@ -495,6 +517,7 @@ pub fn open_loop(
             *report.refused.entry(why).or_default() += n;
         }
         report.latency.merge(&share.latency);
+        report.refused_latency.merge(&share.refused_latency);
         report.elapsed = report.elapsed.max(share.done.duration_since(started));
     }
     report
@@ -520,6 +543,7 @@ struct Share {
     failed: u64,
     refused: BTreeMap<String, u64>,
     latency: Histogram,
+    refused_latency: Histogram,
     done: Instant,
 }
 
@@ -529,6 +553,7 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
     let due_at =
         |n: u64| plan.started + Duration::from_nanos(n.saturating_mul(1_000_000_000) / rate);
     let mut latency = Histogram::new();
+    let mut refused_latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut refused = BTreeMap::new();
     // Answers come back in order within a partition, so the calls of each
@@ -544,9 +569,12 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
     let mut outstanding = 0usize;
     let mut finish = |was_due: Instant, call: Call<Outcome<Ledger>>| {
         let outcome = call.wait();
-        latency.record(was_due.elapsed().as_nanos() as u64);
-        ops += 1;
-        if !accepted(&outcome) {
+        let took = was_due.elapsed().as_nanos() as u64;
+        if accepted(&outcome) {
+            latency.record(took);
+            ops += 1;
+        } else {
+            refused_latency.record(took);
             failed += 1;
             tally(&outcome, &mut refused);
         }
@@ -587,6 +615,7 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
         failed,
         refused,
         latency,
+        refused_latency,
         done: Instant::now(),
     }
 }
@@ -1315,13 +1344,16 @@ pub fn network_measured<B, A>(
         refused: BTreeMap::new(),
         elapsed,
         latency: Histogram::new(),
+        refused_latency: Histogram::new(),
         at_most: Some(on_their_way_at_most(run.clients, depth)),
     };
     for worker in workers {
-        let (ops, failed, latency, refused) = worker.join().expect("a client thread panicked");
+        let (ops, failed, latency, refused_latency, refused) =
+            worker.join().expect("a client thread panicked");
         report.ops += ops;
         report.failed += failed;
         report.latency.merge(&latency);
+        report.refused_latency.merge(&refused_latency);
         for (why, n) in refused {
             *report.refused.entry(why).or_default() += n;
         }
@@ -1404,13 +1436,16 @@ fn network_over(
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        refused_latency: Histogram::new(),
         at_most: Some(on_their_way_at_most(clients, depth)),
     };
     for worker in workers {
-        let (ops, failed, latency, refused) = worker.join().expect("a client thread panicked");
+        let (ops, failed, latency, refused_latency, refused) =
+            worker.join().expect("a client thread panicked");
         report.ops += ops;
         report.failed += failed;
         report.latency.merge(&latency);
+        report.refused_latency.merge(&refused_latency);
         for (why, n) in refused {
             *report.refused.entry(why).or_default() += n;
         }
@@ -1430,7 +1465,9 @@ fn one_at_a_time(
 ) -> ClientShare {
     let mut next = work.first;
     let mut latency = Histogram::new();
+    let mut refused_latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
+    let mut refused = BTreeMap::new();
     let mut idem = work.load.idem_keys();
     let (mut now, deadline, mut client) = match gate {
         Some(gate) => {
@@ -1439,7 +1476,7 @@ fn one_at_a_time(
                 .set_read_timeout(Some(Duration::from_secs(30)))
                 .expect("timeout");
             if !gate.worker_ready() {
-                return (0, 0, latency, BTreeMap::new());
+                return (0, 0, latency, refused_latency, refused);
             }
             let now = Instant::now();
             (now, now + work.duration, client)
@@ -1463,13 +1500,26 @@ fn one_at_a_time(
             .load
             .message(&KeyBuf::new(next, work.load.keys), &mut idem);
         let reply = client.call(message);
-        latency.record(sent.elapsed().as_nanos() as u64);
-        ops += 1;
+        let took = sent.elapsed().as_nanos() as u64;
         match reply {
-            Ok(Reply::Accepted { .. }) => {}
-            Ok(_) => failed += 1,
-            Err(_) => {
+            Ok(Reply::Accepted { .. }) => {
+                latency.record(took);
+                ops += 1;
+            }
+            Ok(other) => {
+                refused_latency.record(took);
                 failed += 1;
+                let why = match other {
+                    Reply::Rejected { .. } => "Rejected".to_string(),
+                    Reply::Refused(refusal) => format!("{:?}", refusal.code),
+                    _ => "Other".to_string(),
+                };
+                *refused.entry(why).or_default() += 1;
+            }
+            Err(_) => {
+                refused_latency.record(took);
+                failed += 1;
+                *refused.entry("unanswered".to_string()).or_default() += 1;
                 break;
             }
         }
@@ -1478,7 +1528,7 @@ fn one_at_a_time(
     if let Some(gate) = gate {
         gate.worker_done();
     }
-    (ops, failed, latency, BTreeMap::new())
+    (ops, failed, latency, refused_latency, refused)
 }
 
 /// One client of [`network`], [`network_shm`], or [`network_measured`] that
@@ -1491,6 +1541,7 @@ fn pipelined(
 ) -> ClientShare {
     let mut next = work.first;
     let mut latency = Histogram::new();
+    let mut refused_latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut refused = BTreeMap::new();
     let (began, deadline, mut client) = match gate {
@@ -1500,7 +1551,7 @@ fn pipelined(
                 .set_read_timeout(Some(Duration::from_secs(30)))
                 .expect("timeout");
             if !gate.worker_ready() {
-                return (0, 0, latency, refused);
+                return (0, 0, latency, refused_latency, refused);
             }
             let began = Instant::now();
             (began, began + work.duration, client)
@@ -1572,14 +1623,18 @@ fn pipelined(
             let Some(at) = sent.remove(&outbound.request) else {
                 continue;
             };
-            latency.record(at.elapsed().as_nanos() as u64);
-            ops += 1;
+            let took = at.elapsed().as_nanos() as u64;
             let why = match outbound.reply {
-                Reply::Accepted { .. } => continue,
+                Reply::Accepted { .. } => {
+                    latency.record(took);
+                    ops += 1;
+                    continue;
+                }
                 Reply::Rejected { .. } => "Rejected".to_string(),
                 Reply::Refused(refusal) => format!("{:?}", refusal.code),
                 _ => "Other".to_string(),
             };
+            refused_latency.record(took);
             failed += 1;
             *refused.entry(why).or_default() += 1;
         }
@@ -1591,7 +1646,7 @@ fn pipelined(
     if let Some(gate) = gate {
         gate.worker_done();
     }
-    (ops, failed, latency, refused)
+    (ops, failed, latency, refused_latency, refused)
 }
 
 /// Runs `clients` HTTP/3 connections against `addr`, each with one request
@@ -1617,7 +1672,9 @@ pub fn h3(addr: SocketAddr, clients: usize, load: &Load, duration: Duration) -> 
                 let mut now = Instant::now();
                 let deadline = now + duration;
                 let mut latency = Histogram::new();
+                let mut refused_latency = Histogram::new();
                 let (mut ops, mut failed) = (0u64, 0u64);
+                let mut refused: BTreeMap<String, u64> = BTreeMap::new();
                 let mut client =
                     h3::H3Client::connect(addr, c as u8).expect("could not connect over HTTP/3");
                 let mut next = c as u64 * 1_000_003;
@@ -1632,19 +1689,27 @@ pub fn h3(addr: SocketAddr, clients: usize, load: &Load, duration: Duration) -> 
                     );
                     let sent = Instant::now();
                     let status = client.post(&path, &body, idem.next_key());
-                    latency.record(sent.elapsed().as_nanos() as u64);
-                    ops += 1;
+                    let took = sent.elapsed().as_nanos() as u64;
                     match status {
-                        Ok(200) => {}
-                        Ok(_) => failed += 1,
-                        Err(_) => {
+                        Ok(200) => {
+                            latency.record(took);
+                            ops += 1;
+                        }
+                        Ok(code) => {
+                            refused_latency.record(took);
                             failed += 1;
+                            *refused.entry(format!("HTTP {code}")).or_default() += 1;
+                        }
+                        Err(_) => {
+                            refused_latency.record(took);
+                            failed += 1;
+                            *refused.entry("unanswered".to_string()).or_default() += 1;
                             break;
                         }
                     }
                     now = Instant::now();
                 }
-                (ops, failed, latency)
+                (ops, failed, latency, refused_latency, refused)
             })
         })
         .collect();
@@ -1655,13 +1720,19 @@ pub fn h3(addr: SocketAddr, clients: usize, load: &Load, duration: Duration) -> 
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        refused_latency: Histogram::new(),
         at_most: Some(on_their_way_at_most(clients, 1)),
     };
     for worker in workers {
-        let (ops, failed, latency) = worker.join().expect("a client thread panicked");
+        let (ops, failed, latency, refused_latency, refused) =
+            worker.join().expect("a client thread panicked");
         report.ops += ops;
         report.failed += failed;
         report.latency.merge(&latency);
+        report.refused_latency.merge(&refused_latency);
+        for (why, n) in refused {
+            *report.refused.entry(why).or_default() += n;
+        }
     }
     report.elapsed = started.elapsed();
     report
@@ -1862,6 +1933,7 @@ mod tests {
             refused: BTreeMap::new(),
             elapsed: Duration::from_secs(1),
             latency,
+            refused_latency: Histogram::new(),
             at_most: Some(1),
         };
         assert_eq!(
@@ -1902,7 +1974,7 @@ mod tests {
         let handle = runtime.handle();
         for depth in [1, 3] {
             let now = Instant::now();
-            let (ops, failed, latency, refused) = keep_on_their_way_from(
+            let (ops, failed, latency, refused_latency, refused) = keep_on_their_way_from(
                 depth,
                 now,
                 now + Duration::from_millis(60),
@@ -1915,6 +1987,7 @@ mod tests {
             assert!(ops >= depth as u64, "depth {depth}: {ops} answered");
             assert_eq!(failed, 0, "depth {depth}: {refused:?}");
             assert_eq!(latency.count(), ops, "depth {depth}");
+            assert_eq!(refused_latency.count(), 0, "depth {depth}");
             assert!(
                 latency.min() >= SUBMIT.as_nanos() as u64,
                 "depth {depth}: a command was timed at {} ns, less than the {SUBMIT:?} its \

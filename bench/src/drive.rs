@@ -753,6 +753,7 @@ fn caller(
     let deadline = began + duration;
     let mut first = Some(began);
     let mut latency = Histogram::new();
+    let mut refused_latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut refused = BTreeMap::new();
     let mut next = thread as u64 * 1_000_003;
@@ -808,11 +809,12 @@ fn caller(
             unanswered += 1;
             break;
         };
-        latency.record(sent.elapsed().as_nanos() as u64);
-        ops += 1;
+        let took = sent.elapsed().as_nanos() as u64;
         let verified_node = node_opt.or_else(|| addr_to_node.get(&addr).copied());
         let why = match &reply {
             Reply::Accepted { .. } => {
+                latency.record(took);
+                ops += 1;
                 routes.answered(partition, verified_node, &addr_str);
                 hinted_hops[p_idx] = None;
                 hop_counts[p_idx] = 0;
@@ -843,6 +845,7 @@ fn caller(
             }
             _ => "Other".to_string(),
         };
+        refused_latency.record(took);
         failed += 1;
         *refused.entry(why).or_default() += 1;
     }
@@ -851,7 +854,7 @@ fn caller(
         failed += unanswered;
         *refused.entry("unanswered".to_string()).or_default() += unanswered;
     }
-    (ops, failed, latency, refused)
+    (ops, failed, latency, refused_latency, refused)
 }
 
 /// Keeps `depth` commands of `load` on their way from each of `threads`
@@ -917,13 +920,16 @@ pub fn drive_loop(
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        refused_latency: Histogram::new(),
         at_most: Some(on_their_way_at_most(threads, depth)),
     };
     for worker in workers {
-        let (ops, failed, latency, refused) = worker.join().expect("a benchmark thread panicked");
+        let (ops, failed, latency, refused_latency, refused) =
+            worker.join().expect("a benchmark thread panicked");
         report.ops += ops;
         report.failed += failed;
         report.latency.merge(&latency);
+        report.refused_latency.merge(&refused_latency);
         for (why, n) in refused {
             *report.refused.entry(why).or_default() += n;
         }

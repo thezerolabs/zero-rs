@@ -130,10 +130,13 @@
 //!   so a request up to the advertised size has room for its body and every
 //!   call's name and id together and is not refused for its size.
 //! * An upload is held in memory whole until it is stored. A blob id is the
-//!   hash of the blob and its length, as the blob store names it; blobs are
-//!   not kept apart by account, and the account in an upload or a download
-//!   URL is not checked against the blob. Whether a caller may store or
-//!   load a blob is for the gateway to say, from the credential.
+//!   hash of the blob and its length, as the blob store names it. Blobs are
+//!   not kept apart by account in the blob store itself; on upload and
+//!   download, the gateway check message carries the URL's percent-decoded
+//!   account id in `Message::key` and, on download, the canonical blob id
+//!   (`<hex>-<len>`) in `Message::payload`. Whether a caller may upload to an
+//!   account or download a given blob id from it is for the gateway's checks
+//!   to say.
 //! * The upload and download URLs of the Session object are served where
 //!   the default templates put them. A template that points elsewhere is
 //!   for the server there to answer.

@@ -936,24 +936,27 @@ fn blob_requests_pass_the_checks_like_any_message() {
     assert_eq!((c.in_flight(), g.stats().checks), (0, 2));
 
     // With one they pass. The checks see a command and a query under the
-    // blob names, with no key or payload, whatever the carrier put there.
+    // blob names; a misused non-blob message has its key and payload wiped,
+    // while a load carries the canonical `<hex>-<len>` blob id in payload.
     let mut sneaky = Message::command(3, "orders.create", "k", "p").with_credential("t");
     sneaky.principal = Bytes::from_static(b"root");
+    let mut load = Message::load_blob(4).with_credential("t");
+    load.payload = Bytes::from_static(b"spoofed");
     let mut d = g.conn(&mut c);
     d.store_blob(sneaky, Bytes::from_static(b"abc")).unwrap();
-    d.load_blob(Message::load_blob(4).with_credential("t"), blob)
-        .unwrap();
+    d.load_blob(load, blob).unwrap();
     assert_eq!(g.backend().stored, vec![(8, 3, 3)]);
     assert_eq!(g.backend().loaded, vec![(8, 4, blob)]);
-    let log = log.lock().unwrap();
-    let seen: Vec<_> = log[2..]
+    let expected_blob_id = Bytes::from(format!("{}-{}", blob.hex(), blob.len));
+    let guard = log.lock().unwrap();
+    let seen: Vec<_> = guard[2..]
         .iter()
         .map(|m| {
             (
                 m.kind,
                 m.name_str().to_string(),
-                m.key.is_empty(),
-                m.payload.is_empty(),
+                m.key.clone(),
+                m.payload.clone(),
                 m.principal.is_empty(),
             )
         })
@@ -961,8 +964,54 @@ fn blob_requests_pass_the_checks_like_any_message() {
     assert_eq!(
         seen,
         vec![
-            (Kind::Command, BLOB_STORE.to_string(), true, true, true),
-            (Kind::Query, BLOB_LOAD.to_string(), true, true, true),
+            (
+                Kind::Command,
+                BLOB_STORE.to_string(),
+                Bytes::new(),
+                Bytes::new(),
+                true,
+            ),
+            (
+                Kind::Query,
+                BLOB_LOAD.to_string(),
+                Bytes::new(),
+                expected_blob_id,
+                true,
+            ),
+        ]
+    );
+    drop(guard);
+
+    // Keys set on real blob messages are preserved and bounded by max_key.
+    let mut keyed_store = Message::store_blob(5).with_credential("t");
+    keyed_store.key = Bytes::from_static(b"acct-a");
+    let mut keyed_load = Message::load_blob(6).with_credential("t");
+    keyed_load.key = Bytes::from_static(b"acct-b");
+    let mut too_long = Message::load_blob(7).with_credential("t");
+    too_long.key = Bytes::from(vec![b'k'; Limits::default().max_key + 1]);
+    let mut d = g.conn(&mut c);
+    d.store_blob(keyed_store, Bytes::from_static(b"abc"))
+        .unwrap();
+    d.load_blob(keyed_load, blob).unwrap();
+    assert_eq!(code(d.load_blob(too_long, blob)), RefusalCode::TooLarge);
+    let guard = log.lock().unwrap();
+    let keyed: Vec<_> = guard[4..]
+        .iter()
+        .map(|m| (m.name_str().to_string(), m.key.clone(), m.payload.clone()))
+        .collect();
+    assert_eq!(
+        keyed,
+        vec![
+            (
+                BLOB_STORE.to_string(),
+                Bytes::from_static(b"acct-a"),
+                Bytes::new(),
+            ),
+            (
+                BLOB_LOAD.to_string(),
+                Bytes::from_static(b"acct-b"),
+                Bytes::from(format!("{}-{}", blob.hex(), blob.len)),
+            ),
         ]
     );
 }

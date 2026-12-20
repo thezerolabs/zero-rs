@@ -965,7 +965,7 @@ Source root: `protocols/http/src/lib.rs` (25 public items).
 | `EventStream` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `Filtered` | enum | frozen | fixed enum (3 variants) |
 | `Headers` | struct | opaque | opaque struct (private fields) |
-| `HttpBinding` | trait | — | trait (3 required, 10 default) |
+| `HttpBinding` | trait | — | trait (3 required, 11 default) |
 | `HttpHandler` | trait | — | trait (7 required, 4 default) |
 | `HttpOut` | enum | frozen | fixed enum (6 variants) |
 | `HttpRequest` | struct | frozen | fixed value struct (10 pub fields) |
@@ -1417,7 +1417,7 @@ Source root: `crates/runtime/src/lib.rs` (408 public items).
 | `AdmissionShedReason` | enum | frozen | fixed enum (3 variants) |
 | `ArchiveFollowerConfig` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `ArchiveFollowerHealth` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
-| `ArchiveFollowerStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (13 pub fields) |
+| `ArchiveFollowerStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (17 pub fields) |
 | `ArchivePeerContext` | struct | frozen | fixed value struct (5 pub fields) |
 | `ArchiveRole` | enum | frozen | fixed enum (2 variants) |
 | `ArchiveScrubOutcome` | struct | frozen | fixed value struct (2 pub fields) |
