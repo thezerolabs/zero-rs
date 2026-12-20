@@ -1,20 +1,18 @@
 //! Allocation accounting on the partition commit path when a [`WalObserver`] is
-//! installed (#278).
+//! installed (#273, #278).
 //!
 //! Committing a batch of `N` records on a warm [`Engine`] with a
-//! [`BoundedObserverTap`] shares one refcounted `Bytes` copy of the batch buffer
-//! across every record, key, fact slice, and unsealed payload, rather than
-//! copying each fact, routing key, and record separately on the partition
-//! thread. When the bounded tap is full or lagged, `WalObserver::try_drop_if_full`
-//! drops before building or decrypting [`CommittedDelta`], so neither per-record
-//! `Vec<Bytes>` headers nor `Sealed` AEAD plaintexts are allocated.
+//! [`BoundedObserverTap`] (or [`observer_channel`]) shares one refcounted
+//! `Bytes` copy of the batch buffer across every record and pushes raw slices
+//! over an exclusive lock-free per-partition SPSC producer, deferring
+//! `Vec<Bytes>` construction and `Sealed` AEAD decryption to consumer `poll()`.
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use zero_rs_engine::{BoundedObserverTap, Caller, Engine, EngineConfig, Outcome};
+use zero_rs_engine::{BoundedObserverTap, Caller, Engine, EngineConfig, Outcome, observer_channel};
 use zr_base::alloc::Counting;
 use zr_core::{
     App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, LogError, LogReader, Lsn,
@@ -207,8 +205,7 @@ fn commit_batch<A: App<Command = EmitCmd>>(
 }
 
 #[test]
-fn observer_commit_path_shares_batch_bytes_and_skips_delta_allocations_when_lagged() {
-    const BATCH: usize = 16;
+fn observer_commit_path_performs_zero_per_record_allocations_across_batch_sizes_and_partitions() {
     const KEY_48: [u8; 48] = [b'k'; 48];
 
     let cfg = EngineConfig::default();
@@ -221,78 +218,164 @@ fn observer_commit_path_shares_batch_bytes_and_skips_delta_allocations_when_lagg
     )
     .unwrap();
     let mut now_ns = 1_700_000_000_000_000_000u64;
-    // Warm all internal engine buffers without an observer and verify zero warm-path allocations.
+    // Warm internal engine buffers without an observer and verify zero warm-path allocations.
     for _ in 0..2 {
-        commit_batch(&mut engine, &KEY_48, BATCH, 4, &mut now_ns);
+        commit_batch(&mut engine, &KEY_48, 64, 4, &mut now_ns);
     }
     ALLOCATOR.start_here();
-    commit_batch(&mut engine, &KEY_48, BATCH, 4, &mut now_ns);
+    commit_batch(&mut engine, &KEY_48, 16, 4, &mut now_ns);
     let allocs_no_observer = ALLOCATOR.stop();
     assert_eq!(
         allocs_no_observer, 0,
         "warm commit path without observer must perform zero heap allocations"
     );
 
-    let tap = Arc::new(BoundedObserverTap::new(64));
+    let tap = Arc::new(BoundedObserverTap::new(256));
     engine.set_observer(Some(tap.clone()));
 
-    // Warm all internal engine and tap ring buffers.
+    // Warm engine, batch-Bytes, and lock-free SPSC ring buffers at max batch size.
     for _ in 0..3 {
-        commit_batch(&mut engine, &KEY_48, BATCH, 4, &mut now_ns);
+        commit_batch(&mut engine, &KEY_48, 64, 4, &mut now_ns);
         while tap.poll().is_some() {}
     }
 
-    // 1. Measure 16-command batch with 1 fact per command.
-    ALLOCATOR.start_here();
-    commit_batch(&mut engine, &KEY_48, BATCH, 1, &mut now_ns);
-    let allocs_1_fact = ALLOCATOR.stop();
-    let mut drained_1 = 0usize;
-    while tap.poll().is_some() {
-        drained_1 += 1;
+    // 1. Single-partition: batch sizes 16 and 64 with 1 and 4 facts per record must
+    //    allocate at most the single shared batch `Bytes` (`<= 2` allocations total).
+    for batch_len in [16usize, 64] {
+        for fact_count in [1usize, 4] {
+            ALLOCATOR.start_here();
+            commit_batch(&mut engine, &KEY_48, batch_len, fact_count, &mut now_ns);
+            let allocs = ALLOCATOR.stop();
+            let mut drained = 0usize;
+            while tap.poll().is_some() {
+                drained += 1;
+            }
+            assert_eq!(drained, batch_len);
+            assert!(
+                allocs <= 2,
+                "expected <= 2 total heap allocations per batch (0 per record) for batch={batch_len}, facts={fact_count}, got {allocs}"
+            );
+        }
     }
-    assert_eq!(drained_1, BATCH);
 
-    // 2. Measure 16-command batch with 4 facts per command (64 facts, 2 KiB fact bytes + 768 B keys).
-    // Zero-copy slicing into the shared batch `Bytes` means fact bytes, routing keys, and record
-    // payloads never allocate separately: 4x more facts allocate the exact same count as 1 fact
-    // (`Bytes::copy_from_slice` batch buffer + refcount header <= 2, plus `BATCH` `Vec<Bytes>`
-    // headers = 18, vs 112 before #278).
-    ALLOCATOR.start_here();
-    commit_batch(&mut engine, &KEY_48, BATCH, 4, &mut now_ns);
-    let allocs_4_facts = ALLOCATOR.stop();
-    let mut drained_4 = 0usize;
-    while tap.poll().is_some() {
-        drained_4 += 1;
+    // 2. Direct `observer_channel` sender installed on Engine shares the same zero
+    //    per-record allocation path.
+    let (tx, mut rx) = observer_channel(256);
+    engine.set_observer_sender(Some(tx));
+    for _ in 0..2 {
+        commit_batch(&mut engine, &KEY_48, 64, 4, &mut now_ns);
+        while rx.poll().is_some() {}
     }
-    assert_eq!(drained_4, BATCH);
-
-    assert_eq!(
-        allocs_4_facts, allocs_1_fact,
-        "multi-fact records must not allocate per fact on the live commit path (1-fact={allocs_1_fact}, 4-fact={allocs_4_facts})"
-    );
+    ALLOCATOR.start_here();
+    commit_batch(&mut engine, &KEY_48, 64, 4, &mut now_ns);
+    let allocs_channel = ALLOCATOR.stop();
+    let mut channel_drained = 0usize;
+    while rx.poll().is_some() {
+        channel_drained += 1;
+    }
+    assert_eq!(channel_drained, 64);
     assert!(
-        allocs_4_facts <= 2 + BATCH as u64,
-        "expected at most 1 shared batch Bytes (<= 2 allocs) + {BATCH} Vec<Bytes> allocations, got {allocs_4_facts}"
+        allocs_channel <= 2,
+        "observer_channel on Engine must perform <= 2 allocations per batch, got {allocs_channel}"
     );
+    engine.set_observer(None);
 
-    // 3. Fill a small tap on a `Sealed<MultiFactApp>` engine so it is lagged, warm the lag entry,
-    // and verify that committing a 16-command, 64-fact encrypted batch skips both `Vec<Bytes>`
-    // allocation and AEAD decryption on the partition thread (`<= 2` shared batch Bytes allocs).
+    // 3. Multi-partition tap with an active concurrent consumer draining other shards.
+    let mp_tap = Arc::new(BoundedObserverTap::new(256));
+    let mut engines: Vec<Engine<MultiFactApp, u64, ()>> = (0..4u32)
+        .map(|partition| {
+            let p_cfg = EngineConfig {
+                partition,
+                ..cfg.clone()
+            };
+            let mut e = Engine::open(
+                Arc::new(MultiFactApp),
+                (),
+                Box::new(NullLog::new()),
+                None,
+                p_cfg,
+            )
+            .unwrap();
+            e.set_observer(Some(mp_tap.clone()));
+            e
+        })
+        .collect();
+    for e in &mut engines {
+        for _ in 0..2 {
+            commit_batch(e, &KEY_48, 64, 4, &mut now_ns);
+        }
+    }
+    while mp_tap.poll().is_some() {}
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let consumer_stop = Arc::clone(&stop);
+    let consumer_tap = Arc::clone(&mp_tap);
+    let consumer_handle = std::thread::spawn(move || {
+        let mut seen = 0usize;
+        while !consumer_stop.load(Ordering::Acquire) {
+            if consumer_tap.poll().is_some() {
+                seen += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        while consumer_tap.poll().is_some() {
+            seen += 1;
+        }
+        seen
+    });
+
+    for batch_len in [16usize, 64] {
+        for fact_count in [1usize, 4] {
+            for e in &mut engines {
+                // Measure on the calling thread only (consumer runs on its own thread).
+                ALLOCATOR.start_here();
+                commit_batch(e, &KEY_48, batch_len, fact_count, &mut now_ns);
+                let allocs = ALLOCATOR.stop();
+                assert!(
+                    allocs <= 2,
+                    "multi-partition commit path with active consumer allocated {allocs} (> 2) for batch={batch_len}, facts={fact_count}"
+                );
+            }
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let mp_seen = consumer_handle.join().unwrap();
+    assert_eq!(mp_seen, 4 * (16 + 16 + 64 + 64));
+
+    // 4. `Sealed<MultiFactApp>` with both live and lagged taps skips per-record
+    //    `Vec<Bytes>` allocation and AEAD decryption on the commit thread (`<= 2` allocs).
     let ring = KeyRing::new(1, Algorithm::Aes256Gcm, &[0x33; 32]).unwrap();
     let sealed = Arc::new(Sealed::seeded_by_os(MultiFactApp, ring).unwrap());
     let mut sealed_engine: Engine<Sealed<MultiFactApp>, u64, ()> =
         Engine::open(sealed, (), Box::new(NullLog::new()), None, cfg).unwrap();
+    let sealed_tap = Arc::new(BoundedObserverTap::new(256));
+    sealed_engine.set_observer(Some(sealed_tap.clone()));
+    for _ in 0..2 {
+        commit_batch(&mut sealed_engine, &KEY_48, 64, 4, &mut now_ns);
+        while sealed_tap.poll().is_some() {}
+    }
+    ALLOCATOR.start_here();
+    commit_batch(&mut sealed_engine, &KEY_48, 64, 4, &mut now_ns);
+    let allocs_sealed_live = ALLOCATOR.stop();
+    let mut sealed_drained = 0usize;
+    while sealed_tap.poll().is_some() {
+        sealed_drained += 1;
+    }
+    assert_eq!(sealed_drained, 64);
+    assert!(
+        allocs_sealed_live <= 2,
+        "live observer on Sealed<App> must defer AEAD decryption to consumer poll(), got {allocs_sealed_live} allocations"
+    );
+
     let full_tap = Arc::new(BoundedObserverTap::new(2));
     sealed_engine.set_observer(Some(full_tap.clone()));
-
-    // Warm buffers and latch lag on `full_tap` (do NOT drain `full_tap`).
     for _ in 0..2 {
-        commit_batch(&mut sealed_engine, &KEY_48, BATCH, 4, &mut now_ns);
+        commit_batch(&mut sealed_engine, &KEY_48, 16, 4, &mut now_ns);
     }
     assert!(full_tap.stats().lagged);
-
     ALLOCATOR.start_here();
-    commit_batch(&mut sealed_engine, &KEY_48, BATCH, 4, &mut now_ns);
+    commit_batch(&mut sealed_engine, &KEY_48, 16, 4, &mut now_ns);
     let allocs_sealed_lagged = ALLOCATOR.stop();
     assert!(
         allocs_sealed_lagged <= 2,

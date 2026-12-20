@@ -3,8 +3,9 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenCut, OpenDamage, Records, ScrubDamage};
@@ -123,10 +124,16 @@ pub(crate) struct Shared {
     /// The sequence number of the oldest live segment; advanced before a
     /// released segment's file is touched or renamed into the pool.
     pub first_seq: AtomicU64,
-    /// Highest segment sequence number sealed for archival. Any active segment
-    /// at or below this number takes no further appends and rolls on the next
-    /// write.
+    /// Highest segment sequence number sealed for archival via
+    /// [`Wal::archive_active_segment`]. Any active segment at or below this
+    /// number takes no further appends and rolls on the next write.
     pub archived_seq: AtomicU64,
+    /// Highest closed (or explicitly cut) segment sequence number successfully
+    /// shipped to the registered [`WalArchiveCallback`] (or confirmed empty).
+    pub shipped_seq: AtomicU64,
+    /// Whether an archive callback is currently active and unshipped segments
+    /// must be retained by [`Shared::release_before`].
+    pub archive_enabled: AtomicBool,
     /// Target size of segments eligible to enter the reuse pool.
     segment_size: u64,
     /// Maximum number of durable `.pool` files held for reuse.
@@ -218,6 +225,11 @@ impl Shared {
                 }
                 let next = segs[1];
                 if next.first > lsn || next.seq > self.headed.load(Ordering::Acquire) {
+                    break;
+                }
+                if self.archive_enabled.load(Ordering::Acquire)
+                    && segs[0].seq > self.shipped_seq.load(Ordering::Acquire)
+                {
                     break;
                 }
                 let info = segs.remove(0);
@@ -403,9 +415,6 @@ struct InFlight {
     /// A batch that opens the next segment and waits until it is prepared.
     /// Present only while this entry is the sole item in `Wal::in_flight`.
     rolling: Option<Rolling>,
-    /// Sealed historical and previous segments awaiting durability of the next
-    /// segment's first write before delivery to `Wal::archive_callback`.
-    pending_archive: Vec<SealedWalSegment>,
     /// The chain hash of the last batch once this append is durable.
     chain: u64,
 }
@@ -515,12 +524,209 @@ pub struct Wal {
     /// Wake callback installed on the active segment file ([`Log::set_wake`]),
     /// carried forward across segment rolls.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Optional callback notified with an immutable [`SealedWalSegment`] when a
-    /// segment rotates out of active use.
+    /// Optional callback notified asynchronously with an immutable
+    /// [`SealedWalSegment`] after the successor segment's first write is
+    /// durable.
     archive_callback: Option<Arc<dyn WalArchiveCallback>>,
+    /// Background thread shipping closed unshipped segments off the append path.
+    archive_shipper: Option<ArchiveShipper>,
+    /// Most recent archival delivery error (retained across shipper shutdowns).
+    last_archive_error: Arc<Mutex<Option<String>>>,
     /// Asynchronous two-slot ping-pong high-water mark written when an
     /// overlapping (`c > 0`) append burst drains to idle.
     idle: IdleState,
+}
+
+const ARCHIVE_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
+const ARCHIVE_BACKOFF_MAX: Duration = Duration::from_millis(250);
+
+struct FlushDone {
+    generation: u64,
+    result: Result<(), String>,
+}
+
+struct ArchiveShipperState {
+    shared: Arc<Shared>,
+    callback: Arc<dyn WalArchiveCallback>,
+    delivery_lock: Mutex<()>,
+    stopping: AtomicBool,
+    wake_gen: AtomicU64,
+    flush_gen: AtomicU64,
+    last_error: Arc<Mutex<Option<String>>>,
+    flush_done: Mutex<FlushDone>,
+    flush_cv: Condvar,
+}
+
+struct ArchiveShipper {
+    state: Arc<ArchiveShipperState>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl ArchiveShipper {
+    fn spawn(
+        shared: Arc<Shared>,
+        callback: Arc<dyn WalArchiveCallback>,
+        last_error: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        let state = Arc::new(ArchiveShipperState {
+            shared,
+            callback,
+            delivery_lock: Mutex::new(()),
+            stopping: AtomicBool::new(false),
+            wake_gen: AtomicU64::new(0),
+            flush_gen: AtomicU64::new(0),
+            last_error,
+            flush_done: Mutex::new(FlushDone {
+                generation: 0,
+                result: Ok(()),
+            }),
+            flush_cv: Condvar::new(),
+        });
+        let worker_state = Arc::clone(&state);
+        let thread = thread::Builder::new()
+            .name("wal-archive-shipper".to_string())
+            .spawn(move || run_archive_shipper(worker_state))
+            .expect("spawn wal-archive-shipper thread");
+        ArchiveShipper {
+            state,
+            thread: Some(thread),
+        }
+    }
+
+    #[inline]
+    fn wake(&self) {
+        self.state.wake_gen.fetch_add(1, Ordering::Release);
+        if let Some(handle) = &self.thread {
+            handle.thread().unpark();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.state.stopping.store(true, Ordering::Release);
+        self.wake();
+        self.state.flush_cv.notify_all();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn next_unshipped_closed(shared: &Shared) -> Option<(SegInfo, Lsn)> {
+    let shipped = shared.shipped_seq.load(Ordering::Acquire);
+    let headed = shared.headed.load(Ordering::Acquire);
+    let segs = shared.segments();
+    for pair in segs.windows(2) {
+        let info = pair[0];
+        let next_info = pair[1];
+        if info.seq > shipped && info.seq < headed {
+            return Some((info, next_info.first));
+        }
+    }
+    None
+}
+
+fn record_flush_done(state: &ArchiveShipperState, generation: u64, result: Result<(), String>) {
+    let mut done = state.flush_done.lock().unwrap_or_else(|e| e.into_inner());
+    if generation >= done.generation {
+        done.generation = generation;
+        done.result = result;
+        state.flush_cv.notify_all();
+    }
+}
+
+fn run_archive_shipper(state: Arc<ArchiveShipperState>) {
+    let mut backoff = ARCHIVE_BACKOFF_INITIAL;
+    let mut seen_flush_gen = 0u64;
+    let mut done_flush_gen = 0u64;
+    loop {
+        if state.stopping.load(Ordering::Acquire) {
+            break;
+        }
+        let wake_seen = state.wake_gen.load(Ordering::Acquire);
+        let cur_flush_gen = state.flush_gen.load(Ordering::Acquire);
+        if cur_flush_gen > seen_flush_gen {
+            seen_flush_gen = cur_flush_gen;
+        }
+        let Some((info, next_first)) = next_unshipped_closed(&state.shared) else {
+            backoff = ARCHIVE_BACKOFF_INITIAL;
+            if seen_flush_gen > done_flush_gen {
+                done_flush_gen = seen_flush_gen;
+                record_flush_done(&state, done_flush_gen, Ok(()));
+            }
+            if state.wake_gen.load(Ordering::Acquire) == wake_seen
+                && !state.stopping.load(Ordering::Acquire)
+            {
+                thread::park();
+            }
+            continue;
+        };
+        let ship_result = {
+            let _delivery = state
+                .delivery_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if info.seq <= state.shared.shipped_seq.load(Ordering::Acquire) {
+                Ok(None)
+            } else {
+                build_sealed_closed(&*state.shared.dir, state.shared.secret, info, next_first)
+                    .and_then(|opt| match opt {
+                        None => Ok(None),
+                        Some(sealed) => state
+                            .callback
+                            .on_segment_sealed(sealed)
+                            .map(|()| Some(info.seq))
+                            .map_err(|err| LogError::Io(io::Error::other(err))),
+                    })
+            }
+        };
+        match ship_result {
+            Ok(_) => {
+                state
+                    .shared
+                    .shipped_seq
+                    .fetch_max(info.seq, Ordering::Release);
+                *state.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                backoff = ARCHIVE_BACKOFF_INITIAL;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                *state.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                if seen_flush_gen > done_flush_gen {
+                    done_flush_gen = seen_flush_gen;
+                    record_flush_done(&state, done_flush_gen, Err(msg));
+                }
+                let sleep_until = Instant::now() + backoff;
+                while !state.stopping.load(Ordering::Acquire)
+                    && state.flush_gen.load(Ordering::Acquire) == seen_flush_gen
+                {
+                    let Some(rem) = sleep_until.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    thread::park_timeout(rem);
+                }
+                backoff = (backoff * 2).min(ARCHIVE_BACKOFF_MAX);
+            }
+        }
+    }
+    let final_gen = state.flush_gen.load(Ordering::Acquire);
+    let final_err = state
+        .last_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(msg) = final_err {
+        record_flush_done(&state, final_gen, Err(msg));
+    } else {
+        record_flush_done(&state, final_gen, Ok(()));
+    }
+}
+
+enum ArchiveCutError {
+    Sink(LogError),
+    Disk(LogError),
 }
 
 struct IdleState {
@@ -547,6 +753,7 @@ impl Drop for Wal {
     fn drop(&mut self) {
         self.active.file.watch_fd(None);
         self.active.file.set_wake(None);
+        self.stop_archive_shipper();
         self.finish_idle();
         if let Spare::Preparing { pending, .. } = std::mem::replace(&mut self.spare, Spare::None) {
             let _ = wait(pending);
@@ -559,6 +766,73 @@ fn corrupt(lsn: Lsn, detail: impl Into<String>) -> LogError {
         lsn,
         detail: detail.into(),
     }
+}
+
+fn build_sealed_closed(
+    dir: &dyn Dir,
+    secret: LogSecret,
+    info: SegInfo,
+    until: Lsn,
+) -> Result<Option<SealedWalSegment>, LogError> {
+    if until <= info.first {
+        return Ok(None);
+    }
+    let name = segment_name(info.seq);
+    let seal = Seal::of_segment(info.format, info.kind, secret, info.seq);
+    let mut reader = SegReader::new(dir.open(&name)?, seal);
+    let mut offset = SEG_HEADER as u64;
+    let mut next = info.first;
+    let mut chain = info.prev_chain_hash;
+    while next < until {
+        let batch = reader
+            .skim(offset, info.size)?
+            .map_err(|why| LogError::Corrupt {
+                lsn: next,
+                detail: format!("{why}, in segment {} before position {until}", info.seq),
+            })?;
+        if let Some(why) = batch.out_of_place(info.format, next, chain) {
+            return Err(LogError::Corrupt {
+                lsn: next,
+                detail: why,
+            });
+        }
+        offset = batch.end;
+        next = Lsn(next.0 + batch.count as u64);
+        chain = batch.hash;
+    }
+    if next != until {
+        return Err(corrupt(
+            until,
+            format!(
+                "segment {} runs past position {until}, where segment {} starts",
+                info.seq,
+                info.seq + 1
+            ),
+        ));
+    }
+    if offset <= SEG_HEADER as u64 {
+        return Ok(None);
+    }
+    let len = usize::try_from(offset).map_err(|_| {
+        LogError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "closed segment length exceeds addressable memory",
+        ))
+    })?;
+    let file = dir.open(&name)?;
+    let mut raw = vec![0u8; len];
+    let got = read_full(&*file, 0, &mut raw)?;
+    if got < len {
+        return Err(LogError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)));
+    }
+    let sealed =
+        SealedWalSegment::seal(info.seq, info.first.0, until.0 - 1, &raw).map_err(|err| {
+            LogError::Corrupt {
+                lsn: info.first,
+                detail: err.to_string(),
+            }
+        })?;
+    Ok(Some(sealed))
 }
 
 /// Waits for work on another thread. The simulated disk answers at once; a
@@ -2744,6 +3018,8 @@ impl Wal {
             headed: AtomicU64::new(active.seq),
             first_seq: AtomicU64::new(first_seq),
             archived_seq: AtomicU64::new(archived.map_or(0, |a| a.seq)),
+            shipped_seq: AtomicU64::new(archived.map_or(0, |a| a.seq)),
+            archive_enabled: AtomicBool::new(false),
             segment_size: cfg.segment_size,
             reuse_segments: cfg.reuse_segments,
             pool_unit_ok,
@@ -2780,6 +3056,8 @@ impl Wal {
             watch_fd: None,
             wake: None,
             archive_callback: None,
+            archive_shipper: None,
+            last_archive_error: Arc::new(Mutex::new(None)),
             idle: IdleState {
                 file: None,
                 slot_bytes,
@@ -2835,17 +3113,91 @@ impl Wal {
         WalReader::new(self.shared.clone())
     }
 
-    /// Registers (or clears, with `None`) the archive callback invoked whenever
-    /// a segment rotates out of active use.
+    #[inline]
+    fn wake_archive_shipper(&self) {
+        if let Some(shipper) = &self.archive_shipper {
+            shipper.wake();
+        }
+    }
+
+    fn stop_archive_shipper(&mut self) {
+        if let Some(mut shipper) = self.archive_shipper.take() {
+            shipper.stop();
+        }
+    }
+
+    /// Registers (or clears, with `None`) the archive callback invoked
+    /// asynchronously for each closed segment once its successor segment's
+    /// first write is durable.
     pub fn set_archive_callback(&mut self, callback: Option<Arc<dyn WalArchiveCallback>>) {
-        self.archive_callback = callback;
+        self.stop_archive_shipper();
+        match callback {
+            Some(cb) => {
+                *self
+                    .last_archive_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                self.archive_callback = Some(Arc::clone(&cb));
+                self.shared.archive_enabled.store(true, Ordering::Release);
+                self.archive_shipper = Some(ArchiveShipper::spawn(
+                    Arc::clone(&self.shared),
+                    cb,
+                    Arc::clone(&self.last_archive_error),
+                ));
+            }
+            None => {
+                self.archive_callback = None;
+                self.shared.archive_enabled.store(false, Ordering::Release);
+            }
+        }
     }
 
     /// Builder-style helper that registers `callback` to receive immutable
-    /// [`SealedWalSegment`]s upon WAL segment rotation.
+    /// [`SealedWalSegment`]s asynchronously upon WAL segment rotation.
     pub fn with_archive_callback(mut self, callback: Arc<dyn WalArchiveCallback>) -> Self {
-        self.archive_callback = Some(callback);
+        self.set_archive_callback(Some(callback));
         self
+    }
+
+    /// Blocks until the background archive shipper has delivered all closed
+    /// segments whose successor segment is durable, or returns the sink error
+    /// encountered while shipping.
+    pub fn flush_archive(&self) -> Result<(), LogError> {
+        let Some(shipper) = &self.archive_shipper else {
+            return Ok(());
+        };
+        let target_gen = shipper.state.flush_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        shipper.wake();
+        let mut done = shipper
+            .state
+            .flush_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while done.generation < target_gen && !shipper.state.stopping.load(Ordering::Acquire) {
+            done = shipper
+                .state
+                .flush_cv
+                .wait(done)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        match &done.result {
+            Ok(()) => Ok(()),
+            Err(msg) => Err(LogError::Io(io::Error::other(msg.clone()))),
+        }
+    }
+
+    /// Highest segment sequence number confirmed shipped to the registered
+    /// archive callback (or initialized from the durable archive mark).
+    pub fn archive_shipped_seq(&self) -> u64 {
+        self.shared.shipped_seq.load(Ordering::Acquire)
+    }
+
+    /// Most recent error reported by the archive callback or shipper, if any.
+    pub fn last_archive_error(&self) -> Option<String> {
+        self.last_archive_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Produces an immutable, self-verifying [`SealedWalSegment`] covering all
@@ -2864,42 +3216,51 @@ impl Wal {
         self.build_sealed_active()
     }
 
-    /// Seals the currently active segment (when non-empty), durably marks that
-    /// segment closed to further appends across in-process writes and restarts,
-    /// and delivers it to the registered [`WalArchiveCallback`], if any.
+    /// Flushes all closed unshipped segments through the background shipper,
+    /// then seals the currently active segment (when non-empty), invokes the
+    /// registered [`WalArchiveCallback`] if any, and durably records the
+    /// archive seal mark without halting the WAL on sink errors.
     ///
     /// Intended for a final archival cut before clean shutdown or failover; any
     /// subsequent append rolls onto the next segment.
     pub fn archive_active_segment(&self) -> Result<Option<SealedWalSegment>, LogError> {
+        match self.archive_active_segment_inner() {
+            Ok(opt) => Ok(opt),
+            Err(ArchiveCutError::Sink(e)) | Err(ArchiveCutError::Disk(e)) => Err(e),
+        }
+    }
+
+    fn archive_active_segment_inner(&self) -> Result<Option<SealedWalSegment>, ArchiveCutError> {
         if self.stopped || self.halted() {
-            return Err(LogError::Stopped);
+            return Err(ArchiveCutError::Disk(LogError::Stopped));
         }
         if !self.in_flight.is_empty() {
-            return Err(LogError::Busy);
+            return Err(ArchiveCutError::Disk(LogError::Busy));
         }
-        let mut last_closed = None;
-        if let Some(callback) = &self.archive_callback {
-            for closed_seg in self.build_unarchived_closed_segments()? {
-                let seq = closed_seg.segment_seq;
-                let last = Lsn(closed_seg.last_lsn);
-                callback
-                    .on_segment_sealed(closed_seg)
-                    .map_err(|err| LogError::Io(io::Error::other(err)))?;
-                self.shared.archived_seq.fetch_max(seq, Ordering::Release);
-                last_closed = Some((seq, last));
-            }
-        }
-        let Some(sealed) = self.build_sealed_active()? else {
-            if let Some((seq, last)) = last_closed {
-                write_archived_mark(&*self.shared.dir, ArchivedMark { seq, last })
-                    .map_err(LogError::Io)?;
-            }
+        self.flush_archive().map_err(ArchiveCutError::Sink)?;
+        let _delivery = self.archive_shipper.as_ref().map(|shipper| {
+            shipper
+                .state
+                .delivery_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        let Some(sealed) = self.build_sealed_active().map_err(ArchiveCutError::Disk)? else {
             return Ok(None);
         };
         if let Some(callback) = &self.archive_callback {
-            callback
-                .on_segment_sealed(sealed.clone())
-                .map_err(|err| LogError::Io(io::Error::other(err)))?;
+            if let Err(err) = callback.on_segment_sealed(sealed.clone()) {
+                let msg = err.to_string();
+                *self
+                    .last_archive_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                return Err(ArchiveCutError::Sink(LogError::Io(io::Error::other(err))));
+            }
+            *self
+                .last_archive_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
         if self.shared.archived_seq.load(Ordering::Acquire) < sealed.segment_seq {
             write_archived_mark(
@@ -2909,95 +3270,15 @@ impl Wal {
                     last: Lsn(sealed.last_lsn),
                 },
             )
-            .map_err(LogError::Io)?;
+            .map_err(|e| ArchiveCutError::Disk(LogError::Io(e)))?;
             self.shared
                 .archived_seq
                 .fetch_max(sealed.segment_seq, Ordering::Release);
         }
+        self.shared
+            .shipped_seq
+            .fetch_max(sealed.segment_seq, Ordering::Release);
         Ok(Some(sealed))
-    }
-
-    fn build_sealed_closed(
-        &self,
-        info: SegInfo,
-        until: Lsn,
-    ) -> Result<Option<SealedWalSegment>, LogError> {
-        if until <= info.first {
-            return Ok(None);
-        }
-        let name = segment_name(info.seq);
-        let seal = Seal::of_segment(info.format, info.kind, self.secret, info.seq);
-        let mut reader = SegReader::new(self.shared.dir.open(&name)?, seal);
-        let mut offset = SEG_HEADER as u64;
-        let mut next = info.first;
-        let mut chain = info.prev_chain_hash;
-        while next < until {
-            let batch = reader
-                .skim(offset, info.size)?
-                .map_err(|why| LogError::Corrupt {
-                    lsn: next,
-                    detail: format!("{why}, in segment {} before position {until}", info.seq),
-                })?;
-            if let Some(why) = batch.out_of_place(info.format, next, chain) {
-                return Err(LogError::Corrupt {
-                    lsn: next,
-                    detail: why,
-                });
-            }
-            offset = batch.end;
-            next = Lsn(next.0 + batch.count as u64);
-            chain = batch.hash;
-        }
-        if next != until {
-            return Err(corrupt(
-                until,
-                format!(
-                    "segment {} runs past position {until}, where segment {} starts",
-                    info.seq,
-                    info.seq + 1
-                ),
-            ));
-        }
-        if offset <= SEG_HEADER as u64 {
-            return Ok(None);
-        }
-        let len = usize::try_from(offset).map_err(|_| {
-            LogError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "closed segment length exceeds addressable memory",
-            ))
-        })?;
-        let file = self.shared.dir.open(&name)?;
-        let mut raw = vec![0u8; len];
-        let got = read_full(&*file, 0, &mut raw)?;
-        if got < len {
-            return Err(LogError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)));
-        }
-        let sealed =
-            SealedWalSegment::seal(info.seq, info.first.0, until.0 - 1, &raw).map_err(|err| {
-                LogError::Corrupt {
-                    lsn: info.first,
-                    detail: err.to_string(),
-                }
-            })?;
-        Ok(Some(sealed))
-    }
-
-    fn build_unarchived_closed_segments(&self) -> Result<Vec<SealedWalSegment>, LogError> {
-        let archived_through = self.shared.archived_seq.load(Ordering::Acquire);
-        let infos = self.shared.segments().clone();
-        let mut out = Vec::new();
-        for pair in infos.windows(2) {
-            let info = pair[0];
-            let next_info = pair[1];
-            if info.seq > archived_through
-                && info.seq < self.active.seq
-                && let Some(sealed) = self.build_sealed_closed(info, next_info.first)?
-            {
-                out.push(sealed);
-            }
-        }
-        Ok(out)
     }
 
     fn build_sealed_active(&self) -> Result<Option<SealedWalSegment>, LogError> {
@@ -3178,18 +3459,6 @@ impl Wal {
         }
         if k_changed {
             self.first_pending = true;
-        }
-        let mut pending_archive = Vec::new();
-        if self.archive_callback.is_some() {
-            pending_archive = self.build_unarchived_closed_segments()?;
-            if self.shared.archived_seq.load(Ordering::Acquire) < self.active.seq
-                && let Some(active_sealed) = self.build_sealed_active()?
-            {
-                pending_archive.push(active_sealed);
-            }
-        }
-        if let Some(front) = self.in_flight.front_mut() {
-            front.pending_archive = pending_archive;
         }
         if !self.keyed {
             // The log's first keyed segment: every segment before it is of
@@ -3372,7 +3641,6 @@ impl Wal {
                 empty: true,
                 header_or_first: false,
                 rolling: None,
-                pending_archive: Vec::new(),
                 chain: self.head_chain,
             });
             return Ok(());
@@ -3478,7 +3746,6 @@ impl Wal {
                     kind: roll_kind,
                     retried: false,
                 }),
-                pending_archive: Vec::new(),
                 chain,
             });
             self.head_offset = end + pad;
@@ -3544,7 +3811,6 @@ impl Wal {
             empty: false,
             header_or_first,
             rolling: None,
-            pending_archive: Vec::new(),
             chain,
         });
         self.head_offset = end + pad;
@@ -3608,7 +3874,7 @@ impl Log for Wal {
             }
         }
         let (buf, result) = self.active.file.poll_write_sync()?;
-        let mut flight = self.in_flight.pop_front()?;
+        let flight = self.in_flight.pop_front()?;
         if self.bufs.len() < self.cfg.writes_in_flight {
             self.bufs.push(buf);
         }
@@ -3618,28 +3884,13 @@ impl Log for Wal {
                 if !self.active.headed {
                     self.active.headed = true;
                     self.shared.headed.store(self.active.seq, Ordering::Release);
+                    self.wake_archive_shipper();
                 }
                 self.first_pending = false;
                 self.chain = flight.chain;
                 self.last = flight.last;
                 self.shared.durable.store(self.last.0, Ordering::Release);
                 self.poll_spare();
-                if !flight.pending_archive.is_empty()
-                    && let Some(callback) = &self.archive_callback
-                {
-                    for sealed in flight.pending_archive.drain(..) {
-                        let sealed_seq = sealed.segment_seq;
-                        if let Err(err) = callback.on_segment_sealed(sealed) {
-                            self.stopped = true;
-                            self.shared.halted.store(true, Ordering::Release);
-                            self.in_flight.clear();
-                            return Some(Err(LogError::Io(io::Error::other(err))));
-                        }
-                        self.shared
-                            .archived_seq
-                            .fetch_max(sealed_seq, Ordering::Release);
-                    }
-                }
                 Some(Ok(self.last))
             }
             Err(e) => {
@@ -3713,17 +3964,6 @@ impl Log for Wal {
     }
 
     fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
-        if let Some(callback) = &self.archive_callback
-            && self.shared.archived_seq.load(Ordering::Acquire) + 1 < self.active.seq
-        {
-            for closed_seg in self.build_unarchived_closed_segments()? {
-                let seq = closed_seg.segment_seq;
-                callback
-                    .on_segment_sealed(closed_seg)
-                    .map_err(|err| LogError::Io(io::Error::other(err)))?;
-                self.shared.archived_seq.fetch_max(seq, Ordering::Release);
-            }
-        }
         self.shared.release_before(lsn)
     }
 
@@ -3757,12 +3997,19 @@ impl Log for Wal {
         self.idle.file = None;
         if self.archive_callback.is_some()
             && self.shared.archived_seq.load(Ordering::Acquire) < self.active.seq
-            && let Err(e) = self.archive_active_segment()
         {
-            self.stopped = true;
-            self.shared.halted.store(true, Ordering::Release);
-            return Err(e);
+            match self.archive_active_segment_inner() {
+                Ok(_) => {}
+                Err(ArchiveCutError::Sink(_)) => {}
+                Err(ArchiveCutError::Disk(e)) => {
+                    self.stopped = true;
+                    self.shared.halted.store(true, Ordering::Release);
+                    self.stop_archive_shipper();
+                    return Err(e);
+                }
+            }
         }
+        self.stop_archive_shipper();
         self.closed = true;
         self.poll_spare();
         let closed = Closed {

@@ -1249,6 +1249,96 @@ struct InFlightBatch {
     sent_at_us: u64,
 }
 
+/// Default number of acknowledged records retained before amortized auto-pruning.
+const DEFAULT_MAX_ACKED_RETAINED: usize = 1_024;
+/// Extra headroom above `max_acked_retained` before running an auto-prune pass.
+const AUTO_PRUNE_SLACK: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct EntryMeta {
+    idx: usize,
+    record_id: u64,
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+}
+
+#[derive(Clone, Debug, Default)]
+struct OriginRecords {
+    by_seq: BTreeMap<u64, EntryMeta>,
+    max_seq_by_ns: BTreeMap<NamespaceId, u64>,
+    max_seq_by_scope: BTreeMap<(NamespaceId, KeyScopeId), u64>,
+}
+
+impl OriginRecords {
+    fn insert(&mut self, seq: u64, meta: EntryMeta) {
+        self.by_seq.insert(seq, meta);
+        self.max_seq_by_ns
+            .entry(meta.namespace_id)
+            .and_modify(|m| *m = (*m).max(seq))
+            .or_insert(seq);
+        self.max_seq_by_scope
+            .entry((meta.namespace_id, meta.key_scope))
+            .and_modify(|m| *m = (*m).max(seq))
+            .or_insert(seq);
+    }
+
+    fn max_seq_for(&self, filter: DeltaScopeFilter) -> u64 {
+        match filter.key_scope {
+            Some(scope) => self
+                .max_seq_by_scope
+                .get(&(filter.namespace_id, scope))
+                .copied()
+                .unwrap_or(0),
+            None => self
+                .max_seq_by_ns
+                .get(&filter.namespace_id)
+                .copied()
+                .unwrap_or(0),
+        }
+    }
+}
+
+fn sync_peer_unsent_for_origin(
+    peer: &mut DeltaSyncPeer,
+    by_origin: &BTreeMap<NodeId, OriginRecords>,
+    origin: NodeId,
+) {
+    let Some(filter) = peer.effective_filter else {
+        peer.unsent_origins.clear();
+        return;
+    };
+    let max_seq = by_origin.get(&origin).map_or(0, |o| o.max_seq_for(filter));
+    let peer_seq = peer
+        .peer_durable_cursors
+        .get(&origin)
+        .map_or(0, |c| c.origin_seq);
+    if max_seq > peer_seq {
+        peer.unsent_origins.insert(origin);
+    } else {
+        peer.unsent_origins.remove(&origin);
+    }
+}
+
+fn rebuild_peer_unsent_origins(
+    peer: &mut DeltaSyncPeer,
+    by_origin: &BTreeMap<NodeId, OriginRecords>,
+) {
+    peer.unsent_origins.clear();
+    let Some(filter) = peer.effective_filter else {
+        return;
+    };
+    for (&origin, recs) in by_origin {
+        let max_seq = recs.max_seq_for(filter);
+        let peer_seq = peer
+            .peer_durable_cursors
+            .get(&origin)
+            .map_or(0, |c| c.origin_seq);
+        if max_seq > peer_seq {
+            peer.unsent_origins.insert(origin);
+        }
+    }
+}
+
 /// Per-peer synchronization state tracked inside [`DeltaSyncSession`].
 #[derive(Clone, Debug)]
 pub struct DeltaSyncPeer {
@@ -1266,6 +1356,9 @@ pub struct DeltaSyncPeer {
     effective_filter: Option<DeltaScopeFilter>,
     peer_max_records: usize,
     peer_durable_cursors: BTreeMap<NodeId, DeltaCursor>,
+    /// Origins that currently have at least one retained record matching
+    /// `effective_filter` strictly past `peer_durable_cursors[origin]`.
+    unsent_origins: BTreeSet<NodeId>,
     /// Cursors kept for this peer's link alone: for each origin, how far its
     /// batches said they covered past what the session holds. Told back to
     /// this peer only, and a record this peer sends at or below one is
@@ -1308,6 +1401,7 @@ impl DeltaSyncPeer {
             effective_filter: None,
             peer_max_records: default_batch_records.max(1),
             peer_durable_cursors: BTreeMap::new(),
+            unsent_origins: BTreeSet::new(),
             covered: BTreeMap::new(),
             cursors_filter: None,
             cursors_told_to: None,
@@ -1333,6 +1427,7 @@ impl DeltaSyncPeer {
         self.peer_acknowledged_hello = false;
         self.negotiated_wire_ver = None;
         self.effective_filter = None;
+        self.unsent_origins.clear();
         self.next_send_batch_seq = 1;
         self.next_expected_batch_seq = 1;
         self.pending_queue.clear();
@@ -1429,6 +1524,17 @@ pub struct DeltaSyncSession {
     durable_cursors: BTreeMap<NodeId, DeltaCursor>,
     dedup: BoundedIdempotencySet,
     local_records: Vec<DeltaRecord>,
+    /// Strictly ascending insertion IDs paired 1-to-1 with `local_records`.
+    record_ids: Vec<u64>,
+    next_record_id: u64,
+    /// Per-origin index into `local_records` with incremental max seqs per
+    /// namespace and `(namespace, key_scope)`.
+    by_origin: BTreeMap<NodeId, OriginRecords>,
+    /// Maximum number of records acknowledged by all matching tracked
+    /// handshaken peers retained before amortized auto-pruning.
+    max_acked_retained: usize,
+    /// Next `local_records.len()` threshold that triggers an auto-prune pass.
+    next_auto_prune_at_len: usize,
     peers: BTreeMap<NodeId, DeltaSyncPeer>,
     /// The cursors the peers' two maps hold together, within
     /// [`DeltaSyncConfig::max_peer_cursors_total`].
@@ -1475,6 +1581,11 @@ impl DeltaSyncSession {
             durable_cursors: BTreeMap::new(),
             dedup,
             local_records: Vec::new(),
+            record_ids: Vec::new(),
+            next_record_id: 1,
+            by_origin: BTreeMap::new(),
+            max_acked_retained: DEFAULT_MAX_ACKED_RETAINED,
+            next_auto_prune_at_len: DEFAULT_MAX_ACKED_RETAINED + AUTO_PRUNE_SLACK,
             peers: BTreeMap::new(),
             peer_cursors_kept: 0,
             scoped_cursors: BTreeMap::new(),
@@ -1543,6 +1654,30 @@ impl DeltaSyncSession {
     /// committed from peers).
     pub fn local_records(&self) -> &[DeltaRecord] {
         &self.local_records
+    }
+
+    /// Builder-style helper configuring the maximum number of acknowledged
+    /// records retained before amortized auto-pruning (default `1_024`).
+    pub fn with_max_acked_records(mut self, max_records: usize) -> Self {
+        self.set_max_acked_records(max_records);
+        self
+    }
+
+    /// Updates the maximum number of acknowledged records retained before
+    /// amortized auto-pruning, pruning immediately if the new bound is already
+    /// exceeded.
+    pub fn set_max_acked_records(&mut self, max_records: usize) {
+        self.max_acked_retained = max_records;
+        self.next_auto_prune_at_len = max_records.saturating_add(AUTO_PRUNE_SLACK);
+        if self.local_records.len() >= self.next_auto_prune_at_len {
+            let _ = self.auto_prune_acked();
+        }
+    }
+
+    /// Returns the configured maximum number of acknowledged records retained
+    /// before amortized auto-pruning.
+    pub fn max_acked_records(&self) -> usize {
+        self.max_acked_retained
     }
 
     /// Returns the highest local `origin_seq` allocated or restored for
@@ -1758,13 +1893,160 @@ impl DeltaSyncSession {
         min_cursors: &BTreeMap<NodeId, DeltaCursor>,
     ) -> usize {
         let before = self.local_records.len();
-        self.local_records.retain(|rec| {
+        self.retain_local_records(|rec| {
             let floor = min_cursors
                 .get(&rec.envelope.origin_node)
                 .map_or(0, |c| c.origin_seq);
             rec.envelope.origin_seq > floor
         });
-        before.saturating_sub(self.local_records.len())
+        let remaining = self.local_records.len();
+        let shrink_target = remaining.max(1024);
+        if self.local_records.capacity() > shrink_target.saturating_mul(4) {
+            self.local_records.shrink_to(shrink_target);
+            self.record_ids.shrink_to(shrink_target);
+        }
+        self.next_auto_prune_at_len = if remaining > self.max_acked_retained {
+            remaining.saturating_add(AUTO_PRUNE_SLACK.max(remaining / 4))
+        } else {
+            self.max_acked_retained.saturating_add(AUTO_PRUNE_SLACK)
+        };
+        before.saturating_sub(remaining)
+    }
+
+    fn alloc_record_id(&mut self) -> u64 {
+        let id = self.next_record_id;
+        self.next_record_id = self.next_record_id.saturating_add(1);
+        id
+    }
+
+    fn retain_local_records(&mut self, mut keep: impl FnMut(&DeltaRecord) -> bool) {
+        debug_assert_eq!(self.local_records.len(), self.record_ids.len());
+        let mut kept_flags = Vec::with_capacity(self.local_records.len());
+        self.local_records.retain(|rec| {
+            let k = keep(rec);
+            kept_flags.push(k);
+            k
+        });
+        let mut idx = 0usize;
+        self.record_ids.retain(|_| {
+            let k = kept_flags[idx];
+            idx += 1;
+            k
+        });
+        self.rebuild_record_index_and_unsent();
+    }
+
+    fn rebuild_record_index_and_unsent(&mut self) {
+        debug_assert_eq!(self.local_records.len(), self.record_ids.len());
+        self.by_origin.clear();
+        for (idx, (rec, &record_id)) in self
+            .local_records
+            .iter()
+            .zip(self.record_ids.iter())
+            .enumerate()
+        {
+            self.by_origin
+                .entry(rec.envelope.origin_node)
+                .or_default()
+                .insert(
+                    rec.envelope.origin_seq,
+                    EntryMeta {
+                        idx,
+                        record_id,
+                        namespace_id: rec.envelope.namespace_id,
+                        key_scope: rec.key_scope,
+                    },
+                );
+        }
+        for peer in self.peers.values_mut() {
+            rebuild_peer_unsent_origins(peer, &self.by_origin);
+        }
+    }
+
+    fn maybe_auto_prune(&mut self, drained_unsent: bool) {
+        let len = self.local_records.len();
+        let threshold = self.max_acked_retained.saturating_add(AUTO_PRUNE_SLACK);
+        if len < self.next_auto_prune_at_len && !(drained_unsent && len > threshold) {
+            return;
+        }
+        let _ = self.auto_prune_acked();
+    }
+
+    fn auto_prune_acked(&mut self) -> usize {
+        let len = self.local_records.len();
+        if self.peers.is_empty()
+            || self
+                .peers
+                .values()
+                .any(|p| !p.is_handshaked() && p.refusal.is_none())
+        {
+            self.next_auto_prune_at_len = len
+                .max(self.max_acked_retained)
+                .saturating_add(AUTO_PRUNE_SLACK.max(len / 4));
+            return 0;
+        }
+        let active_peers: Vec<(DeltaScopeFilter, &BTreeMap<NodeId, DeltaCursor>)> = self
+            .peers
+            .values()
+            .filter_map(|p| {
+                p.is_handshaked()
+                    .then_some(p.effective_filter.map(|f| (f, &p.peer_durable_cursors)))
+                    .flatten()
+            })
+            .collect();
+        if active_peers.is_empty() {
+            self.next_auto_prune_at_len = len
+                .max(self.max_acked_retained)
+                .saturating_add(AUTO_PRUNE_SLACK.max(len / 4));
+            return 0;
+        }
+        let mut keep = vec![true; len];
+        let mut kept_acked = 0usize;
+        let mut pruned = 0usize;
+        for i in (0..len).rev() {
+            let rec = &self.local_records[i];
+            let origin = rec.envelope.origin_node;
+            let seq = rec.envelope.origin_seq;
+            let mut matched = false;
+            let mut acked_by_all = true;
+            for &(filter, cursors) in &active_peers {
+                if filter.matches_record(rec) {
+                    matched = true;
+                    if cursors.get(&origin).map_or(0, |c| c.origin_seq) < seq {
+                        acked_by_all = false;
+                        break;
+                    }
+                }
+            }
+            if matched && acked_by_all {
+                if kept_acked < self.max_acked_retained {
+                    kept_acked += 1;
+                } else {
+                    keep[i] = false;
+                    pruned += 1;
+                }
+            }
+        }
+        if pruned > 0 {
+            let mut idx = 0usize;
+            self.retain_local_records(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+        }
+        let remaining = self.local_records.len();
+        let shrink_target = remaining.max(1024);
+        if self.local_records.capacity() > shrink_target.saturating_mul(4) {
+            self.local_records.shrink_to(shrink_target);
+            self.record_ids.shrink_to(shrink_target);
+        }
+        self.next_auto_prune_at_len = if remaining > self.max_acked_retained {
+            remaining.saturating_add(AUTO_PRUNE_SLACK.max(remaining / 4))
+        } else {
+            self.max_acked_retained.saturating_add(AUTO_PRUNE_SLACK)
+        };
+        pruned
     }
 
     /// Forgets what `peer_id` has said of its cursors and what its waves said
@@ -1783,6 +2065,7 @@ impl DeltaSyncSession {
         self.peer_cursors_kept -= peer.peer_durable_cursors.len() + peer.covered.len();
         peer.peer_durable_cursors.clear();
         peer.covered.clear();
+        rebuild_peer_unsent_origins(peer, &self.by_origin);
         peer.local_caught_up = false;
         peer.sent_caught_up_marker = false;
         true
@@ -2035,7 +2318,7 @@ impl DeltaSyncSession {
                 prev_origin,
                 prev_seq,
             } => {
-                self.local_records.retain(|r| {
+                self.retain_local_records(|r| {
                     !(r.envelope.origin_node == prev_origin
                         && r.envelope.origin_seq == prev_seq
                         && r.envelope.idempotency_key == idem)
@@ -2072,25 +2355,39 @@ impl DeltaSyncSession {
             Taken::Appended | Taken::Restored => None,
         };
 
+        let record_id = self.alloc_record_id();
+        let idx = self.local_records.len();
+        let ns = record.envelope.namespace_id;
+        let key_scope = record.key_scope;
+        self.local_records.push(record);
+        self.record_ids.push(record_id);
+        self.by_origin.entry(origin).or_default().insert(
+            seq,
+            EntryMeta {
+                idx,
+                record_id,
+                namespace_id: ns,
+                key_scope,
+            },
+        );
+        let inserted = &self.local_records[idx];
         for (peer_id, peer) in &mut self.peers {
-            if Some(*peer_id) == received_from {
-                continue;
-            }
             if let Some(filter) = peer.effective_filter
-                && filter.matches_record(&record)
+                && filter.matches_record(inserted)
             {
                 let peer_seq = peer
                     .peer_durable_cursors
                     .get(&origin)
                     .map_or(0, |c| c.origin_seq);
                 if seq > peer_seq {
-                    peer.local_caught_up = false;
-                    peer.sent_caught_up_marker = false;
+                    peer.unsent_origins.insert(origin);
+                    if Some(*peer_id) != received_from {
+                        peer.local_caught_up = false;
+                        peer.sent_caught_up_marker = false;
+                    }
                 }
             }
         }
-
-        self.local_records.push(record);
         true
     }
 
@@ -2456,8 +2753,11 @@ impl DeltaSyncSession {
                 let limits = self.peer_cursor_limits();
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     for cursor in peer_cursors.into_values() {
+                        let cursor_origin = cursor.origin_node;
                         let map = &mut peer.peer_durable_cursors;
-                        if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
+                        if merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
+                            sync_peer_unsent_for_origin(peer, &self.by_origin, cursor_origin);
+                        } else {
                             bump(&mut self.stats.peer_cursors_dropped);
                         }
                     }
@@ -2581,6 +2881,7 @@ impl DeltaSyncSession {
                     }
                 }
             }
+            rebuild_peer_unsent_origins(peer, &self.by_origin);
             if need_reply_hello {
                 peer.last_hello_sent_us = now_us;
             }
@@ -2628,8 +2929,7 @@ impl DeltaSyncSession {
                 self.durable_cursors.remove(&peer_id);
                 self.scoped_cursors.remove(&peer_id);
                 self.dedup.purge_origin_from(peer_id, 1);
-                self.local_records
-                    .retain(|r| r.envelope.origin_node != peer_id);
+                self.retain_local_records(|r| r.envelope.origin_node != peer_id);
             }
             Some(c)
                 if c.origin_seq < held_cur.origin_seq
@@ -2641,15 +2941,15 @@ impl DeltaSyncSession {
             {
                 let after = c.origin_seq.saturating_add(1);
                 self.dedup.purge_origin_from(peer_id, after);
-                self.local_records.retain(|r| {
-                    !(r.envelope.origin_node == peer_id && r.envelope.origin_seq >= after)
-                });
                 if self.dedup.held_at(peer_id, c.origin_seq) == Some(c.hlc_ts) {
+                    self.retain_local_records(|r| {
+                        !(r.envelope.origin_node == peer_id && r.envelope.origin_seq >= after)
+                    });
                     self.durable_cursors.insert(peer_id, c);
                     self.scoped_cursors.remove(&peer_id);
                 } else {
                     self.dedup.purge_origin_from(peer_id, c.origin_seq);
-                    self.local_records.retain(|r| {
+                    self.retain_local_records(|r| {
                         !(r.envelope.origin_node == peer_id
                             && r.envelope.origin_seq >= c.origin_seq)
                     });
@@ -2675,6 +2975,7 @@ impl DeltaSyncSession {
             peer.peer_caps = Some(peer_caps);
             peer.negotiated_wire_ver = None;
             peer.effective_filter = None;
+            peer.unsent_origins.clear();
             peer.hello_sent = false;
             peer.handshake_complete = false;
             peer.peer_acknowledged_hello = false;
@@ -2770,8 +3071,11 @@ impl DeltaSyncSession {
                 peer.peer_max_records = (max_records as usize).min(self.config.max_batch_records);
             }
             for cursor in since_cursors.into_values() {
+                let cursor_origin = cursor.origin_node;
                 let map = &mut peer.peer_durable_cursors;
-                if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
+                if merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
+                    sync_peer_unsent_for_origin(peer, &self.by_origin, cursor_origin);
+                } else {
                     bump(&mut self.stats.peer_cursors_dropped);
                 }
             }
@@ -3091,7 +3395,7 @@ impl DeltaSyncSession {
                 // a replacement mutation at `seq`: purge abandoned tail `>= seq`
                 // and rewind `durable_cursors[origin]` to `seq - 1`.
                 self.dedup.purge_origin_from(origin, seq);
-                self.local_records.retain(|r| {
+                self.retain_local_records(|r| {
                     !(r.envelope.origin_node == origin && r.envelope.origin_seq >= seq)
                 });
                 let prev_seq = seq - 1;
@@ -3196,7 +3500,10 @@ impl DeltaSyncSession {
         if let Some(peer) = self.peers.get_mut(&peer_id) {
             let kept = &mut self.peer_cursors_kept;
             for cursor in peer_seen_cursors {
-                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limits, kept) {
+                let cursor_origin = cursor.origin_node;
+                if merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limits, kept) {
+                    sync_peer_unsent_for_origin(peer, &self.by_origin, cursor_origin);
+                } else {
                     bump(&mut self.stats.peer_cursors_dropped);
                 }
             }
@@ -3241,6 +3548,7 @@ impl DeltaSyncSession {
             let _ = self.hlc.observe(now_us, peer_hlc);
         }
         let check_follow_up;
+        let drained_unsent;
         {
             let limits = self.peer_cursor_limits();
             let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -3257,12 +3565,17 @@ impl DeltaSyncSession {
                 return;
             }
             peer.peer_acknowledged_hello = true;
+            let was_unsent = !peer.unsent_origins.is_empty();
             for cursor in durable_cursors.into_values() {
+                let cursor_origin = cursor.origin_node;
                 let map = &mut peer.peer_durable_cursors;
-                if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
+                if merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
+                    sync_peer_unsent_for_origin(peer, &self.by_origin, cursor_origin);
+                } else {
                     bump(&mut self.stats.peer_cursors_dropped);
                 }
             }
+            drained_unsent = was_unsent && peer.unsent_origins.is_empty();
             peer.in_flight.retain(|&seq, _| seq > acked_batch_seq);
             check_follow_up = peer.in_flight.is_empty() && peer.pending_queue.is_empty();
         }
@@ -3280,6 +3593,7 @@ impl DeltaSyncSession {
                 peer.local_caught_up = true;
             }
         }
+        self.maybe_auto_prune(drained_unsent);
     }
 
     fn handle_refusal(
@@ -3311,6 +3625,7 @@ impl DeltaSyncSession {
         peer.peer_acknowledged_hello = false;
         peer.negotiated_wire_ver = None;
         peer.effective_filter = None;
+        peer.unsent_origins.clear();
         peer.in_flight.clear();
         peer.pending_queue.clear();
         peer.reorder_buffer.clear();
@@ -3323,20 +3638,9 @@ impl DeltaSyncSession {
     }
 
     fn has_unsent_matching_records(&self, peer_id: NodeId) -> bool {
-        let Some(peer) = self.peers.get(&peer_id) else {
-            return false;
-        };
-        let Some(filter) = peer.effective_filter else {
-            return false;
-        };
-        self.local_records.iter().any(|rec| {
-            filter.matches_record(rec)
-                && rec.envelope.origin_seq
-                    > peer
-                        .peer_durable_cursors
-                        .get(&rec.envelope.origin_node)
-                        .map_or(0, |c| c.origin_seq)
-        })
+        self.peers
+            .get(&peer_id)
+            .is_some_and(|peer| peer.effective_filter.is_some() && !peer.unsent_origins.is_empty())
     }
 
     fn build_and_flush_outbound(
@@ -3345,34 +3649,36 @@ impl DeltaSyncSession {
         now_us: u64,
         out: &mut Vec<DeltaSyncOutput>,
     ) {
-        let (wire_ver, filter, peer_max_records, peer_cursors, already_sent_marker) = {
-            let Some(peer) = self.peers.get(&peer_id) else {
-                return;
-            };
-            let (Some(ver), Some(filter)) = (peer.negotiated_wire_ver, peer.effective_filter)
-            else {
-                return;
-            };
-            (
-                ver,
-                filter,
-                peer.peer_max_records,
-                peer.peer_durable_cursors.clone(),
-                peer.sent_caught_up_marker,
-            )
+        let Some(peer) = self.peers.get(&peer_id) else {
+            return;
         };
-
-        let pending_raw: Vec<DeltaRecord> = self
-            .local_records
-            .iter()
-            .filter(|rec| {
-                filter.matches_record(rec)
-                    && rec.envelope.origin_seq
-                        > peer_cursors
-                            .get(&rec.envelope.origin_node)
-                            .map_or(0, |c| c.origin_seq)
-            })
-            .cloned()
+        let (Some(wire_ver), Some(filter)) = (peer.negotiated_wire_ver, peer.effective_filter)
+        else {
+            return;
+        };
+        let peer_max_records = peer.peer_max_records;
+        let already_sent_marker = peer.sent_caught_up_marker;
+        let mut pending_ids: Vec<(u64, usize)> = Vec::new();
+        for &origin in &peer.unsent_origins {
+            let cursor_seq = peer
+                .peer_durable_cursors
+                .get(&origin)
+                .map_or(0, |c| c.origin_seq);
+            if let Some(origin_recs) = self.by_origin.get(&origin) {
+                for (_, meta) in origin_recs
+                    .by_seq
+                    .range((Bound::Excluded(cursor_seq), Bound::Unbounded))
+                {
+                    if filter.matches(meta.namespace_id, meta.key_scope) {
+                        pending_ids.push((meta.record_id, meta.idx));
+                    }
+                }
+            }
+        }
+        pending_ids.sort_unstable_by_key(|&(record_id, _)| record_id);
+        let pending_raw: Vec<DeltaRecord> = pending_ids
+            .into_iter()
+            .map(|(_, idx)| self.local_records[idx].clone())
             .collect();
 
         if pending_raw.is_empty() {
@@ -6266,5 +6572,109 @@ mod tests {
         assert_eq!(receiver.stats().refusals_sent, 0);
         assert!(sender.peer(node_b).unwrap().is_synced());
         assert!(receiver.peer(node_a).unwrap().is_synced());
+    }
+
+    #[test]
+    fn steady_traffic_auto_prunes_acked_records_and_keeps_ack_o1() {
+        let ns = NamespaceId::new(11);
+        let ks = KeyScopeId::new(22);
+        let filter = DeltaScopeFilter::scoped(ns, ks);
+        let node_a = NodeId::new(1);
+        let node_b = NodeId::new(2);
+        let caps = make_caps(1, 3, 3);
+
+        let mut sender = DeltaSyncSession::new(
+            DeltaSyncConfig::new(node_a, caps, filter).with_max_batch_records(16),
+        );
+        assert_eq!(sender.max_acked_records(), 1_024);
+        sender.set_max_acked_records(128);
+        assert_eq!(sender.max_acked_records(), 128);
+
+        let mut receiver = DeltaSyncSession::new(
+            DeltaSyncConfig::new(node_b, caps, filter).with_max_batch_records(16),
+        )
+        .with_max_acked_records(128);
+        assert_eq!(receiver.max_acked_records(), 128);
+
+        let mut t = T0;
+        let _ = carry(&mut [&mut sender, &mut receiver], &[(0, 1)], t, 16);
+        assert!(sender.peer(node_b).unwrap().is_handshaked());
+        assert!(receiver.peer(node_a).unwrap().is_handshaked());
+
+        // Stream 3,000 records in small waves: both sides stay strictly bounded
+        // within max_acked_retained + AUTO_PRUNE_SLACK after peers acknowledge.
+        let mut total_committed = 0usize;
+        for wave in 0..100u64 {
+            t += 1_000;
+            for j in 0..30u64 {
+                let id = wave * 30 + j + 1;
+                let mut idem = [0u8; 32];
+                idem[..8].copy_from_slice(&id.to_le_bytes());
+                let _ = sender.emit_local_mutation(
+                    ns,
+                    ks,
+                    format!("k-{id:05}").into_bytes(),
+                    b"val".to_vec(),
+                    false,
+                    idem,
+                    t + j,
+                );
+            }
+            let committed = carry(&mut [&mut sender, &mut receiver], &[(0, 1)], t + 50, 20);
+            total_committed += committed[1].len();
+            assert!(
+                sender.local_records().len() <= 128 + 256,
+                "sender retained {} records at wave {wave}",
+                sender.local_records().len()
+            );
+            assert!(
+                receiver.local_records().len() <= 128 + 256,
+                "receiver retained {} records at wave {wave}",
+                receiver.local_records().len()
+            );
+            assert!(!sender.has_unsent_matching_records(node_b));
+        }
+        assert_eq!(total_committed, 3_000);
+        assert!(sender.peer(node_b).unwrap().is_synced());
+        assert!(receiver.peer(node_a).unwrap().is_synced());
+        assert!(sender.peer(node_b).unwrap().unsent_origins.is_empty());
+
+        // Lagging peer scenario: accumulate > 2,000 records while peer is paused,
+        // then deliver all and confirm immediate reclaim + Vec capacity shrink.
+        for j in 0..2_200u64 {
+            let id = 10_000 + j;
+            let mut idem = [0u8; 32];
+            idem[..8].copy_from_slice(&id.to_le_bytes());
+            let _ = sender.emit_local_mutation(
+                ns,
+                ks,
+                format!("lag-{id:05}").into_bytes(),
+                b"v".to_vec(),
+                false,
+                idem,
+                t + 5_000 + j,
+            );
+        }
+        assert!(sender.has_unsent_matching_records(node_b));
+        assert!(sender.local_records().len() >= 2_200);
+
+        let lag_committed = carry(
+            &mut [&mut sender, &mut receiver],
+            &[(0, 1)],
+            t + 10_000,
+            300,
+        );
+        assert_eq!(lag_committed[1].len(), 2_200);
+        assert!(!sender.has_unsent_matching_records(node_b));
+        assert!(
+            sender.local_records().len() <= 128 + 256,
+            "expected immediate reclaim after lagging peer drained, got {}",
+            sender.local_records().len()
+        );
+        assert!(
+            sender.local_records.capacity() <= 4 * sender.local_records().len().max(1024),
+            "expected Vec capacity shrink, cap={}",
+            sender.local_records.capacity()
+        );
     }
 }

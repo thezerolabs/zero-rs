@@ -2183,12 +2183,12 @@ impl fmt::Display for ObserverReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "[8] observer: Runtime commit latency across WalObserver modes (1 partition)"
+            "[8] observer: Runtime commit latency across WalObserver modes (1p & 4p)"
         )?;
         for r in &self.rows {
             writeln!(
                 f,
-                "  {:14} {:>9.0} cmd/s  p50 {:>7.2} us  p99 {:>7.2} us  max {:>8.2} us  ({} ops, {} dropped)",
+                "  {:16} {:>9.0} cmd/s  p50 {:>7.2} us  p99 {:>7.2} us  max {:>8.2} us  ({} ops, {} dropped)",
                 r.mode,
                 r.ops_per_sec(),
                 us(r.latency.quantile(0.5)),
@@ -2215,18 +2215,24 @@ impl WalObserver for CountingDownstream {
 fn measure_observer_mode(
     storage_kind: &'static str,
     obs_mode: &'static str,
+    partitions: u32,
     duration: Duration,
 ) -> ObserverRow {
-    let label = match (storage_kind, obs_mode) {
-        ("mem", "none") => "mem/none",
-        ("mem", "active") => "mem/active",
-        ("mem", "stalled") => "mem/stalled",
-        ("disk", "none") => "disk/none",
-        ("disk", "active") => "disk/active",
-        ("disk", "stalled") => "disk/stalled",
-        _ => panic!("unknown observer bench mode {storage_kind}/{obs_mode}"),
+    let label = match (storage_kind, obs_mode, partitions) {
+        ("mem", "none", 1) => "mem-1p/none",
+        ("mem", "active", 1) => "mem-1p/active",
+        ("mem", "stalled", 1) => "mem-1p/stalled",
+        ("disk", "none", 1) => "disk-1p/none",
+        ("disk", "active", 1) => "disk-1p/active",
+        ("disk", "stalled", 1) => "disk-1p/stalled",
+        ("mem", "none", 4) => "mem-4p/none",
+        ("mem", "active", 4) => "mem-4p/active",
+        ("disk", "none", 4) => "disk-4p/none",
+        ("disk", "active", 4) => "disk-4p/active",
+        _ => panic!("unknown observer bench mode {storage_kind}/{obs_mode}/{partitions}p"),
     };
-    let _temp = (storage_kind == "disk").then(|| TempDir::new(&format!("obs-{obs_mode}")));
+    let _temp =
+        (storage_kind == "disk").then(|| TempDir::new(&format!("obs-{partitions}p-{obs_mode}")));
     let storage = if let Some(temp) = &_temp {
         let std_dir = StdDir::open(
             temp.path(),
@@ -2244,16 +2250,17 @@ fn measure_observer_mode(
     let (rt, stalled_tap, worker) = match obs_mode {
         "none" => {
             let rt = Runtime::builder(Ledger)
-                .partitions(1)
+                .partitions(partitions)
                 .storage(storage)
                 .start()
                 .expect("start observer=none runtime");
             (rt, None, None)
         }
         "active" => {
-            let tap = Arc::new(BoundedObserverTap::new(4_096));
+            let cap = 4_096 * partitions.max(1) as usize;
+            let tap = Arc::new(BoundedObserverTap::new(cap));
             let rt = Runtime::builder(Ledger)
-                .partitions(1)
+                .partitions(partitions)
                 .observer(Arc::clone(&tap) as Arc<dyn WalObserver>)
                 .storage(storage)
                 .start()
@@ -2265,7 +2272,7 @@ fn measure_observer_mode(
                     tap,
                     sink,
                     ObserverConfig {
-                        ring_capacity: 4_096,
+                        ring_capacity: cap,
                         catch_up_batch_size: 128,
                         poll_interval: Duration::from_micros(50),
                         ..ObserverConfig::default()
@@ -2277,7 +2284,7 @@ fn measure_observer_mode(
         "stalled" => {
             let tap = Arc::new(BoundedObserverTap::new(16));
             let rt = Runtime::builder(Ledger)
-                .partitions(1)
+                .partitions(partitions)
                 .observer(Arc::clone(&tap) as Arc<dyn WalObserver>)
                 .storage(storage)
                 .start()
@@ -2288,29 +2295,67 @@ fn measure_observer_mode(
     };
 
     let handle = rt.handle();
-    let keys = ["acct-0", "acct-1", "acct-2", "acct-3"];
+    let keys: Vec<String> = (0..16usize).map(|i| format!("acct-{i:02}")).collect();
 
-    // Warm up partition thread and filled/active tap state before timing.
+    // Warm up partition threads and filled/active tap state before timing.
     for i in 0..64usize {
         let out = handle
-            .command(keys[i % keys.len()], LedgerCommand::Deposit(1))
+            .command(keys[i % keys.len()].as_bytes(), LedgerCommand::Deposit(1))
             .wait();
         assert!(matches!(out, Outcome::Accepted { .. }));
     }
 
-    let mut hist = Histogram::new();
-    let mut ops = 0u64;
-    let start = Instant::now();
-    while start.elapsed() < duration || ops < 64 {
-        let key = keys[(ops as usize) % keys.len()];
-        let t0 = Instant::now();
-        let out = handle.command(key, LedgerCommand::Deposit(1)).wait();
-        let dt_ns = t0.elapsed().as_nanos() as u64;
-        assert!(matches!(out, Outcome::Accepted { .. }));
-        hist.record(dt_ns);
-        ops += 1;
-    }
-    let elapsed = start.elapsed();
+    let (hist, ops, elapsed) = if partitions == 1 {
+        let mut hist = Histogram::new();
+        let mut ops = 0u64;
+        let start = Instant::now();
+        while start.elapsed() < duration || ops < 64 {
+            let key = keys[(ops as usize) % keys.len()].as_bytes();
+            let t0 = Instant::now();
+            let out = handle.command(key, LedgerCommand::Deposit(1)).wait();
+            let dt_ns = t0.elapsed().as_nanos() as u64;
+            assert!(matches!(out, Outcome::Accepted { .. }));
+            hist.record(dt_ns);
+            ops += 1;
+        }
+        (hist, ops, start.elapsed())
+    } else {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start = Instant::now();
+        let workers: Vec<_> = (0..partitions as usize)
+            .map(|tid| {
+                let h = handle.clone();
+                let stop_flag = Arc::clone(&stop);
+                let worker_keys: Vec<String> = keys.clone();
+                std::thread::spawn(move || {
+                    let mut local_hist = Histogram::new();
+                    let mut local_ops = 0u64;
+                    let mut idx = tid;
+                    while !stop_flag.load(Ordering::Acquire) || local_ops < 16 {
+                        let key = worker_keys[idx % worker_keys.len()].as_bytes();
+                        idx += partitions as usize;
+                        let t0 = Instant::now();
+                        let out = h.command(key, LedgerCommand::Deposit(1)).wait();
+                        let dt_ns = t0.elapsed().as_nanos() as u64;
+                        assert!(matches!(out, Outcome::Accepted { .. }));
+                        local_hist.record(dt_ns);
+                        local_ops += 1;
+                    }
+                    (local_hist, local_ops)
+                })
+            })
+            .collect();
+        std::thread::sleep(duration);
+        stop.store(true, Ordering::Release);
+        let mut merged_hist = Histogram::new();
+        let mut total_ops = 0u64;
+        for jh in workers {
+            let (h, c) = jh.join().expect("join observer bench worker");
+            merged_hist.merge(&h);
+            total_ops += c;
+        }
+        (merged_hist, total_ops, start.elapsed())
+    };
     let dropped = stalled_tap.as_ref().map_or(0, |t| t.stats().dropped);
 
     if let Some(w) = worker {
@@ -2330,16 +2375,21 @@ fn measure_observer_mode(
 
 /// Measures single-node `Runtime` commit latency (`p50`/`p99`) with no observer,
 /// an actively drained observer worker, and an unpolled stalled observer tap
-/// across both in-memory WAL (`mem/*`) and OS-synced disk WAL (`disk/*`).
+/// across both in-memory WAL (`mem-*`) and OS-synced disk WAL (`disk-*`), for
+/// 1-partition and 4-partition active-consumer configurations.
 pub fn bench_observer(duration: Duration) -> ObserverReport {
-    let per_mode = (duration / 6).max(Duration::from_millis(15));
+    let per_mode = (duration / 10).max(Duration::from_millis(15));
     let rows = vec![
-        measure_observer_mode("mem", "none", per_mode),
-        measure_observer_mode("mem", "active", per_mode),
-        measure_observer_mode("mem", "stalled", per_mode),
-        measure_observer_mode("disk", "none", per_mode),
-        measure_observer_mode("disk", "active", per_mode),
-        measure_observer_mode("disk", "stalled", per_mode),
+        measure_observer_mode("mem", "none", 1, per_mode),
+        measure_observer_mode("mem", "active", 1, per_mode),
+        measure_observer_mode("mem", "stalled", 1, per_mode),
+        measure_observer_mode("disk", "none", 1, per_mode),
+        measure_observer_mode("disk", "active", 1, per_mode),
+        measure_observer_mode("disk", "stalled", 1, per_mode),
+        measure_observer_mode("mem", "none", 4, per_mode),
+        measure_observer_mode("mem", "active", 4, per_mode),
+        measure_observer_mode("disk", "none", 4, per_mode),
+        measure_observer_mode("disk", "active", 4, per_mode),
     ];
     ObserverReport { rows }
 }
@@ -3068,7 +3118,7 @@ mod tests {
         }
 
         let obs = bench_observer(short);
-        assert_eq!(obs.rows.len(), 6);
+        assert_eq!(obs.rows.len(), 10);
         assert!(
             obs.rows
                 .iter()

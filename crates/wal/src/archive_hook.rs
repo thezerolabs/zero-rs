@@ -2033,6 +2033,7 @@ mod tests {
             let lsn = append_sync(&mut wal2, &clock2, &[&payload]);
             durable2.push((lsn, payload));
         }
+        wal2.flush_archive().unwrap();
         assert!(wrapper.crashed.load(Ordering::SeqCst));
         assert_eq!(dir_worm2.list_sequences().unwrap(), vec![1]);
         drop(wal2);

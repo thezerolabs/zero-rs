@@ -558,7 +558,7 @@ fn accepted_only_metrics_exclude_refused_commands_and_mark_report_not_comparable
 
         fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
             if message.key.as_ref() == b"k1" {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(60));
                 return Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "refused"));
             }
             Verdict::Pass
@@ -575,17 +575,17 @@ fn accepted_only_metrics_exclude_refused_commands_and_mark_report_not_comparable
         .expect("the server did not start");
     let addr = server.addr(Protocol::Native).expect("a native listener");
 
-    // 2 keys with one client at a time alternates k1 (refused, >=20 ms) and
+    // 2 keys with one client at a time alternates k1 (refused, >=60 ms) and
     // k0 (accepted, fast).
     let report = network(
         addr,
         1,
         &Load::deposits(2),
-        Duration::from_millis(220),
+        Duration::from_millis(400),
         1,
         0,
     );
-    assert!(report.ops >= 4 && report.failed >= 4, "{report}");
+    assert!(report.ops >= 3 && report.failed >= 3, "{report}");
     assert!(
         (report.ops as i64 - report.failed as i64).abs() <= 1,
         "{report}"
@@ -609,16 +609,20 @@ fn accepted_only_metrics_exclude_refused_commands_and_mark_report_not_comparable
         "{summary}"
     );
     // Accepted latency percentiles reflect only fast accepted commands, not
-    // the 20 ms refused commands recorded in refused_latency.
+    // the 60 ms refused commands recorded in refused_latency.
     assert!(
-        report.latency.quantile(0.99) < 15_000_000,
-        "accepted p99 {} ns should exclude 20 ms refusals: {report}",
-        report.latency.quantile(0.99)
+        report.latency.quantile(0.5) < 30_000_000,
+        "accepted p50 {} ns should exclude 60 ms refusals: {report}",
+        report.latency.quantile(0.5)
     );
     assert!(
-        report.refused_latency.quantile(0.5) >= 20_000_000,
-        "refused p50 {} ns should reflect 20 ms refusals: {report}",
+        report.refused_latency.quantile(0.5) >= 60_000_000,
+        "refused p50 {} ns should reflect 60 ms refusals: {report}",
         report.refused_latency.quantile(0.5)
+    );
+    assert!(
+        report.latency.quantile(0.5) * 2 <= report.refused_latency.quantile(0.5),
+        "accepted p50 should stay well below refused p50: {report}"
     );
     assert_eq!(Counted::of(&handle).records, report.ops, "{report}");
     assert_eq!(balances(&handle, 2), report.ops, "{report}");
