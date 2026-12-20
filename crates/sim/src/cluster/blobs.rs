@@ -19,9 +19,9 @@ use zr_base::crc::{crc32c, crc32c_append};
 use zr_blob::{BlobConfig as StoreBlobConfig, BlobScope, FileBlobStore};
 use zr_cluster::{
     BlobBody, BlobConfig as CopierBlobConfig, BlobCopier, BlobCounters, BlobDone, BlobMembers,
-    BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStart,
-    BlobStat as ClusterBlobStat, BlobWholeQuestion, Bounded, GroupRecord, MemberRole, Members,
-    OpenReader, Output, ReadPoint, Replica, Role,
+    BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStat as ClusterBlobStat,
+    BlobWholeQuestion, Bounded, GroupRecord, MemberRole, Members, OpenReader, Output, ReadPoint,
+    Replica, Role,
 };
 use zr_core::record::RecordView;
 use zr_core::{
@@ -33,6 +33,7 @@ use zr_engine::{
     Replica as Standby, SharedBlobStore, SinkFollower, SinkLead, Wanted,
 };
 use zr_io::SimDisk;
+use zr_runtime::{PartitionBlobStartInput, apply_partition_blob_start};
 use zr_testkit::inbox::{Command, Inbox};
 use zr_wal::batch::batch_records;
 
@@ -540,52 +541,64 @@ impl ServedBlobs {
             (None, Lsn(first.0.saturating_sub(1)), false)
         };
 
-        let member_role = replica.member_role();
-        let has_data =
-            has_batches || base > Lsn::ZERO || replica.readable() > Lsn::ZERO || newest > Lsn::ZERO;
-        let mut synced_targets = BTreeMap::new();
-        let start = if member_role == MemberRole::Retired {
-            BlobStart::Whole
-        } else if member_role == MemberRole::Member && replica.member_list().len() == 1 {
-            if matches!(store.joined(), Ok(false)) {
-                let _ = store.mark_joined();
-            }
-            BlobStart::Whole
-        } else {
-            let joined = store.joined().unwrap_or(false);
-            let need_full_sync = match member_role {
-                MemberRole::Learner => !joined,
-                MemberRole::Member => !joined && (!is_new_group || has_data),
-                MemberRole::Retired => false,
-            };
-            if need_full_sync || skipped || existing_sync.is_some() {
-                let target = start_pin.max(existing_sync.unwrap_or(Lsn::ZERO));
-                if let Err(e) = store.save_sync_mark(PARTITION, target) {
-                    protocol.broke(
-                        ClusterRule::Blobs,
-                        format!("replica {i}: could not save sync mark: {e}"),
-                    );
-                    return;
-                }
-                wanted.record_initial_sync(PARTITION, target);
-                synced_targets.insert(PARTITION, target);
-                let pins_list = if self.cfg.staging {
-                    vec![(PARTITION, target.0)]
-                } else {
-                    Vec::new()
-                };
-                BlobStart::NotWhole { pins: pins_list }
-            } else {
-                if !joined && let Err(e) = store.mark_joined() {
-                    protocol.broke(
-                        ClusterRule::Blobs,
-                        format!("replica {i}: could not save joined.mark: {e}"),
-                    );
-                    return;
-                }
-                BlobStart::Whole
+        let joined = match store.joined() {
+            Ok(j) => j,
+            Err(e) => {
+                protocol.broke(
+                    ClusterRule::Blobs,
+                    format!("replica {i}: could not read joined.mark: {e}"),
+                );
+                return;
             }
         };
+        let member_role = replica.member_role();
+        let has_data = has_batches
+            || base > Lsn::ZERO
+            || replica.readable() > Lsn::ZERO
+            || replica.head() > Lsn::ZERO
+            || newest > Lsn::ZERO;
+        let start_input = PartitionBlobStartInput {
+            partition: PARTITION,
+            member_role,
+            member_count: replica.member_list().len(),
+            joined,
+            is_new_group,
+            has_data,
+            staging: self.cfg.staging,
+            start_pin,
+            skipped,
+            existing_sync,
+        };
+        let decision = match apply_partition_blob_start(
+            start_input,
+            Some(&mut store),
+            Some(wanted.as_ref()),
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                protocol.broke(
+                    ClusterRule::Blobs,
+                    format!("replica {i}: could not apply blob start decision: {e}"),
+                );
+                return;
+            }
+        };
+        let mut synced_targets = BTreeMap::new();
+        if let Some(target) = decision.sync_target {
+            synced_targets.insert(PARTITION, target);
+        }
+        if member_role != MemberRole::Retired
+            && decision.sync_target.is_none()
+            && !joined
+            && let Err(e) = store.mark_joined()
+        {
+            protocol.broke(
+                ClusterRule::Blobs,
+                format!("replica {i}: could not save joined.mark: {e}"),
+            );
+            return;
+        }
+        let start = decision.start;
 
         let node_id = self.node_ids[i];
         let stint = replica.stint();

@@ -110,7 +110,7 @@ use crate::admin::{
     AcceptLossResult, ActiveMembers, AdminCommand, AdminHandle, AdminOutcome, AdminQueue,
     ExpectedChange, ForgetResult, JoinResult, LearnerMove, LearnerMoveInfo, MembershipError,
     NewGroupResult, PartitionMembers, PartitionSlotState, PublishedNode, RebuildViewResult,
-    run_worker,
+    check_forget_quorum, forget_target_record, run_worker,
 };
 use crate::archive::{
     ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
@@ -119,7 +119,8 @@ use crate::archive::{
 };
 use crate::blob::{
     self, BlobControlEvent, BlobShared, GroupBlobs, GroupBlobsInit, PartitionBlobCounters,
-    PartitionBlobHub, PartitionBlobOutputs, PartitionWholeReport,
+    PartitionBlobHub, PartitionBlobOutputs, PartitionBlobStartInput, PartitionWholeReport,
+    apply_partition_blob_start,
 };
 use crate::fleet::{FleetBlock, FleetHintStats, FleetMember, load_fleet_hints};
 use crate::gossip::{
@@ -153,8 +154,8 @@ use crate::resident::{
     DoneSignal, IDLE_POLL_EVERY, PollMode, Resident, ResidentClose, ResidentExit,
 };
 use crate::runtime::{
-    MakeSink, MakeView, Notes, Runtime, View, check_sink_caps, check_sink_modes, note, open_sink,
-    touch_local,
+    MakeSink, MakeView, Notes, Runtime, View, check_sink_caps, check_sink_modes, check_view_caps,
+    note, open_sink, touch_local,
 };
 use crate::shared::{
     AWAKE, DEFAULT_FENCE_WAIT, EmbeddedShare, FenceSide, IN_POLL, PARKED, PartShared, PeerDrops,
@@ -313,6 +314,9 @@ pub struct GroupConfig {
     /// Peer wire protocol version range supported by VSR replicas for two-phase
     /// superblock rolling upgrades (defaults to [`Versions::KNOWN`]).
     wire_versions: Versions,
+    /// Maximum cumulative encoded payload bytes permitted for a single peer
+    /// view snapshot transfer (defaults to `256 MiB`).
+    view_transfer_max_bytes: usize,
 }
 
 impl fmt::Debug for GroupConfig {
@@ -352,6 +356,7 @@ impl fmt::Debug for GroupConfig {
             .field("transfer_hub", &self.transfer_hub.is_some())
             .field("gossip", &self.gossip)
             .field("wire_versions", &self.wire_versions)
+            .field("view_transfer_max_bytes", &self.view_transfer_max_bytes)
             .finish()
     }
 }
@@ -439,6 +444,7 @@ impl GroupConfig {
             transfer_hub: None,
             gossip: GossipConfig::default(),
             wire_versions: Versions::KNOWN,
+            view_transfer_max_bytes: VIEW_TRANSFER_MAX_BYTES,
         }
     }
 
@@ -827,6 +833,19 @@ impl GroupConfig {
     pub fn with_gossip_config(mut self, cfg: GossipConfig) -> Self {
         self.gossip = cfg;
         self
+    }
+
+    /// Sets the maximum cumulative encoded payload bytes transferred during a
+    /// peer view rebuild (`> 0`, default `256 MiB`).
+    pub fn with_view_transfer_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.view_transfer_max_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the maximum cumulative encoded payload bytes transferred during
+    /// a peer view rebuild.
+    pub fn view_transfer_max_bytes(&self) -> usize {
+        self.view_transfer_max_bytes
     }
 
     /// How long a copy of partition 0's system records is fresh after a
@@ -2277,16 +2296,28 @@ impl GroupGossip {
 const VIEW_REQ_TAG: u8 = 96;
 /// Runtime-internal peer frame tag delivering one page of a view snapshot.
 const VIEW_REP_TAG: u8 = 97;
+/// Runtime-internal peer frame tag querying a peer's published durable epoch
+/// for a partition before forgetting a retired slot.
+const DURABLE_EPOCH_REQ_TAG: u8 = 98;
+/// Runtime-internal peer frame tag answering [`DURABLE_EPOCH_REQ_TAG`].
+const DURABLE_EPOCH_REP_TAG: u8 = 99;
+/// `VIEW_REP_TAG` status codes (`bytes[23]`).
+const VIEW_STATUS_OK: u8 = 0;
+const VIEW_STATUS_UNAVAILABLE: u8 = 1;
+const VIEW_STATUS_TOO_LARGE: u8 = 2;
+const VIEW_STATUS_ENTRY_TOO_LARGE: u8 = 3;
+const VIEW_STATUS_BUSY: u8 = 4;
+/// Sentinel `total_pages` carried on intermediate streamed pages until the
+/// final page reports the exact page count.
+const VIEW_STREAMING_PAGES: u32 = u32::MAX;
 /// Maximum payload bytes packed into a single view transfer page frame.
 const VIEW_TRANSFER_PAGE_BYTES: usize = 256 * 1024;
 /// Maximum encoded byte length `(8 + k.len() + v.len())` of a single `(k, v)`
 /// entry transferred over peer links so every page stays strictly below
 /// `LinkConfig::max_message`.
 const VIEW_TRANSFER_MAX_ENTRY_BYTES: usize = VIEW_TRANSFER_PAGE_BYTES;
-/// Hard cumulative payload byte cap across all pages of one in-flight peer view
-/// transfer (`256 MiB`) to bound responder/requester memory. The responder
-/// stops reading the view, and refuses, as soon as the entries it read pass it,
-/// and holds what it read in the pages' encoding: about the cap at most.
+/// Default hard cumulative payload byte cap across all pages of one in-flight
+/// peer view transfer (`256 MiB`) to bound responder/requester memory.
 const VIEW_TRANSFER_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum entries decoded from a single view transfer page frame.
 const VIEW_TRANSFER_MAX_PAGE_ENTRIES: usize = 1_000_000;
@@ -2296,16 +2327,17 @@ const VIEW_TRANSFER_MAX_PAGES: u32 = 65_536;
 /// responder worker. A requester has one queued at most: a newer request from
 /// it takes the place of the one before.
 const VIEW_TRANSFER_MAX_REQUESTS: usize = 64;
-/// Per-peer timeout while fetching a view snapshot over peer links. The
-/// responder drops a request that waited that long in its queue, and stops
-/// reading the view, and refuses, once that long has passed since the request
-/// came.
+/// Per-page progress timeout while fetching or sending a view snapshot over
+/// peer links. Resets on every delivered page so large views making steady
+/// progress complete.
 const VIEW_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+/// Retry interval when polling durable-epoch quorum replies during `forget`.
+const FORGET_QUORUM_POLL: Duration = Duration::from_millis(50);
+/// Overall timeout for confirming durable-epoch quorum during `forget`.
+const FORGET_QUORUM_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// Key-value entries belonging to one page of a peer view snapshot transfer.
 type ViewPageEntries = Vec<(Vec<u8>, Vec<u8>)>;
-/// Entries a responder reads between two looks at its request's deadline.
-const VIEW_TRANSFER_DEADLINE_EVERY: usize = 256;
 
 /// One page of a view a responder is to send, in its encoding on the wire:
 /// the entries one after another, each a key and a value with their lengths.
@@ -2313,6 +2345,55 @@ const VIEW_TRANSFER_DEADLINE_EVERY: usize = 256;
 struct ViewPageBytes {
     count: u32,
     bytes: Vec<u8>,
+}
+
+/// Terminal error returned by a responder when refusing a peer view transfer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ViewTransferFailure {
+    Unavailable,
+    Busy,
+    TooLarge(u64),
+    EntryTooLarge(u64),
+    Invalid,
+}
+
+/// Outcome of fetching a view snapshot from one peer.
+enum FetchOutcome {
+    Fetched(ViewSeed),
+    Unavailable,
+    Busy,
+    Timeout,
+    TooLarge { peer: u16, max_bytes: u64 },
+    EntryTooLarge { peer: u16, max_entry_bytes: u64 },
+}
+
+fn send_frame_with_backpressure(
+    links: &dyn PeerLinks,
+    peer: u16,
+    initial_version: u16,
+    send_version: u16,
+    frame: Bytes,
+    stop: &AtomicBool,
+) -> bool {
+    let deadline = Instant::now() + VIEW_TRANSFER_TIMEOUT;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if links.version(peer) != initial_version {
+            return false;
+        }
+        if links.send(peer, send_version, frame.clone()) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(backoff.min(deadline - now));
+        backoff = (backoff * 2).min(Duration::from_millis(5));
+    }
 }
 /// Per-view rebuild-cell registry entry holding optional per-partition
 /// [`RebuildableViewCell`] slots (`None` for empty or retired partition slots).
@@ -2381,8 +2462,9 @@ struct PendingViewTransfer {
     total_pages: Option<u32>,
     total_bytes: usize,
     pages: BTreeMap<u32, ViewPageEntries>,
+    last_progress: Instant,
     done: bool,
-    failed: bool,
+    failure: Option<ViewTransferFailure>,
 }
 
 struct ViewRequestQueue {
@@ -2432,18 +2514,19 @@ impl PeerViewExchange {
     }
 
     /// Enqueues an inbound `VIEW_REQ_TAG` frame from a link reader thread onto
-    /// the bounded `zr-view-sync` worker queue without touching any view store
-    /// or sending on links.
-    fn enqueue_request(&self, frame: Bytes) {
-        self.enqueue_request_at(frame, Instant::now());
+    /// the bounded `zr-view-sync` worker queue without touching any view store.
+    /// Returns `Err(())` when the bounded queue is full so the caller can send
+    /// `VIEW_STATUS_BUSY` back immediately.
+    fn enqueue_request(&self, frame: Bytes) -> Result<(), ()> {
+        self.enqueue_request_at(frame, Instant::now())
     }
 
     /// Enqueues `frame`, which came at `now`. A requester waits for one view at
     /// a time, so a request takes the place of one queued from the same node.
-    fn enqueue_request_at(&self, frame: Bytes, now: Instant) {
+    fn enqueue_request_at(&self, frame: Bytes, now: Instant) -> Result<(), ()> {
         let mut reqs = lock(&self.requests);
         if reqs.stopped {
-            return;
+            return Ok(());
         }
         let from = frame.get(13..15).map(<[u8]>::to_vec);
         if let Some(from) = from
@@ -2454,13 +2537,14 @@ impl PeerViewExchange {
         {
             *item = (now, frame);
             self.req_cv.notify_one();
-            return;
+            return Ok(());
         }
         if reqs.items.len() >= VIEW_TRANSFER_MAX_REQUESTS {
-            return;
+            return Err(());
         }
         reqs.items.push_back((now, frame));
         self.req_cv.notify_one();
+        Ok(())
     }
 
     /// The next queued request whose requester still waits for it at `now`,
@@ -2517,11 +2601,13 @@ impl PeerViewExchange {
         Some(Bytes::from(out))
     }
 
-    fn encode_unavailable_reply(
+    fn encode_status_reply(
         cluster_id: u64,
         partition: PartitionId,
         from: u16,
         req_id: u64,
+        status: u8,
+        value: u64,
     ) -> Bytes {
         let mut out = Vec::with_capacity(44);
         out.push(VIEW_REP_TAG);
@@ -2529,12 +2615,43 @@ impl PeerViewExchange {
         out.extend_from_slice(&partition.to_le_bytes());
         out.extend_from_slice(&from.to_le_bytes());
         out.extend_from_slice(&req_id.to_le_bytes());
-        out.push(1); // unavailable
+        out.push(status);
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         Bytes::from(out)
+    }
+
+    fn send_busy_reply(bytes: &[u8], cluster_id: u64, me: u16, links: &dyn PeerLinks) {
+        if bytes.len() < 23 || bytes[0] != VIEW_REQ_TAG {
+            return;
+        }
+        let Ok(cid_bytes) = bytes[1..9].try_into() else {
+            return;
+        };
+        if u64::from_le_bytes(cid_bytes) != cluster_id {
+            return;
+        }
+        let (Ok(part_bytes), Ok(from_bytes), Ok(req_bytes)) = (
+            bytes[9..13].try_into(),
+            bytes[13..15].try_into(),
+            bytes[15..23].try_into(),
+        ) else {
+            return;
+        };
+        let partition = u32::from_le_bytes(part_bytes);
+        let from = u16::from_le_bytes(from_bytes);
+        let req_id = u64::from_le_bytes(req_bytes);
+        if from == me || from == NO_NODE {
+            return;
+        }
+        let version = peer_version(links, from);
+        let _ = links.send(
+            from,
+            version,
+            Self::encode_status_reply(cluster_id, partition, me, req_id, VIEW_STATUS_BUSY, 0),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2554,7 +2671,7 @@ impl PeerViewExchange {
         out.extend_from_slice(&partition.to_le_bytes());
         out.extend_from_slice(&from.to_le_bytes());
         out.extend_from_slice(&req_id.to_le_bytes());
-        out.push(0); // ok
+        out.push(VIEW_STATUS_OK);
         out.extend_from_slice(&page_idx.to_le_bytes());
         out.extend_from_slice(&total_pages.to_le_bytes());
         out.extend_from_slice(&checkpoint.0.to_le_bytes());
@@ -2563,7 +2680,7 @@ impl PeerViewExchange {
         Bytes::from(out)
     }
 
-    /// Answers a view request that came now.
+    /// Answers a view request using the default transfer cap and no stop flag.
     #[cfg(test)]
     fn handle_request(
         bytes: &[u8],
@@ -2573,6 +2690,7 @@ impl PeerViewExchange {
         published_node: &PublishedNode,
         links: &dyn PeerLinks,
     ) {
+        let stop = AtomicBool::new(false);
         Self::handle_request_by(
             bytes,
             cluster_id,
@@ -2580,12 +2698,15 @@ impl PeerViewExchange {
             view_cells,
             published_node,
             links,
-            Instant::now() + VIEW_TRANSFER_TIMEOUT,
+            VIEW_TRANSFER_MAX_BYTES,
+            &stop,
         );
     }
 
-    /// Answers a view request, refusing it once `deadline`, when its
-    /// requester stops waiting, has passed.
+    /// Answers a view request by streaming one `VIEW_TRANSFER_PAGE_BYTES` page
+    /// buffer at a time directly inside `scan_atomic_with_checkpoint`,
+    /// aborting only on `stop`, disconnect, or configured byte/entry limits.
+    #[allow(clippy::too_many_arguments)]
     fn handle_request_by(
         bytes: &[u8],
         cluster_id: u64,
@@ -2593,7 +2714,8 @@ impl PeerViewExchange {
         view_cells: &ViewCellMap,
         published_node: &PublishedNode,
         links: &dyn PeerLinks,
-        deadline: Instant,
+        max_bytes: usize,
+        stop: &AtomicBool,
     ) {
         if bytes.len() < 33 || bytes[0] != VIEW_REQ_TAG {
             return;
@@ -2634,58 +2756,92 @@ impl PeerViewExchange {
         if !Self::peer_authorized_for_view(published_node, partition, me, from) {
             return;
         }
-        let version = peer_version(links, from);
-        let send_unavailable = || {
-            let _ = links.send(
+        let initial_version = links.version(from);
+        let send_version = peer_version(links, from);
+        let send_status = |status: u8, value: u64| {
+            let frame = Self::encode_status_reply(cluster_id, partition, me, req_id, status, value);
+            let _ = send_frame_with_backpressure(
+                links,
                 from,
-                version,
-                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
+                initial_version,
+                send_version,
+                frame,
+                stop,
             );
         };
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let Some(cell) = view_cells
             .iter()
             .find(|entry| entry.matches_name(name))
             .and_then(|entry| entry.cell(partition))
         else {
-            send_unavailable();
+            send_status(VIEW_STATUS_UNAVAILABLE, 0);
             return;
         };
         if cell.is_out_of_service() {
-            send_unavailable();
+            send_status(VIEW_STATUS_UNAVAILABLE, 0);
             return;
         }
-        if Instant::now() >= deadline {
-            send_unavailable();
-            return;
+        enum ScanAbort {
+            Stopped,
+            SendFailed,
+            Unavailable,
+            TooLarge,
+            EntryTooLarge,
         }
-        // The view is read into the pages' encoding under its store's lock,
-        // and the read stops as soon as the request is to be refused: past an
-        // entry or a total too large, or past the deadline. The checkpoint is
-        // compared before anything is read.
-        let mut pages: Vec<ViewPageBytes> = Vec::new();
         let mut cur = ViewPageBytes::default();
         let mut total_bytes = 0usize;
-        let mut seen = 0usize;
-        let mut refused = false;
-        let scanned = cell.scan_atomic(min_cp, &mut |k, v| {
-            seen += 1;
-            if seen.is_multiple_of(VIEW_TRANSFER_DEADLINE_EVERY) && Instant::now() >= deadline {
-                refused = true;
+        let mut page_idx = 0u32;
+        let mut abort: Option<ScanAbort> = None;
+        let scanned = cell.scan_atomic_with_checkpoint(min_cp, &mut |checkpoint, k, v| {
+            if stop.load(Ordering::Acquire) {
+                abort = Some(ScanAbort::Stopped);
                 return false;
             }
             let entry_bytes = 8usize.saturating_add(k.len()).saturating_add(v.len());
+            if entry_bytes > VIEW_TRANSFER_MAX_ENTRY_BYTES {
+                abort = Some(ScanAbort::EntryTooLarge);
+                return false;
+            }
             total_bytes = total_bytes.saturating_add(entry_bytes);
-            if entry_bytes > VIEW_TRANSFER_MAX_ENTRY_BYTES || total_bytes > VIEW_TRANSFER_MAX_BYTES
-            {
-                refused = true;
+            if total_bytes > max_bytes {
+                abort = Some(ScanAbort::TooLarge);
                 return false;
             }
             if cur.count > 0
                 && cur.bytes.len().saturating_add(entry_bytes) > VIEW_TRANSFER_PAGE_BYTES
             {
-                pages.push(std::mem::take(&mut cur));
+                if page_idx.saturating_add(1) >= VIEW_TRANSFER_MAX_PAGES {
+                    abort = Some(ScanAbort::Unavailable);
+                    return false;
+                }
+                let frame = Self::encode_page_reply(
+                    cluster_id,
+                    partition,
+                    me,
+                    req_id,
+                    page_idx,
+                    VIEW_STREAMING_PAGES,
+                    checkpoint,
+                    &cur,
+                );
+                if !send_frame_with_backpressure(
+                    links,
+                    from,
+                    initial_version,
+                    send_version,
+                    frame,
+                    stop,
+                ) {
+                    abort = Some(ScanAbort::SendFailed);
+                    return false;
+                }
+                page_idx = page_idx.saturating_add(1);
+                cur.count = 0;
+                cur.bytes.clear();
             }
-            // Below VIEW_TRANSFER_MAX_ENTRY_BYTES, so each length fits.
             cur.bytes.extend_from_slice(&(k.len() as u32).to_le_bytes());
             cur.bytes.extend_from_slice(k);
             cur.bytes.extend_from_slice(&(v.len() as u32).to_le_bytes());
@@ -2693,42 +2849,48 @@ impl PeerViewExchange {
             cur.count += 1;
             true
         });
-        let checkpoint = match scanned {
-            Ok(Some(checkpoint)) if !refused => checkpoint,
-            _ => {
-                send_unavailable();
-                return;
+        match (scanned, abort) {
+            (_, Some(ScanAbort::Stopped | ScanAbort::SendFailed)) => {}
+            (_, Some(ScanAbort::TooLarge)) => {
+                send_status(VIEW_STATUS_TOO_LARGE, max_bytes as u64);
             }
-        };
-        if cur.count > 0 || pages.is_empty() {
-            pages.push(cur);
-        }
-        let Ok(total_pages) = u32::try_from(pages.len()) else {
-            send_unavailable();
-            return;
-        };
-        if total_pages > VIEW_TRANSFER_MAX_PAGES {
-            send_unavailable();
-            return;
-        }
-        for (idx, page) in pages.iter().enumerate() {
-            let frame = Self::encode_page_reply(
-                cluster_id,
-                partition,
-                me,
-                req_id,
-                idx as u32,
-                total_pages,
-                checkpoint,
-                page,
-            );
-            if !links.send(from, version, frame) {
-                return;
+            (_, Some(ScanAbort::EntryTooLarge)) => {
+                send_status(
+                    VIEW_STATUS_ENTRY_TOO_LARGE,
+                    VIEW_TRANSFER_MAX_ENTRY_BYTES as u64,
+                );
+            }
+            (_, Some(ScanAbort::Unavailable)) => {
+                send_status(VIEW_STATUS_UNAVAILABLE, 0);
+            }
+            (Ok(Some(checkpoint)), None) => {
+                let total_pages = page_idx.saturating_add(1);
+                let frame = Self::encode_page_reply(
+                    cluster_id,
+                    partition,
+                    me,
+                    req_id,
+                    page_idx,
+                    total_pages,
+                    checkpoint,
+                    &cur,
+                );
+                let _ = send_frame_with_backpressure(
+                    links,
+                    from,
+                    initial_version,
+                    send_version,
+                    frame,
+                    stop,
+                );
+            }
+            _ => {
+                send_status(VIEW_STATUS_UNAVAILABLE, 0);
             }
         }
     }
 
-    fn handle_reply(&self, bytes: &[u8], cluster_id: u64) {
+    fn handle_reply(&self, bytes: &[u8], cluster_id: u64, max_bytes: usize) {
         if bytes.len() < 44 || bytes[0] != VIEW_REP_TAG {
             return;
         }
@@ -2760,37 +2922,47 @@ impl PeerViewExchange {
             Ok(a) => a,
             Err(_) => return,
         });
-        let checkpoint = Lsn(u64::from_le_bytes(match bytes[32..40].try_into() {
+        let cp_or_limit = u64::from_le_bytes(match bytes[32..40].try_into() {
             Ok(a) => a,
             Err(_) => return,
-        }));
+        });
+        let checkpoint = Lsn(cp_or_limit);
         let entry_count = u32::from_le_bytes(match bytes[40..44].try_into() {
             Ok(a) => a,
             Err(_) => return,
         }) as usize;
         let payload_bytes = bytes.len() - 44;
+        let is_streaming = total_pages == VIEW_STREAMING_PAGES;
 
-        // Validate pending request membership, partition, bounds, and cumulative
-        // byte budget strictly BEFORE decoding or allocating page entries.
         {
             let mut pending = lock(&self.pending);
             let Some(slot) = pending.get_mut(&req_id) else {
                 return;
             };
-            if slot.from_peer != from || slot.partition != partition || slot.failed || slot.done {
+            if slot.from_peer != from
+                || slot.partition != partition
+                || slot.failure.is_some()
+                || slot.done
+            {
                 return;
             }
-            if status != 0 {
-                slot.failed = true;
+            if status != VIEW_STATUS_OK {
+                slot.failure = Some(match status {
+                    VIEW_STATUS_BUSY => ViewTransferFailure::Busy,
+                    VIEW_STATUS_TOO_LARGE => ViewTransferFailure::TooLarge(cp_or_limit),
+                    VIEW_STATUS_ENTRY_TOO_LARGE => ViewTransferFailure::EntryTooLarge(cp_or_limit),
+                    _ => ViewTransferFailure::Unavailable,
+                });
                 slot.pages.clear();
                 self.cv.notify_all();
                 return;
             }
-            if total_pages == 0
-                || total_pages > VIEW_TRANSFER_MAX_PAGES
-                || page_idx >= total_pages
-                || entry_count > VIEW_TRANSFER_MAX_PAGE_ENTRIES
-            {
+            let bounds_ok = if is_streaming {
+                page_idx < VIEW_TRANSFER_MAX_PAGES
+            } else {
+                total_pages > 0 && total_pages <= VIEW_TRANSFER_MAX_PAGES && page_idx < total_pages
+            };
+            if !bounds_ok || entry_count > VIEW_TRANSFER_MAX_PAGE_ENTRIES {
                 return;
             }
             if slot.pages.contains_key(&page_idx) {
@@ -2799,21 +2971,21 @@ impl PeerViewExchange {
             if let Some(prev_cp) = slot.checkpoint
                 && prev_cp != checkpoint
             {
-                slot.failed = true;
+                slot.failure = Some(ViewTransferFailure::Invalid);
                 slot.pages.clear();
                 self.cv.notify_all();
                 return;
             }
             if let Some(prev_total) = slot.total_pages
-                && prev_total != total_pages
+                && ((!is_streaming && prev_total != total_pages) || page_idx >= prev_total)
             {
-                slot.failed = true;
+                slot.failure = Some(ViewTransferFailure::Invalid);
                 slot.pages.clear();
                 self.cv.notify_all();
                 return;
             }
-            if slot.total_bytes.saturating_add(payload_bytes) > VIEW_TRANSFER_MAX_BYTES {
-                slot.failed = true;
+            if slot.total_bytes.saturating_add(payload_bytes) > max_bytes {
+                slot.failure = Some(ViewTransferFailure::TooLarge(max_bytes as u64));
                 slot.pages.clear();
                 self.cv.notify_all();
                 return;
@@ -2870,7 +3042,7 @@ impl PeerViewExchange {
         if let Some(slot) = pending.get_mut(&req_id) {
             if slot.from_peer != from
                 || slot.partition != partition
-                || slot.failed
+                || slot.failure.is_some()
                 || slot.done
                 || slot.pages.contains_key(&page_idx)
             {
@@ -2879,34 +3051,39 @@ impl PeerViewExchange {
             if let Some(prev_cp) = slot.checkpoint
                 && prev_cp != checkpoint
             {
-                slot.failed = true;
+                slot.failure = Some(ViewTransferFailure::Invalid);
                 slot.pages.clear();
                 self.cv.notify_all();
                 return;
             }
             if let Some(prev_total) = slot.total_pages
-                && prev_total != total_pages
+                && ((!is_streaming && prev_total != total_pages) || page_idx >= prev_total)
             {
-                slot.failed = true;
+                slot.failure = Some(ViewTransferFailure::Invalid);
                 slot.pages.clear();
                 self.cv.notify_all();
                 return;
             }
             let next_bytes = slot.total_bytes.saturating_add(payload_bytes);
-            if next_bytes > VIEW_TRANSFER_MAX_BYTES {
-                slot.failed = true;
+            if next_bytes > max_bytes {
+                slot.failure = Some(ViewTransferFailure::TooLarge(max_bytes as u64));
                 slot.pages.clear();
                 self.cv.notify_all();
                 return;
             }
             slot.checkpoint = Some(checkpoint);
-            slot.total_pages = Some(total_pages);
+            if !is_streaming {
+                slot.total_pages = Some(total_pages);
+            }
             slot.total_bytes = next_bytes;
             slot.pages.insert(page_idx, entries);
-            if slot.pages.len() == total_pages as usize {
+            slot.last_progress = Instant::now();
+            if let Some(expected) = slot.total_pages
+                && slot.pages.len() == expected as usize
+            {
                 slot.done = true;
-                self.cv.notify_all();
             }
+            self.cv.notify_all();
         }
     }
 
@@ -2920,10 +3097,16 @@ impl PeerViewExchange {
         peer: u16,
         name: &str,
         min_checkpoint: Lsn,
+        max_bytes: usize,
         shutdown: &AtomicBool,
-    ) -> Option<ViewSeed> {
+    ) -> FetchOutcome {
         let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
-        let frame = Self::encode_request(cluster_id, partition, me, req_id, min_checkpoint, name)?;
+        let Some(frame) =
+            Self::encode_request(cluster_id, partition, me, req_id, min_checkpoint, name)
+        else {
+            return FetchOutcome::Unavailable;
+        };
+        let started = Instant::now();
         {
             let mut pending = lock(&self.pending);
             pending.insert(
@@ -2935,8 +3118,9 @@ impl PeerViewExchange {
                     total_pages: None,
                     total_bytes: 0,
                     pages: BTreeMap::new(),
+                    last_progress: started,
                     done: false,
-                    failed: false,
+                    failure: None,
                 },
             );
         }
@@ -2947,38 +3131,58 @@ impl PeerViewExchange {
             }
         }
         let _guard = RemoveOnDrop(self, req_id);
+        let _ = max_bytes;
         let version = peer_version(links, peer);
         if !links.send(peer, version, frame) {
-            return None;
+            return FetchOutcome::Unavailable;
         }
-        let deadline = Instant::now() + VIEW_TRANSFER_TIMEOUT;
         let mut pending = lock(&self.pending);
         loop {
             if self.stopped.load(Ordering::Acquire) || shutdown.load(Ordering::SeqCst) {
-                return None;
+                return FetchOutcome::Unavailable;
             }
-            let slot = pending.get(&req_id)?;
-            if slot.failed {
-                return None;
+            let Some(slot) = pending.get(&req_id) else {
+                return FetchOutcome::Unavailable;
+            };
+            if let Some(fail) = slot.failure {
+                return match fail {
+                    ViewTransferFailure::Busy => FetchOutcome::Busy,
+                    ViewTransferFailure::TooLarge(limit) => FetchOutcome::TooLarge {
+                        peer,
+                        max_bytes: limit,
+                    },
+                    ViewTransferFailure::EntryTooLarge(limit) => FetchOutcome::EntryTooLarge {
+                        peer,
+                        max_entry_bytes: limit,
+                    },
+                    ViewTransferFailure::Unavailable | ViewTransferFailure::Invalid => {
+                        FetchOutcome::Unavailable
+                    }
+                };
             }
             if slot.done {
-                let slot = pending.remove(&req_id)?;
-                let cp = slot.checkpoint?;
+                let Some(slot) = pending.remove(&req_id) else {
+                    return FetchOutcome::Unavailable;
+                };
+                let Some(cp) = slot.checkpoint else {
+                    return FetchOutcome::Unavailable;
+                };
                 if cp < min_checkpoint {
-                    return None;
+                    return FetchOutcome::Unavailable;
                 }
                 let mut entries = Vec::new();
                 for page in slot.pages.into_values() {
                     entries.extend(page);
                 }
-                return Some(ViewSeed {
+                return FetchOutcome::Fetched(ViewSeed {
                     checkpoint: cp,
                     entries,
                 });
             }
+            let deadline = slot.last_progress + VIEW_TRANSFER_TIMEOUT;
             let now = Instant::now();
             if now >= deadline {
-                return None;
+                return FetchOutcome::Timeout;
             }
             let wait = (deadline - now).min(Duration::from_millis(50));
             let (guard, _) = self
@@ -2990,9 +3194,223 @@ impl PeerViewExchange {
     }
 }
 
+/// Coordinates non-blocking durable-epoch queries (`98` / `99`) used by
+/// `GroupControl::forget` before deleting retired partition data.
+struct DurableEpochExchange {
+    next_req: AtomicU64,
+    pending: Mutex<HashMap<u64, HashMap<u16, PartitionMembers>>>,
+    cv: Condvar,
+}
+
+impl DurableEpochExchange {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_req: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn notify_shutdown(&self) {
+        let _pending = lock(&self.pending);
+        self.cv.notify_all();
+    }
+
+    fn encode_request(cluster_id: u64, partition: PartitionId, from: u16, req_id: u64) -> Bytes {
+        let mut out = Vec::with_capacity(23);
+        out.push(DURABLE_EPOCH_REQ_TAG);
+        out.extend_from_slice(&cluster_id.to_le_bytes());
+        out.extend_from_slice(&partition.to_le_bytes());
+        out.extend_from_slice(&from.to_le_bytes());
+        out.extend_from_slice(&req_id.to_le_bytes());
+        Bytes::from(out)
+    }
+
+    fn encode_reply(
+        cluster_id: u64,
+        partition: PartitionId,
+        from: u16,
+        req_id: u64,
+        snap: Option<&PartitionMembers>,
+    ) -> Bytes {
+        let mut rec_bytes = Vec::new();
+        let (slot_kind, has_de, de, stint) = match snap.map(|s| &s.state) {
+            None | Some(PartitionSlotState::Empty) => (0u8, 0u8, 0u32, 0u64),
+            Some(PartitionSlotState::Active(a)) => {
+                a.info.record.encode(&mut rec_bytes);
+                let kind = if a.info.role == MemberRole::Member {
+                    1u8
+                } else {
+                    2u8
+                };
+                (
+                    kind,
+                    u8::from(a.durable_epoch.is_some()),
+                    a.durable_epoch.unwrap_or(0),
+                    a.info.stint,
+                )
+            }
+            Some(PartitionSlotState::Retired {
+                stint,
+                record,
+                durable_epoch,
+                ..
+            }) => {
+                record.encode(&mut rec_bytes);
+                (3u8, 1u8, *durable_epoch, *stint)
+            }
+        };
+        let mut out = Vec::with_capacity(41 + rec_bytes.len());
+        out.push(DURABLE_EPOCH_REP_TAG);
+        out.extend_from_slice(&cluster_id.to_le_bytes());
+        out.extend_from_slice(&partition.to_le_bytes());
+        out.extend_from_slice(&from.to_le_bytes());
+        out.extend_from_slice(&req_id.to_le_bytes());
+        out.push(slot_kind);
+        out.push(has_de);
+        out.extend_from_slice(&de.to_le_bytes());
+        out.extend_from_slice(&stint.to_le_bytes());
+        out.extend_from_slice(&(rec_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&rec_bytes);
+        Bytes::from(out)
+    }
+
+    fn handle_request(
+        bytes: &[u8],
+        cluster_id: u64,
+        me: u16,
+        published_node: &PublishedNode,
+        links: &dyn PeerLinks,
+    ) {
+        if bytes.len() != 23 || bytes[0] != DURABLE_EPOCH_REQ_TAG {
+            return;
+        }
+        let (Ok(cid_b), Ok(part_b), Ok(from_b), Ok(req_b)) = (
+            bytes[1..9].try_into(),
+            bytes[9..13].try_into(),
+            bytes[13..15].try_into(),
+            bytes[15..23].try_into(),
+        ) else {
+            return;
+        };
+        if u64::from_le_bytes(cid_b) != cluster_id {
+            return;
+        }
+        let partition = u32::from_le_bytes(part_b);
+        let from = u16::from_le_bytes(from_b);
+        let req_id = u64::from_le_bytes(req_b);
+        if from == me || from == NO_NODE {
+            return;
+        }
+        let snap = published_node.members(partition);
+        let reply = Self::encode_reply(cluster_id, partition, me, req_id, snap.as_ref());
+        let version = peer_version(links, from);
+        let _ = links.send(from, version, reply);
+    }
+
+    fn handle_reply(&self, bytes: &[u8], cluster_id: u64) {
+        if bytes.len() < 41 || bytes[0] != DURABLE_EPOCH_REP_TAG {
+            return;
+        }
+        let (Ok(cid_b), Ok(part_b), Ok(from_b), Ok(req_b), Ok(de_b), Ok(stint_b), Ok(rec_len_b)) = (
+            bytes[1..9].try_into(),
+            bytes[9..13].try_into(),
+            bytes[13..15].try_into(),
+            bytes[15..23].try_into(),
+            bytes[25..29].try_into(),
+            bytes[29..37].try_into(),
+            bytes[37..41].try_into(),
+        ) else {
+            return;
+        };
+        if u64::from_le_bytes(cid_b) != cluster_id {
+            return;
+        }
+        let partition = u32::from_le_bytes(part_b);
+        let from = u16::from_le_bytes(from_b);
+        let req_id = u64::from_le_bytes(req_b);
+        let slot_kind = bytes[23];
+        let has_de = bytes[24] != 0;
+        let de = u32::from_le_bytes(de_b);
+        let stint = u64::from_le_bytes(stint_b);
+        let rec_len = u32::from_le_bytes(rec_len_b) as usize;
+        if bytes.len() != 41 + rec_len {
+            return;
+        }
+        let state = match slot_kind {
+            0 => PartitionSlotState::Empty,
+            1 | 2 => {
+                let Ok(record) = GroupRecord::decode(&bytes[41..41 + rec_len]) else {
+                    return;
+                };
+                let role = if slot_kind == 1 {
+                    MemberRole::Member
+                } else {
+                    MemberRole::Learner
+                };
+                let durable_epoch = has_de.then_some(de);
+                let n = record.members.len();
+                let survives = n.saturating_sub(zr_cluster::quorum(n));
+                PartitionSlotState::Active(Box::new(ActiveMembers {
+                    info: zr_cluster::MembersInfo {
+                        record,
+                        node: from,
+                        stint,
+                        role,
+                        mark: AreaMark::None,
+                        survives,
+                        wait_reason: None,
+                        pending: None,
+                        open_entry: None,
+                        settling: false,
+                        durable_log_view: None,
+                    },
+                    durable_epoch,
+                    consensus_role: Role::Backup,
+                    view: 0,
+                    leader: None,
+                    leader_admin: None,
+                    learner_move: None,
+                    commit: 0,
+                    readable: 0,
+                    held: 0,
+                    addresses: Vec::new(),
+                    views_live: false,
+                    skipped_views: Vec::new(),
+                    sinks_live: false,
+                }))
+            }
+            3 => {
+                let Ok(record) = GroupRecord::decode(&bytes[41..41 + rec_len]) else {
+                    return;
+                };
+                PartitionSlotState::Retired {
+                    stint,
+                    record,
+                    durable_epoch: de,
+                    forgotten: false,
+                }
+            }
+            _ => return,
+        };
+        let pm = PartitionMembers {
+            partition,
+            cluster_id,
+            node: from,
+            state,
+        };
+        let mut pending = lock(&self.pending);
+        if let Some(replies) = pending.get_mut(&req_id) {
+            replies.insert(from, pm);
+            self.cv.notify_all();
+        }
+    }
+}
+
 /// Background worker thread (`zr-view-sync`) serving inbound `VIEW_REQ_TAG`
 /// view-rebuild snapshot requests strictly off `TcpLinks` reader threads and
 /// off `zr-rt-admin`.
+#[allow(clippy::too_many_arguments)]
 fn run_view_exchange_worker<A: App>(
     shared: Arc<Shared<A>>,
     links: Arc<dyn PeerLinks>,
@@ -3001,6 +3419,7 @@ fn run_view_exchange_worker<A: App>(
     published_node: Arc<PublishedNode>,
     cluster_id: u64,
     me: u16,
+    max_bytes: usize,
 ) {
     loop {
         if shared.workers_stop.load(Ordering::SeqCst) || exchange.stopped.load(Ordering::Acquire) {
@@ -3022,7 +3441,7 @@ fn run_view_exchange_worker<A: App>(
             }
             PeerViewExchange::take_request(&mut reqs.items, Instant::now())
         };
-        let Some((came, frame)) = frame else {
+        let Some((_came, frame)) = frame else {
             continue;
         };
         PeerViewExchange::handle_request_by(
@@ -3032,7 +3451,8 @@ fn run_view_exchange_worker<A: App>(
             &view_cells,
             &published_node,
             &*links,
-            came + VIEW_TRANSFER_TIMEOUT,
+            max_bytes,
+            &exchange.stopped,
         );
     }
 }
@@ -4115,6 +4535,26 @@ fn send_retired_notice(
     let _ = send_retired_peer_notice(links, cluster_id, partition, area, message);
 }
 
+/// Non-blocking snapshot of one active group partition's replication metrics.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupPartitionMetrics {
+    /// Partition index.
+    pub partition: PartitionId,
+    /// Consensus role label (`"primary"`, `"backup"`, `"view_change"`, `"recovering"`, `"stopped"`).
+    pub role: &'static str,
+    /// Current consensus view.
+    pub view: u64,
+    /// Current committed log position.
+    pub commit_lsn: u64,
+    /// Current local durable held log position.
+    pub held_lsn: u64,
+    /// Records this replica trails the primary's commit hint by (`0` on primary).
+    pub replica_lag_records: u64,
+    /// `(node, durable_ack_lsn)` for each voting member when primary; empty otherwise.
+    pub member_acks: Vec<(u16, u64)>,
+}
+
 /// What reaches a partition of a group from other threads: messages from
 /// peers, reports from its disk, and the copy of its standby it asked for;
 /// and what the partition tells its follower thread about the standby.
@@ -4205,6 +4645,14 @@ pub(crate) struct GroupInbox<A: App> {
     /// True while the follower thread is actively duplicating a caught-up
     /// standby `Core` for primary promotion.
     duplicating_core: AtomicBool,
+    /// Monotonic time since this active replica lost a healthy primary
+    /// (`u64::MAX` when healthy or inactive).
+    without_primary_since_ns: AtomicU64,
+    /// Configured `3 * election_timeout` bound in nanoseconds.
+    without_primary_bound_ns: AtomicU64,
+    /// Latest per-partition replication metrics snapshot (updated on cold ticks
+    /// or position/role changes, read only by `/metrics`).
+    metrics: Mutex<Option<GroupPartitionMetrics>>,
 }
 
 /// Snapshot metadata forwarded from open, durable save, or peer install to
@@ -4299,6 +4747,9 @@ impl<A: App> GroupInbox<A> {
             erasure_snapshot_at: AtomicU64::new(0),
             has_standby: AtomicBool::new(false),
             duplicating_core: AtomicBool::new(false),
+            without_primary_since_ns: AtomicU64::new(u64::MAX),
+            without_primary_bound_ns: AtomicU64::new(0),
+            metrics: Mutex::new(None),
         }
     }
 
@@ -4406,6 +4857,41 @@ impl<A: App> GroupInbox<A> {
         }
         *lock(&self.disk_failure) = None;
         self.log_batches.store(0, Ordering::Release);
+        self.clear_health_and_metrics();
+    }
+
+    fn set_without_primary_bound_ns(&self, bound_ns: u64) {
+        self.without_primary_bound_ns
+            .store(bound_ns, Ordering::Release);
+    }
+
+    fn set_without_primary_since_ns(&self, since_ns: Option<u64>) {
+        self.without_primary_since_ns
+            .store(since_ns.unwrap_or(u64::MAX), Ordering::Release);
+    }
+
+    pub(crate) fn without_primary_elapsed(&self, now_ns: u64) -> Option<Duration> {
+        let since = self.without_primary_since_ns.load(Ordering::Acquire);
+        let bound = self.without_primary_bound_ns.load(Ordering::Acquire);
+        if since == u64::MAX || bound == 0 {
+            return None;
+        }
+        let elapsed = now_ns.saturating_sub(since);
+        (elapsed >= bound).then(|| Duration::from_nanos(elapsed))
+    }
+
+    fn set_metrics(&self, metrics: Option<GroupPartitionMetrics>) {
+        *lock(&self.metrics) = metrics;
+    }
+
+    pub(crate) fn metrics(&self) -> Option<GroupPartitionMetrics> {
+        lock(&self.metrics).clone()
+    }
+
+    fn clear_health_and_metrics(&self) {
+        self.without_primary_since_ns
+            .store(u64::MAX, Ordering::Release);
+        self.set_metrics(None);
     }
 
     /// Approximate count of batches currently held in this replica's log.
@@ -5206,7 +5692,10 @@ fn detect_store_kind(
 
 /// Replica log storage owned by a partition's disk thread.
 enum ReplicaLogStore {
-    Batches(Box<BatchStore>),
+    Batches {
+        store: Box<BatchStore>,
+        deferred_upto: Option<u64>,
+    },
     Segments {
         store: Box<SegmentStore>,
         group_appends: bool,
@@ -5215,61 +5704,108 @@ enum ReplicaLogStore {
 
 impl ReplicaLogStore {
     fn batches(store: BatchStore) -> Self {
-        ReplicaLogStore::Batches(Box::new(store))
+        ReplicaLogStore::Batches {
+            store: Box::new(store),
+            deferred_upto: None,
+        }
+    }
+
+    fn has_deferred_release(&self) -> bool {
+        match self {
+            ReplicaLogStore::Batches { deferred_upto, .. } => deferred_upto.is_some(),
+            ReplicaLogStore::Segments { store, .. } => store.has_deferred_release(),
+        }
+    }
+
+    fn defer_release(&mut self, upto: u64) -> io::Result<()> {
+        match self {
+            ReplicaLogStore::Batches { deferred_upto, .. } => {
+                *deferred_upto = Some(deferred_upto.map_or(upto, |prev| prev.max(upto)));
+                Ok(())
+            }
+            ReplicaLogStore::Segments { store, .. } => store.defer_release(Lsn(upto)),
+        }
+    }
+
+    fn flush_deferred_release(&mut self) -> io::Result<()> {
+        match self {
+            ReplicaLogStore::Batches {
+                store,
+                deferred_upto,
+            } => {
+                if let Some(upto) = *deferred_upto {
+                    match store.run(DiskOp::Release { upto }) {
+                        DiskDone::Done => {
+                            *deferred_upto = None;
+                            Ok(())
+                        }
+                        DiskDone::Failed => Err(io::Error::other(
+                            store.failure().unwrap_or("deferred batch release failed"),
+                        )),
+                        other => Err(io::Error::other(format!(
+                            "unexpected deferred batch release outcome: {other:?}"
+                        ))),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            ReplicaLogStore::Segments { store, .. } => store.flush_deferred_release(),
+        }
     }
 
     fn boot_incarnations(&self) -> &[FoundIncarnation] {
         match self {
-            ReplicaLogStore::Batches(store) => store.boot_incarnations(),
+            ReplicaLogStore::Batches { store, .. } => store.boot_incarnations(),
             ReplicaLogStore::Segments { store, .. } => store.boot_incarnations(),
         }
     }
 
     fn stored_wire_versions(&self) -> Option<SuperblockWireVersions> {
         match self {
-            ReplicaLogStore::Batches(store) => store.stored_wire_versions(),
+            ReplicaLogStore::Batches { store, .. } => store.stored_wire_versions(),
             ReplicaLogStore::Segments { store, .. } => store.stored_wire_versions(),
         }
     }
 
     fn set_wire_versions(&mut self, wv: SuperblockWireVersions) {
         let _ = match self {
-            ReplicaLogStore::Batches(store) => store.set_wire_versions(wv),
+            ReplicaLogStore::Batches { store, .. } => store.set_wire_versions(wv),
             ReplicaLogStore::Segments { store, .. } => store.set_wire_versions(wv),
         };
     }
 
     fn run(&mut self, op: DiskOp) -> DiskDone {
         match self {
-            ReplicaLogStore::Batches(store) => store.run(op),
+            ReplicaLogStore::Batches { store, .. } => store.run(op),
             ReplicaLogStore::Segments { store, .. } => store.run(op),
         }
     }
 
     fn failure(&self) -> Option<String> {
         match self {
-            ReplicaLogStore::Batches(store) => store.failure().map(str::to_string),
+            ReplicaLogStore::Batches { store, .. } => store.failure().map(str::to_string),
             ReplicaLogStore::Segments { store, .. } => store.failure_message(),
         }
     }
 
     fn keep_snapshots(&mut self, dir: Arc<dyn Dir>) -> io::Result<()> {
         match self {
-            ReplicaLogStore::Batches(store) => store.keep_snapshots(dir),
+            ReplicaLogStore::Batches { store, .. } => store.keep_snapshots(dir),
             ReplicaLogStore::Segments { store, .. } => store.keep_snapshots(dir),
         }
     }
 
     fn opener(&self, log: Arc<dyn Dir>, tally: &Arc<AtomicDiskStats>) -> OpenReader {
         match self {
-            ReplicaLogStore::Batches(_) => counted_readers(log, tally),
+            ReplicaLogStore::Batches { .. } => counted_readers(log, tally),
             ReplicaLogStore::Segments { store, .. } => store.opener(),
         }
     }
 
     fn raw_reader(&self, log: Arc<dyn Dir>) -> Box<dyn LogReader> {
         match self {
-            ReplicaLogStore::Batches(_) => Box::new(BatchReader::new(log)),
+            ReplicaLogStore::Batches { .. } => Box::new(BatchReader::new(log)),
             ReplicaLogStore::Segments { store, .. } => Box::new(store.reader()),
         }
     }
@@ -5319,6 +5855,7 @@ enum DiskEvent {
     Op(Given),
     Overflow,
     Control(DiskControl),
+    Idle,
     Exit,
 }
 
@@ -5507,10 +6044,6 @@ impl DiskQueue {
         drop(dropped);
     }
 
-    fn is_stopped(&self) -> bool {
-        lock(&self.ops).stop
-    }
-
     fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
     }
@@ -5564,7 +6097,7 @@ impl DiskQueue {
         match self.next_event(workers_stop, true) {
             DiskEvent::Op(given) => Some(Some(given)),
             DiskEvent::Overflow => Some(None),
-            DiskEvent::Exit | DiskEvent::Control(_) => None,
+            DiskEvent::Exit | DiskEvent::Control(_) | DiskEvent::Idle => None,
         }
     }
 
@@ -5578,6 +6111,15 @@ impl DiskQueue {
     /// condition variable. Idle poll timeouts and empty slots without a store
     /// park without spinning.
     fn next_event(&self, workers_stop: &AtomicBool, has_store: bool) -> DiskEvent {
+        self.next_event_poll(workers_stop, has_store, false)
+    }
+
+    fn next_event_poll(
+        &self,
+        workers_stop: &AtomicBool,
+        has_store: bool,
+        wake_on_poll: bool,
+    ) -> DiskEvent {
         if has_store
             && !self.spin.is_zero()
             && !self.has_work.load(Ordering::Acquire)
@@ -5617,11 +6159,27 @@ impl DiskQueue {
             }
             self.has_work.store(false, Ordering::Release);
             ops.waiting = true;
+            let timed_out;
             ops = match self.ready.wait_timeout(ops, DISK_POLL) {
-                Ok((ops, _)) => ops,
-                Err(poisoned) => poisoned.into_inner().0,
+                Ok((ops, wait)) => {
+                    timed_out = wait.timed_out();
+                    ops
+                }
+                Err(poisoned) => {
+                    let (ops, wait) = poisoned.into_inner();
+                    timed_out = wait.timed_out();
+                    ops
+                }
             };
             ops.waiting = false;
+            if wake_on_poll
+                && timed_out
+                && !ops.stop
+                && !workers_stop.load(Ordering::SeqCst)
+                && !Self::has_work_locked(&ops)
+            {
+                return DiskEvent::Idle;
+            }
         }
     }
 }
@@ -6333,15 +6891,29 @@ fn disk_loop<A: App>(
     let mut carry: Option<Given> = None;
     loop {
         if let Some(active) = store.as_mut() {
+            if !part.is_left()
+                && active.has_deferred_release()
+                && let Some(_guard) = release_hold.try_enter()
+            {
+                let flush_began = Instant::now();
+                part.stall.begin(flush_began);
+                let flush_res = active.flush_deferred_release();
+                part.stall.end();
+                active.sync_counters(&counts.disk);
+                if let Err(err) = flush_res {
+                    inbox.disk_failed(&format!("deferred release failed: {err}"));
+                }
+            }
             let event = if let Some(pending) = carry.take() {
                 DiskEvent::Op(pending)
             } else {
                 if !queue.has_work_hint() {
                     active.poll_spare(&counts.disk);
                 }
-                queue.next_event(workers_stop, true)
+                queue.next_event_poll(workers_stop, true, active.has_deferred_release())
             };
             match event {
+                DiskEvent::Idle => continue,
                 DiskEvent::Op(given) => {
                     // A shutdown that left this thread running has given up on
                     // the disk: the operation it was held in has ended, and
@@ -6381,18 +6953,54 @@ fn disk_loop<A: App>(
                     } else {
                         given
                     };
-                    // Gate every `DiskOp::Release` (queued before hold, boot
-                    // recovery, snapshot install, or retention) behind
-                    // `release_hold` without stamping the stall watch while
-                    // waiting on a backup hold.
-                    let _release_guard = if matches!(given.op, DiskOp::Release { .. }) {
-                        match release_hold.enter_or_stop(DISK_POLL, || {
-                            part.is_left()
-                                || workers_stop.load(Ordering::SeqCst)
-                                || queue.is_stopped()
-                        }) {
-                            Some(guard) => Some(guard),
-                            None => break,
+                    // Handle `DiskOp::Release` without parking the disk thread
+                    // when `release_hold` is held: defer physical unlinks and
+                    // report `DiskDone::Done` in FIFO order, flushing once the
+                    // hold clears on a later iteration or `DISK_POLL` wakeup.
+                    let _release_guard = if let DiskOp::Release { upto } = given.op {
+                        match release_hold.try_enter() {
+                            Some(guard) => {
+                                if active.has_deferred_release() {
+                                    let flush_began = Instant::now();
+                                    part.stall.begin(flush_began);
+                                    let flush_res = active.flush_deferred_release();
+                                    part.stall.end();
+                                    active.sync_counters(&counts.disk);
+                                    if let Err(err) = flush_res {
+                                        inbox.disk_failed(&format!(
+                                            "deferred release failed: {err}"
+                                        ));
+                                    }
+                                }
+                                Some(guard)
+                            }
+                            None => {
+                                let defer_began = Instant::now();
+                                counts.disk.begin(false);
+                                part.stall.begin(defer_began);
+                                let defer_res = active.defer_release(upto);
+                                part.stall.end();
+                                let ended = Instant::now();
+                                counts.disk.end(nanos_between(defer_began, ended));
+                                active.sync_counters(&counts.disk);
+                                let report = match defer_res {
+                                    Ok(()) => (DiskDone::Done, ended),
+                                    Err(err) => {
+                                        inbox.disk_failed(&format!(
+                                            "deferred release failed: {err}"
+                                        ));
+                                        (DiskDone::Failed, ended)
+                                    }
+                                };
+                                part.note_resubmits(&mut resubmits);
+                                if !queue.is_draining() {
+                                    inbox.push_disk(report);
+                                    if part.wake_noting(|| counts.found_asleep()) {
+                                        bump(&counts.disk_side.woke, 1);
+                                    }
+                                }
+                                continue;
+                            }
                         }
                     } else {
                         None
@@ -6486,7 +7094,7 @@ fn disk_loop<A: App>(
                     let _ = reply.send(());
                 }
                 DiskEvent::Exit => break,
-                DiskEvent::Op(_) | DiskEvent::Overflow => {}
+                DiskEvent::Op(_) | DiskEvent::Overflow | DiskEvent::Idle => {}
             }
         }
     }
@@ -6502,6 +7110,7 @@ fn committed_reader(open: &OpenReader, point: &ReadPoint) -> Result<Box<dyn LogR
 struct GroupInbound<A: App> {
     shared: Arc<Shared<A>>,
     cluster_id: u64,
+    me: u16,
     /// How this replica places keys.
     told: KeyPlacement,
     /// Bounded peer blob inbox when this node replicates blobs over links.
@@ -6510,6 +7119,12 @@ struct GroupInbound<A: App> {
     gossip: Arc<GroupGossip>,
     /// Peer-to-peer view rebuild exchange handling internal tags `96` and `97`.
     view_exchange: Arc<PeerViewExchange>,
+    /// Maximum view transfer payload bytes enforced by requester replies.
+    view_transfer_max_bytes: usize,
+    /// Non-blocking durable-epoch query exchange handling tags `98` and `99`.
+    epoch_exchange: Arc<DurableEpochExchange>,
+    /// Published per-partition membership snapshots read without disk I/O.
+    published_node: Arc<PublishedNode>,
     /// Optional background per-partition archive worker handle.
     archive_worker: Option<Arc<ArchiveWorkerHandle>>,
     /// Weak reference back to the peer links used only on the cold path when
@@ -6527,11 +7142,35 @@ impl<A: App> GroupInbound<A> {
     fn push_inbound(&self, version: u16, bytes: Bytes) -> Option<u32> {
         if let Some(&first_tag) = bytes.first() {
             if first_tag == VIEW_REQ_TAG {
-                self.view_exchange.enqueue_request(bytes);
+                if self.view_exchange.enqueue_request(bytes.clone()).is_err()
+                    && let Some(links) = self.links.upgrade()
+                {
+                    PeerViewExchange::send_busy_reply(&bytes, self.cluster_id, self.me, &*links);
+                }
                 return None;
             }
             if first_tag == VIEW_REP_TAG {
-                self.view_exchange.handle_reply(&bytes, self.cluster_id);
+                self.view_exchange.handle_reply(
+                    &bytes,
+                    self.cluster_id,
+                    self.view_transfer_max_bytes,
+                );
+                return None;
+            }
+            if first_tag == DURABLE_EPOCH_REQ_TAG {
+                if let Some(links) = self.links.upgrade() {
+                    DurableEpochExchange::handle_request(
+                        &bytes,
+                        self.cluster_id,
+                        self.me,
+                        &self.published_node,
+                        &*links,
+                    );
+                }
+                return None;
+            }
+            if first_tag == DURABLE_EPOCH_REP_TAG {
+                self.epoch_exchange.handle_reply(&bytes, self.cluster_id);
                 return None;
             }
         }
@@ -9394,7 +10033,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let held = self.replica.held().0;
         self.published_node
             .set_positions(self.id, commit, readable, held);
+        self.inbox
+            .set_without_primary_since_ns(self.replica.without_primary_since());
         let now = self.now();
+        let metrics_tick = now.saturating_sub(self.last_pub_tick) >= self.tick_every.max(MIN_TICK);
         let info_preview = if force {
             Some(self.build_active_members())
         } else {
@@ -9403,8 +10045,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             let has_active_change = self
                 .last_pub_sig
                 .is_some_and(|s| s.has_pending || s.has_open_entry);
-            let tick_due = has_active_change
-                && now.saturating_sub(self.last_pub_tick) >= self.tick_every.max(MIN_TICK);
+            let tick_due = has_active_change && metrics_tick;
             let quick_changed = self.last_pub_sig.is_none_or(|prev| {
                 prev.epoch != self.replica.epoch()
                     || prev.durable_epoch != self.driver.durable_epoch
@@ -9424,6 +10065,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 None
             }
         };
+        let update_metrics = info_preview.is_some() || metrics_tick;
         if let Some(active) = info_preview {
             let sig = PubSig {
                 epoch: active.info.record.epoch,
@@ -9446,6 +10088,33 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.last_pub_tick = now;
             self.published_node
                 .set_slot(self.id, PartitionSlotState::Active(Box::new(active)));
+        }
+        if update_metrics {
+            self.last_pub_tick = now;
+            let role = match self.replica.role() {
+                Role::Primary => "primary",
+                Role::Backup => "backup",
+                Role::ViewChange => "view_change",
+                Role::Recovering => "recovering",
+                Role::Stopped => "stopped",
+            };
+            let replica_lag_records = if self.replica.role() == Role::Primary {
+                0
+            } else {
+                self.replica.primary_commit_hint().0.saturating_sub(held)
+            };
+            let mut raw_acks = Vec::new();
+            self.replica.member_acks(&mut raw_acks);
+            let member_acks = raw_acks.into_iter().map(|(n, l)| (n, l.0)).collect();
+            self.inbox.set_metrics(Some(GroupPartitionMetrics {
+                partition: self.id,
+                role,
+                view: self.replica.view(),
+                commit_lsn: commit,
+                held_lsn: held,
+                replica_lag_records,
+                member_acks,
+            }));
         }
     }
 
@@ -9785,12 +10454,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         me.stats.store(&EngineStats::default());
         me.incarnation.store(0, Ordering::Release);
         self.inbox.set_replay_low_water(Lsn::ZERO);
+        self.inbox.clear_health_and_metrics();
         self.wake_edges();
     }
 
     /// Drops `Replica`, `Member`, and all per-incarnation state, returning the
     /// reusable slot shell for the empty-slot second loop.
     fn into_shell(mut self) -> PartShell<A, H> {
+        self.inbox.clear_health_and_metrics();
         self.peers.clear();
         self.peers.shrink_to(64);
         self.dones.clear();
@@ -12086,6 +12757,7 @@ pub(crate) struct GroupControl<A: App> {
     published_node: Arc<PublishedNode>,
     gossip: Arc<GroupGossip>,
     view_exchange: Arc<PeerViewExchange>,
+    epoch_exchange: Arc<DurableEpochExchange>,
     links: Weak<dyn PeerLinks>,
     lease: Arc<Mutex<Lease>>,
     spawned_partitions: Mutex<Vec<Thread>>,
@@ -12104,6 +12776,8 @@ struct BuiltLiveFollowers<A: App> {
     lag: Arc<FollowerLagTable>,
     start_pin: Lsn,
     skipped: bool,
+    existing_sync: Option<Lsn>,
+    has_data: bool,
     tables_shared: Option<Arc<TablesShared<A>>>,
     part_tables: Option<PartitionTables<A>>,
     loader_part: Option<LoaderPart<A>>,
@@ -12733,11 +13407,14 @@ impl<A: App> GroupControl<A> {
             }
         }
         let mut views = Vec::new();
+        let mut seen_views = BTreeSet::new();
         {
             let mut makers = lock(&self.view_makers);
             views.reserve(makers.len());
             for make in makers.iter_mut() {
-                views.push(make(partition).map_err(RuntimeError::Storage)?);
+                let (projection, store) = make(partition).map_err(RuntimeError::Storage)?;
+                seen_views.insert(projection.name().to_string());
+                views.push((projection, store));
             }
         }
         let mut sinks = Vec::new();
@@ -12749,7 +13426,7 @@ impl<A: App> GroupControl<A> {
                 let sink = make(partition);
                 let name = sink.name().to_string();
                 seen_sinks.insert(name.clone());
-                let cap = shared.cfg.max_follower_lag_bytes.get(&name).copied();
+                let cap = shared.cfg.effective_sink_cap(&name);
                 let mode = shared
                     .cfg
                     .sink_modes
@@ -12759,13 +13436,14 @@ impl<A: App> GroupControl<A> {
                 if mode == SinkMode::LeaderOnly && cap.is_none() {
                     return Err(RuntimeError::Config(format!(
                         "leader-only sink {name:?} in a replication group requires a lag cap \
-                         (max_follower_lag_bytes)"
+                         (max_follower_lag_bytes or default_sink_lag_bytes)"
                     )));
                 }
                 sinks.push(sink);
             }
         }
         check_sink_caps(&shared.cfg.max_follower_lag_bytes, &seen_sinks)?;
+        check_view_caps(&shared.cfg.max_view_lag_bytes, &seen_views)?;
         check_sink_modes(&shared.cfg.sink_modes, &seen_sinks)?;
         Ok(PreparedFollowers { views, sinks })
     }
@@ -12791,6 +13469,8 @@ impl<A: App> GroupControl<A> {
         lag_raw: Box<dyn LogReader>,
         point: &ReadPoint,
         base: Lsn,
+        has_batches: bool,
+        max_batches: u64,
         chosen_boundaries: &[(u32, Lsn, u64)],
         group_pin_limit: Option<u64>,
         inbox: &GroupInbox<A>,
@@ -12902,11 +13582,14 @@ impl<A: App> GroupControl<A> {
                 log_dir: dirs.log.clone(),
             });
         }
+        followers.log_free_dir = Some(dirs.log.clone());
+        followers.max_batches = Some(max_batches);
         let first = base.next();
         let mut views_start = OpenedViewsStart::default();
         let mut part_has_pin_capable = false;
         for (at, (projection, store)) in prepared.views.into_iter().enumerate() {
             let view_name = projection.name().to_string();
+            let view_cap = shared.cfg.effective_view_cap(&view_name);
             let shared_proj = SharedProjection::new(projection);
             let (store, cell, out_of_service) = match open_view(
                 partition,
@@ -12914,6 +13597,7 @@ impl<A: App> GroupControl<A> {
                 store,
                 first,
                 None,
+                view_cap.is_some(),
                 &mut views_start,
                 &mut part_has_pin_capable,
             ) {
@@ -12941,7 +13625,7 @@ impl<A: App> GroupControl<A> {
             let meta = ViewMeta::new(
                 view_name,
                 shared_proj.clone(),
-                cell,
+                cell.clone(),
                 store.clone(),
                 Box::new(move || {
                     committed_reader(&open_for_view, &point_for_view).map_err(EngineError::from)
@@ -12955,6 +13639,8 @@ impl<A: App> GroupControl<A> {
                     store,
                     reader()?,
                 )),
+                cell,
+                view_cap,
                 out_of_service,
                 Some(meta),
             );
@@ -12970,7 +13656,7 @@ impl<A: App> GroupControl<A> {
         let mut sink_lead: Option<SinkLead> = None;
         for sink in prepared.sinks {
             let name = sink.name().to_string();
-            let cap = shared.cfg.max_follower_lag_bytes.get(&name).copied();
+            let cap = shared.cfg.effective_sink_cap(&name);
             let mode = shared
                 .cfg
                 .sink_modes
@@ -13007,6 +13693,22 @@ impl<A: App> GroupControl<A> {
             );
         }
         followers.sink_lead = sink_lead.clone();
+        let existing_sync =
+            if blob::tracks_sync(self.replicate_blobs) && !self.pin_stores.is_empty() {
+                let _io = lock(&self.sync_io);
+                let store_handle = &self.pin_stores[partition as usize % self.pin_stores.len()];
+                lock(store_handle)
+                    .sync_mark(partition)
+                    .map_err(RuntimeError::Storage)?
+            } else {
+                None
+            };
+        let log_last = match reader() {
+            Ok(r) => r.last(),
+            Err(_) => Lsn::ZERO,
+        };
+        let has_data =
+            has_batches || base > Lsn::ZERO || log_last > Lsn::ZERO || newest > Lsn::ZERO;
         let (start_pin, skipped) = match attach_blob_pins(
             &shared.app,
             &shared.cfg,
@@ -13034,7 +13736,7 @@ impl<A: App> GroupControl<A> {
         };
         let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(lag_raw, point.clone()));
         let lag = followers.init_lag(lag_reader, shared.cfg.follower_slow_after, Instant::now());
-        if !shared.cfg.max_follower_lag_bytes.is_empty() && !lag.can_measure_bytes() {
+        if shared.cfg.has_any_lag_cap() && !lag.can_measure_bytes() {
             for entry in shared.views.iter() {
                 entry.clear_slot(partition);
             }
@@ -13042,8 +13744,8 @@ impl<A: App> GroupControl<A> {
                 entry.clear_cell(partition);
             }
             return Err(RuntimeError::Config(format!(
-                "partition {partition}: max_follower_lag_bytes requires a log reader that \
-                 reports held bytes"
+                "partition {partition}: follower lag caps require a log reader that reports held \
+                 bytes"
             )));
         }
         Ok(BuiltLiveFollowers {
@@ -13051,6 +13753,8 @@ impl<A: App> GroupControl<A> {
             lag,
             start_pin,
             skipped,
+            existing_sync,
+            has_data,
             tables_shared,
             part_tables,
             loader_part,
@@ -13073,15 +13777,17 @@ impl<A: App> GroupControl<A> {
     ) -> Result<(), RuntimeError> {
         let slot = self.slot(partition)?;
         let op = lock(&slot.op_lock);
-        self.start_replica_locked(shared, links, partition, format, None, &op)
+        self.start_replica_locked(shared, links, partition, format, format, None, &op)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_replica_locked(
         &self,
         shared: &Arc<Shared<A>>,
         links: &Arc<dyn PeerLinks>,
         partition: PartitionId,
         format: bool,
+        is_new_group: bool,
         prepared: Option<PreparedFollowers<A>>,
         _op: &MutexGuard<'_, ()>,
     ) -> Result<(), RuntimeError> {
@@ -13178,6 +13884,7 @@ impl<A: App> GroupControl<A> {
             boot,
             boot_incarnations,
             snapshots,
+            has_batches,
             initial_batches,
             durable_epoch,
             learner_move,
@@ -13202,11 +13909,10 @@ impl<A: App> GroupControl<A> {
                  enabled"
             )));
         }
-        let group_pin_limit = (shared.cfg.snapshot_every > 0).then(|| {
-            u64::try_from(rc.max_batches)
-                .unwrap_or(u64::MAX)
-                .saturating_sub(shared.cfg.snapshot_every.saturating_mul(2))
-        });
+        let max_batches = u64::try_from(rc.max_batches).unwrap_or(u64::MAX);
+        let without_primary_bound_ns = rc.election_timeout.saturating_mul(3);
+        let group_pin_limit = (shared.cfg.snapshot_every > 0)
+            .then(|| max_batches.saturating_sub(shared.cfg.snapshot_every.saturating_mul(2)));
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let started = shared.clock.now();
         let wall_ms = shared.clock.wall().max(self.swept).0 / 1_000_000;
@@ -13384,6 +14090,8 @@ impl<A: App> GroupControl<A> {
             lag,
             start_pin,
             skipped,
+            existing_sync,
+            has_data,
             tables_shared,
             part_tables,
             loader_part,
@@ -13398,6 +14106,8 @@ impl<A: App> GroupControl<A> {
             lag_raw,
             &point,
             base,
+            has_batches,
+            max_batches,
             &committed_boundaries,
             group_pin_limit,
             &inbox,
@@ -13417,42 +14127,57 @@ impl<A: App> GroupControl<A> {
         {
             prev.readers.close();
         }
+        inbox.set_without_primary_bound_ns(without_primary_bound_ns);
         let blob_add = if self.replicate_blobs
             && let Some(ref bc) = self.blob_cfg
         {
-            let single_member =
-                blob_meta.record.members.len() == 1 && blob_meta.member_role == MemberRole::Member;
-            if single_member {
-                if let Some(ref w) = self.wanted {
-                    w.clear_initial_sync(partition);
-                }
-                if !self.pin_stores.is_empty() {
-                    let _io = lock(&self.sync_io);
-                    let store_handle = &self.pin_stores[partition as usize % self.pin_stores.len()];
-                    let _ = lock(store_handle).clear_sync_mark(partition);
-                }
-            }
-            let need_sync =
-                !single_member && (blob_meta.member_role == MemberRole::Learner || skipped);
-            let (start, initial_sync) = if need_sync {
-                let pins_list = if self.staging {
-                    vec![(partition, start_pin.0)]
-                } else {
-                    Vec::new()
+            let decision = {
+                let _io = lock(&self.sync_io);
+                let mut store_guard = (!self.pin_stores.is_empty())
+                    .then(|| lock(&self.pin_stores[partition as usize % self.pin_stores.len()]));
+                let joined = match store_guard.as_mut() {
+                    Some(store) => store.joined().map_err(RuntimeError::Storage)?,
+                    None => true,
                 };
-                (BlobStart::NotWhole { pins: pins_list }, Some(start_pin))
-            } else {
-                (BlobStart::Whole, None)
+                let input = PartitionBlobStartInput {
+                    partition,
+                    member_role: blob_meta.member_role,
+                    member_count: blob_meta.record.members.len(),
+                    joined,
+                    is_new_group,
+                    has_data,
+                    staging: self.staging,
+                    start_pin,
+                    skipped,
+                    existing_sync,
+                };
+                let store_ref = store_guard.as_mut().map(|g| g.as_mut());
+                match apply_partition_blob_start(input, store_ref, self.wanted.as_deref()) {
+                    Ok(decision) => decision,
+                    Err(err) => {
+                        drop(go_tx);
+                        self.detach_partition_parts(shared, partition);
+                        sync_rollback(shared, partition, &inbox, &disk);
+                        self.address_book.clear_partition(partition, &**links);
+                        return Err(RuntimeError::Storage(err));
+                    }
+                }
             };
             let pin_lsn = self.wanted.as_ref().map(|w| w.pin(partition));
-            match build_partition_copier(bc.clone(), partition, &blob_meta, start, started, pin_lsn)
-            {
+            match build_partition_copier(
+                bc.clone(),
+                partition,
+                &blob_meta,
+                decision.start,
+                started,
+                pin_lsn,
+            ) {
                 Ok(copier) => Some(BlobControlEvent::AddPartition {
                     partition,
                     copier: Box::new(copier),
                     record_bytes: blob_meta.record_bytes.clone(),
                     first_view: blob_meta.record.first_view,
-                    initial_sync,
+                    initial_sync: decision.sync_target,
                 }),
                 Err(err) => {
                     drop(go_tx);
@@ -13910,8 +14635,16 @@ impl<A: App> GroupControl<A> {
                 let prepared = self
                     .preflight_live_start(shared, partition, &dirs)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
-                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(
+                    shared,
+                    &links,
+                    partition,
+                    false,
+                    false,
+                    Some(prepared),
+                    &op,
+                )
+                .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(JoinResult {
                     partition,
                     node: self.group.me,
@@ -13960,8 +14693,16 @@ impl<A: App> GroupControl<A> {
                     let _ = remove_learner_move(&*dirs.meta);
                     return Err(MembershipError::Failed(err.to_string()));
                 }
-                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(
+                    shared,
+                    &links,
+                    partition,
+                    false,
+                    false,
+                    Some(prepared),
+                    &op,
+                )
+                .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(JoinResult {
                     partition,
                     node: self.group.me,
@@ -14015,8 +14756,16 @@ impl<A: App> GroupControl<A> {
                     let _ = remove_learner_move(&*dirs.meta);
                     return Err(MembershipError::Failed(err.to_string()));
                 }
-                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(
+                    shared,
+                    &links,
+                    partition,
+                    false,
+                    false,
+                    Some(prepared),
+                    &op,
+                )
+                .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(JoinResult {
                     partition,
                     node: self.group.me,
@@ -14245,11 +14994,15 @@ impl<A: App> GroupControl<A> {
     }
 
     /// Reclaims log and snapshot space of a retired partition while keeping its
-    /// retired superblock pair tombstone and notice responder intact.
+    /// retired superblock pair tombstone and notice responder intact. Unless
+    /// `force` is true and data files remain, confirms via peers that a voting
+    /// majority of the next epoch (or a newer one discovered over up to 8 hops)
+    /// durably recorded that epoch first.
     fn forget(
         &self,
         shared: &Shared<A>,
         partition: PartitionId,
+        force: bool,
     ) -> Result<ForgetResult, MembershipError> {
         if shared.shutdown.load(Ordering::SeqCst) {
             return Err(MembershipError::ShuttingDown);
@@ -14318,6 +15071,9 @@ impl<A: App> GroupControl<A> {
                         .map_err(|e| MembershipError::Failed(e.to_string()))?,
                     None => false,
                 };
+                if !force && (had_log || had_snaps) {
+                    self.confirm_forget_quorum(shared, partition, &area.record)?;
+                }
                 clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 if let Some(snap) = &dirs.snapshots {
                     clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
@@ -14344,6 +15100,113 @@ impl<A: App> GroupControl<A> {
                 })
             }
         }
+    }
+
+    fn confirm_forget_quorum(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+        local_record: &GroupRecord,
+    ) -> Result<(), MembershipError> {
+        let links = self.links.upgrade().ok_or(MembershipError::ShuttingDown)?;
+        struct RestoreLinks<'a> {
+            book: &'a AddressBook,
+            links: &'a dyn PeerLinks,
+        }
+        impl Drop for RestoreLinks<'_> {
+            fn drop(&mut self) {
+                self.book.sync_links(self.links);
+            }
+        }
+        let _restore = RestoreLinks {
+            book: &self.address_book,
+            links: &*links,
+        };
+        let register_missing = |record: &GroupRecord| {
+            for m in record.members.iter() {
+                if m.node == self.group.me || m.node == NO_NODE {
+                    continue;
+                }
+                if self.address_book.peer_addr(m.node).is_none()
+                    && let Some(addr) = m.address(AddressUse::Peer)
+                {
+                    links.peer(m.node, Some(addr));
+                }
+            }
+        };
+
+        let req_id = self.epoch_exchange.next_req.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pending = lock(&self.epoch_exchange.pending);
+            pending.insert(req_id, HashMap::new());
+        }
+        struct RemoveQuery<'a>(&'a DurableEpochExchange, u64);
+        impl Drop for RemoveQuery<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.pending).remove(&self.1);
+            }
+        }
+        let _guard = RemoveQuery(&self.epoch_exchange, req_id);
+
+        let mut target = local_record.clone();
+        register_missing(&target);
+        let req_frame = DurableEpochExchange::encode_request(
+            self.group.cluster_id,
+            partition,
+            self.group.me,
+            req_id,
+        );
+        let deadline = Instant::now() + FORGET_QUORUM_TIMEOUT;
+        let mut next_send = Instant::now();
+        let last_err = loop {
+            if shared.shutdown.load(Ordering::SeqCst) {
+                return Err(MembershipError::ShuttingDown);
+            }
+            let now = Instant::now();
+            if now >= next_send {
+                for m in target.members.iter() {
+                    if m.node == self.group.me || m.node == NO_NODE {
+                        continue;
+                    }
+                    let version = peer_version(&*links, m.node);
+                    let _ = links.send(m.node, version, req_frame.clone());
+                }
+                next_send = now + FORGET_QUORUM_POLL;
+            }
+            let pending = lock(&self.epoch_exchange.pending);
+            let snaps: Vec<PartitionMembers> = pending
+                .get(&req_id)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            let updated = forget_target_record(local_record, &snaps);
+            if updated.epoch > target.epoch {
+                target = updated;
+                drop(pending);
+                register_missing(&target);
+                next_send = Instant::now();
+                continue;
+            }
+            match check_forget_quorum(&target, &snaps) {
+                Ok(_) => return Ok(()),
+                Err(counts) => {
+                    if now >= deadline {
+                        break counts;
+                    }
+                    let wait = deadline.min(next_send).saturating_duration_since(now);
+                    let (guard, _) = self
+                        .epoch_exchange
+                        .cv
+                        .wait_timeout(pending, wait)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    drop(guard);
+                }
+            }
+        };
+        Err(MembershipError::Busy(format!(
+            "cannot forget partition {partition}: only {}/{} voting members of epoch {} confirmed \
+             durable epoch >= {}; retry when quorum is reachable or call forget_forced",
+            last_err.0, last_err.1, target.epoch, target.epoch
+        )))
     }
 
     fn new_group(
@@ -14463,8 +15326,16 @@ impl<A: App> GroupControl<A> {
                 let prepared = self
                     .preflight_live_start(shared, partition, &dirs)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
-                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(
+                    shared,
+                    &links,
+                    partition,
+                    false,
+                    true,
+                    Some(prepared),
+                    &op,
+                )
+                .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(NewGroupResult {
                     partition,
                     epoch: 0,
@@ -14502,8 +15373,16 @@ impl<A: App> GroupControl<A> {
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 format_with_area(partition, &self.group, &dirs, &area)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
-                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(
+                    shared,
+                    &links,
+                    partition,
+                    false,
+                    true,
+                    Some(prepared),
+                    &op,
+                )
+                .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(NewGroupResult {
                     partition,
                     epoch: 0,
@@ -14680,6 +15559,7 @@ impl<A: App> GroupControl<A> {
     pub(crate) fn notify_view_shutdown(&self) {
         self.gossip.set_draining(true);
         self.view_exchange.notify_shutdown();
+        self.epoch_exchange.notify_shutdown();
     }
 
     pub(crate) fn notify_shutdown(&self) {
@@ -14687,6 +15567,7 @@ impl<A: App> GroupControl<A> {
             worker.stop();
         }
         self.view_exchange.notify_shutdown();
+        self.epoch_exchange.notify_shutdown();
     }
 
     pub(crate) fn gossip_tick_ns(&self) -> Nanos {
@@ -14851,12 +15732,14 @@ impl<A: App> GroupControl<A> {
             let min_cp = Lsn(first.0.saturating_sub(1));
             let links = self.links.upgrade().ok_or(MembershipError::ShuttingDown)?;
             let mut fetched = None;
+            let mut saw_busy = false;
+            let mut saw_timeout = false;
             'outer: for _ in 0..3 {
                 for &peer in &peers {
                     if shared.shutdown.load(Ordering::SeqCst) {
                         return Err(MembershipError::ShuttingDown);
                     }
-                    if let Some(seed) = self.view_exchange.fetch_from_peer(
+                    match self.view_exchange.fetch_from_peer(
                         &*links,
                         self.group.cluster_id,
                         self.group.me,
@@ -14864,18 +15747,54 @@ impl<A: App> GroupControl<A> {
                         peer,
                         name,
                         min_cp,
+                        self.group.view_transfer_max_bytes,
                         &shared.shutdown,
                     ) {
-                        fetched = Some(seed);
-                        break 'outer;
+                        FetchOutcome::Fetched(seed) => {
+                            fetched = Some(seed);
+                            break 'outer;
+                        }
+                        FetchOutcome::TooLarge { peer, max_bytes } => {
+                            return Err(MembershipError::Invalid(format!(
+                                "view {name:?} on partition {partition} from peer {peer} exceeds \
+                                 the view transfer limit ({max_bytes} bytes); raise \
+                                 GroupConfig::with_view_transfer_max_bytes or use offline zr-ctl \
+                                 view restore"
+                            )));
+                        }
+                        FetchOutcome::EntryTooLarge {
+                            peer,
+                            max_entry_bytes,
+                        } => {
+                            return Err(MembershipError::Invalid(format!(
+                                "view {name:?} on partition {partition} from peer {peer} contains \
+                                 an entry exceeding the transfer entry limit ({max_entry_bytes} \
+                                 bytes); use offline zr-ctl view restore"
+                            )));
+                        }
+                        FetchOutcome::Busy => saw_busy = true,
+                        FetchOutcome::Timeout => saw_timeout = true,
+                        FetchOutcome::Unavailable => {}
                     }
                 }
             }
             fetched.ok_or_else(|| {
-                MembershipError::Failed(format!(
-                    "no healthy peer supplied view {name:?} for partition {partition} at \
-                     checkpoint >= {min_cp}"
-                ))
+                if saw_busy {
+                    MembershipError::Busy(format!(
+                        "peers were busy serving view {name:?} for partition {partition} at \
+                         checkpoint >= {min_cp}; retry shortly"
+                    ))
+                } else if saw_timeout {
+                    MembershipError::Failed(format!(
+                        "timed out fetching view {name:?} for partition {partition} at \
+                         checkpoint >= {min_cp} from peers"
+                    ))
+                } else {
+                    MembershipError::Failed(format!(
+                        "no healthy peer supplied view {name:?} for partition {partition} at \
+                         checkpoint >= {min_cp}"
+                    ))
+                }
             })?
         };
         let checkpoint =
@@ -15019,9 +15938,12 @@ impl<A: App> GroupControl<A> {
             } => self
                 .drop_partition(shared, partition, stint, expected_move)
                 .map(AdminOutcome::DroppedPartition),
-            AdminCommand::Forget { partition } => {
-                self.forget(shared, partition).map(AdminOutcome::Forgotten)
-            }
+            AdminCommand::Forget { partition } => self
+                .forget(shared, partition, false)
+                .map(AdminOutcome::Forgotten),
+            AdminCommand::ForgetForced { partition } => self
+                .forget(shared, partition, true)
+                .map(AdminOutcome::Forgotten),
             AdminCommand::NewGroup { partition, members } => self
                 .new_group(shared, partition, members)
                 .map(AdminOutcome::Formed),
@@ -15206,10 +16128,20 @@ impl<A: App> Runtime<A> {
     }
 
     /// Deletes log and snapshot files of a retired `partition` while preserving
-    /// its retired superblock pair tombstone and lower-epoch notice responder.
+    /// its retired superblock pair tombstone and lower-epoch notice responder,
+    /// after confirming a voting majority of the next epoch durably recorded
+    /// that epoch (or a newer one).
     pub fn forget(&self, partition: PartitionId) -> Result<ForgetResult, MembershipError> {
         let control = self.group_control_membership()?;
-        control.forget(&self.shared, partition)
+        control.forget(&self.shared, partition, false)
+    }
+
+    /// Deletes log and snapshot files of a retired `partition` while preserving
+    /// its retired superblock pair tombstone and lower-epoch notice responder,
+    /// skipping the remote durable-epoch quorum check.
+    pub fn forget_forced(&self, partition: PartitionId) -> Result<ForgetResult, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.forget(&self.shared, partition, true)
     }
 
     /// Formats an empty, unformatted `partition` slot with an explicit odd
@@ -15399,9 +16331,14 @@ impl<A: App> Runtime<A> {
 
     /// Rebuilds a skipped or out-of-service view named `name` on `partition`,
     /// replaying from genesis when the local log still begins at position `1`
-    /// or fetching a consistent snapshot from a healthy peer over peer links
+    /// or streaming a consistent snapshot from a healthy peer over peer links
     /// when a snapshot replaced the start of the log, then catching up to the
     /// committed log and clearing health errors.
+    ///
+    /// Peer transfers enforce
+    /// [`GroupConfig::with_view_transfer_max_bytes`](crate::GroupConfig::with_view_transfer_max_bytes)
+    /// (default `256 MiB`) and a per-entry size limit; larger views require
+    /// raising that limit or using offline `zr-ctl view restore`.
     pub fn rebuild_view(
         &self,
         partition: PartitionId,
@@ -15677,6 +16614,11 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             "the group: blob replication bounds and timeout must be greater than zero".to_string(),
         ));
     }
+    if group.view_transfer_max_bytes == 0 {
+        return Err(RuntimeError::Config(
+            "the group: view_transfer_max_bytes must be greater than zero".to_string(),
+        ));
+    }
     let address_book = Arc::new(AddressBook::new(
         group.me,
         cfg.partitions as usize,
@@ -15837,6 +16779,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let mut slot_inits: Vec<SlotInit<A, H>> = Vec::with_capacity(cfg.partitions as usize);
     let mut any_active_started = false;
     let mut seen_sinks = BTreeSet::new();
+    let mut seen_views = BTreeSet::new();
     let view_stores: Arc<[ViewEntry]> = views
         .iter()
         .map(|_| ViewEntry::new(cfg.partitions))
@@ -15851,6 +16794,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let gossip_digest_interval = group.gossip.table_interval_ns.max(MIN_TICK);
     let mut own_boot_entries: Vec<(PartitionId, GroupRecord, u64, Option<u16>)> = Vec::new();
     let view_exchange = PeerViewExchange::new(!views.is_empty());
+    let epoch_exchange = DurableEpochExchange::new();
     for partition in 0..cfg.partitions {
         if !initial_active[partition as usize] {
             if let Some(ref p) = pins {
@@ -16111,11 +17055,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 );
             }
         }
-        let group_pin_limit = (cfg.snapshot_every > 0).then(|| {
-            u64::try_from(rc.max_batches)
-                .unwrap_or(u64::MAX)
-                .saturating_sub(cfg.snapshot_every.saturating_mul(2))
-        });
+        let max_batches = u64::try_from(rc.max_batches).unwrap_or(u64::MAX);
+        let without_primary_bound_ns = rc.election_timeout.saturating_mul(3);
+        let group_pin_limit = (cfg.snapshot_every > 0)
+            .then(|| max_batches.saturating_sub(cfg.snapshot_every.saturating_mul(2)));
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let started = clock.now();
         let wall_ms = clock.wall().max(swept).0 / 1_000_000;
@@ -16544,12 +17487,15 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         };
         part.initial_snapshot = newest;
         inbox.set_log_batches(initial_batches);
+        inbox.set_without_primary_bound_ns(without_primary_bound_ns);
         if let Some(limit) = group_pin_limit {
             part.group_pin_cap = Some(GroupPinCap {
                 limit,
                 log_dir: dirs.log.clone(),
             });
         }
+        part.log_free_dir = Some(dirs.log.clone());
+        part.max_batches = Some(max_batches);
         // A view or a sink starts only where the log still reaches back
         // to: its replica's log holds the batches after its base (D366).
         let first = base.next();
@@ -16557,6 +17503,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         for (at, make) in views.iter_mut().enumerate() {
             let (projection, store) = make(partition)?;
             let view_name = projection.name().to_string();
+            seen_views.insert(view_name.clone());
+            let view_cap = cfg.effective_view_cap(&view_name);
             let shared_proj = SharedProjection::new(projection);
             let (store, cell, out_of_service) = open_view(
                 partition,
@@ -16564,6 +17512,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 store,
                 first,
                 None,
+                view_cap.is_some(),
                 &mut views_start,
                 &mut part_has_pin_capable,
             )?;
@@ -16574,7 +17523,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             let meta = ViewMeta::new(
                 view_name,
                 shared_proj.clone(),
-                cell,
+                cell.clone(),
                 store.clone(),
                 Box::new(move || {
                     committed_reader(&open_for_view, &point_for_view).map_err(EngineError::from)
@@ -16588,6 +17537,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     store,
                     reader()?,
                 )),
+                cell,
+                view_cap,
                 out_of_service,
                 Some(meta),
             );
@@ -16601,12 +17552,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             let sink = make(partition);
             let name = sink.name().to_string();
             seen_sinks.insert(name.clone());
-            let cap = cfg.max_follower_lag_bytes.get(&name).copied();
+            let cap = cfg.effective_sink_cap(&name);
             let mode = cfg.sink_modes.get(&name).copied().unwrap_or_default();
             if mode == SinkMode::LeaderOnly && cap.is_none() {
                 return Err(RuntimeError::Config(format!(
                     "leader-only sink {name:?} in a replication group requires a lag cap \
-                     (max_follower_lag_bytes)"
+                     (max_follower_lag_bytes or default_sink_lag_bytes)"
                 )));
             }
             let leader_only = (mode == SinkMode::LeaderOnly).then(|| {
@@ -16663,10 +17614,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             point.clone(),
         ));
         let lag = part.init_lag(lag_reader, cfg.follower_slow_after, Instant::now());
-        if !cfg.max_follower_lag_bytes.is_empty() && !lag.can_measure_bytes() {
+        if cfg.has_any_lag_cap() && !lag.can_measure_bytes() {
             return Err(RuntimeError::Config(format!(
-                "partition {partition}: max_follower_lag_bytes requires a log reader that \
-                 reports held bytes"
+                "partition {partition}: follower lag caps require a log reader that reports held \
+                 bytes"
             )));
         }
         any_active_started = true;
@@ -16690,6 +17641,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     if sinks.is_empty() || any_active_started {
         check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
         check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
+    }
+    if views.is_empty() || any_active_started {
+        check_view_caps(&cfg.max_view_lag_bytes, &seen_views)?;
     }
     let seeded_own_entries: Vec<PlacementEntry> = own_boot_entries
         .iter()
@@ -16788,104 +17742,82 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         }
     }
     let blob_cfg_for_control = blob_cfg.clone();
-    let (group_blobs, copier_state) =
-        if let (Some(bc), Some(copier_store)) = (blob_cfg, copier_store) {
-            let mut initial_sync: Vec<(u32, u64)> = Vec::new();
-            let mut hub = PartitionBlobHub::new(group.cluster_id, group.me, bc.retry);
-            let joined = match blobs.as_mut() {
-                Some(main_store) => main_store.joined().map_err(RuntimeError::Storage)?,
-                None => true,
-            };
-            let need_full_sync = !joined && (!group.new_group || any_has_data);
-            let now = clock.now();
-            for (partition, start_pin, skipped, existing_sync, meta) in &blob_parts {
-                let single_member =
-                    meta.record.members.len() == 1 && meta.member_role == MemberRole::Member;
-                let needs_sync = if single_member {
-                    if *skipped || existing_sync.is_some() {
-                        if let Some(w) = &wanted {
-                            w.clear_initial_sync(*partition);
-                        }
-                        if let Some(main_store) = blobs.as_mut() {
-                            let _io = lock(&sync_io);
-                            main_store
-                                .clear_sync_mark(*partition)
-                                .map_err(RuntimeError::Storage)?;
-                        }
-                    }
-                    false
-                } else {
-                    meta.member_role == MemberRole::Learner
-                        || need_full_sync
-                        || *skipped
-                        || existing_sync.is_some()
-                };
-                let part_start = if needs_sync {
-                    let target = (*start_pin).max(existing_sync.unwrap_or(Lsn::ZERO));
-                    if let Some(main_store) = blobs.as_mut() {
-                        main_store
-                            .save_sync_mark(*partition, target)
-                            .map_err(RuntimeError::Storage)?;
-                    }
-                    if let Some(w) = &wanted {
-                        w.record_initial_sync(*partition, target);
-                    }
-                    initial_sync.push((*partition, target.0));
-                    let pins_for_list = if staging {
-                        vec![(*partition, target.0)]
-                    } else {
-                        Vec::new()
-                    };
-                    BlobStart::NotWhole {
-                        pins: pins_for_list,
-                    }
-                } else {
-                    BlobStart::Whole
-                };
-                let pin_lsn = wanted.as_ref().map(|w| w.pin(*partition));
-                let copier =
-                    build_partition_copier(bc.clone(), *partition, meta, part_start, now, pin_lsn)?;
-                hub.add_partition(
-                    *partition,
-                    copier,
-                    meta.record_bytes.clone(),
-                    meta.record.first_view,
-                    pins.as_deref(),
-                );
-            }
-            if initial_sync.is_empty()
-                && !blob_parts.is_empty()
-                && !joined
-                && let Some(main_store) = blobs.as_mut()
-            {
-                main_store.mark_joined().map_err(RuntimeError::Storage)?;
-            }
-            if !boot_retired_blobs.is_empty() {
-                let mut discard = PartitionBlobOutputs::default();
-                for (partition, area) in boot_retired_blobs {
-                    hub.set_retired(partition, area, pins.as_deref(), &mut discard);
-                }
-            }
-            let retry_every = bc.retry;
-            let shared_group = Arc::new(GroupBlobs::new(GroupBlobsInit {
-                offers_cap: group.blob_offers,
-                loads_cap: group.blob_fetch_waiting,
-                inbox_cap: group.blob_inbox,
-                inbox_bytes_cap: group.blob_inbox_bytes,
-                max_blob: cfg.max_blob,
-                retry_after_ms: cfg.engine.retry_after_ms,
-                initially_whole: hub.all_active_whole(),
-                swept,
-                wanted: wanted.clone(),
-                sync_io: sync_io.clone(),
-            }));
-            (
-                Some(shared_group),
-                Some((copier_store, hub, initial_sync, retry_every)),
-            )
-        } else {
-            (None, None)
+    let (group_blobs, copier_state) = if let (Some(bc), Some(copier_store)) =
+        (blob_cfg, copier_store)
+    {
+        let mut initial_sync: Vec<(u32, u64)> = Vec::new();
+        let mut hub = PartitionBlobHub::new(group.cluster_id, group.me, bc.retry);
+        let joined = match blobs.as_mut() {
+            Some(main_store) => main_store.joined().map_err(RuntimeError::Storage)?,
+            None => true,
         };
+        let now = clock.now();
+        for (partition, start_pin, skipped, existing_sync, meta) in &blob_parts {
+            let input = PartitionBlobStartInput {
+                partition: *partition,
+                member_role: meta.member_role,
+                member_count: meta.record.members.len(),
+                joined,
+                is_new_group: group.new_group,
+                has_data: any_has_data,
+                staging,
+                start_pin: *start_pin,
+                skipped: *skipped,
+                existing_sync: *existing_sync,
+            };
+            let decision = {
+                let _io = lock(&sync_io);
+                let store_ref = blobs.as_deref_mut();
+                apply_partition_blob_start(input, store_ref, wanted.as_deref())
+                    .map_err(RuntimeError::Storage)?
+            };
+            if let Some(target) = decision.sync_target {
+                initial_sync.push((*partition, target.0));
+            }
+            let pin_lsn = wanted.as_ref().map(|w| w.pin(*partition));
+            let copier =
+                build_partition_copier(bc.clone(), *partition, meta, decision.start, now, pin_lsn)?;
+            hub.add_partition(
+                *partition,
+                copier,
+                meta.record_bytes.clone(),
+                meta.record.first_view,
+                pins.as_deref(),
+            );
+        }
+        if initial_sync.is_empty()
+            && !blob_parts.is_empty()
+            && !joined
+            && let Some(main_store) = blobs.as_mut()
+        {
+            main_store.mark_joined().map_err(RuntimeError::Storage)?;
+        }
+        if !boot_retired_blobs.is_empty() {
+            let mut discard = PartitionBlobOutputs::default();
+            for (partition, area) in boot_retired_blobs {
+                hub.set_retired(partition, area, pins.as_deref(), &mut discard);
+            }
+        }
+        let retry_every = bc.retry;
+        let shared_group = Arc::new(GroupBlobs::new(GroupBlobsInit {
+            offers_cap: group.blob_offers,
+            loads_cap: group.blob_fetch_waiting,
+            inbox_cap: group.blob_inbox,
+            inbox_bytes_cap: group.blob_inbox_bytes,
+            max_blob: cfg.max_blob,
+            retry_after_ms: cfg.engine.retry_after_ms,
+            initially_whole: hub.all_active_whole(),
+            swept,
+            wanted: wanted.clone(),
+            sync_io: sync_io.clone(),
+        }));
+        (
+            Some(shared_group),
+            Some((copier_store, hub, initial_sync, retry_every)),
+        )
+    } else {
+        (None, None)
+    };
     let mut blob_stores: Vec<Box<dyn BlobStore>> = blobs.into_iter().collect();
     while blob_stores.len() < cfg.blob_workers {
         match blob_stores.first().and_then(|first| first.share()) {
@@ -16954,6 +17886,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         published_node: published_node.clone(),
         gossip: gossip.clone(),
         view_exchange: view_exchange.clone(),
+        epoch_exchange: epoch_exchange.clone(),
         links: Arc::downgrade(&links),
         lease: lease.clone(),
         spawned_partitions: Mutex::new(Vec::new()),
@@ -17277,6 +18210,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let pub_for_views = published_node.clone();
         let cluster_for_views = group.cluster_id;
         let me_for_views = group.me;
+        let max_bytes_for_views = group.view_transfer_max_bytes;
         let view_thread = lock(&runtime.lease)
             .spawn("zr-view-sync", None, move || {
                 run_view_exchange_worker(
@@ -17287,6 +18221,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     pub_for_views,
                     cluster_for_views,
                     me_for_views,
+                    max_bytes_for_views,
                 );
             })
             .map_err(thread)?;
@@ -17295,10 +18230,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let inbound = Arc::new(GroupInbound {
         shared: shared.clone(),
         cluster_id: group.cluster_id,
+        me: group.me,
         told,
         blobs: group_blobs,
         gossip: gossip.clone(),
         view_exchange,
+        view_transfer_max_bytes: group.view_transfer_max_bytes,
+        epoch_exchange,
+        published_node,
         archive_worker,
         links: Arc::downgrade(&links),
     });
@@ -17946,10 +18885,13 @@ mod tests {
             disk_loop(&g2, &ws2, &p2, &i2, ReplicaLogStore::batches(store), &q2);
         });
 
-        let wait_done = |inbox: &GroupInbox<zr_testkit::ledger::Ledger>| {
-            let mut dones = VecDeque::new();
+        let mut dones = VecDeque::new();
+        let mut wait_done = |inbox: &GroupInbox<zr_testkit::ledger::Ledger>| {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
+                if let Some((done, _)) = dones.pop_front() {
+                    return done;
+                }
                 inbox.take_disk(&mut dones);
                 if let Some((done, _)) = dones.pop_front() {
                     return done;
@@ -17961,49 +18903,61 @@ mod tests {
 
         let (f1, h1) = frame(1, 0);
         let (f2, h2) = frame(2, h1);
-        let (f3, _) = frame(3, h2);
+        let (f3, h3) = frame(3, h2);
         for (first, frame) in [(1, f1), (2, f2), (3, f3)] {
             assert!(queue.give(DiskOp::Append { first, frame }).is_some());
             assert_eq!(wait_done(&inbox), DiskDone::Done);
         }
         assert!(disk.dir("log").exists(&batch_file(1)).unwrap());
 
-        // Acquire ReleaseHold and directly enqueue a DiskOp::Release (modeling
-        // boot recovery, snapshot install, or an already-queued release).
+        // Acquire ReleaseHold and enqueue Release + Append. Both complete
+        // immediately in FIFO order without parking the disk thread, while
+        // batch 1 remains intact on disk until ReleaseHold drops.
         let hold = ReleaseGate::acquire(gate.clone());
         assert!(queue.give(DiskOp::Release { upto: 1 }).is_some());
-        std::thread::sleep(Duration::from_millis(60));
+        let (f4, _) = frame(4, h3);
+        assert!(
+            queue
+                .give(DiskOp::Append {
+                    first: 4,
+                    frame: f4
+                })
+                .is_some()
+        );
+        assert_eq!(wait_done(&inbox), DiskDone::Done);
+        assert_eq!(wait_done(&inbox), DiskDone::Done);
         assert!(
             disk.dir("log").exists(&batch_file(1)).unwrap(),
             "batch 1 must not be removed while ReleaseHold is active"
         );
-        let mut pending = VecDeque::new();
-        inbox.take_disk(&mut pending);
         assert!(
-            pending.is_empty(),
-            "release must not complete while held: {pending:?}"
+            disk.dir("log").exists(&batch_file(4)).unwrap(),
+            "append queued behind deferred release must complete while ReleaseHold is active"
         );
 
-        // Dropping ReleaseHold wakes disk_loop immediately and finishes release.
+        // Dropping ReleaseHold lets the idle DISK_POLL flush unlink batch 1.
         drop(hold);
-        assert_eq!(wait_done(&inbox), DiskDone::Done);
-        assert!(
-            !disk.dir("log").exists(&batch_file(1)).unwrap(),
-            "batch 1 should be removed after ReleaseHold drops"
-        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while disk.dir("log").exists(&batch_file(1)).unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "batch 1 should be removed after ReleaseHold drops"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
-        // Stopping the queue while a Release is held exits cleanly without
+        // Stopping the queue while a Release is deferred exits cleanly without
         // unlinking batch 2 or deadlocking.
         let hold2 = ReleaseGate::acquire(gate);
         assert!(queue.give(DiskOp::Release { upto: 2 }).is_some());
-        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(wait_done(&inbox), DiskDone::Done);
         queue.stop();
         handle.join().expect("disk_loop exits cleanly on stop");
+        drop(hold2);
         assert!(
             disk.dir("log").exists(&batch_file(2)).unwrap(),
             "batch 2 must remain intact when stopped under ReleaseHold"
         );
-        drop(hold2);
     }
 
     #[test]
@@ -18196,7 +19150,7 @@ mod tests {
 
         let (f1, h1) = frame(1, 0);
         let (f2, h2) = frame(2, h1);
-        let (f3, _) = frame(3, h2);
+        let (f3, _h3) = frame(3, h2);
         assert!(
             queue
                 .give(DiskOp::Append {
@@ -18653,7 +19607,9 @@ mod tests {
 
     /// Whether `frames` is the one answer that the view is not available.
     fn refused(frames: &[Bytes]) -> bool {
-        frames.len() == 1 && frames[0][0] == VIEW_REP_TAG && frames[0][23] == 1
+        frames.len() == 1
+            && frames[0][0] == VIEW_REP_TAG
+            && frames[0][23] == VIEW_STATUS_UNAVAILABLE
     }
 
     #[test]
@@ -18664,28 +19620,47 @@ mod tests {
         let entries = VIEW_TRANSFER_MAX_BYTES / entry + 64;
         let (scans, read, frames) = ask_for_view(counted_view(10, entries, entry - 8 - 16), Lsn(1));
         assert_eq!(scans, 1);
-        assert!(refused(&frames));
+        let last = frames.last().expect("expected terminal TOO_LARGE frame");
+        assert_eq!(last[0], VIEW_REP_TAG);
+        assert_eq!(last[23], VIEW_STATUS_TOO_LARGE);
+        assert_eq!(
+            u64::from_le_bytes(last[32..40].try_into().unwrap()),
+            VIEW_TRANSFER_MAX_BYTES as u64
+        );
+        for streamed in &frames[..frames.len() - 1] {
+            assert_eq!(streamed[23], VIEW_STATUS_OK);
+            assert_eq!(
+                u32::from_le_bytes(streamed[28..32].try_into().unwrap()),
+                VIEW_STREAMING_PAGES
+            );
+        }
         assert!(
             read <= (VIEW_TRANSFER_MAX_BYTES + entry) as u64,
             "read {read} bytes of a view of {}",
             entries * entry
         );
 
-        // A view under the cap is sent whole, page by page.
+        // A view under the cap is streamed page by page, with the exact total
+        // only on the final page.
         let (scans, read, frames) = ask_for_view(counted_view(10, 100, 10_000), Lsn(1));
         assert_eq!(scans, 1);
         assert_eq!(read, 100 * (8 + 16 + 10_000));
         assert!(!refused(&frames));
         let mut count = 0u64;
         for (i, frame) in frames.iter().enumerate() {
-            assert_eq!(frame[23], 0);
+            assert_eq!(frame[23], VIEW_STATUS_OK);
             assert_eq!(
                 u32::from_le_bytes(frame[24..28].try_into().unwrap()),
                 i as u32
             );
+            let want_total = if i + 1 == frames.len() {
+                frames.len() as u32
+            } else {
+                VIEW_STREAMING_PAGES
+            };
             assert_eq!(
-                u32::from_le_bytes(frame[28..32].try_into().unwrap()) as usize,
-                frames.len()
+                u32::from_le_bytes(frame[28..32].try_into().unwrap()),
+                want_total
             );
             assert_eq!(u64::from_le_bytes(frame[32..40].try_into().unwrap()), 10);
             count += u64::from(u32::from_le_bytes(frame[40..44].try_into().unwrap()));
@@ -18709,9 +19684,11 @@ mod tests {
             PeerViewExchange::encode_request(7, 0, from, req_id, Lsn(1), "v").unwrap()
         };
         let start = Instant::now();
-        exchange.enqueue_request_at(request(1, 1), start);
-        exchange.enqueue_request_at(request(2, 2), start);
-        exchange.enqueue_request_at(request(1, 3), start + Duration::from_millis(500));
+        exchange.enqueue_request_at(request(1, 1), start).unwrap();
+        exchange.enqueue_request_at(request(2, 2), start).unwrap();
+        exchange
+            .enqueue_request_at(request(1, 3), start + Duration::from_millis(500))
+            .unwrap();
         let mut reqs = lock(&exchange.requests);
         assert_eq!(
             reqs.items.len(),
@@ -18732,7 +19709,7 @@ mod tests {
     }
 
     #[test]
-    fn a_view_responder_refuses_a_request_its_requester_no_longer_waits_for() {
+    fn a_view_responder_aborts_immediately_when_stopped() {
         let view = counted_view(10, 100, 100);
         let scans = view.scans.clone();
         let entry = ViewCellEntry::new(1);
@@ -18740,6 +19717,7 @@ mod tests {
         let cells = vec![entry];
         let links = SentFrames::default();
         let request = PeerViewExchange::encode_request(7, 0, 1, 5, Lsn(1), "v").unwrap();
+        let stop = AtomicBool::new(true);
         PeerViewExchange::handle_request_by(
             &request,
             7,
@@ -18747,14 +19725,10 @@ mod tests {
             &cells,
             &node_holding_partition_0(),
             &links,
-            Instant::now(),
+            VIEW_TRANSFER_MAX_BYTES,
+            &stop,
         );
-        assert!(refused(
-            &lock(&links.frames)
-                .iter()
-                .map(|(_, f)| f.clone())
-                .collect::<Vec<_>>()
-        ));
+        assert!(lock(&links.frames).is_empty());
         assert_eq!(scans.load(Ordering::Relaxed), 0);
     }
 

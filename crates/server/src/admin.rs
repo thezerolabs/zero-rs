@@ -1770,6 +1770,18 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
+    fn parse_bool(&mut self) -> Result<bool, &'static str> {
+        if self.rest.starts_with(b"true") {
+            self.rest = &self.rest[4..];
+            Ok(true)
+        } else if self.rest.starts_with(b"false") {
+            self.rest = &self.rest[5..];
+            Ok(false)
+        } else {
+            Err("expected boolean")
+        }
+    }
+
     fn parse_array(
         &mut self,
         max: usize,
@@ -2485,6 +2497,7 @@ fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpR
         }
         Route::MemberForget => {
             let mut partition: Option<u32> = None;
+            let mut force: Option<bool> = None;
             cursor
                 .parse_object(|field, c| match field {
                     "partition" => {
@@ -2494,13 +2507,23 @@ fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpR
                         partition = Some(c.parse_u32()?);
                         Ok(())
                     }
+                    "force" => {
+                        if force.is_some() {
+                            return Err("duplicate field 'force'");
+                        }
+                        force = Some(c.parse_bool()?);
+                        Ok(())
+                    }
                     _ => Err("unknown field in forget request"),
                 })
                 .map_err(bad_json)?;
-            Ok(AdminCommand::Forget {
-                partition: partition
-                    .ok_or_else(|| bad_json("missing required field 'partition'"))?,
-            })
+            let partition =
+                partition.ok_or_else(|| bad_json("missing required field 'partition'"))?;
+            if force.unwrap_or(false) {
+                Ok(AdminCommand::ForgetForced { partition })
+            } else {
+                Ok(AdminCommand::Forget { partition })
+            }
         }
         Route::MemberNewGroup => {
             let mut partition: Option<u32> = None;
@@ -4310,6 +4333,33 @@ mod tests {
                 .status,
             400
         );
+        assert_eq!(
+            parse_member_command(Route::MemberForget, br#"{"partition":0}"#).unwrap(),
+            AdminCommand::Forget { partition: 0 }
+        );
+        assert_eq!(
+            parse_member_command(Route::MemberForget, br#"{"partition":0,"force":false}"#).unwrap(),
+            AdminCommand::Forget { partition: 0 }
+        );
+        assert_eq!(
+            parse_member_command(Route::MemberForget, br#"{"partition":0,"force":true}"#).unwrap(),
+            AdminCommand::ForgetForced { partition: 0 }
+        );
+        for bad in [
+            &br#"{"partition":0,"force":"true"}"#[..],
+            br#"{"partition":0,"force":1}"#,
+            br#"{"partition":0,"force":null}"#,
+            br#"{"partition":0,"force":true,"force":false}"#,
+        ] {
+            assert_eq!(
+                parse_member_command(Route::MemberForget, bad)
+                    .unwrap_err()
+                    .status,
+                400,
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
 
         let drop_body = br#"{"partition":0,"expected":{"kind":"replace","old_node":1,"old_stint":0,"new_node":3,"new_stint":77}}"#;
         assert_eq!(

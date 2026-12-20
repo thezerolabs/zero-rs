@@ -597,8 +597,16 @@ pub enum AdminCommand {
         expected_move: Option<LearnerMove>,
     },
     /// Delete data files of a retired partition while retaining its retired
-    /// superblock pair tombstone.
+    /// superblock pair tombstone, after confirming a voting majority of the
+    /// next epoch durably recorded that epoch (or a newer one).
     Forget {
+        /// Target partition.
+        partition: PartitionId,
+    },
+    /// Delete data files of a retired partition while retaining its retired
+    /// superblock pair tombstone, skipping the remote durable-epoch quorum
+    /// check.
+    ForgetForced {
         /// Target partition.
         partition: PartitionId,
     },
@@ -618,6 +626,11 @@ pub enum AdminCommand {
         target: u16,
     },
     /// Rebuild a skipped or out-of-service view named `name` on `partition`.
+    ///
+    /// Peer transfers stream pages bounded by
+    /// [`GroupConfig::with_view_transfer_max_bytes`](crate::GroupConfig::with_view_transfer_max_bytes)
+    /// and a per-entry limit; larger views require raising that limit or using
+    /// offline `zr-ctl view restore`.
     RebuildView {
         /// Target partition.
         partition: PartitionId,
@@ -1218,6 +1231,62 @@ impl AdminHandle {
     /// Polls the current status of command `id` without blocking.
     pub fn command_status(&self, id: u64) -> AdminCommandStatus {
         self.queue.status(id)
+    }
+}
+
+/// Follows higher `record.epoch` entries observed across `snapshots` up to
+/// 8 hops starting from `local`, returning the highest-epoch record found.
+#[doc(hidden)]
+pub fn forget_target_record(local: &GroupRecord, snapshots: &[PartitionMembers]) -> GroupRecord {
+    let mut target = local.clone();
+    for _ in 0..8 {
+        let mut next: Option<&GroupRecord> = None;
+        for snap in snapshots {
+            let rec = match &snap.state {
+                PartitionSlotState::Active(a) => &a.info.record,
+                PartitionSlotState::Retired { record, .. } => record,
+                PartitionSlotState::Empty => continue,
+            };
+            if rec.epoch > target.epoch && next.is_none_or(|n| rec.epoch > n.epoch) {
+                next = Some(rec);
+            }
+        }
+        match next {
+            Some(rec) => target = rec.clone(),
+            None => break,
+        }
+    }
+    target
+}
+
+/// Checks whether a strict majority of voting members in `target` report an
+/// active member matching `(node, stint)` with `durable_epoch >= target.epoch`.
+#[doc(hidden)]
+pub fn check_forget_quorum(
+    target: &GroupRecord,
+    snapshots: &[PartitionMembers],
+) -> Result<(usize, usize), (usize, usize)> {
+    let need = zr_cluster::quorum(target.members.len());
+    let mut confirmed = 0usize;
+    for m in target.members.iter() {
+        let ok = snapshots.iter().any(|snap| {
+            snap.node == m.node
+                && matches!(
+                    &snap.state,
+                    PartitionSlotState::Active(a)
+                        if a.info.role == MemberRole::Member
+                            && a.info.stint == m.stint
+                            && a.durable_epoch.is_some_and(|de| de >= target.epoch)
+                )
+        });
+        if ok {
+            confirmed += 1;
+        }
+    }
+    if confirmed >= need {
+        Ok((confirmed, need))
+    } else {
+        Err((confirmed, need))
     }
 }
 

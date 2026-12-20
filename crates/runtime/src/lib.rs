@@ -201,6 +201,8 @@ pub use admin::{
     KEPT_ADMIN_OUTCOMES, LearnerMove, LearnerMoveInfo, MAX_ADMIN_QUEUE, MembershipError,
     NewGroupResult, NodePartitionRole, PartitionMembers, PartitionSlotState, RebuildViewResult,
 };
+#[doc(hidden)]
+pub use admin::{check_forget_quorum, forget_target_record};
 pub use archive::{
     ARCHIVE_CAUSE, ArchiveConfig, ArchiveFollowerConfig, ArchiveFollowerHealth,
     ArchiveFollowerStats, ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, CutPolicy,
@@ -210,7 +212,10 @@ pub use archive::{
 };
 pub use blob::PartitionBlobCounters;
 #[doc(hidden)]
-pub use blob::{PartitionBlobHub, PartitionBlobOutputs, PartitionWholeReport};
+pub use blob::{
+    PartitionBlobHub, PartitionBlobOutputs, PartitionBlobStartDecision, PartitionBlobStartInput,
+    PartitionWholeReport, apply_partition_blob_start, decide_partition_blob_start,
+};
 #[cfg(feature = "latency-breakdown")]
 pub use breakdown::{
     AtomicLatencyBreakdown, BreakdownHistogram, LatencyBreakdown, RequestStamps, STEP_COUNT,
@@ -233,7 +238,9 @@ pub use gossip::{
 };
 pub use group::{DEFAULT_MAX_MOVES, GroupConfig, GroupTimeNote};
 #[doc(hidden)]
-pub use group::{MemberDiskSink, MemberDriver, MemberStepSink, send_retired_peer_notice};
+pub use group::{
+    GroupPartitionMetrics, MemberDiskSink, MemberDriver, MemberStepSink, send_retired_peer_notice,
+};
 pub use ingress::{
     DEFAULT_INGRESS_MAX_DEPTH, DEFAULT_INGRESS_RETRY_AFTER_MS, IngressCapConfig, IngressGate,
     IngressOverloaded, IngressPermit, IngressStats, OwnedIngressPermit,

@@ -37,6 +37,9 @@ use zr_core::placement::{
 use zr_core::record::{put_group_record, put_var};
 use zr_core::{LogError, Lsn, Nanos, Records, RefusalCode, Timestamp};
 use zr_io::{Faults, SimClock, SimDisk};
+use zr_runtime::{
+    ActiveMembers, PartitionMembers, PartitionSlotState, check_forget_quorum, forget_target_record,
+};
 use zr_store::batches::{
     BATCH_AT, BatchStore, Held, Pending as BatchPending, batch_file, batch_of,
 };
@@ -487,6 +490,10 @@ pub enum FleetDefect {
     /// A retired replica deletes its log data before a majority of the next
     /// epoch's members have durably adopted the new epoch.
     ForgetBeforeMajority,
+    /// The operator's published durable-epoch snapshot reports a node's
+    /// in-memory epoch before its superblock write finishes, allowing forget
+    /// to pass `check_forget_quorum` early under disk latency.
+    OperatorForgetCountsMemoryEpoch,
     /// Forgetting a retired replica wipes its superblock tombstone directory
     /// instead of preserving it.
     ForgetWipesTombstone,
@@ -1074,6 +1081,9 @@ struct NodeState {
     /// Partitions hosted on this node (active members, learners, or retired
     /// tombstones). Partitions not placed on this node have no entry here.
     partitions: BTreeMap<u32, PartHost>,
+    /// Per-partition snapshots published by this node for operator reads and
+    /// remote forget-quorum checks.
+    published: BTreeMap<u32, PartitionMembers>,
     /// Active learners hosted on this node with their move records.
     learners: BTreeMap<u32, Learner>,
     /// Shipped placement table for this node.
@@ -1363,6 +1373,7 @@ impl FleetWorld {
                 stalled_until: None,
                 inbox: VecDeque::new(),
                 partitions: BTreeMap::new(),
+                published: BTreeMap::new(),
                 learners: BTreeMap::new(),
                 table,
                 last_table_entry: BTreeMap::new(),
@@ -1568,6 +1579,76 @@ impl FleetWorld {
     /// Arms a deliberate defect for negative testing of a [`FleetRule`].
     pub fn set_defect(&mut self, defect: FleetDefect) {
         self.defect = Some(defect);
+        if defect == FleetDefect::OperatorForgetCountsMemoryEpoch {
+            for node_id in 0..self.cfg.nodes {
+                let parts: Vec<u32> = self.nodes[usize::from(node_id)]
+                    .partitions
+                    .keys()
+                    .copied()
+                    .collect();
+                for p in parts {
+                    self.publish_slot(node_id, p);
+                }
+            }
+        }
+    }
+
+    fn publish_slot(&mut self, node_id: u16, partition: u32) {
+        let idx = usize::from(node_id);
+        let defect_mem_epoch = self.defect == Some(FleetDefect::OperatorForgetCountsMemoryEpoch);
+        let state = match self.nodes[idx].partitions.get(&partition) {
+            None => None,
+            Some(PartHost::Tombstone { area, forgotten }) => Some(PartitionSlotState::Retired {
+                stint: area.stint,
+                record: area.record.clone(),
+                durable_epoch: area.record.epoch,
+                forgotten: *forgotten,
+            }),
+            Some(PartHost::Running {
+                replica,
+                last_durable_epoch,
+                ..
+            }) => {
+                let info = replica.members();
+                let durable_epoch = if defect_mem_epoch {
+                    Some(info.record.epoch)
+                } else {
+                    *last_durable_epoch
+                };
+                Some(PartitionSlotState::Active(Box::new(ActiveMembers {
+                    info,
+                    durable_epoch,
+                    consensus_role: replica.role(),
+                    view: replica.view(),
+                    leader: replica.leader(),
+                    leader_admin: None,
+                    learner_move: None,
+                    commit: replica.commit().0,
+                    readable: replica.readable().0,
+                    held: replica.held().0,
+                    addresses: Vec::new(),
+                    views_live: false,
+                    skipped_views: Vec::new(),
+                    sinks_live: false,
+                })))
+            }
+        };
+        match state {
+            Some(state) => {
+                self.nodes[idx].published.insert(
+                    partition,
+                    PartitionMembers {
+                        partition,
+                        cluster_id: FLEET_CLUSTER,
+                        node: node_id,
+                        state,
+                    },
+                );
+            }
+            None => {
+                self.nodes[idx].published.remove(&partition);
+            }
+        }
     }
 
     /// Clears any armed test defect.
@@ -1680,6 +1761,7 @@ impl FleetWorld {
         self.nodes[idx].stalled_until = None;
         self.nodes[idx].inbox.clear();
         self.nodes[idx].partitions.clear();
+        self.nodes[idx].published.clear();
         self.nodes[idx].learners.clear();
         self.nodes[idx].last_table_entry.clear();
         self.nodes[idx].digest_resume.clear();
@@ -1820,6 +1902,7 @@ impl FleetWorld {
 
         if boot_failed {
             self.nodes[idx].partitions.clear();
+            self.nodes[idx].published.clear();
             self.nodes[idx].learners.clear();
             self.nodes[idx].inbox.clear();
             self.nodes[idx].down = true;
@@ -1836,6 +1919,7 @@ impl FleetWorld {
 
         for (p, host) in staged_tombs {
             self.nodes[idx].partitions.insert(p, host);
+            self.publish_slot(node_id, p);
         }
         let mut booted_parts = Vec::with_capacity(staged_running.len());
         let mut pending_outs = Vec::with_capacity(staged_running.len());
@@ -1848,6 +1932,7 @@ impl FleetWorld {
                 self.nodes[idx].learners.insert(p, l);
             }
             self.nodes[idx].partitions.insert(p, s.host);
+            self.publish_slot(node_id, p);
             booted_parts.push(p);
             pending_outs.push((p, s.boot_out));
         }
@@ -1909,6 +1994,7 @@ impl FleetWorld {
         self.nodes[idx].stalled_until = None;
         self.nodes[idx].inbox.clear();
         self.nodes[idx].partitions.clear();
+        self.nodes[idx].published.clear();
         self.nodes[idx].learners.clear();
         self.nodes[idx].disk.crash();
         self.net.drop_in_flight_for(node);
@@ -2487,6 +2573,7 @@ impl FleetWorld {
             {
                 *last_durable_epoch = Some(0);
             }
+            self.publish_slot(node_id, partition);
         }
         let local_now = self.local(node_id, t);
         let wall = local_now / MS;
@@ -2505,6 +2592,7 @@ impl FleetWorld {
         let idx = usize::from(node_id);
         let mut out = std::mem::take(&mut self.out);
         let mut should_publish_own = false;
+        let mut should_publish_slot = false;
         let mut became_primary = false;
         let mut correction_ready: Option<(u64, Lsn)> = None;
 
@@ -2554,6 +2642,7 @@ impl FleetWorld {
                     }
                 }
                 Output::Role { epoch, view, role } => {
+                    should_publish_slot = true;
                     self.mix(
                         0x401E
                             ^ (u64::from(partition) << 24)
@@ -2624,6 +2713,7 @@ impl FleetWorld {
                     role,
                     record,
                 } => {
+                    should_publish_slot = true;
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.record_committed_group_record(partition, node_id, &rec);
                     }
@@ -2653,6 +2743,7 @@ impl FleetWorld {
                     }
                 }
                 Output::Retired { epoch, record } => {
+                    should_publish_slot = true;
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.record_committed_group_record(partition, node_id, &rec);
                     }
@@ -2664,6 +2755,9 @@ impl FleetWorld {
         }
         if self.out.is_empty() {
             self.out = out;
+        }
+        if should_publish_slot {
+            self.publish_slot(node_id, partition);
         }
         if let Some((read_id, _lsn)) = correction_ready {
             self.on_correction_read_ready(node_id, partition, read_id, t);
@@ -4278,6 +4372,7 @@ impl FleetWorld {
         self.nodes[idx]
             .learners
             .insert(partition, Learner::new(stint, record));
+        self.publish_slot(target, partition);
         self.refresh_feeders_for(target);
         self.carry_out(target, partition, now);
         self.audit_move_limits();
@@ -4425,6 +4520,7 @@ impl FleetWorld {
         }
         self.nodes[idx].partitions.remove(&partition);
         self.nodes[idx].learners.remove(&partition);
+        self.publish_slot(target, partition);
         let disk = &self.nodes[idx].disk;
         for d in [
             part_log_dir(partition),
@@ -4543,10 +4639,20 @@ impl FleetWorld {
             return false;
         };
         let retired_epoch = area.record.epoch;
-        let next_members = &self.partitions[partition as usize].active_record.members;
-        let need = quorum(next_members.len());
-        let durable = self.durable_members_at_epoch(partition, retired_epoch);
-        let majority_durable = durable.len() >= need;
+        let snaps: Vec<PartitionMembers> = (0..self.cfg.nodes)
+            .filter_map(|peer| {
+                let pn = &self.nodes[usize::from(peer)];
+                if pn.down || pn.stalled_until.is_some() {
+                    return None;
+                }
+                if peer != node && (self.net.is_cut(node, peer) || self.net.is_cut(peer, node)) {
+                    return None;
+                }
+                pn.published.get(&partition).cloned()
+            })
+            .collect();
+        let target = forget_target_record(&area.record, &snaps);
+        let majority_durable = check_forget_quorum(&target, &snaps).is_ok();
 
         if !majority_durable && self.defect != Some(FleetDefect::ForgetBeforeMajority) {
             return false;
@@ -4568,6 +4674,7 @@ impl FleetWorld {
             },
         );
         self.nodes[idx].learners.remove(&partition);
+        self.publish_slot(node, partition);
         self.forgotten_tombstones
             .insert((node, partition), retired_epoch);
         self.refresh_feeders_for(node);
@@ -4586,22 +4693,22 @@ impl FleetWorld {
         let p = op.step.partition();
         let from = op.step.from();
         let to = op.step.to();
-        // Find highest-epoch reachable member of p.
-        let active = &self.partitions[p as usize].active_record;
-        let mut best_rec: Option<GroupRecord> = None;
-        for m in active.members.iter() {
-            let n = &self.nodes[usize::from(m.node)];
-            if n.down || n.stalled_until.is_some() {
-                continue;
-            }
-            if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p) {
-                let rec = replica.group_record();
-                if best_rec.as_ref().is_none_or(|b| rec.epoch > b.epoch) {
-                    best_rec = Some(rec.clone());
+        // Derive the target record and durable member set strictly from
+        // published per-node `PartitionMembers` snapshots (not the oracle).
+        let snaps: Vec<PartitionMembers> = (0..self.cfg.nodes)
+            .filter_map(|peer| {
+                let pn = &self.nodes[usize::from(peer)];
+                if pn.down || pn.stalled_until.is_some() {
+                    return None;
                 }
-            }
-        }
-        let rec = best_rec?;
+                pn.published.get(&p).cloned()
+            })
+            .collect();
+        let seed_rec = snaps.iter().find_map(|snap| match &snap.state {
+            PartitionSlotState::Active(a) => Some(&a.info.record),
+            PartitionSlotState::Retired { .. } | PartitionSlotState::Empty => None,
+        })?;
+        let rec = forget_target_record(seed_rec, &snaps);
 
         // Read primary state directly via `Replica::members()`, including
         // `info.settling` while crossing/adopting or loading an open entry.
@@ -4718,7 +4825,23 @@ impl FleetWorld {
             (l, cu)
         };
 
-        let durable = self.durable_members_at_epoch(p, rec.epoch);
+        let durable: Vec<u16> = rec
+            .members
+            .iter()
+            .filter(|m| {
+                snaps.iter().any(|snap| {
+                    snap.node == m.node
+                        && matches!(
+                            &snap.state,
+                            PartitionSlotState::Active(a)
+                                if a.info.role == MemberRole::Member
+                                    && a.info.stint == m.stint
+                                    && a.durable_epoch.is_some_and(|de| de >= rec.epoch)
+                        )
+                })
+            })
+            .map(|m| m.node)
+            .collect();
         let from_node = &self.nodes[usize::from(from)];
         let forgotten = !from_node.down
             && from_node.stalled_until.is_none()
@@ -6522,6 +6645,25 @@ impl FleetWorld {
         for node in members {
             self.restart_node(node);
         }
+    }
+
+    /// Marks `node`'s superblock for `partition` as `recovering = true` and
+    /// restarts `node`, simulating reboot after an interrupted recovery write.
+    /// Intended only for negative `Forgotten` operator durable-epoch tests.
+    #[doc(hidden)]
+    pub fn mark_superblock_recovering_for_test(&mut self, node: u16, partition: u32) {
+        let meta_dir = part_meta_dir(partition);
+        self.crash_node(node);
+        let disk = &self.nodes[usize::from(node)].disk;
+        disk.undisturbed(|| {
+            let meta = disk.dir(&meta_dir);
+            if let Ok(mut sb) = Superblock::open_with_area(meta) {
+                let mut state = *sb.state();
+                state.recovering = true;
+                sb.write(&state).expect("rewrite recovering superblock");
+            }
+        });
+        self.restart_node(node);
     }
 
     /// Runs the full final verification across all seven fleet rules plus

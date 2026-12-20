@@ -562,7 +562,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | `ViewBatch` | struct | frozen | fixed value struct (2 pub fields) |
 | `ViewRead` | trait | — | trait (1 required, 0 default) |
 | `ViewReader` | trait | — | trait (3 required, 0 default) |
-| `ViewStore` | trait | — | trait (4 required, 15 default) |
+| `ViewStore` | trait | — | trait (4 required, 16 default) |
 | `hash64` | fn | — | function |
 | `limits::COUNTER_LANES` | const | — | constant |
 | `limits::FACT_NAMED` | const | — | constant |
@@ -1406,7 +1406,7 @@ Source root: `crates/runtime/src/lib.rs` (408 public items).
 | `ARCHIVE_CAUSE` | const | — | constant |
 | `AcceptLossResult` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
 | `ActiveMembers` | struct | frozen | fixed value struct (14 pub fields) |
-| `AdminCommand` | enum | non_exhaustive | `#[non_exhaustive]` enum (11 variants) |
+| `AdminCommand` | enum | non_exhaustive | `#[non_exhaustive]` enum (12 variants) |
 | `AdminCommandStatus` | enum | frozen | fixed enum (5 variants) |
 | `AdminHandle` | struct | opaque | opaque struct (private fields) |
 | `AdminNodeSnapshot` | struct | frozen | fixed value struct (3 pub fields) |
@@ -1475,13 +1475,13 @@ Source root: `crates/runtime/src/lib.rs` (408 public items).
 | `GossipDropReason` | enum | frozen | fixed enum (7 variants) |
 | `GossipHandleOutcome` | struct | frozen | fixed value struct (5 pub fields) |
 | `GossipOutbound` | struct | frozen | fixed value struct (2 pub fields) |
-| `GossipStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (22 pub fields) |
-| `GroupConfig` | struct | private-constructor | constructor-built (23 pub fields, 5 private fields) |
+| `GossipStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (24 pub fields) |
+| `GroupConfig` | struct | private-constructor | constructor-built (23 pub fields, 10 private fields) |
 | `GroupStats` | struct | frozen | stats/report struct (5 pub fields); read via field access |
 | `GroupTimeNote` | struct | frozen | fixed value struct (4 pub fields) |
 | `HandOffs` | struct | frozen | fixed value struct (15 pub fields) |
 | `Handle` | struct | opaque | opaque struct (private fields) |
-| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (46 pub fields) |
+| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (48 pub fields) |
 | `IDLE_POLL_EVERY` | const | — | constant |
 | `Inbound` | trait | — | trait (1 required, 4 default) |
 | `IngressCapConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
@@ -1498,7 +1498,7 @@ Source root: `crates/runtime/src/lib.rs` (408 public items).
 | `LatencyBreakdown` | struct | opaque | opaque struct (private fields); `cfg(feature = "latency-breakdown")` |
 | `LearnerMove` | struct | frozen | fixed value struct (1 pub field) |
 | `LearnerMoveInfo` | struct | frozen | fixed value struct (2 pub fields) |
-| `LinkConfig` | struct | frozen | config/options struct (14 pub fields); construct via `Default`/`new` |
+| `LinkConfig` | struct | frozen | config/options struct (15 pub fields); construct via `Default`/`new` |
 | `LinkRefusal` | enum | non_exhaustive | `#[non_exhaustive]` enum (7 variants) |
 | `LinkRefused` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
 | `LinkSecurity` | trait | — | trait (2 required, 1 default) |
@@ -1574,7 +1574,7 @@ Source root: `crates/runtime/src/lib.rs` (408 public items).
 | `RunBook` | struct | frozen | fixed value struct (2 pub fields) |
 | `RunEntry` | struct | frozen | fixed value struct (2 pub fields) |
 | `Runtime` | struct | opaque | opaque struct (private fields) |
-| `RuntimeConfig` | struct | frozen | config/options struct (60 pub fields); construct via `Default`/`new` |
+| `RuntimeConfig` | struct | frozen | config/options struct (63 pub fields); construct via `Default`/`new` |
 | `RuntimeError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (10 variants) |
 | `RuntimeErrorCode` | enum | frozen | fixed enum (10 variants) |
 | `RuntimeErrorRow` | struct | frozen | fixed value struct (4 pub fields) |
@@ -1684,7 +1684,7 @@ Source root: `crates/runtime/src/lib.rs` (408 public items).
 | `rdma::BatchDelivery` | struct | frozen | fixed value struct (3 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::CREDIT_STALL_TIMEOUT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::Cause` | enum | frozen | fixed enum (34 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
-| `rdma::ClassLimits` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new`; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::ClassLimits` | struct | frozen | config/options struct (9 pub fields); construct via `Default`/`new`; `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::ClassQueues` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::CloseResult` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::ControlError` | enum | frozen | error enum (16 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
@@ -2003,7 +2003,7 @@ Source root: `crates/sim/src/lib.rs` (69 public items).
 | `fleet::DEFAULT_TABLE_INTERVAL` | const | — | constant |
 | `fleet::FLEET_CLUSTER` | const | — | constant |
 | `fleet::FleetConfig` | struct | frozen | config/options struct (13 pub fields); construct via `Default`/`new` |
-| `fleet::FleetDefect` | enum | non_exhaustive | `#[non_exhaustive]` enum (11 variants) |
+| `fleet::FleetDefect` | enum | non_exhaustive | `#[non_exhaustive]` enum (12 variants) |
 | `fleet::FleetFailure` | struct | frozen | fixed value struct (3 pub fields) |
 | `fleet::FleetPlan` | struct | frozen | fixed value struct (16 pub fields) |
 | `fleet::FleetReport` | struct | frozen | stats/report struct (33 pub fields); read via field access |

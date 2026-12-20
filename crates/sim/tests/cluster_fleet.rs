@@ -962,6 +962,71 @@ fn negative_rule_forgotten_catches_early_delete_and_wiped_tombstone() {
 }
 
 #[test]
+fn negative_rule_forgotten_catches_operator_memory_epoch_defect() {
+    // Under disk latency, isolate one future member during a move so it lags
+    // at epoch 0 while `from` retires durably at epoch 1. Then crash one of the
+    // two durable epoch-1 members and reconnect the lagging member: when it
+    // enters epoch 1 in memory via a notice before its superblock write finishes,
+    // OperatorForgetCountsMemoryEpoch lets check_forget_quorum pass early and
+    // audit_forget_event catches the violation.
+    let mut cfg = FleetConfig::calm(85_000_012, 5, 8, 3);
+    cfg.disk_latency = (10 * MS, 20 * MS);
+    let mut world = FleetWorld::new(cfg);
+    wait_primaries(&mut world, 15_000 * MS);
+    world.settle(SETTLE).expect("initial settle");
+
+    let from = world.active_record(0).members.node(0);
+    let lag = world.active_record(0).members.node(1);
+    let keep_up = world.active_record(0).members.node(2);
+    let to = non_member_of(&world, 0);
+
+    // Isolate `lag` at epoch 0 while `from -> to` moves to epoch 1.
+    world.isolate_node(lag, true);
+    assert!(
+        world
+            .start_move_with_options(0, from, to, true, false, false)
+            .is_some()
+    );
+    wait_moves_done(&mut world, SETTLE);
+    for _ in 0..40 {
+        world.advance(10 * MS);
+    }
+
+    // Only `to` is now reachable and durably at epoch 1 (`keep_up` goes down,
+    // `lag` is still isolated at epoch 0).
+    world.crash_node(keep_up);
+    assert!(!world.forget_retired_node(from, 0));
+
+    // Mark `lag`'s superblock recovering and arm the defect before healing it:
+    // the epoch-1 notice triggers `begin_r10`, advancing in-memory epoch ahead
+    // of the in-flight superblock write under `disk_latency`.
+    world.mark_superblock_recovering_for_test(lag, 0);
+    world.set_defect(FleetDefect::OperatorForgetCountsMemoryEpoch);
+    world.isolate_node(lag, false);
+
+    let mut forgot = false;
+    let until = world.now() + 5_000 * MS;
+    while world.now() < until {
+        if world.forget_retired_node(from, 0) {
+            forgot = true;
+            break;
+        }
+        world.advance(MS);
+    }
+    assert!(forgot, "expected forget to proceed under defect");
+
+    world.restart_node(keep_up);
+    let _ = world.settle(SETTLE);
+    let err = world
+        .check()
+        .expect_err("OperatorForgetCountsMemoryEpoch must fail check");
+    assert!(
+        err.breaks(FleetRule::Forgotten),
+        "expected FleetRule::Forgotten, got: {err}"
+    );
+}
+
+#[test]
 fn negative_rule_returned_catches_stale_stint_client_answer() {
     let mut cfg = FleetConfig::calm(85_000_010, 5, 8, 3);
     cfg.client_count = 5;
