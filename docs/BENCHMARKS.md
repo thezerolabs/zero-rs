@@ -65,8 +65,14 @@ due, to the moment its answer arrives. In the earlier `0.2.0` (`a95fd7d`,
 1 December 2026) runs, `zr-bench closed` started its per-command timer *after*
 `handle.command` returned, omitting queue hand-over time (open-loop and network
 cases already timed from due time or client send).
-"Commands/s" counts every command answered; "refused" counts those
-answered with a refusal, such as "overloaded" when a bounded queue is full.
+"Commands/s" counts accepted commands only (and "latency" records only
+accepted commands); "failed" / "refused" counts those refused, rejected, or
+unanswered, whose completion times are kept separately in
+`Report::refused_latency`. Any run with `failed > 0` (`!report.comparable()`)
+is printed with `[not comparable]`. Prior to `0.4.1`, `zr-bench` counted
+refused replies in "commands/s" and folded them into the latency histogram, so
+historical rows below with non-zero refusals are not comparable with
+accepted-only runs.
 
 ## 0.3.0
 
@@ -150,7 +156,7 @@ across the 4 rounds:
 |---|--:|--:|--:|--:|
 | `closed` mem, `4 × 64` | `67,840/s` (`56,378–120,912`) | `44,062/s` (`41,079–84,556`) | `1,491.0 µs` / `33.8 ms` | `2,687.0 µs` / `43.5 ms` |
 | `closed` mem, `1 × 1` | `1,458/s` (`1,125–5,119`) | `1,060/s` (`1,011–1,577`) | `158.7 µs` / `8.7 ms` | `299.0 µs` / `11.5 ms` |
-| `open 1,000,000/s` (2 senders) | `948,875/s` (`816k–995k`; `1.15M–2.15M` refused) | `982,219/s` (`936k–991k`; `0.49M–2.36M` refused) | `482.3 ms` / `1.43 s` | `46.7 ms` / `465.6 ms` |
+| `open 1,000,000/s` (2 senders) `[not comparable]` | `948,875/s` (`816k–995k`; `1.15M–2.15M` refused) | `982,219/s` (`936k–991k`; `0.49M–2.36M` refused) | `482.3 ms` / `1.43 s` | `46.7 ms` / `465.6 ms` |
 | `open 100,000/s` (2 senders) | `98.1k–99.9k/s` (`0` failed) | `98.0k–100.0k/s` (`0` failed) | `3.54 ms` / `211.8 ms` | `5.77 ms` / `156.2 ms` |
 | `network` 4e×16c d1, 1 client | `458/s` (`393–555`) | `394/s` (`245–488`) | `852.0 µs` / `20.7 ms` | `991.2 µs` / `27.5 ms` |
 | `network` 4e×16c d1, 16 clients | `4,760/s` (`2,853–5,667`) | `2,915/s` (`1,760–3,758`) | `1,278.0 µs` / `34.3 ms` | `2,342.9 µs` / `55.1 ms` |
@@ -164,9 +170,18 @@ across the 4 rounds:
 slower than the quiet Linux server in [Since 0.2.0](#since-020)), and
 `closed --sync full` still showed a `2.31×` round-to-round spread on the
 virtual disk (`127.8–133.1 B/record` padding at `4 × 64`, `4,010.9–4,011.4
-B/record` at `1 × 1`). Conversely, `open 1,000,000/s` and `--sync os` improved
-markedly. Re-run on dedicated Linux and macOS machines to separate genuine
-changes (including keyed SipHash-1-3 routing) from hypervisor contention.
+B/record` at `1 × 1`). Conversely, `--sync os` showed higher medians (with
+wide round-to-round spread). The historical `open 1,000,000/s` row is
+`[not comparable]`: `0.2.0` (`1.15M–2.15M` refused) and `0.3.0` (`0.49M–2.36M`
+refused) were both heavily overloaded, and pre-`0.4.1` `zr-bench` counted
+refused replies in throughput and latency, so the earlier conclusion that
+`open 1,000,000/s` "improved markedly" is withdrawn. Re-measured with
+accepted-only `zr-bench` on the same shared KVM VPS (`4` rounds, `5 s` each,
+1-min load `2.33 → 3.77`), `open 1,000,000/s` (2 senders) accepted
+`981,263/s` median (`968,040–994,565/s`) with `18,581–131,505` `Overloaded`
+refusals (`[not comparable]`) and accepted-only `p50 6.82 ms` / `p99 163.6 ms`.
+Re-run on dedicated Linux and macOS machines to separate genuine changes
+(including keyed SipHash-1-3 routing) from hypervisor contention.
 
 ### Profiles and direct I/O (`d7934849`)
 

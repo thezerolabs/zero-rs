@@ -23,10 +23,12 @@
 //!
 //! A request to store or load a blob passes the size limits, the
 //! connection's bookkeeping and the check slots too, as a command named
-//! [`BLOB_STORE`] or a query named [`BLOB_LOAD`] with no key. The early-data
-//! rule takes a load, which is a read, and refuses a store: storing the same
-//! bytes again holds them once, but each replay would write them and read
-//! them back again.
+//! [`BLOB_STORE`] or a query named [`BLOB_LOAD`], carrying any key the carrier
+//! set on the blob message (empty by default, up to [`Limits::max_key`]) and,
+//! for [`BLOB_LOAD`], the canonical blob id (`<hex>-<len>`) as the payload.
+//! The early-data rule takes a load, which is a read, and refuses a store:
+//! storing the same bytes again holds them once, but each replay would write
+//! them and read them back again.
 //!
 //! Every step runs in memory and returns at once. A refusal is returned to
 //! the carrier, and nothing is queued.
@@ -1175,17 +1177,19 @@ impl<B: Backend> Gateway<B> {
         Ok(())
     }
 
-    /// Takes a request to store or load a blob through the connection's
-    /// bookkeeping and the check slots, as a message of `kind` named `name`
-    /// with no key and no payload. Returns its request id.
-    /// Runs the checks for a blob request. Returns its request id and the
-    /// tenant the checks gave it.
+    /// Runs the connection's bookkeeping and checks for a blob request, as a
+    /// message of `kind` named `name`. A key set on a blob message is kept
+    /// (up to [`Limits::max_key`]); a message carrying another name has its
+    /// key cleared. For a load (`blob` is `Some`), the payload is set to the
+    /// canonical `<hex>-<len>` blob id; for a store it is empty. Returns the
+    /// request id and the tenant the checks gave it.
     fn blob_admitted(
         &mut self,
         state: &mut ConnState,
         mut ask: Message,
         kind: Kind,
         name: &'static str,
+        blob: Option<BlobRef>,
         shared: Option<&mut SharedCredential>,
     ) -> Result<(RequestId, Bytes), Refusal> {
         if state.closed {
@@ -1195,7 +1199,12 @@ impl<B: Backend> Gateway<B> {
             ));
         }
         let max_credential = self.limits.max_credential;
+        let max_key = self.limits.max_key;
         self.refuse_size("credential", ask.credential.len(), max_credential)?;
+        if ask.name.as_ref() != name.as_bytes() {
+            ask.key = Bytes::new();
+        }
+        self.refuse_size("key", ask.key.len(), max_key)?;
         if state.subs.contains_key(&ask.request) {
             self.stats.bookkeeping += 1;
             return Err(id_in_use());
@@ -1206,8 +1215,10 @@ impl<B: Backend> Gateway<B> {
         }
         ask.kind = kind;
         ask.name = Bytes::from_static(name.as_bytes());
-        ask.key = Bytes::new();
-        ask.payload = Bytes::new();
+        ask.payload = match blob {
+            Some(blob) => Bytes::from(format!("{}-{}", blob.hex(), blob.len)),
+            None => Bytes::new(),
+        };
         ask.idem = None;
         ask.idem_input = None;
         ask.after = None;
@@ -1357,7 +1368,7 @@ impl<B: Backend> ConnGate<'_, B> {
         }
         let (request, tenant) =
             self.gateway
-                .blob_admitted(self.state, ask, Kind::Command, BLOB_STORE, shared)?;
+                .blob_admitted(self.state, ask, Kind::Command, BLOB_STORE, None, shared)?;
         if let Err(refusal) =
             self.gateway
                 .backend
@@ -1409,9 +1420,14 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
         let max = self.gateway.limits.max_blob;
         self.gateway
             .refuse_size("blob", usize::try_from(blob.len).unwrap_or(usize::MAX), max)?;
-        let (request, tenant) =
-            self.gateway
-                .blob_admitted(self.state, ask, Kind::Query, BLOB_LOAD, None)?;
+        let (request, tenant) = self.gateway.blob_admitted(
+            self.state,
+            ask,
+            Kind::Query,
+            BLOB_LOAD,
+            Some(blob),
+            None,
+        )?;
         if let Err(refusal) =
             self.gateway
                 .backend

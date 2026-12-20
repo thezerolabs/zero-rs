@@ -473,6 +473,14 @@ pub trait HttpBinding: Send + Sync + 'static {
     fn held(&self, _state: &State) -> usize {
         0
     }
+
+    /// The key placed on the gateway check message ([`Message::key`]) for a
+    /// [`Step::StoreBlob`] or [`Step::LoadBlob`] step carrying `state`.
+    ///
+    /// The default is empty.
+    fn blob_key(&self, _state: &State) -> Bytes {
+        Bytes::new()
+    }
 }
 
 /// What a WebSocket session asks for.

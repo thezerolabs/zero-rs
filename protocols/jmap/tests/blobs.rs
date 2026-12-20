@@ -3,13 +3,20 @@
 
 mod support;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
 use bytes::Bytes;
 use serde_json::{Value, json};
 use support::*;
 use zero_rs_jmap::{JmapBinding, JmapConfig, SESSION_QUERY};
-use zr_core::{BlobRef, RefusalCode};
-use zr_gateway::{ConnInfo, Reply};
-use zr_http::{HttpBinding, HttpRequest, HttpResponse, Step};
+use zr_core::{BlobRef, IdemDomain, IdemKey, PartitionId, Refusal, RefusalCode};
+use zr_gateway::{
+    BLOB_LOAD, BLOB_STORE, Backend, Check, CheckCtx, Checks, ConnInfo, ConnState, Gateway, Limits,
+    Message, Outbound, Reply, RequestId, Slot, Verdict,
+};
+use zr_http::{HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, Step};
+use zr_web::{GatewayHandler, Router, WebLimits};
 
 /// What the binding asked for on the way to its response.
 #[derive(Debug, Default)]
@@ -253,4 +260,290 @@ fn the_event_source_is_answered_as_not_served() {
     );
     assert_eq!(response.status, 501);
     problem(&response);
+}
+
+#[derive(Default)]
+struct BlobBackend {
+    blobs: BTreeMap<([u8; 32], u64), Bytes>,
+    replies: Vec<(RequestId, Reply)>,
+}
+
+impl Backend for BlobBackend {
+    fn partition_of(&self, _key: &[u8]) -> PartitionId {
+        0
+    }
+
+    fn derive_idem(&self, _domain: IdemDomain, _input: &[u8]) -> IdemKey {
+        IdemKey(0)
+    }
+
+    fn route(&mut self, _conn: u64, _message: Message) -> Result<(), Refusal> {
+        unreachable!("no non-blob messages are routed in this test")
+    }
+
+    fn drop_subscription(&mut self, _conn: u64, _request: RequestId, _key: Bytes) {}
+
+    fn store_blob(
+        &mut self,
+        _conn: u64,
+        request: RequestId,
+        _tenant: Bytes,
+        data: Bytes,
+    ) -> Result<(), Refusal> {
+        let stored = blob(data.len() as u64);
+        self.blobs.insert((stored.hash, stored.len), data);
+        self.replies
+            .push((request, Reply::BlobStored { blob: stored }));
+        Ok(())
+    }
+
+    fn load_blob(
+        &mut self,
+        _conn: u64,
+        request: RequestId,
+        _tenant: Bytes,
+        blob: BlobRef,
+    ) -> Result<(), Refusal> {
+        let reply = match self.blobs.get(&(blob.hash, blob.len)) {
+            Some(body) => Reply::Blob {
+                blob,
+                body: body.clone(),
+            },
+            None => Reply::Refused(Refusal::new(RefusalCode::NotFound, "missing")),
+        };
+        self.replies.push((request, reply));
+        Ok(())
+    }
+}
+
+struct AccountBlobCheck {
+    seen: Arc<Mutex<Vec<(String, Bytes, Bytes)>>>,
+    refs: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+}
+
+impl Check for AccountBlobCheck {
+    fn name(&self) -> &'static str {
+        "account-blob"
+    }
+
+    fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+        let name = message.name_str().to_string();
+        self.seen.lock().unwrap().push((
+            name.clone(),
+            message.key.clone(),
+            message.payload.clone(),
+        ));
+        if message.credential.as_ref() != b"tok-U" {
+            return Verdict::Refuse(Refusal::new(RefusalCode::Unauthorized, "unknown caller"));
+        }
+        message.principal = Bytes::from_static(b"U");
+        let allowed_account = message.key.as_ref() == b"A";
+        match name.as_str() {
+            BLOB_STORE if !allowed_account => {
+                Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "wrong account"))
+            }
+            BLOB_LOAD => {
+                let id = std::str::from_utf8(&message.payload).unwrap_or("");
+                let referenced = allowed_account
+                    && self
+                        .refs
+                        .lock()
+                        .unwrap()
+                        .get("A")
+                        .is_some_and(|set| set.contains(id));
+                if referenced {
+                    Verdict::Pass
+                } else {
+                    Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "blob not in account"))
+                }
+            }
+            _ => Verdict::Pass,
+        }
+    }
+}
+
+fn serve_once(
+    handler: &mut GatewayHandler,
+    gateway: &mut Gateway<BlobBackend>,
+    conn: &mut ConnState,
+    stream: u64,
+    req: HttpRequest,
+) -> HttpResponse {
+    let head = HttpRequest {
+        body: Bytes::new(),
+        ..req.clone()
+    };
+    let mut out = Vec::new();
+    {
+        let mut dispatch = gateway.conn(conn);
+        if let Some(response) = handler.head(stream, &head, &mut dispatch) {
+            return response;
+        }
+        handler.request(stream, req, &mut dispatch, &mut out);
+    }
+    let pending = std::mem::take(&mut gateway.backend_mut().replies);
+    for (req_id, reply) in pending {
+        let mut outbound = Outbound::new(req_id, reply);
+        if gateway.outgoing(conn, &mut outbound) {
+            let mut dispatch = gateway.conn(conn);
+            handler.outbound(outbound, &mut dispatch, &mut out);
+        }
+    }
+    match out.into_iter().next().expect("a single response") {
+        HttpOut::Response { response, .. } => response,
+        other => panic!("expected HttpOut::Response, got {other:?}"),
+    }
+}
+
+#[test]
+fn gateway_blob_checks_see_account_key_and_canonical_blob_id() {
+    let blob_a = BlobRef {
+        hash: [0x11; 32],
+        len: 5,
+    };
+    let blob_b = BlobRef {
+        hash: [0x22; 32],
+        len: 4,
+    };
+    let id_a = blob_id(&blob_a);
+    let id_b = blob_id(&blob_b);
+
+    let mut backend = BlobBackend::default();
+    backend
+        .blobs
+        .insert((blob_a.hash, blob_a.len), Bytes::from_static(b"alpha"));
+    backend
+        .blobs
+        .insert((blob_b.hash, blob_b.len), Bytes::from_static(b"beta"));
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let refs = Arc::new(Mutex::new(BTreeMap::from([
+        ("A".to_string(), BTreeSet::from([id_a.clone()])),
+        ("B".to_string(), BTreeSet::from([id_b.clone()])),
+    ])));
+
+    let mut gateway = Gateway::new(
+        backend,
+        Checks::new().with(
+            Slot::Authenticate,
+            Box::new(AccountBlobCheck {
+                seen: seen.clone(),
+                refs,
+            }),
+        ),
+        Limits::default(),
+    );
+    let mut conn = ConnState::new(ConnInfo::memory(1));
+    let router = Router::new().mount(Arc::new(binding()));
+    let mut handler =
+        GatewayHandler::new(Arc::new(router), WebLimits::default(), ConnInfo::memory(1));
+
+    let authed = |method: &str, url: &str, body: &'static [u8]| {
+        let mut req = request(method, url);
+        req.headers.push("authorization", "Bearer tok-U");
+        req.body = Bytes::from_static(body);
+        req
+    };
+
+    // Upload to account A passes with key == "A"; upload to B is refused with key == "B".
+    let res = serve_once(
+        &mut handler,
+        &mut gateway,
+        &mut conn,
+        1,
+        authed("POST", "/jmap/upload/A/", b"new"),
+    );
+    assert_eq!(res.status, 201, "{res:?}");
+    let res = serve_once(
+        &mut handler,
+        &mut gateway,
+        &mut conn,
+        2,
+        authed("POST", "/jmap/upload/B/", b"nope"),
+    );
+    assert_eq!(res.status, 403, "{res:?}");
+
+    // Download blob A from account A passes with key == "A" and payload == id_a.
+    let res = serve_once(
+        &mut handler,
+        &mut gateway,
+        &mut conn,
+        3,
+        authed("GET", &format!("/jmap/download/A/{id_a}/x"), b""),
+    );
+    assert_eq!(res.status, 200, "{res:?}");
+    assert_eq!(&res.body[..], b"alpha");
+
+    // Download blob B from account A is refused even though U may access account A.
+    let res = serve_once(
+        &mut handler,
+        &mut gateway,
+        &mut conn,
+        4,
+        authed("GET", &format!("/jmap/download/A/{id_b}/x"), b""),
+    );
+    assert_eq!(res.status, 403, "{res:?}");
+
+    // Download blob B from account B is refused with key == "B" and payload == id_b.
+    let res = serve_once(
+        &mut handler,
+        &mut gateway,
+        &mut conn,
+        5,
+        authed("GET", &format!("/jmap/download/B/{id_b}/x"), b""),
+    );
+    assert_eq!(res.status, 403, "{res:?}");
+
+    // Percent-encoded account id is decoded before reaching the check.
+    let res = serve_once(
+        &mut handler,
+        &mut gateway,
+        &mut conn,
+        6,
+        authed("GET", &format!("/jmap/download/A%2F1/{id_a}/x"), b""),
+    );
+    assert_eq!(res.status, 403, "{res:?}");
+
+    let blob_checks: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _, _)| name == BLOB_STORE || name == BLOB_LOAD)
+        .cloned()
+        .collect();
+    assert_eq!(
+        blob_checks,
+        vec![
+            (
+                BLOB_STORE.to_string(),
+                Bytes::from_static(b"A"),
+                Bytes::new()
+            ),
+            (
+                BLOB_STORE.to_string(),
+                Bytes::from_static(b"B"),
+                Bytes::new()
+            ),
+            (
+                BLOB_LOAD.to_string(),
+                Bytes::from_static(b"A"),
+                Bytes::from(id_a.clone()),
+            ),
+            (
+                BLOB_LOAD.to_string(),
+                Bytes::from_static(b"A"),
+                Bytes::from(id_b.clone()),
+            ),
+            (
+                BLOB_LOAD.to_string(),
+                Bytes::from_static(b"B"),
+                Bytes::from(id_b),
+            ),
+            (
+                BLOB_LOAD.to_string(),
+                Bytes::from_static(b"A/1"),
+                Bytes::from(id_a),
+            ),
+        ]
+    );
 }

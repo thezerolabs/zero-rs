@@ -1013,13 +1013,16 @@ pub fn group_loop(
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        refused_latency: Histogram::new(),
         at_most: Some(on_their_way_at_most(threads, depth)),
     };
     for worker in workers {
-        let (ops, failed, latency, refused) = worker.join().expect("a benchmark thread panicked");
+        let (ops, failed, latency, refused_latency, refused) =
+            worker.join().expect("a benchmark thread panicked");
         report.ops += ops;
         report.failed += failed;
         report.latency.merge(&latency);
+        report.refused_latency.merge(&refused_latency);
         for (why, n) in refused {
             *report.refused.entry(why).or_default() += n;
         }

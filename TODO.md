@@ -107,8 +107,9 @@ figures of 0.3.0 are to be measured on the owner's reference hardware
    `open` at 100,000 commands a second in memory, and `closed` with one
    caller in memory and with durable writes, against a build without either
    change, in at least 8 interleaved rounds, at p50, p99, p99.9 and p99.99.
-   Each change is kept only if it improves p99 and p99.9 beyond the range
-   between rounds, and is taken out if it does not.
+   Each change is kept only if every compared run has zero refused or
+   unanswered commands (`report.comparable()`) and improves p99 and p99.9
+   beyond the range between rounds, and is taken out if it does not.
 7. **Disk-backed state store, `DiskViewStore`, continuous archive, and NVMe
    pass-through on datacenter NVMe drives.** Measure the sustained write,
    point-read, range-scan, flush/merge tail-latency, archive ingest/scrub, and

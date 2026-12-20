@@ -128,7 +128,11 @@ fn a_payload_is_in_the_record_so_one_too_large_for_a_record_is_refused() {
     // commands of its schedule however late its thread first runs, so what
     // is checked is a count and not what a window of time held.
     let report = open_loop(&handle, 100, &load, Duration::from_millis(50), 1);
-    assert_eq!((report.ops, report.failed), (5, 5), "{report}");
+    assert_eq!((report.ops, report.failed), (0, 5), "{report}");
+    assert_eq!(report.latency.count(), 0, "{report}");
+    assert_eq!(report.refused_latency.count(), 5, "{report}");
+    assert!(!report.comparable(), "{report}");
+    assert!(report.to_string().contains("[not comparable]"), "{report}");
     assert_eq!(report.refused.get("TooLarge"), Some(&5), "{report}");
     assert_eq!(Counted::of(&handle), Counted::default());
     // One that fits is recorded.
@@ -138,6 +142,8 @@ fn a_payload_is_in_the_record_so_one_too_large_for_a_record_is_refused() {
     };
     let report = open_loop(&handle, 100, &load, Duration::from_millis(50), 1);
     assert_eq!((report.ops, report.failed), (5, 0), "{report}");
+    assert!(report.comparable(), "{report}");
+    assert!(!report.to_string().contains("[not comparable]"), "{report}");
     assert_eq!(Counted::of(&handle).records, report.ops);
     drop(handle);
     runtime.shutdown();
@@ -159,8 +165,11 @@ fn each_thread_of_a_closed_loop_sends_however_late_it_first_runs_and_its_refusal
     // first runs; and no more, as no command is answered within a
     // nanosecond. The refusals of every thread are counted by reason.
     let report = closed_loop(&handle, 3, 2, &load, Duration::from_nanos(1));
-    assert_eq!((report.ops, report.failed), (6, 6), "{report}");
-    assert_eq!(report.latency.count(), 6, "{report}");
+    assert_eq!((report.ops, report.failed), (0, 6), "{report}");
+    assert_eq!(report.latency.count(), 0, "{report}");
+    assert_eq!(report.refused_latency.count(), 6, "{report}");
+    assert!(!report.comparable(), "{report}");
+    assert!(report.to_string().contains("[not comparable]"), "{report}");
     assert_eq!(report.refused.get("TooLarge"), Some(&6), "{report}");
     assert_eq!(report.refused.len(), 1, "{report}");
     assert_eq!(Counted::of(&handle), Counted::default());
@@ -533,4 +542,88 @@ fn a_run_or_an_option_that_there_is_none_of_is_refused() {
     let (text, ok, errors) = bench(&["--seconds", "1", "--duration", "1"]);
     assert!(!ok, "{text}");
     assert!(errors.contains("two names for one option"), "{errors}");
+}
+
+#[test]
+fn accepted_only_metrics_exclude_refused_commands_and_mark_report_not_comparable() {
+    use zr_core::{Refusal, RefusalCode};
+    use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
+
+    struct RefuseK1Slowly;
+
+    impl Check for RefuseK1Slowly {
+        fn name(&self) -> &'static str {
+            "refuse-k1-slowly"
+        }
+
+        fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+            if message.key.as_ref() == b"k1" {
+                std::thread::sleep(Duration::from_millis(20));
+                return Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "refused"));
+            }
+            Verdict::Pass
+        }
+    }
+
+    let runtime = runtime(1);
+    let handle = runtime.handle();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
+        .configure(|c| c.edges = 1)
+        .checks(|_| Checks::new().with(Slot::Authorize, Box::new(RefuseK1Slowly)))
+        .start()
+        .expect("the server did not start");
+    let addr = server.addr(Protocol::Native).expect("a native listener");
+
+    // 2 keys with one client at a time alternates k1 (refused, >=20 ms) and
+    // k0 (accepted, fast).
+    let report = network(
+        addr,
+        1,
+        &Load::deposits(2),
+        Duration::from_millis(220),
+        1,
+        0,
+    );
+    assert!(report.ops >= 4 && report.failed >= 4, "{report}");
+    assert!(
+        (report.ops as i64 - report.failed as i64).abs() <= 1,
+        "{report}"
+    );
+    assert_eq!(report.latency.count(), report.ops, "{report}");
+    assert_eq!(report.refused_latency.count(), report.failed, "{report}");
+    assert_eq!(
+        report.refused.get("Forbidden"),
+        Some(&report.failed),
+        "{report}"
+    );
+    assert!(!report.comparable(), "{report}");
+    let printed = report.to_string();
+    assert!(printed.contains("[not comparable]"), "{printed}");
+    let summary = printed.lines().nth(1).unwrap_or_default();
+    assert!(
+        summary.ends_with(&format!(
+            ", {} failed (Forbidden {}) [not comparable]",
+            report.failed, report.failed
+        )),
+        "{summary}"
+    );
+    // Accepted latency percentiles reflect only fast accepted commands, not
+    // the 20 ms refused commands recorded in refused_latency.
+    assert!(
+        report.latency.quantile(0.99) < 15_000_000,
+        "accepted p99 {} ns should exclude 20 ms refusals: {report}",
+        report.latency.quantile(0.99)
+    );
+    assert!(
+        report.refused_latency.quantile(0.5) >= 20_000_000,
+        "refused p50 {} ns should reflect 20 ms refusals: {report}",
+        report.refused_latency.quantile(0.5)
+    );
+    assert_eq!(Counted::of(&handle).records, report.ops, "{report}");
+    assert_eq!(balances(&handle, 2), report.ops, "{report}");
+
+    server.shutdown();
+    drop(handle);
+    runtime.shutdown();
 }

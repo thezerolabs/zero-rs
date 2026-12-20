@@ -1072,6 +1072,7 @@ impl GatewayHandler {
                     }
                     let asked = self.reserve(stream).and_then(|request| {
                         let mut ask = Message::store_blob(request).with_credential(credential);
+                        ask.key = binding.blob_key(&state);
                         ask.early = origin.early;
                         let stored = match origin.head.as_mut() {
                             Some(head) => gateway.store_blob_shared(ask, data, head),
@@ -1110,6 +1111,7 @@ impl GatewayHandler {
                     }
                     let asked = self.reserve(stream).and_then(|request| {
                         let mut ask = Message::load_blob(request).with_credential(credential);
+                        ask.key = binding.blob_key(&state);
                         ask.early = origin.early;
                         match gateway.load_blob(ask, blob) {
                             Ok(()) => Ok((request, None)),

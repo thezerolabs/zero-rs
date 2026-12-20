@@ -30,7 +30,7 @@ fn every_command_the_group_accepted_was_carried_out_once() {
             assert_eq!(why, "NotLeader", "{run}: {report}");
             unknown += n;
         }
-        accepted += report.ops - report.failed;
+        accepted += report.ops;
     }
     // Each command is a deposit of 1, and only a primary answers a query.
     let deadline = Instant::now() + PATIENCE;
@@ -241,7 +241,7 @@ fn every_command_the_tls_group_accepted_was_carried_out_once() {
             assert_eq!(why, "NotLeader", "{run}: {report}");
             unknown += n;
         }
-        accepted += report.ops - report.failed;
+        accepted += report.ops;
     }
     let deadline = Instant::now() + PATIENCE;
     let balances: u64 = (0..KEYS)

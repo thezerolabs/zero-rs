@@ -630,8 +630,7 @@ fn callers_over_the_native_protocol_have_their_commands_committed_by_three_node_
     // Every command that was answered as accepted is in the ledger, and
     // nothing is there that the callers did not send: a command that was
     // refused, or not answered, may have been carried out all the same.
-    let unanswered = report.refused.get("unanswered").copied().unwrap_or(0);
-    let accepted = report.ops - (report.failed - unanswered);
+    let accepted = report.ops;
     assert!(accepted > 0, "{report}");
     let mut client = group.client();
     let deposited: u64 = (0..5)
@@ -725,9 +724,9 @@ fn the_node_that_is_the_primary_runs_the_cases_with_callers_of_its_own_and_stops
     let mut accepted = 0;
     for (callers, at_most) in [("2 threads x 4", 8), ("1 threads x 1", 1)] {
         let name = format!("{cases}, {callers} on their way, 5 keys, an idempotency key each");
-        let (commands, failed) = counts_of(&said, &name);
+        let (commands, _failed) = counts_of(&said, &name);
         assert!(commands > 0, "{said}");
-        accepted += commands - failed;
+        accepted += commands;
         let most = format!("commands on their way at a time, of at most {at_most}");
         assert!(said.contains(&most), "{said}");
     }
