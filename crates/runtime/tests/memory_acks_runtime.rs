@@ -353,6 +353,14 @@ impl PeerLinks for NetLinks {
         }
     }
 
+    fn version(&self, node: u16) -> u16 {
+        let vers = lock(&self.net.node_versions);
+        let default_v = Versions::RELEASED.highest();
+        let my_ver = vers.get(usize::from(self.me)).copied().unwrap_or(default_v);
+        let peer_ver = vers.get(usize::from(node)).copied().unwrap_or(default_v);
+        peer_ver.min(my_ver)
+    }
+
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         let link_ver = {
             let vers = lock(&self.net.node_versions);

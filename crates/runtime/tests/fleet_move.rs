@@ -335,6 +335,10 @@ impl PeerLinks for ObserveLinks {
         self.inner.versions(into);
     }
 
+    fn version(&self, node: u16) -> u16 {
+        self.inner.version(node)
+    }
+
     fn peer(&self, node: u16, address: Option<&str>) {
         self.inner.peer(node, address);
     }
@@ -1772,6 +1776,10 @@ impl PeerLinks for GateLinks {
 
     fn versions(&self, into: &mut [u16]) {
         self.inner.versions(into);
+    }
+
+    fn version(&self, node: u16) -> u16 {
+        self.inner.version(node)
     }
 
     fn peer(&self, node: u16, address: Option<&str>) {

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
-use zr_base::{TaggedCommand, mpsc};
+use zr_base::{DrrConfig, TaggedCommand, mpsc};
 use zr_core::{App, Hooks, Nanos, PartitionId, Promise, Refusal, RefusalCode};
 use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
@@ -23,6 +23,7 @@ use crate::drr::{PartitionDrr, request_namespace};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::load::PartitionTables;
 use crate::priority_admission::{
+    DEFAULT_MAX_BACKGROUND_QUEUE, DEFAULT_MAX_ONLINE_QUEUE, DEFAULT_TICK_BUDGET,
     PriorityAdmissionController, TickCursor, request_admission_class, request_write_criticality,
 };
 use crate::request::{Request, Stamped, Token};
@@ -156,10 +157,14 @@ pub(crate) fn begin_priority_admission_tick<T>(
     if pa.is_empty() || !can_accept || intake_burst == 0 {
         return None;
     }
-    let tick_budget = pa
-        .config()
-        .tick_budget
-        .min(u32::try_from(intake_burst).unwrap_or(u32::MAX));
+    let burst = u32::try_from(intake_burst).unwrap_or(u32::MAX);
+    let tick_budget = if pa.config().tick_budget == DEFAULT_TICK_BUDGET
+        && intake_burst > DEFAULT_TICK_BUDGET as usize
+    {
+        burst
+    } else {
+        pa.config().tick_budget.min(burst)
+    };
     Some(pa.begin_tick_with_budget(tick_budget))
 }
 
@@ -184,19 +189,58 @@ pub(crate) fn build_staging_queues<A: App>(shared: &Shared<A>) -> StagingQueues<
         }
         ctrl
     };
+    let default_drr_cap = DrrConfig::default().per_namespace_cap;
     match (cfg.priority_admission, cfg.drr) {
-        (Some(pa_cfg), Some(drr_cfg)) => (
-            None,
-            Some(attach(PriorityAdmissionController::with_drr(
-                pa_cfg, drr_cfg, drr_cfg,
-            ))),
-        ),
-        (Some(pa_cfg), None) => (None, Some(attach(PriorityAdmissionController::new(pa_cfg)))),
-        (None, Some(drr_cfg)) => {
-            let cap = drr_cfg
-                .max_namespaces
-                .saturating_mul(drr_cfg.per_namespace_cap)
-                .min(cfg.request_queue.max(drr_cfg.per_namespace_cap));
+        (Some(mut pa_cfg), maybe_drr) => {
+            if pa_cfg.max_online_queue == DEFAULT_MAX_ONLINE_QUEUE
+                && cfg.request_queue != pa_cfg.max_online_queue
+            {
+                pa_cfg.max_online_queue = cfg.request_queue;
+            }
+            if pa_cfg.max_background_queue == DEFAULT_MAX_BACKGROUND_QUEUE
+                && cfg.request_queue != pa_cfg.max_background_queue
+            {
+                pa_cfg.max_background_queue = cfg.request_queue;
+            }
+            let base_drr = maybe_drr.unwrap_or_default();
+            let mut online_drr = base_drr;
+            if online_drr.per_namespace_cap == default_drr_cap
+                && pa_cfg.max_online_queue >= default_drr_cap
+            {
+                online_drr.per_namespace_cap = pa_cfg.max_online_queue;
+                pa_cfg.max_online_queue = pa_cfg
+                    .max_online_queue
+                    .saturating_add((pa_cfg.max_online_queue / 4).max(256));
+            }
+            let mut bg_drr = base_drr;
+            if bg_drr.per_namespace_cap == default_drr_cap
+                && pa_cfg.max_background_queue >= default_drr_cap
+            {
+                bg_drr.per_namespace_cap = pa_cfg.max_background_queue;
+                pa_cfg.max_background_queue = pa_cfg
+                    .max_background_queue
+                    .saturating_add((pa_cfg.max_background_queue / 4).max(256));
+            }
+            (
+                None,
+                Some(attach(PriorityAdmissionController::with_drr(
+                    pa_cfg, online_drr, bg_drr,
+                ))),
+            )
+        }
+        (None, Some(mut drr_cfg)) => {
+            let cap = if drr_cfg.per_namespace_cap == default_drr_cap
+                && cfg.request_queue > drr_cfg.per_namespace_cap
+            {
+                drr_cfg.per_namespace_cap = cfg.request_queue;
+                cfg.request_queue
+                    .saturating_add((cfg.request_queue / 4).max(256))
+            } else {
+                drr_cfg
+                    .max_namespaces
+                    .saturating_mul(drr_cfg.per_namespace_cap)
+                    .min(cfg.request_queue.max(drr_cfg.per_namespace_cap))
+            };
             (Some(PartitionDrr::with_item_capacity(drr_cfg, cap)), None)
         }
         (None, None) => (None, None),
@@ -860,7 +904,12 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             let (mut taken, mut embedded) = (0, 0);
             let mut intake_now: Option<Nanos> = None;
             if self.priority_admission.is_some() {
-                let pull_limit = self.shared.cfg.intake_burst.saturating_mul(4).max(64);
+                let pull_limit = self
+                    .shared
+                    .cfg
+                    .request_queue
+                    .max(self.shared.cfg.intake_burst.saturating_mul(4))
+                    .max(64);
                 let mut pulled = 0usize;
                 while pulled < pull_limit {
                     let Some(request) = self.rx.pop() else { break };
@@ -928,7 +977,12 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 self.arriving |= appending && (pulled > 0 || taken > 0);
                 worked |= pulled > 0 || taken > 0;
             } else if self.drr.is_some() {
-                let pull_limit = self.shared.cfg.intake_burst.saturating_mul(4).max(64);
+                let pull_limit = self
+                    .shared
+                    .cfg
+                    .request_queue
+                    .max(self.shared.cfg.intake_burst.saturating_mul(4))
+                    .max(64);
                 let mut pulled = 0usize;
                 while pulled < pull_limit {
                     let Some(request) = self.rx.pop() else { break };
