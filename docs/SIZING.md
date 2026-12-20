@@ -184,7 +184,10 @@ Counted against it are:
 - the key of each subscription, for as long as it lasts;
 - output waiting for clients that read slowly, on every protocol;
 - the buffers of TCP links (`ServerConfig::link`, and up to `64 KiB` on the way
-  to the socket) and of shared-memory links, as far as the share has room;
+  to the socket) and of shared-memory links, as far as the share has room, plus
+  each accepted shared-memory connection's mapping (`2 * shm_ring_bytes + 4096`
+  bytes, held directly against `memory_budget` rather than `connection_share`
+  until the connection ends; refused and counted in `closed_at_limit` when full);
 - each edge's `ServerConfig::buffer_pool`, charged whole as the server starts
   (`E * buffer_pool <= M_budget`, or the server does not start);
 - what QUIC holds for each HTTP/3 client, from the moment the client is taken

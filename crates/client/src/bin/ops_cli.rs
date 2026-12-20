@@ -108,6 +108,7 @@ fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
                     | "--server-name"
                     | "--client-crls"
                     | "--peer-crls"
+                    | "--admin-crls"
                     | "--expect-node"
                     | "--until-ns"
                     | "--blobs"
@@ -238,6 +239,7 @@ struct OpsArgs {
     peer_admins: Vec<String>,
     store_kind: u8,
     confirm_unreachable: bool,
+    no_peer_check: bool,
     at: Option<String>,
     from_admin: Option<String>,
     peer: Option<String>,
@@ -468,6 +470,10 @@ fn parse_ops_cli(raw_args: &[OsString]) -> Result<OpsArgs, String> {
                     no_val(name)?;
                     parsed.confirm_unreachable = true;
                 }
+                "--no-peer-check" => {
+                    no_val(name)?;
+                    parsed.no_peer_check = true;
+                }
                 "--at" => {
                     parsed.at = Some(take_val(name, inline, &mut iter)?);
                 }
@@ -604,6 +610,9 @@ fn parse_ops_cli(raw_args: &[OsString]) -> Result<OpsArgs, String> {
     if parsed.subcommand.is_empty() {
         return Err("missing operational subcommand".to_string());
     }
+    if parsed.no_peer_check && parsed.subcommand != "format" {
+        return Err("--no-peer-check is only valid for format".to_string());
+    }
     Ok(parsed)
 }
 
@@ -654,7 +663,7 @@ fn print_help(subcommand: &str, out: &mut dyn Write) {
         "format" => {
             "usage: zr-ctl format --dir <path> --cluster-id <id> (--partition <p> | --partitions <P> [--replicas <R>]) \
              --node <id> --members <spec> [--routing-seed <32-hex>] [--peer-admin <addr>...] \
-             [--store <batches|segments>] [--confirm-unreachable] [--json]"
+             [--store <batches|segments>] [--confirm-unreachable] [--no-peer-check] [--json]"
         }
         "drain" => {
             "usage: zr-ctl --addr <admin> drain <node> [--partitions <n>] [--timeout <dur>] [--json]"
@@ -2298,7 +2307,23 @@ fn check_format_peers_before_disk(
                         break;
                     }
                 },
-                Ok(reply) if reply.status == 404 => {}
+                Ok(reply) if reply.status == 404 => {
+                    let expected_detail = format!("no membership state for partition {partition}");
+                    let is_missing_partition = parse_json(&reply.body).is_ok_and(|json| {
+                        json.str_field("error") == Some("notfound")
+                            && json.str_field("detail") == Some(expected_detail.as_str())
+                    });
+                    if !is_missing_partition {
+                        unreachable_peers.push((
+                            peer_addr.clone(),
+                            format!(
+                                "HTTP 404 (not admin membership notfound): {}",
+                                extract_error_detail(&reply.body)
+                            ),
+                        ));
+                        break;
+                    }
+                }
                 Ok(reply) => {
                     unreachable_peers.push((
                         peer_addr.clone(),
@@ -2381,7 +2406,7 @@ fn cmd_format(
     if parsed.members.is_empty() {
         return Err((
             EXIT_USAGE,
-            "format requires --members <spec> (e.g. '0,peer=127.0.0.1:7000;1,peer=127.0.0.1:7001;2,peer=127.0.0.1:7002')"
+            "format requires --members <spec> (e.g. '0,peer=127.0.0.1:7000,admin=127.0.0.1:8000;1,peer=127.0.0.1:7001,admin=127.0.0.1:8001;2,peer=127.0.0.1:7002,admin=127.0.0.1:8002', or pass --peer-admin <addr>)"
                 .to_string(),
         ));
     }
@@ -2401,6 +2426,13 @@ fn cmd_format(
         {
             peers.push(admin_addr.to_string());
         }
+    }
+
+    if parsed.members.iter().any(|m| m.node != node) && peers.is_empty() && !parsed.no_peer_check {
+        return Err((
+            EXIT_REFUSED,
+            "refusing to format multi-member group without checking peers: give --peer-admin <addr> (or admin=<addr> in --members), or pass --no-peer-check for offline initial bootstrap".to_string(),
+        ));
     }
 
     if let Some(partition) = parsed.partition_opt {

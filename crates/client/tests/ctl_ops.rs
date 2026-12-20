@@ -1173,6 +1173,7 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
         "0",
         "--members",
         members_spec,
+        "--no-peer-check",
     ]);
     assert_eq!(code, 1, "{stderr}");
     assert!(
@@ -1200,6 +1201,7 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
         "0",
         "--members",
         members_spec,
+        "--no-peer-check",
     ]);
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("log directory"), "{stderr}");
@@ -1219,6 +1221,7 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
         "0",
         "--members",
         members_spec,
+        "--no-peer-check",
     ]);
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("snapshot directory"), "{stderr}");
@@ -1274,6 +1277,7 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
         &seed_hex,
         "--members",
         rich_members,
+        "--no-peer-check",
         "--json",
     ]);
     assert!(
@@ -2407,4 +2411,218 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
         assert!(st.partitions[&0].learners.contains_key(&3));
         assert!(st.post_log.is_empty());
     }
+}
+
+fn spawn_canned_http_server(
+    status: &'static str,
+    content_type: &'static str,
+    body: &'static str,
+) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let handle = thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, stop, handle)
+}
+
+#[test]
+fn format_enforces_multi_member_peer_check_and_strict_404() {
+    let tmp = TempDir::new("format-peer-check");
+    let members_spec = "0,peer=127.0.0.1:17110;1,peer=127.0.0.1:17111;2,peer=127.0.0.1:17112";
+
+    // 1. Multi-member format without --peer-admin, admin=, or --no-peer-check exits 1
+    //    and leaves disk untouched.
+    let dir_refused = tmp.sub("refused-no-peer-check");
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_refused.to_str().unwrap(),
+        "--cluster-id",
+        "705",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+    ]);
+    assert_eq!(code, 1, "expected EXIT_REFUSED, got {code}: {stderr}");
+    assert!(
+        stderr.contains("refusing to format multi-member group without checking peers")
+            && stderr.contains("--no-peer-check"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        std::fs::read_dir(&dir_refused).unwrap().next().is_none(),
+        "refused format must not write anything to disk"
+    );
+
+    // 2. --no-peer-check on non-format subcommand is rejected at usage time.
+    let (code, _, stderr) = err_ctl(&["--addr", "127.0.0.1:1", "--no-peer-check", "placement"]);
+    assert_eq!(code, 2, "expected EXIT_USAGE, got {code}: {stderr}");
+    assert!(stderr.contains("--no-peer-check"), "{stderr}");
+
+    // 3. Explicit --no-peer-check permits offline multi-member initial bootstrap.
+    let dir_offline = tmp.sub("offline-bootstrap");
+    let (stdout, stderr) = ok_ctl(&[
+        "format",
+        "--dir",
+        dir_offline.to_str().unwrap(),
+        "--cluster-id",
+        "705",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+        "--no-peer-check",
+        "--json",
+    ]);
+    assert!(stdout.contains("\"formatted\":true"), "{stdout}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    assert!(dir_offline.join("p0000/replica/meta/superblock").exists());
+
+    // 4. Plain-text 404 (e.g. non-admin listener or wrong path) is treated as unreachable.
+    let (plain404_addr, plain404_stop, plain404_thread) =
+        spawn_canned_http_server("404 Not Found", "text/plain", "not found");
+    let dir_plain404_refuse = tmp.sub("plain404-refuse");
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_plain404_refuse.to_str().unwrap(),
+        "--cluster-id",
+        "705",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+        "--peer-admin",
+        &plain404_addr,
+    ]);
+    assert_eq!(code, 1, "expected EXIT_REFUSED, got {code}: {stderr}");
+    assert!(
+        stderr.contains("warning: unreachable peer") && stderr.contains(&plain404_addr),
+        "plain 404 must warn as unreachable: {stderr}"
+    );
+    assert!(
+        std::fs::read_dir(&dir_plain404_refuse)
+            .unwrap()
+            .next()
+            .is_none(),
+        "unconfirmed plain 404 must not write anything to disk"
+    );
+
+    let dir_plain404_confirm = tmp.sub("plain404-confirm");
+    let (stdout, stderr) = ok_ctl(&[
+        "format",
+        "--dir",
+        dir_plain404_confirm.to_str().unwrap(),
+        "--cluster-id",
+        "705",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+        "--peer-admin",
+        &plain404_addr,
+        "--confirm-unreachable",
+        "--json",
+    ]);
+    plain404_stop.store(true, Ordering::Relaxed);
+    let _ = plain404_thread.join();
+    assert!(
+        stderr.contains("warning: unreachable peer") && stderr.contains(&plain404_addr),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("\"unreachable_peers\":[\"{plain404_addr}\"]")),
+        "plain 404 must appear in unreachable_peers JSON: {stdout}"
+    );
+
+    // 5. JSON 404 with a wrong detail is also treated as unreachable.
+    let (wrong_json_addr, wrong_json_stop, wrong_json_thread) = spawn_canned_http_server(
+        "404 Not Found",
+        "application/json",
+        "{\"error\":\"notfound\",\"detail\":\"not found\"}",
+    );
+    let dir_wrong_json = tmp.sub("wrong-json404");
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_wrong_json.to_str().unwrap(),
+        "--cluster-id",
+        "705",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+        "--peer-admin",
+        &wrong_json_addr,
+    ]);
+    wrong_json_stop.store(true, Ordering::Relaxed);
+    let _ = wrong_json_thread.join();
+    assert_eq!(code, 1, "expected EXIT_REFUSED, got {code}: {stderr}");
+    assert!(
+        stderr.contains("warning: unreachable peer") && stderr.contains(&wrong_json_addr),
+        "wrong JSON 404 must be treated as unreachable: {stderr}"
+    );
+
+    // 6. Admin API's exact JSON 404 passes cleanly without warnings.
+    let (admin404_addr, admin404_stop, admin404_thread) = spawn_canned_http_server(
+        "404 Not Found",
+        "application/json",
+        "{\"error\":\"notfound\",\"detail\":\"no membership state for partition 0\"}",
+    );
+    let dir_admin404 = tmp.sub("admin404-ok");
+    let (stdout, stderr) = ok_ctl(&[
+        "format",
+        "--dir",
+        dir_admin404.to_str().unwrap(),
+        "--cluster-id",
+        "705",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+        "--peer-admin",
+        &admin404_addr,
+        "--json",
+    ]);
+    admin404_stop.store(true, Ordering::Relaxed);
+    let _ = admin404_thread.join();
+    assert!(stderr.is_empty(), "valid admin 404 must not warn: {stderr}");
+    assert!(
+        stdout.contains("\"formatted\":true") && stdout.contains("\"unreachable_peers\":[]"),
+        "{stdout}"
+    );
 }

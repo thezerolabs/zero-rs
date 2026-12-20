@@ -121,6 +121,7 @@ fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
                     | "--server-name"
                     | "--client-crls"
                     | "--peer-crls"
+                    | "--admin-crls"
                     | "--expect-node"
                     | "--until-ns"
                     | "--blobs"
@@ -3252,6 +3253,8 @@ mod tests {
             "c.pem",
             "--peer-crls",
             "p.pem",
+            "--admin-crls",
+            "a.pem",
             "members"
         ])));
     }

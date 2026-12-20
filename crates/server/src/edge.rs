@@ -333,6 +333,10 @@ struct ShmConn {
     phase: ShmPhase,
     state: ConnState,
     share: Budget,
+    /// Shared-memory mapping bytes (`2 * shm_ring_bytes + 4096`) held directly
+    /// against `self.shared.budget` for the lifetime of this connection.
+    #[allow(dead_code)]
+    mapping_charge: Charge,
     /// Events buffered while `ShmHeld` suppresses reads in write-only turns.
     held: VecDeque<ConnEvent>,
     /// Whether `counts.opened(Label::Zr1)` was recorded.
@@ -2646,8 +2650,18 @@ impl<A: App> Edge<A> {
         };
         let profile = self.shared.config.profile.unwrap_or(Profile::Frugal);
         let effective_wake = self.shared.config.effective_shm_wake(profile);
+        let shm_cfg = self.shared.config.shm_config();
+        let Ok(mapping_bytes) = shm_cfg.validate() else {
+            self.counts.accept_errors += 1;
+            return;
+        };
+        let mut mapping_charge = Charge::new();
+        if !mapping_charge.hold(&self.shared.budget, mapping_bytes) {
+            self.counts.closed_at_limit += 1;
+            return;
+        }
         let raw_cfg = ShmRawServerConfig {
-            shm: self.shared.config.shm_config(),
+            shm: shm_cfg,
             wake: effective_wake,
             allow_no_wake: effective_wake == ShmWakeMode::None,
             peer_uid: self.shared.config.shm_peer_uid,
@@ -2677,6 +2691,7 @@ impl<A: App> Edge<A> {
             },
             state: ConnState::new(ConnInfo::memory(id)),
             share,
+            mapping_charge,
             held: VecDeque::new(),
             counted: false,
             closing: false,

@@ -7,7 +7,7 @@
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] [--token-file FILE]
 //!        [--expect-node N] node
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
-//!        [--client-crls FILE] [--peer-crls FILE] reload-tls
+//!        [--client-crls FILE] [--peer-crls FILE] [--admin-crls FILE] reload-tls
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
 //!        rotate-token-keys
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
@@ -43,11 +43,11 @@
 //!   done, then says how it went: the certificates were reloaded, nothing
 //!   changed because the files hold those in use, or the reload was refused
 //!   because a file did not read or check, and then the server keeps those
-//!   in use and the message says which file and why. `--client-crls` and
-//!   `--peer-crls` name files of revocation lists, on the server's machine,
-//!   that the server reads from then on for the client roots and for the
-//!   links to its group: so a server started without lists can be given
-//!   some.
+//!   in use and the message says which file and why. `--client-crls`,
+//!   `--peer-crls`, and `--admin-crls` name files of revocation lists, on the
+//!   server's machine, that the server reads from then on for the client
+//!   roots, for the links to its group, and for the admin roots: so a server
+//!   started without lists can be given some.
 //!
 //! The operator's path asks for a credential on every request, and
 //! `zr-ctl` gives it there and nowhere else: the operator's header, and
@@ -169,7 +169,7 @@ const HTTP_1_1: &[u8] = b"http/1.1";
 #[cfg(feature = "tls")]
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
                           [--tls --roots|--ca FILE [--server-name NAME] [--cert FILE --key FILE]] \
-                          [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
+                          [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] [--admin-crls FILE] \
                           <health|stats|node|reload-tls|rotate-token-keys>\n\
                           \x20      zr-ctl [HTTP/TLS OPTIONS] [--token-file FILE] \
                           [--expect-node N] node\n\
@@ -188,7 +188,7 @@ const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [
                           \x20      zr-ctl [--json] view <status|check|backup|restore|put-run|rebuild> ...";
 #[cfg(not(feature = "tls"))]
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
-                          [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
+                          [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] [--admin-crls FILE] \
                           <health|stats|node|reload-tls|rotate-token-keys>\n\
                           \x20      zr-ctl [HTTP OPTIONS] [--token-file FILE] \
                           [--expect-node N] node\n\
@@ -251,6 +251,7 @@ const HELP_OPTIONS: &str = "
   --client-crls  for reload-tls: a file of revocation lists, on the server's
                  machine, for the client roots, read from then on
   --peer-crls    for reload-tls: the same for the links to the server's group
+  --admin-crls   for reload-tls: the same for the admin roots
   --blobs        for verify/backup: explicit blob store directory
   --view         for verify/backup: additional view directory (repeatable)
   --keyed-blobs  for verify/backup: skip shared content-hash filename match for
@@ -401,9 +402,10 @@ struct Options {
     /// The file that holds the operator's token, if one was named.
     token_file: Option<String>,
     /// The files of revocation lists `reload-tls` names, for the client
-    /// roots and for the links to the group.
+    /// roots, for the links to the group, and for the admin roots.
     client_crls: Option<String>,
     peer_crls: Option<String>,
+    admin_crls: Option<String>,
     /// What asking over TLS takes, if the listener is to be asked so.
     #[cfg(feature = "tls")]
     tls: Option<TlsOptions>,
@@ -522,6 +524,7 @@ impl Options {
         let mut key = None;
         let mut client_crls = None;
         let mut peer_crls = None;
+        let mut admin_crls = None;
         let mut blobs = None;
         let mut views = Vec::new();
         let mut keyed_blobs = false;
@@ -586,6 +589,7 @@ impl Options {
                 "--key" => key = Some(value(name, inline, &mut args)?),
                 "--client-crls" => client_crls = Some(value(name, inline, &mut args)?),
                 "--peer-crls" => peer_crls = Some(value(name, inline, &mut args)?),
+                "--admin-crls" => admin_crls = Some(value(name, inline, &mut args)?),
                 "--expect-node" => {
                     let raw = value(name, inline, &mut args)?;
                     let parsed = parse_node_number(&raw).ok_or_else(|| {
@@ -664,6 +668,7 @@ impl Options {
                 || key.is_some()
                 || client_crls.is_some()
                 || peer_crls.is_some()
+                || admin_crls.is_some()
                 || until_ns.is_some()
                 || expect_node.is_some()
             {
@@ -702,6 +707,7 @@ impl Options {
                         token_file: None,
                         client_crls: None,
                         peer_crls: None,
+                        admin_crls: None,
                         #[cfg(feature = "tls")]
                         tls: None,
                         paths,
@@ -740,6 +746,7 @@ impl Options {
                     token_file: None,
                     client_crls: None,
                     peer_crls: None,
+                    admin_crls: None,
                     #[cfg(feature = "tls")]
                     tls: None,
                     paths,
@@ -763,8 +770,12 @@ impl Options {
             );
         }
         let (addr, scheme) = listener(&addr)?;
-        if command != Command::ReloadTls && (client_crls.is_some() || peer_crls.is_some()) {
-            return Err("--client-crls and --peer-crls are for reload-tls".to_string());
+        if command != Command::ReloadTls
+            && (client_crls.is_some() || peer_crls.is_some() || admin_crls.is_some())
+        {
+            return Err(
+                "--client-crls, --peer-crls, and --admin-crls are for reload-tls".to_string(),
+            );
         }
         if command != Command::RevokeToken && until_ns.is_some() {
             return Err("--until-ns is only for revoke-token".to_string());
@@ -890,6 +901,7 @@ impl Options {
             token_file,
             client_crls,
             peer_crls,
+            admin_crls,
             #[cfg(feature = "tls")]
             tls,
             paths,
@@ -1718,6 +1730,7 @@ fn reload_tls(
     let files = [
         ("client-crls", &options.client_crls),
         ("peer-crls", &options.peer_crls),
+        ("admin-crls", &options.admin_crls),
     ];
     for (name, file) in files {
         let Some(file) = file else {

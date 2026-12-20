@@ -464,6 +464,7 @@ fn live_zr_ctl_format_boots_multi_partition_cluster_and_placement_reports_seed_f
                 &node.to_string(),
                 "--members",
                 &members_spec,
+                "--no-peer-check",
                 "--json",
             ]);
             assert!(stdout.contains("\"formatted\":true"), "{stdout}");
