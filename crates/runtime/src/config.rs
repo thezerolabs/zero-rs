@@ -13,6 +13,7 @@ use zr_state::{DiskStoreConfig, ReaderSettings, Settings};
 use zr_wal::{DEFAULT_HYSTERESIS_PCT, DEFAULT_SHED_WATERMARK_PCT, DEFAULT_WARN_WATERMARK_PCT};
 
 use crate::error::RuntimeError;
+use crate::events::{EventSink, EventSinkHandle};
 use crate::priority_admission::PriorityAdmissionConfig;
 
 /// How long a caller that waits for an answer looks for it before it
@@ -602,7 +603,7 @@ pub struct RuntimeConfig {
     /// [`Health::view_pin_notes`](crate::Health::view_pin_notes). Default
     /// [`DEFAULT_VIEW_PIN_BYTES`] (16 GiB); `0` pins nothing.
     pub observer_pin_bytes: u64,
-    /// Optional disk-backed table store configuration for single-node runtimes.
+    /// Optional disk-backed table store configuration.
     ///
     /// When `None` (the default), applications with tables keep their state in
     /// memory inside kernel snapshots. When `Some`, each partition's tables live
@@ -613,11 +614,11 @@ pub struct RuntimeConfig {
     /// identity of its own ([`zr_state::cache::BlockCache::for_store`]): the partitions' run
     /// files have ids that repeat, and each finds only its own blocks.
     ///
-    /// Replication groups with `disk_state` set are refused at start: the
-    /// checkpoint stream transfer a lagging backup would catch up through
-    /// (`zr_state::transfer`, [`crate::DiskTransferHub`],
-    /// [`crate::PartitionTransferDriver`]) is a preview library API that no
-    /// runtime path drives yet (issue #173, D759).
+    /// In replication groups, `disk_state` streams sealed checkpoints between
+    /// peers over [`zr_cluster::Body::SnapRequest`] and
+    /// [`zr_cluster::Body::InstallSnap`] using [`crate::DiskTransferHub`] and
+    /// [`crate::PartitionTransferDriver`], validating log room against
+    /// `GroupConfig::max_batches`.
     pub disk_state: Option<DiskStoreConfig>,
     /// Optional explicit device-wide `view_pool_bytes` ceiling when
     /// [`disk_state`](Self::disk_state) is enabled.
@@ -708,6 +709,24 @@ pub struct RuntimeConfig {
     /// ([`estimated_state_memory_bytes`](Self::estimated_state_memory_bytes)).
     /// `None` (the default) enforces no node-wide sum ceiling.
     pub max_state_memory_bytes: Option<u64>,
+    /// Optional node-wide block-cache byte ceiling shared by all `StateBack`
+    /// views registered through [`Builder::state_view`](crate::Builder::state_view).
+    ///
+    /// When `None` (the default) and [`disk_state`](Self::disk_state) is active,
+    /// `StateBack` views share `disk_state`'s [`zr_state::cache::BlockCache`].
+    /// Otherwise a dedicated shared cache of
+    /// `zr_store::dview::DEFAULT_CACHE_BYTES` (`256 MiB`) is allocated once per
+    /// node.
+    pub view_cache_bytes: Option<u64>,
+    /// Shared merge write-rate limit (bytes per second) for `StateBack` views
+    /// sharing the node-wide [`StateViewResources`](zr_store::StateViewResources).
+    /// `0` (the default) leaves view merges unpaced.
+    pub view_merge_write_rate_bps: u64,
+    /// Optional structured operational event sink (default disabled/no-op).
+    ///
+    /// When disabled ([`EventSinkHandle::none`]), cold-path event sites skip
+    /// formatting, allocation, and I/O after a single `Option` check.
+    pub event_sink: EventSinkHandle,
 }
 
 impl Default for RuntimeConfig {
@@ -776,6 +795,9 @@ impl Default for RuntimeConfig {
             storage_watermark: None,
             erase_deadline: Duration::from_nanos(zr_cluster::DEFAULT_ERASE_DEADLINE),
             max_state_memory_bytes: None,
+            view_cache_bytes: None,
+            view_merge_write_rate_bps: 0,
+            event_sink: EventSinkHandle::none(),
         }
     }
 }
@@ -786,6 +808,12 @@ impl RuntimeConfig {
         let mut cfg = RuntimeConfig::default();
         cfg.set_profile(profile);
         cfg
+    }
+
+    /// Attaches a structured operational event sink to this configuration.
+    pub fn with_event_sink(mut self, sink: impl EventSink) -> Self {
+        self.event_sink = EventSinkHandle::new(sink);
+        self
     }
 
     /// Sets the profile, and the settings it chooses: for the frugal
@@ -1005,10 +1033,57 @@ impl RuntimeConfig {
             None => 0,
         };
 
+        let view_block_cache = self.view_cache_bytes.unwrap_or(0);
+
         parts
             .saturating_mul(per_part)
             .saturating_add(loaders_pool)
             .saturating_add(block_cache)
+            .saturating_add(view_block_cache)
+    }
+
+    /// Estimates node-wide state and `StateBack` view block-cache memory in
+    /// bytes, including the default `256 MiB` shared view cache when
+    /// `has_state_views` is true and neither `view_cache_bytes` nor
+    /// `disk_state` is configured.
+    pub(crate) fn estimated_state_memory_bytes_with_views(&self, has_state_views: bool) -> u64 {
+        let base = self.estimated_state_memory_bytes();
+        if has_state_views && self.view_cache_bytes.is_none() && self.disk_state.is_none() {
+            base.saturating_add(zr_store::dview::DEFAULT_CACHE_BYTES)
+        } else {
+            base
+        }
+    }
+
+    pub(crate) fn check_state_memory(
+        &self,
+        tables: bool,
+        has_state_views: bool,
+    ) -> Result<(), RuntimeError> {
+        if !tables && !has_state_views && self.view_cache_bytes.is_none() {
+            return Ok(());
+        }
+        if let Some(limit) = self.max_state_memory_bytes {
+            let sum = if tables {
+                self.estimated_state_memory_bytes_with_views(has_state_views)
+            } else {
+                self.view_cache_bytes.unwrap_or_else(|| {
+                    if has_state_views && self.disk_state.is_none() {
+                        zr_store::dview::DEFAULT_CACHE_BYTES
+                    } else {
+                        0
+                    }
+                })
+            };
+            if sum > limit {
+                return Err(RuntimeError::Config(format!(
+                    "summed state and view memory ({sum} bytes across {} partition(s) and node \
+                     pools) exceeds max_state_memory_bytes ({limit} bytes)",
+                    self.partitions
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn check_tables(&self, tables: bool) -> Result<(), RuntimeError> {

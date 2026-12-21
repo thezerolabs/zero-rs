@@ -885,21 +885,77 @@ merge budget govern the whole node. Front-end differences stay cleanly above the
 - Cross-replica identical files are required for state-store peer repair; view
   stores need not rely on them.
 
-*Current repository note:* `crates/store/src/dview/` currently ships
-`DiskViewStore` over the `Back` trait with an in-memory backend (`MemBack`) and
-a standalone sorted-run backend (`RunBack`). Backing `DiskViewStore` directly by
-`zero-rs-state`'s runs behind `Back` remains a planned unification step.
+*Current repository status (D814, #330):* `crates/store/src/dview/` now ships
+`StateBack` (`crates/store/src/dview/state_back.rs`) unifying `DiskViewStore`
+directly over `zero-rs-state` sorted runs, alongside `MemBack` and the legacy
+standalone `RunBack` (`DiskViewStore::open_runs`):
+
+- `DiskViewStore::open_state_with_resources` accepts a node-wide
+  `StateViewResources` sharing one `zr_state::cache::BlockCache`, merge
+  `Pacer`, and `DeviceCounters` across views (`DiskViewStore::open_state`
+  creates a per-view `StateViewResources` sized from `DiskViewConfig`).
+- Runs use `Parity::OneInSixteen` (15+1 XOR parity self-heal) with
+  `scrub_run` in `VerifyAndRepair` mode, `write_run_sync`
+  (`crates/state/src/run.rs`) for deterministic single-thread `IoSteps` crash
+  testing, and `Reads::Direct` -> `Reads::ThroughCache` fallback on
+  `io::ErrorKind::Unsupported`.
+- Both `dview_front` and `dview_faults` pass over `state_back`
+  (`StateRunsUnderTest`), alongside `crates/store/tests/state_back.rs`.
+
+### 8.1 Streaming namespace migration (D811, #346)
+
+`crates/state/src/ns_migration.rs` and `crates/runtime/src/ns_migration.rs`
+implement bounded-memory per-`NamespaceId` migration over `StateStore`,
+`DiskTimerWheel`, and `TtlIdempotencyStore`:
+
+- **Two-pass streaming export:** `export_namespace_snapshot_stream` and
+  `export_namespace_snapshot_stream_with_budget` page across a pinned
+  `StateVersion` (`DEFAULT_EXPORT_PAGE_BYTES = 256 KiB`,
+  `DEFAULT_EXPORT_PAGE_ENTRIES = 256`) without buffering the full snapshot in
+  RAM.
+- **Bounded-batch import & invisible-until-complete marker:**
+  `NamespaceBatchImporter`, `NamespaceImportOptions`,
+  `import_namespace_snapshot_stream`, `TtlIdempotencyStore::import_batch`, and
+  `NamespacePartition::import_namespace_stream` commit bounded batches
+  (`DEFAULT_IMPORT_BATCH_BYTES = 512 KiB`,
+  `DEFAULT_IMPORT_BATCH_ENTRIES = 1_024`) while persisting a durable
+  `__zr_ns_meta__:importing:<ns:16BE>` marker (`NS_IMPORT_MARKER_PREFIX`,
+  `NS_IMPORT_MARKER_LEN = 41`, `is_namespace_importing`,
+  `NamespaceMigrationError::ImportInProgress`). `DiskTimerWheel` caches the
+  importing set (`importing_namespaces`, `refresh_importing_namespaces`,
+  `is_namespace_importing`) and `NamespacePartition` suppresses reads and timer
+  firing until the verified trailer and delta replay clear the marker.
+- **`O(N_tenant)` bounded purge:** `TtlIdempotencyStore::purge_namespace` /
+  `purge_namespace_bounded` (`DEFAULT_IDEM_PURGE_BATCH = 512`,
+  `DEFAULT_TIMER_PURGE_BATCH = 512`) delete only the dropped namespace's keys
+  without scanning other tenants' `idem_exp:` ranges, decrementing Bloom and
+  `ram_overflow_count` strictly for deleted `idem_ram:` overflow keys.
 
 ## 9. Snapshots, resumable catch-up, and cluster changes
 
-> **Preview (issue #173, D759).** Everything this section describes exists
-> as library code in `zr_state::transfer` and `zr_runtime::transfer` and is
-> tested there, but no runtime path drives it yet: replication groups refuse
-> `disk_state` at start, so no replica catches up through a checkpoint
-> stream, and the `PrepareOk` store positions of §9.4 stay empty unless an
-> embedder sets them. Within the library, the receiver trusts only the seal
-> hash it is given (D757), and transfer pins and sweep holds lapse at their
-> documented bounds with no caller expiring them (D758).
+> **Status (D815, #173):** Replicated `disk_state` streaming sealed-checkpoint
+> catch-up (§9.1) is now **wired end to end** across `Replica`, `zr-xfer`,
+> `zr-follow`, and `GroupPart`:
+> - `crates/cluster/src/disk.rs` and `replica.rs` add non-FIFO `SnapId`,
+>   `SnapOp`, `SnapWriteOutcome`, `SnapInstallOutcome`, and `SnapDone` via
+>   `Replica::set_streaming_snapshots`, `set_resumed_transfer_hint`,
+>   `take_snap_ops`, and `snap_done` (keeping `zr_cluster::Output` unchanged).
+> - `crates/runtime/src/group.rs` runs a node-wide `TransferWorkerPool`
+>   (`TRANSFER_WORKERS = 2`, `zr-xfer-<k>`) calling `serve_snap_chunk` /
+>   `write_snap_chunk`, while `zr-follow-<k>` executes install/cancel/seal,
+>   `xfer.sync_store_position(&ds.store)`, `step_housekeeping` lease expiry, and
+>   `SweepHoldSink` updates.
+> - Startup validates `check_disk_log_room(max_batches, snap_every, dc.l0_max, 1)`;
+>   D376 boot recovery (`open_group_disk_standby`) clears corrupt checkpoint
+>   metadata while preserving intact `.run` files and sets
+>   `need_peer_snapshot = true`; live `NeedsPeer` / install failures reset
+>   `newest` via `reset_newest(Lsn::ZERO, ...)`; and `GroupPart` hands
+>   `copied.disk_version` to `engine.take_version` (retiring the previous
+>   version).
+> - Receiver seal-hash anchoring (D757) and lease-bounded transfer pins / sweep
+>   holds (D758) apply throughout. **Still unimplemented:** single-file peer
+>   repair (§9.3, fetching an individual damaged `.run` file without streaming a
+>   checkpoint) has no runtime/cluster wiring yet.
 
 ### 9.1 Streaming sealed checkpoints
 

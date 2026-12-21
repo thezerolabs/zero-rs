@@ -18,7 +18,9 @@ use mio::{Events, Poll, Waker};
 use zr_core::{App, PartitionId};
 use zr_gateway::Checks;
 use zr_gateway::carrier::{ATTACHED_MAX_BATCH, AttachedLimits};
-use zr_runtime::{EdgePort, PollMode, Resident, ResidentClose, ResidentWaker};
+use zr_runtime::{
+    EdgePort, EventKind, EventLevel, PollMode, Resident, ResidentClose, ResidentWaker,
+};
 
 use crate::config::EdgeFailure;
 use crate::dock::{Dock, DockedConn, TryTake};
@@ -415,8 +417,17 @@ impl<A: App> Drop for ServerResident<A> {
                     let mut slot = self.shared.resident_health[self.partition as usize]
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    *slot = Some(reason);
+                    *slot = Some(reason.clone());
                 }
+                self.shared.emit_event(
+                    EventLevel::Error,
+                    Some(self.partition),
+                    EventKind::ComponentStopped {
+                        component: "resident",
+                        id: Some(self.partition),
+                        reason: &reason,
+                    },
+                );
                 if self.shared.config.on_edge_failure == EdgeFailure::Stop {
                     self.shared.stop.store(true, Ordering::SeqCst);
                     for waker in self.all_wakers.iter() {
@@ -540,6 +551,8 @@ mod tests {
             ]),
             stop: AtomicBool::new(false),
             clock: SystemClock::new(),
+            node_id: None,
+            event_sink: None,
         });
 
         let mut resident = ServerResident::new(
@@ -681,6 +694,8 @@ mod tests {
             ]),
             stop: AtomicBool::new(false),
             clock: SystemClock::new(),
+            node_id: None,
+            event_sink: None,
         });
 
         let mut resident = ServerResident::new(

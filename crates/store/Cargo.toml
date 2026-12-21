@@ -13,6 +13,7 @@ zr-base.workspace = true
 zr-io.workspace = true
 zr-wal.workspace = true
 zr-cluster.workspace = true
+zr-state.workspace = true
 bytes.workspace = true
 
 [features]

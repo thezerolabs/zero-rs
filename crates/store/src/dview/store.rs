@@ -31,6 +31,10 @@ use super::run::{parse_run_name, parse_run_tmp_name};
 use super::runs::{
     RunBack, RunBackSettings, RunsUnderTest, TestRunBack, TestRunSettings, is_zero_run_name,
 };
+use super::state_back::{
+    StateBack, StateBackSettings, StateRunsUnderTest, StateViewResources, TestStateBack,
+    TestStateSettings, default_resources, recorded_state_secret,
+};
 use super::table::{Account, Table, growth};
 use crate::util::{le_u32, le_u64, stopped};
 
@@ -453,6 +457,47 @@ impl DiskViewStore {
             hooks: hooks.clone(),
         };
         DiskViewStore::over::<TestRunBack>(dir, config, &settings, Arc::new(SystemClock::new()))
+    }
+
+    /// Opens the view kept in `dir` over `zero-rs-state` sorted runs with
+    /// 15+1 XOR parity, creating an empty view if `dir` holds none.
+    pub fn open_state(
+        dir: Arc<dyn Dir>,
+        config: DiskViewConfig,
+    ) -> Result<DiskViewStore, StoreError> {
+        let resources = default_resources(&config);
+        DiskViewStore::open_state_with_resources(dir, config, &resources)
+    }
+
+    /// Opens the view kept in `dir` over `zero-rs-state` sorted runs sharing
+    /// the node-wide [`StateViewResources`] (shared block cache, merge pacer,
+    /// device counters, and clock).
+    pub fn open_state_with_resources(
+        dir: Arc<dyn Dir>,
+        mut config: DiskViewConfig,
+        resources: &StateViewResources,
+    ) -> Result<DiskViewStore, StoreError> {
+        config.journal_secret = journal_secret_for(&config, recorded_state_secret(&*dir)?);
+        let settings = StateBackSettings::from_config(&config, resources.clone());
+        let clock = Arc::clone(resources.clock());
+        DiskViewStore::over::<StateBack>(dir, config, &settings, clock)
+    }
+
+    /// Opens the view kept in `dir` over `zero-rs-state` sorted runs wrapped
+    /// by `hooks` for the generic front test suites.
+    pub(crate) fn open_state_under_test(
+        dir: Arc<dyn Dir>,
+        mut config: DiskViewConfig,
+        hooks: &StateRunsUnderTest,
+    ) -> Result<DiskViewStore, StoreError> {
+        config.journal_secret = journal_secret_for(&config, recorded_state_secret(&*dir)?);
+        let resources = default_resources(&config);
+        let settings = TestStateSettings {
+            inner: StateBackSettings::from_config(&config, resources.clone()),
+            hooks: hooks.clone(),
+        };
+        let clock = Arc::clone(resources.clock());
+        DiskViewStore::over::<TestStateBack>(dir, config, &settings, clock)
     }
 
     /// Opens the view kept in `dir` over a store behind it of kind `B`.
@@ -1388,6 +1433,14 @@ impl Front {
             if key.len() > config.max_key_bytes {
                 return Err(key_too_long(key));
             }
+            if let Some(limit) = self.back.max_key_bytes()
+                && key.len() > limit
+            {
+                return Err(StoreError::Invalid(format!(
+                    "a key of {} bytes is over the backend limit of {limit} bytes",
+                    key.len()
+                )));
+            }
             if value.len() > config.max_value_bytes {
                 return Err(StoreError::Invalid(format!(
                     "a value of {} bytes is over the limit of {} bytes",
@@ -1411,6 +1464,14 @@ impl Front {
         for key in &batch.deletes {
             if key.len() > config.max_key_bytes {
                 return Err(key_too_long(key));
+            }
+            if let Some(limit) = self.back.max_key_bytes()
+                && key.len() > limit
+            {
+                return Err(StoreError::Invalid(format!(
+                    "a key of {} bytes is over the backend limit of {limit} bytes",
+                    key.len()
+                )));
             }
             size = size.saturating_add(4 + key.len() as u64);
         }
@@ -1687,6 +1748,14 @@ impl Front {
                     "a key of {} bytes is over the limit of {} bytes",
                     key.len(),
                     self.config.max_key_bytes
+                )));
+            }
+            if let Some(limit) = self.back.max_key_bytes()
+                && key.len() > limit
+            {
+                return Err(StoreError::Invalid(format!(
+                    "a key of {} bytes is over the backend limit of {limit} bytes",
+                    key.len()
                 )));
             }
             if value.len() > self.config.max_value_bytes {

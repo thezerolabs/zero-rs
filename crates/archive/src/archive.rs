@@ -201,6 +201,76 @@ impl VerifyReport {
     }
 }
 
+/// Configuration for [`Archive::rebuild_from_second_copy`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RebuildConfig {
+    /// Partition identifier to rebuild from the [`SecondCopy`] backend.
+    pub partition: PartitionId,
+    /// When `true`, writes verified `.zra` segment files into the target
+    /// directory (`local = true, verified_remote = true`). When `false`,
+    /// writes only `mpage-*.zrm` and `manifest.zrm` (`local = false,
+    /// verified_remote = true`).
+    pub hydrate_segments: bool,
+    /// When `false`, fails closed if any missing LSN range (gap) is detected.
+    pub allow_gaps: bool,
+    /// Maximum segment entries placed in each sealed `mpage-*.zrm` page
+    /// (`1..=MANIFEST_PAGE_MAX_SEGMENTS`).
+    pub max_entries_per_manifest_page: usize,
+}
+
+impl RebuildConfig {
+    /// Creates a fail-closed, metadata-only rebuild configuration using
+    /// [`MANIFEST_PAGE_MAX_SEGMENTS`].
+    pub const fn new(partition: PartitionId) -> Self {
+        RebuildConfig {
+            partition,
+            hydrate_segments: false,
+            allow_gaps: false,
+            max_entries_per_manifest_page: MANIFEST_PAGE_MAX_SEGMENTS,
+        }
+    }
+
+    /// Validates rebuild configuration bounds.
+    pub fn validate(&self) -> Result<(), ArchiveError> {
+        if self.max_entries_per_manifest_page == 0
+            || self.max_entries_per_manifest_page > MANIFEST_PAGE_MAX_SEGMENTS
+        {
+            return Err(ArchiveError::Config(format!(
+                "max_entries_per_manifest_page {} must be in 1..={MANIFEST_PAGE_MAX_SEGMENTS}",
+                self.max_entries_per_manifest_page
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Summary returned by [`Archive::rebuild_from_second_copy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RebuildReport {
+    /// Chain head recorded in the rebuilt `manifest.zrm`.
+    pub head: ArchiveHead,
+    /// Cut policy recorded in the rebuilt `manifest.zrm`.
+    pub cut_policy: CutPolicy,
+    /// Whether an uploaded `manifest.zrm` snapshot was present in the second copy.
+    pub used_remote_manifest: bool,
+    /// Number of closed segments fetched and cryptographically verified.
+    pub segments_verified: usize,
+    /// Total encoded bytes fetched and verified across all segments.
+    pub bytes_verified: u64,
+    /// Number of verified `.zra` segment files materialized locally.
+    pub segments_hydrated: usize,
+    /// Total bytes of hydrated local `.zra` files.
+    pub local_bytes_hydrated: u64,
+    /// Number of sealed `mpage-*.zrm` pages written.
+    pub pages_written: usize,
+    /// Number of segments discovered in `remote.list` beyond the remote
+    /// manifest's `highest_lsn()`.
+    pub trailing_segments_recovered: usize,
+    /// Synthesized missing LSN gap spans (non-empty only when `allow_gaps` is `true`).
+    pub gaps: Vec<GapSpan>,
+}
+
 struct OpenSegment {
     file: Box<dyn File>,
     first_lsn: Lsn,
@@ -463,6 +533,459 @@ impl Archive {
         }
         archive.local_bytes = archive.manifest.local_bytes();
         Ok(archive)
+    }
+
+    /// Rebuilds a partition's local `manifest.zrm` (plus sealed `mpage-*.zrm`
+    /// pages and optionally hydrated `.zra` segment files) purely from a
+    /// [`SecondCopy`] backend.
+    ///
+    /// Requires `dir` to be completely empty so an existing archive is never
+    /// clobbered. Combines any uploaded `manifest.zrm` from
+    /// `remote.get_manifest(cfg.partition)` with the full object listing from
+    /// `remote.list(cfg.partition)` so trailing segments uploaded after a stale
+    /// manifest — or an entire partition with no remote manifest — are still
+    /// recovered and cryptographically verified end to end. Fails closed on
+    /// corruption, broken SHA-256 links, duplicate/overlapping spans, or
+    /// missing LSN ranges (unless `cfg.allow_gaps` is `true`).
+    pub fn rebuild_from_second_copy(
+        dir: Arc<dyn Dir>,
+        cfg: RebuildConfig,
+        remote: &dyn SecondCopy,
+    ) -> Result<RebuildReport, ArchiveError> {
+        cfg.validate()?;
+        let entries = dir.list().map_err(ArchiveError::from_io)?;
+        if !entries.is_empty() {
+            return Err(ArchiveError::Config(format!(
+                "rebuild target directory is not empty ({} entries present)",
+                entries.len()
+            )));
+        }
+
+        let remote_manifest = match remote.get_manifest(cfg.partition)? {
+            Some(bytes) => {
+                let decoded = decode_manifest(&bytes)?;
+                if decoded.partition != cfg.partition {
+                    return Err(ArchiveError::Corrupt(format!(
+                        "remote manifest partition {} != requested {}",
+                        decoded.partition, cfg.partition
+                    )));
+                }
+                Some(decoded)
+            }
+            None => None,
+        };
+        let used_remote_manifest = remote_manifest.is_some();
+
+        let mut keys = remote.list(cfg.partition)?;
+        keys.sort_by(|a, b| {
+            a.first_lsn
+                .cmp(&b.first_lsn)
+                .then_with(|| a.digest.cmp(&b.digest))
+        });
+
+        if keys.is_empty() {
+            let Some(rm) = remote_manifest else {
+                return Err(ArchiveError::SecondCopy(format!(
+                    "no segments or manifest found in second copy for partition {}",
+                    cfg.partition
+                )));
+            };
+            if rm.total_segment_count() > 0 || !rm.gaps.is_empty() {
+                return Err(ArchiveError::SecondCopy(format!(
+                    "remote manifest for partition {} claims {} segment(s) and {} gap(s), but second copy lists no segments",
+                    cfg.partition,
+                    rm.total_segment_count(),
+                    rm.gaps.len()
+                )));
+            }
+            let manifest = Manifest {
+                partition: rm.partition,
+                incarnation: rm.incarnation,
+                cut_policy: rm.cut_policy,
+                generation: rm.generation.saturating_add(1),
+                sealed: SealedPrefix::default(),
+                segments: Vec::new(),
+                gaps: Vec::new(),
+            };
+            let encoded = encode_manifest(&manifest)?;
+            persist_manifest_raw(dir.as_ref(), &encoded).map_err(ArchiveError::from_io)?;
+            return Ok(RebuildReport {
+                head: manifest_head_summary(&manifest),
+                cut_policy: manifest.cut_policy,
+                used_remote_manifest: true,
+                segments_verified: 0,
+                bytes_verified: 0,
+                segments_hydrated: 0,
+                local_bytes_hydrated: 0,
+                pages_written: 0,
+                trailing_segments_recovered: 0,
+                gaps: Vec::new(),
+            });
+        }
+
+        let mut expected_incarnation = remote_manifest.as_ref().map(|m| m.incarnation);
+        let rm_inline_by_lsn: BTreeMap<Lsn, SegmentMeta> = remote_manifest
+            .as_ref()
+            .map(|m| {
+                m.segments
+                    .iter()
+                    .copied()
+                    .map(|s| (s.first_lsn, s))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut segments: Vec<SegmentMeta> = Vec::with_capacity(keys.len());
+        let mut hydrated_files: Vec<String> = Vec::new();
+        let mut bytes_verified = 0u64;
+        let mut segments_hydrated = 0usize;
+        let mut local_bytes_hydrated = 0u64;
+
+        let build_result: Result<(Vec<GapSpan>, usize, u64, CutPolicy, usize), ArchiveError> =
+            (|| {
+                for key in &keys {
+                    if key.partition != cfg.partition {
+                        return Err(ArchiveError::Corrupt(format!(
+                            "listed segment {} belongs to partition {}, expected {}",
+                            key.object_name(),
+                            key.partition,
+                            cfg.partition
+                        )));
+                    }
+                    let bytes = remote.get(key)?;
+                    let verified =
+                        verify_segment_bytes(&bytes, Some(cfg.partition), expected_incarnation)?;
+                    if verified.header.first_lsn != key.first_lsn {
+                        return Err(ArchiveError::Corrupt(format!(
+                            "segment {} header first_lsn {} != key first_lsn {}",
+                            key.object_name(),
+                            verified.header.first_lsn,
+                            key.first_lsn
+                        )));
+                    }
+                    if verified.trailer.digest != key.digest {
+                        return Err(ArchiveError::DigestMismatch {
+                            first_lsn: key.first_lsn,
+                            expected: key.digest,
+                            actual: verified.trailer.digest,
+                        });
+                    }
+                    if expected_incarnation.is_none() {
+                        expected_incarnation = Some(verified.header.incarnation);
+                    }
+                    if let Some(rm_meta) = rm_inline_by_lsn.get(&verified.header.first_lsn)
+                        && !rm_meta.matches_verified(&verified)
+                    {
+                        return Err(ArchiveError::Corrupt(format!(
+                            "remote segment {} disagrees with uploaded manifest metadata",
+                            key.object_name()
+                        )));
+                    }
+                    if let Some(prev) = segments.last() {
+                        if prev.first_lsn == verified.header.first_lsn {
+                            return Err(ArchiveError::Corrupt(format!(
+                                "duplicate segment objects in second copy at first_lsn {}",
+                                key.first_lsn
+                            )));
+                        }
+                        if prev.last_lsn >= verified.header.first_lsn {
+                            return Err(ArchiveError::Corrupt(format!(
+                                "overlapping segments {}..={} and {}..={} in second copy",
+                                prev.first_lsn,
+                                prev.last_lsn,
+                                verified.header.first_lsn,
+                                verified.trailer.last_lsn
+                            )));
+                        }
+                    }
+
+                    let meta = verified.to_meta(cfg.hydrate_segments, true);
+                    if cfg.hydrate_segments {
+                        let part_name = part_file_name(meta.first_lsn);
+                        let seg_name = segment_file_name(meta.first_lsn);
+                        let mut part = dir.create(&part_name).map_err(ArchiveError::from_io)?;
+                        if let Err(err) = part.write_at(0, &bytes) {
+                            drop(part);
+                            let _ = dir.remove(&part_name);
+                            return Err(ArchiveError::from_io(err));
+                        }
+                        if let Err(err) = part.sync() {
+                            drop(part);
+                            let _ = dir.remove(&part_name);
+                            return Err(ArchiveError::from_io(err));
+                        }
+                        drop(part);
+                        if let Err(err) = dir.rename(&part_name, &seg_name) {
+                            let _ = dir.remove(&part_name);
+                            return Err(ArchiveError::from_io(err));
+                        }
+                        hydrated_files.push(seg_name);
+                        segments_hydrated += 1;
+                        local_bytes_hydrated = local_bytes_hydrated.saturating_add(meta.byte_len);
+                    }
+
+                    bytes_verified = bytes_verified.saturating_add(meta.byte_len);
+                    segments.push(meta);
+                }
+
+                if let Some(ref rm) = remote_manifest
+                    && rm.sealed.segment_count > 0
+                    && let Some(matched) =
+                        segments.iter().find(|s| s.last_lsn == rm.sealed.last_lsn)
+                    && matched.digest != rm.sealed.last_digest
+                {
+                    return Err(ArchiveError::Corrupt(format!(
+                        "remote segment ending at {} disagrees with uploaded manifest sealed last_digest",
+                        rm.sealed.last_lsn
+                    )));
+                }
+
+                let mut gaps = Vec::new();
+                let first = segments[0];
+                if first.first_lsn == Lsn(1) {
+                    if first.prev_digest != GENESIS_DIGEST {
+                        return Err(ArchiveError::Corrupt(
+                            "genesis segment in second copy has non-zero prev_digest".into(),
+                        ));
+                    }
+                } else {
+                    if first.prev_digest == GENESIS_DIGEST {
+                        return Err(ArchiveError::Corrupt(format!(
+                            "non-genesis segment at LSN {} in second copy has zero prev_digest",
+                            first.first_lsn
+                        )));
+                    }
+                    gaps.push(GapSpan {
+                        first_lsn: Lsn(1),
+                        last_lsn: Lsn(first.first_lsn.0 - 1),
+                        end_digest: first.prev_digest,
+                    });
+                }
+
+                for pair in segments.windows(2) {
+                    let prev = pair[0];
+                    let curr = pair[1];
+                    if prev.last_lsn.0.checked_add(1) == Some(curr.first_lsn.0) {
+                        if curr.prev_digest != prev.digest {
+                            return Err(ArchiveError::Corrupt(format!(
+                                "broken SHA-256 chain in second copy between {} and {}",
+                                prev.last_lsn, curr.first_lsn
+                            )));
+                        }
+                    } else {
+                        if curr.prev_digest == GENESIS_DIGEST {
+                            return Err(ArchiveError::Corrupt(format!(
+                                "segment at LSN {} after missing range in second copy has zero prev_digest",
+                                curr.first_lsn
+                            )));
+                        }
+                        gaps.push(GapSpan {
+                            first_lsn: Lsn(prev.last_lsn.0 + 1),
+                            last_lsn: Lsn(curr.first_lsn.0 - 1),
+                            end_digest: curr.prev_digest,
+                        });
+                    }
+                }
+
+                let mut trailing_segments_recovered = 0usize;
+                if let Some(ref rm) = remote_manifest {
+                    let rm_high = rm.highest_lsn();
+                    trailing_segments_recovered =
+                        segments.iter().filter(|s| s.first_lsn > rm_high).count();
+                    let last_seg = segments[segments.len() - 1];
+                    if rm_high > last_seg.last_lsn {
+                        let end_digest =
+                            if rm.segments.last().is_some_and(|s| s.last_lsn == rm_high) {
+                                rm.segments.last().map_or(GENESIS_DIGEST, |s| s.digest)
+                            } else if rm.sealed.last_lsn == rm_high {
+                                rm.sealed.last_digest
+                            } else {
+                                rm.gaps.last().map_or(GENESIS_DIGEST, |g| g.end_digest)
+                            };
+                        gaps.push(GapSpan {
+                            first_lsn: Lsn(last_seg.last_lsn.0 + 1),
+                            last_lsn: rm_high,
+                            end_digest,
+                        });
+                    }
+                }
+
+                if gaps.len() > MAX_MANIFEST_GAPS {
+                    return Err(ArchiveError::Config(format!(
+                        "synthesized gap count {} exceeds limit {MAX_MANIFEST_GAPS}",
+                        gaps.len()
+                    )));
+                }
+                if !gaps.is_empty() && !cfg.allow_gaps {
+                    return Err(ArchiveError::Corrupt(format!(
+                        "second copy has {} missing LSN gap span(s) (first: {}..={})",
+                        gaps.len(),
+                        gaps[0].first_lsn,
+                        gaps[0].last_lsn
+                    )));
+                }
+
+                let incarnation = expected_incarnation.unwrap_or(0);
+                let cut_policy = remote_manifest
+                    .as_ref()
+                    .map(|m| m.cut_policy)
+                    .unwrap_or_default();
+                Ok((
+                    gaps,
+                    trailing_segments_recovered,
+                    incarnation,
+                    cut_policy,
+                    segments.len(),
+                ))
+            })();
+
+        let (gaps, trailing_segments_recovered, incarnation, cut_policy, segments_verified) =
+            match build_result {
+                Ok(ok) => ok,
+                Err(err) => {
+                    for name in &hydrated_files {
+                        let _ = dir.remove(name);
+                    }
+                    return Err(err);
+                }
+            };
+
+        let prefix_len = match gaps.first() {
+            None => segments.len(),
+            Some(first_gap) => segments.partition_point(|s| s.last_lsn < first_gap.first_lsn),
+        };
+        let spill_trigger = cfg
+            .max_entries_per_manifest_page
+            .min(ACTIVE_MANIFEST_MAX_SEGMENTS);
+        let to_spill = if prefix_len > spill_trigger {
+            prefix_len - 1
+        } else {
+            0
+        };
+        let inline_count = segments.len() - to_spill;
+        if inline_count > MAX_MANIFEST_SEGMENTS {
+            for name in &hydrated_files {
+                let _ = dir.remove(name);
+            }
+            return Err(ArchiveError::Config(format!(
+                "manifest inline segment count {inline_count} exceeds limit {MAX_MANIFEST_SEGMENTS} behind unfilled gap"
+            )));
+        }
+
+        let mut pages_written = 0usize;
+        let mut written_pages: Vec<String> = Vec::new();
+        let mut prev_page_first_lsn = Lsn::ZERO;
+        let mut prev_page_chain_digest = GENESIS_DIGEST;
+        let mut prev_segment_digest = GENESIS_DIGEST;
+        let mut spilled_local_bytes = 0u64;
+        let mut sealed = SealedPrefix::default();
+
+        if to_spill > 0 {
+            let mut cursor = 0usize;
+            while cursor < to_spill {
+                let take = (to_spill - cursor).min(cfg.max_entries_per_manifest_page);
+                let chunk = &segments[cursor..cursor + take];
+                cursor += take;
+
+                let first_lsn = chunk[0].first_lsn;
+                let last_lsn = chunk[chunk.len() - 1].last_lsn;
+                let chain_digest = compute_manifest_page_chain_digest(
+                    cfg.partition,
+                    incarnation,
+                    first_lsn,
+                    last_lsn,
+                    prev_page_first_lsn,
+                    &prev_page_chain_digest,
+                    &prev_segment_digest,
+                    chunk,
+                );
+                let page = ManifestPage {
+                    partition: cfg.partition,
+                    incarnation,
+                    first_lsn,
+                    last_lsn,
+                    prev_page_first_lsn,
+                    prev_page_chain_digest,
+                    prev_segment_digest,
+                    chain_digest,
+                    segments: chunk.to_vec(),
+                };
+                let page_name = manifest_page_file_name(first_lsn, last_lsn);
+                let encoded_page = match encode_manifest_page(&page) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        cleanup_files(dir.as_ref(), &written_pages, &hydrated_files);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) =
+                    write_page_raw_no_dir_sync(dir.as_ref(), &page_name, &encoded_page)
+                {
+                    cleanup_files(dir.as_ref(), &written_pages, &hydrated_files);
+                    return Err(ArchiveError::from_io(err));
+                }
+                written_pages.push(page_name);
+                pages_written += 1;
+                spilled_local_bytes = spilled_local_bytes.saturating_add(page.local_bytes());
+                prev_page_first_lsn = first_lsn;
+                prev_page_chain_digest = chain_digest;
+                prev_segment_digest = chunk[chunk.len() - 1].digest;
+            }
+            sealed = SealedPrefix {
+                segment_count: to_spill as u64,
+                page_count: pages_written as u64,
+                last_lsn: segments[to_spill - 1].last_lsn,
+                last_digest: prev_segment_digest,
+                local_bytes: spilled_local_bytes,
+                head_page_first_lsn: prev_page_first_lsn,
+                head_page_chain_digest: prev_page_chain_digest,
+            };
+        }
+
+        if (cfg.hydrate_segments || pages_written > 0)
+            && let Err(err) = dir.sync()
+        {
+            cleanup_files(dir.as_ref(), &written_pages, &hydrated_files);
+            return Err(ArchiveError::from_io(err));
+        }
+
+        let inline_segments = segments.split_off(to_spill);
+        let generation = remote_manifest
+            .as_ref()
+            .map_or(1, |m| m.generation.saturating_add(1));
+        let manifest = Manifest {
+            partition: cfg.partition,
+            incarnation,
+            cut_policy,
+            generation,
+            sealed,
+            segments: inline_segments,
+            gaps: gaps.clone(),
+        };
+        let encoded_manifest = match encode_manifest(&manifest) {
+            Ok(b) => b,
+            Err(err) => {
+                cleanup_files(dir.as_ref(), &written_pages, &hydrated_files);
+                return Err(err);
+            }
+        };
+        if let Err(err) = persist_manifest_raw(dir.as_ref(), &encoded_manifest) {
+            cleanup_files(dir.as_ref(), &written_pages, &hydrated_files);
+            return Err(ArchiveError::from_io(err));
+        }
+
+        Ok(RebuildReport {
+            head: manifest_head_summary(&manifest),
+            cut_policy,
+            used_remote_manifest,
+            segments_verified,
+            bytes_verified,
+            segments_hydrated,
+            local_bytes_hydrated,
+            pages_written,
+            trailing_segments_recovered,
+            gaps,
+        })
     }
 
     /// Appends one committed record payload (`RecordView` bytes) at `lsn`.
@@ -754,20 +1277,18 @@ impl Archive {
             )));
         }
 
-        if !meta.verified_remote {
+        let mut pending_sealed_page: Option<(String, Vec<u8>)> = None;
+        let next = if !meta.verified_remote {
             let next_gen = self
                 .manifest
                 .generation
                 .checked_add(1)
                 .ok_or_else(|| ArchiveError::Config("manifest generation overflow".into()))?;
+            let mut next = self.manifest.clone();
+            next.generation = next_gen;
             if first_lsn > self.manifest.sealed.last_lsn {
                 let idx = self.find_inline_segment_index(first_lsn)?;
-                let mut next = self.manifest.clone();
-                next.generation = next_gen;
                 next.segments[idx].verified_remote = true;
-                let encoded = encode_manifest(&next)?;
-                self.write_manifest_bytes(&encoded)?;
-                self.manifest = next;
             } else {
                 let page_idx = self.find_page_index_containing(first_lsn)?;
                 let mut page = self.load_page(page_idx)?;
@@ -777,14 +1298,26 @@ impl Archive {
                     .map_err(|_| ArchiveError::NotFound(first_lsn))?;
                 page.segments[seg_idx].verified_remote = true;
                 let encoded_page = encode_manifest_page(&page)?;
-                let mut next = self.manifest.clone();
-                next.generation = next_gen;
-                let encoded_manifest = encode_manifest(&next)?;
                 let page_name = self.pages[page_idx].file_name.clone();
-                self.write_page_bytes(&page_name, &encoded_page)?;
-                self.write_manifest_bytes(&encoded_manifest)?;
-                self.manifest = next;
+                pending_sealed_page = Some((page_name, encoded_page));
             }
+            Some(next)
+        } else {
+            None
+        };
+
+        let remote_manifest =
+            normalize_manifest_for_remote(next.as_ref().unwrap_or(&self.manifest));
+        let encoded_remote = encode_manifest(&remote_manifest)?;
+        remote.put_manifest(self.manifest.partition, &encoded_remote)?;
+
+        if let Some(next) = next {
+            let encoded_manifest = encode_manifest(&next)?;
+            if let Some((page_name, encoded_page)) = pending_sealed_page {
+                self.write_page_bytes(&page_name, &encoded_page)?;
+            }
+            self.write_manifest_bytes(&encoded_manifest)?;
+            self.manifest = next;
         }
 
         Ok(key)
@@ -2467,6 +3000,57 @@ fn remove_temp_entries(dir: &dyn Dir, entries: &[String]) -> io::Result<bool> {
         }
     }
     Ok(removed_any)
+}
+
+fn normalize_manifest_for_remote(manifest: &Manifest) -> Manifest {
+    let mut remote = manifest.clone();
+    remote.sealed.local_bytes = 0;
+    for seg in &mut remote.segments {
+        if seg.verified_remote {
+            seg.local = false;
+        }
+    }
+    remote
+}
+
+fn manifest_head_summary(manifest: &Manifest) -> ArchiveHead {
+    let (last_lsn, digest) = manifest.segments.last().map_or(
+        (manifest.sealed.last_lsn, manifest.sealed.last_digest),
+        |s| (s.last_lsn, s.digest),
+    );
+    let segment_count = usize::try_from(manifest.total_segment_count()).unwrap_or(usize::MAX);
+    ArchiveHead {
+        partition: manifest.partition,
+        incarnation: manifest.incarnation,
+        last_lsn,
+        digest,
+        is_whole: manifest.is_whole(),
+        segment_count,
+        gap_count: manifest.gaps.len(),
+    }
+}
+
+fn write_page_raw_no_dir_sync(dir: &dyn Dir, page_name: &str, bytes: &[u8]) -> io::Result<()> {
+    if dir.exists(MANIFEST_PAGE_TMP)? {
+        dir.remove(MANIFEST_PAGE_TMP)?;
+    }
+    let mut tmp = dir.create(MANIFEST_PAGE_TMP)?;
+    tmp.write_at(0, bytes)?;
+    tmp.sync()?;
+    drop(tmp);
+    dir.rename(MANIFEST_PAGE_TMP, page_name)?;
+    Ok(())
+}
+
+fn cleanup_files(dir: &dyn Dir, pages: &[String], hydrated: &[String]) {
+    let _ = dir.remove(MANIFEST_PAGE_TMP);
+    let _ = dir.remove(MANIFEST_TMP);
+    for name in pages {
+        let _ = dir.remove(name);
+    }
+    for name in hydrated {
+        let _ = dir.remove(name);
+    }
 }
 
 fn persist_manifest_raw(dir: &dyn Dir, bytes: &[u8]) -> io::Result<()> {

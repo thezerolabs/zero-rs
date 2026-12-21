@@ -160,8 +160,10 @@
 //! # Erasure
 //!
 //! [`BlobStore::pin_for_key`] records, for each blob it pins, the partition
-//! and the placement key of the fact that named it, in
-//! `pins-<partition>.bin`. [`BlobStore::release_placement_key_at`] drops
+//! and the placement key of the fact that named it, in an append-only
+//! `write_unit`-aligned delta log `pins-<partition>.log` (`ZRPL` / `ZRPB`)
+//! periodically compacted into `pins-<partition>.bin` (`ZRPK`).
+//! [`BlobStore::release_placement_key_at`] drops
 //! the pins recorded under an erased placement key. A blob whose last
 //! recorded pin it drops is not removed then: it is marked as released,
 //! held until the later of the erasure's time and the time in
@@ -295,10 +297,14 @@ use zr_core::{
     BlobPin, BlobRef, BlobStat, BlobStore, BlobWriteId, Lsn, PartitionId, Scrub, ScrubDamage,
     ScrubStep, StoreError, Timestamp,
 };
-use zr_io::{Dir, File};
+use zr_io::{Dir, File, check_write_unit};
 
 use crate::crc::Zeros;
-use crate::pins::{PinKeyTable, decode_entries};
+use crate::pins::{
+    BlobKey, PIN_LOG_COMPACT_MIN_BYTES, PIN_LOG_COMPACT_RATIO, PartitionPinSet, PinLogOp,
+    check_placement_key_len, decode_entries, encode_entries, encode_pin_batch_into,
+    encode_pin_log_header, replay_pin_log,
+};
 use crate::scope::{BlobScope, Namer};
 
 /// The largest blob the store's format is meant for: 1 TiB.
@@ -709,6 +715,14 @@ fn pin_keys_tmp(partition: PartitionId) -> String {
     format!("pins-{partition:010}.tmp")
 }
 
+fn pin_log_name(partition: PartitionId) -> String {
+    format!("pins-{partition:010}.log")
+}
+
+fn pin_log_tmp(partition: PartitionId) -> String {
+    format!("pins-{partition:010}.log.tmp")
+}
+
 fn sync_name(partition: PartitionId) -> String {
     format!("sync-{partition:010}.lsn")
 }
@@ -777,8 +791,22 @@ fn is_pin_keys_tmp(name: &str) -> bool {
         .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn is_pin_log_tmp(name: &str) -> bool {
+    name.strip_prefix("pins-")
+        .and_then(|rest| rest.strip_suffix(".log.tmp"))
+        .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn parse_pin_keys_name(name: &str) -> Option<PartitionId> {
     let digits = name.strip_prefix("pins-")?.strip_suffix(".bin")?;
+    if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<PartitionId>().ok()
+}
+
+fn parse_pin_log_name(name: &str) -> Option<PartitionId> {
+    let digits = name.strip_prefix("pins-")?.strip_suffix(".log")?;
     if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1377,14 +1405,19 @@ struct Shared {
     settled: Condvar,
     /// The time recorded in `swept.time`. Held while it is replaced.
     swept: Mutex<u64>,
-    /// Placement-keyed blob pins across partitions, mirrored durably in
-    /// `pins-<partition>.bin`.
-    pin_keys: Mutex<PinKeyTable>,
+    /// Per-partition placement-key pin sets and append-only delta log handles.
+    /// Map lock is a leaf lookup; per-partition mutexes serialize updates to
+    /// one partition's `pins-<p>.log` / `pins-<p>.bin` without blocking others.
+    pin_partitions: Mutex<HashMap<PartitionId, Arc<Mutex<PartitionPins>>>>,
+    /// Cross-partition committed pin refcounts and in-flight pin claims.
+    /// Pure in-memory leaf lock except in `sweep_released`, where it guards
+    /// shard unlinks (`pin_refs` -> `swept` / `names_write`).
+    pin_refs: Mutex<PinRefs>,
     /// The blobs an erasure released, each with the time it is held until,
     /// mirrored durably in `released-*.mark`. A sweep past that time removes
     /// it, unless it has been pinned again. Held while a mark changes. Taken
-    /// after `pin_keys`, never before it, and never while a staged blob is
-    /// held busy.
+    /// after a partition's pin mutex, never before it, and never while a
+    /// staged blob is held busy.
     released: Mutex<HashMap<BlobRef, Timestamp>>,
     /// The time in `expiry.time`. Held while it is replaced, and taken after
     /// `released`, never before it.
@@ -1396,6 +1429,148 @@ struct Shared {
     added: Mutex<HashMap<[u8; 32], Added>>,
     /// Serializes durable `joined.mark` writes and quarantine removals across handles.
     joined: Mutex<()>,
+}
+
+/// Per-partition placement-key pin state and open delta log handle.
+struct PartitionPins {
+    set: PartitionPinSet,
+    log_file: Option<Box<dyn File>>,
+    log_len: u64,
+    log_unit: usize,
+}
+
+impl PartitionPins {
+    fn new(log_unit: usize) -> Self {
+        Self {
+            set: PartitionPinSet::default(),
+            log_file: None,
+            log_len: 0,
+            log_unit,
+        }
+    }
+
+    fn append_and_maybe_compact(
+        &mut self,
+        root: &dyn Dir,
+        partition: PartitionId,
+        ops: &[PinLogOp<'_>],
+    ) -> Result<(), StoreError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let log_name = pin_log_name(partition);
+        if let Some(file) = self.log_file.as_mut() {
+            let mut buf = Vec::new();
+            encode_pin_batch_into(self.log_len, self.log_unit, ops, &mut buf)?;
+            file.write_at(self.log_len, &buf)?;
+            file.sync()?;
+            self.log_len += buf.len() as u64;
+        } else {
+            let mut buf = encode_pin_log_header(self.log_unit)?;
+            let batch_offset = buf.len() as u64;
+            encode_pin_batch_into(batch_offset, self.log_unit, ops, &mut buf)?;
+            let tmp = pin_log_tmp(partition);
+            write_atomic_bytes(root, &tmp, &log_name, &buf)?;
+            self.log_len = buf.len() as u64;
+            self.log_file = Some(root.open(&log_name)?);
+        }
+        let live = self.set.live_encoded_bytes();
+        if self.log_len >= PIN_LOG_COMPACT_MIN_BYTES
+            && self.log_len >= PIN_LOG_COMPACT_RATIO.saturating_mul(live)
+        {
+            self.compact(root, partition)?;
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self, root: &dyn Dir, partition: PartitionId) -> Result<(), StoreError> {
+        let encoded = self.set.encode();
+        write_atomic_bytes(
+            root,
+            &pin_keys_tmp(partition),
+            &pin_keys_name(partition),
+            &encoded,
+        )?;
+        self.log_file = None;
+        remove_if_present(root, &pin_log_name(partition))?;
+        root.sync()?;
+        self.log_len = 0;
+        self.log_unit = check_write_unit(root.write_unit())?;
+        Ok(())
+    }
+}
+
+/// Cross-partition committed pin refcounts and in-flight pin claims.
+#[derive(Default)]
+struct PinRefs {
+    refcounts: HashMap<BlobKey, usize>,
+    in_flight: HashMap<BlobKey, usize>,
+}
+
+impl PinRefs {
+    fn pin_count(&self, blob: &BlobRef) -> usize {
+        self.refcounts
+            .get(&(blob.hash, blob.len))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn in_flight_count(&self, blob: &BlobRef) -> usize {
+        self.in_flight
+            .get(&(blob.hash, blob.len))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// RAII guard keeping `in_flight` refcount claims alive while `pin_inner`
+/// and delta-log persistence run outside `pin_refs` and partition locks.
+struct InFlightPins<'a> {
+    pin_refs: &'a Mutex<PinRefs>,
+    claimed: Vec<BlobKey>,
+}
+
+impl<'a> InFlightPins<'a> {
+    fn acquire(pin_refs: &'a Mutex<PinRefs>, groups: &[(&[u8], &[BlobRef])]) -> Self {
+        let mut claimed = Vec::new();
+        for &(_, blobs) in groups {
+            for blob in blobs {
+                claimed.push((blob.hash, blob.len));
+            }
+        }
+        if !claimed.is_empty() {
+            let mut refs = pin_refs.lock().unwrap_or_else(|e| e.into_inner());
+            for &key in &claimed {
+                *refs.in_flight.entry(key).or_insert(0) += 1;
+            }
+        }
+        Self { pin_refs, claimed }
+    }
+
+    fn commit_and_release(mut self, newly_added: Vec<BlobKey>) {
+        if newly_added.is_empty() && self.claimed.is_empty() {
+            return;
+        }
+        let mut refs = self.pin_refs.lock().unwrap_or_else(|e| e.into_inner());
+        for key in newly_added {
+            *refs.refcounts.entry(key).or_insert(0) += 1;
+        }
+        for key in self.claimed.drain(..) {
+            crate::pins::dec_ref(&mut refs.in_flight, key);
+        }
+    }
+}
+
+impl Drop for InFlightPins<'_> {
+    fn drop(&mut self) {
+        if self.claimed.is_empty() {
+            return;
+        }
+        let mut refs = self.pin_refs.lock().unwrap_or_else(|e| e.into_inner());
+        for key in self.claimed.drain(..) {
+            crate::pins::dec_ref(&mut refs.in_flight, key);
+        }
+    }
 }
 
 /// What `expiry.time` holds. The latest time there is, [`HELD_FOR_GOOD`],
@@ -1636,6 +1811,32 @@ impl Shared {
         self.shards[index].exists(&blob_name(blob))
     }
 
+    fn pin_refs(&self) -> MutexGuard<'_, PinRefs> {
+        self.pin_refs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn partition_pins(&self, partition: PartitionId) -> io::Result<Arc<Mutex<PartitionPins>>> {
+        let mut map = self
+            .pin_partitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(&partition) {
+            return Ok(Arc::clone(entry));
+        }
+        let unit = check_write_unit(self.root.write_unit())?;
+        let entry = Arc::new(Mutex::new(PartitionPins::new(unit)));
+        map.insert(partition, Arc::clone(&entry));
+        Ok(entry)
+    }
+
+    fn existing_partition_pins(&self, partition: PartitionId) -> Option<Arc<Mutex<PartitionPins>>> {
+        self.pin_partitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&partition)
+            .cloned()
+    }
+
     fn released(&self) -> MutexGuard<'_, HashMap<BlobRef, Timestamp>> {
         self.released.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1808,6 +2009,7 @@ impl FileBlobStore {
                 is_write_name(name)
                     || is_pinned_tmp(name)
                     || is_pin_keys_tmp(name)
+                    || is_pin_log_tmp(name)
                     || is_sync_tmp(name)
                     || *name == SWEPT_TMP
                     || *name == JOINED_TMP
@@ -1890,13 +2092,56 @@ impl FileBlobStore {
                 staged.quarantined.insert(blob, expires);
             }
         }
-        let mut pin_keys = PinKeyTable::default();
+        let dir_unit = check_write_unit(dir.write_unit())?;
+        let mut pin_partition_ids = BTreeSet::new();
         for name in &listed {
-            if let Some(partition) = parse_pin_keys_name(name)
-                && let Some(bytes) = read_all_bytes(&*dir, name)?
+            if let Some(partition) = parse_pin_keys_name(name).or_else(|| parse_pin_log_name(name))
             {
-                let entries = decode_entries(&bytes)?;
-                pin_keys.load_partition(partition, entries);
+                pin_partition_ids.insert(partition);
+            }
+        }
+        let mut pin_partitions = HashMap::new();
+        let mut pin_refs = PinRefs::default();
+        for partition in pin_partition_ids {
+            let mut set = PartitionPinSet::default();
+            let bin_name = pin_keys_name(partition);
+            if let Some(bytes) = read_all_bytes(&*dir, &bin_name)? {
+                set = PartitionPinSet::from_entries(decode_entries(&bytes)?);
+            }
+            let log_name = pin_log_name(partition);
+            let mut log_file = None;
+            let mut log_len = 0u64;
+            let mut log_unit = dir_unit;
+            if let Some(bytes) = read_all_bytes(&*dir, &log_name)? {
+                let replay = replay_pin_log(&bytes, &mut set)?;
+                if replay.unit < dir_unit {
+                    write_atomic_bytes(&*dir, &pin_keys_tmp(partition), &bin_name, &set.encode())?;
+                    remove_if_present(&*dir, &log_name)?;
+                    dir.sync()?;
+                } else {
+                    let mut file = dir.open(&log_name)?;
+                    if replay.valid_len < bytes.len() as u64 {
+                        file.set_len(replay.valid_len)?;
+                        file.sync()?;
+                    }
+                    log_len = replay.valid_len;
+                    log_unit = replay.unit;
+                    log_file = Some(file);
+                }
+            }
+            for &(_, hash, len) in set.entries() {
+                *pin_refs.refcounts.entry((hash, len)).or_insert(0) += 1;
+            }
+            if !set.is_empty() || log_file.is_some() {
+                pin_partitions.insert(
+                    partition,
+                    Arc::new(Mutex::new(PartitionPins {
+                        set,
+                        log_file,
+                        log_len,
+                        log_unit,
+                    })),
+                );
             }
         }
         let swept = match read_mark(&*dir, SWEPT, SWEPT_MAGIC)? {
@@ -1915,7 +2160,9 @@ impl FileBlobStore {
             Mark::Holds(at) => Expiry::Known(at),
             Mark::Missing => Expiry::Unknown {
                 root_empty: !listed.iter().any(|name| {
-                    parse_staged(name).is_some() || parse_pin_keys_name(name).is_some()
+                    parse_staged(name).is_some()
+                        || parse_pin_keys_name(name).is_some()
+                        || parse_pin_log_name(name).is_some()
                 }),
             },
             Mark::Damaged => {
@@ -1960,7 +2207,8 @@ impl FileBlobStore {
             staged: Mutex::new(staged),
             settled: Condvar::new(),
             swept: Mutex::new(swept),
-            pin_keys: Mutex::new(pin_keys),
+            pin_partitions: Mutex::new(pin_partitions),
+            pin_refs: Mutex::new(pin_refs),
             released: Mutex::new(released),
             expiry: Mutex::new(expiry),
             added: Mutex::new(HashMap::new()),
@@ -2723,16 +2971,11 @@ impl FileBlobStore {
         })
     }
 
-    /// Marks each blob of `orphans` whose last pin `table` has dropped as
+    /// Marks each blob of `orphans` whose committed pin count is still zero as
     /// released, held until the later of `at` and the time in
-    /// `expiry.time`, unless that is [`HELD_FOR_GOOD`]. Called holding
-    /// `pin_keys`.
-    fn hold_orphans(
-        &self,
-        table: &PinKeyTable,
-        orphans: &[BlobRef],
-        at: Timestamp,
-    ) -> io::Result<()> {
+    /// `expiry.time`, unless that is [`HELD_FOR_GOOD`]. Called holding the
+    /// releasing partition's pin mutex.
+    fn hold_orphans(&self, orphans: &[BlobRef], at: Timestamp) -> io::Result<()> {
         let shared = &*self.shared;
         let mut released = shared.released();
         let mark = shared.known_expiry(&mut shared.expiry())?;
@@ -2742,7 +2985,7 @@ impl FileBlobStore {
         let until = Timestamp(at.0.max(mark));
         let mut changed = false;
         for blob in orphans {
-            if table.pin_count(blob) != 0 || !shared.in_place(blob)? {
+            if shared.pin_refs().pin_count(blob) != 0 || !shared.in_place(blob)? {
                 continue;
             }
             match released.get(blob).copied() {
@@ -2772,11 +3015,11 @@ impl FileBlobStore {
     /// Removes at most `max` released blobs held until before `before`,
     /// those held until the earliest first and, among equals, in the order
     /// of their names, and returns how many it removed. A blob pinned again
-    /// meanwhile is kept for good instead. Called holding no staged blob
-    /// busy, since it takes `pin_keys`.
+    /// meanwhile is kept for good instead, and one with an in-flight pin is
+    /// skipped so a later sweep handles it. Called holding no staged blob
+    /// busy and no partition pin mutex.
     fn sweep_released(&self, before: Timestamp, max: usize) -> io::Result<usize> {
         let shared = &*self.shared;
-        let table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
         let mut released = shared.released();
         let mut due: Vec<(Timestamp, BlobRef)> = released
             .iter()
@@ -2792,28 +3035,36 @@ impl FileBlobStore {
             due.truncate(max);
         }
         due.sort_unstable_by_key(order);
-        let gone: Vec<&(Timestamp, BlobRef)> = due
-            .iter()
-            .filter(|(_, blob)| table.pin_count(blob) == 0)
-            .collect();
-        if !gone.is_empty() {
-            let mut swept = shared.swept();
-            if *swept < before.0 {
-                write_mark(&*shared.root, SWEPT_TMP, SWEPT, SWEPT_MAGIC, before.0)?;
-                *swept = before.0;
-            }
-        }
+        let mut gone = Vec::new();
+        let mut clear_marks = Vec::new();
         let mut touched = BTreeSet::new();
-        for (_, blob) in &gone {
-            let shard = blob.hash[0] as usize;
-            {
-                let mut names = shared.names_write(shard);
-                remove_if_present(&*shared.shards[shard], &blob_name(blob))?;
-                if let Some(listed) = &mut names.listed {
-                    listed.remove(blob);
+        {
+            let refs = shared.pin_refs();
+            for &(until, blob) in &due {
+                let count = refs.pin_count(&blob);
+                if count == 0 && refs.in_flight_count(&blob) == 0 {
+                    gone.push((until, blob));
+                    clear_marks.push((until, blob));
+                } else if count > 0 {
+                    clear_marks.push((until, blob));
                 }
             }
-            touched.insert(shard);
+            if !gone.is_empty() {
+                let mut swept = shared.swept();
+                if *swept < before.0 {
+                    write_mark(&*shared.root, SWEPT_TMP, SWEPT, SWEPT_MAGIC, before.0)?;
+                    *swept = before.0;
+                }
+            }
+            for &(_, blob) in &gone {
+                let shard = blob.hash[0] as usize;
+                let mut names = shared.names_write(shard);
+                remove_if_present(&*shared.shards[shard], &blob_name(&blob))?;
+                if let Some(listed) = &mut names.listed {
+                    listed.remove(&blob);
+                }
+                touched.insert(shard);
+            }
         }
         // Each subdirectory is synced before the marks go, so that a crash
         // does not leave for good a blob that was to go. A mark left beside
@@ -2827,11 +3078,13 @@ impl FileBlobStore {
         if !gone.is_empty() {
             shared.replaced.fetch_add(1, Ordering::SeqCst);
         }
-        for (until, blob) in &due {
-            remove_if_present(&*shared.root, &released_name(*until, blob))?;
-            released.remove(blob);
+        for &(until, blob) in &clear_marks {
+            remove_if_present(&*shared.root, &released_name(until, &blob))?;
+            released.remove(&blob);
         }
-        shared.root.sync()?;
+        if !gone.is_empty() || !clear_marks.is_empty() {
+            shared.root.sync()?;
+        }
         Ok(gone.len())
     }
 
@@ -3304,38 +3557,97 @@ impl BlobStore for FileBlobStore {
         blobs: &[BlobRef],
         out: &mut Vec<BlobPin>,
     ) -> Result<(), StoreError> {
-        // Hold `pin_keys` across both blob promotion/confirmation and the
-        // pin-table update, so that a concurrent release or sweep cannot
-        // take a blob between the pin confirming it and the table recording
-        // the new pin (lock order: `pin_keys` -> `staged` / `names` /
-        // `synced` / `released`).
+        self.pin_batch_for_keys(partition, &[(placement_key, blobs)], out)
+    }
+
+    fn pin_batch_for_keys(
+        &mut self,
+        partition: PartitionId,
+        groups: &[(&[u8], &[BlobRef])],
+        out: &mut Vec<BlobPin>,
+    ) -> Result<(), StoreError> {
         let shared = self.shared.clone();
-        let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
-        let start = out.len();
-        self.pin_inner(blobs, out)?;
         if shared.failed() {
             return Err(stopped());
         }
-        let mut changed = false;
-        for (blob, found) in blobs.iter().zip(&out[start..]) {
-            if matches!(found, BlobPin::Pinned | BlobPin::Kept) {
-                changed |= table.insert(partition, placement_key, *blob)?;
+        for &(pk, blobs) in groups {
+            if !blobs.is_empty() {
+                check_placement_key_len(pk)?;
             }
         }
-        if changed {
-            let encoded = table.encode_partition(partition);
-            if let Err(e) = write_atomic_bytes(
-                &*shared.root,
-                &pin_keys_tmp(partition),
-                &pin_keys_name(partition),
-                &encoded,
-            ) {
+        let owned_flat;
+        let all_blobs: &[BlobRef] = if let &[(_, only)] = groups {
+            only
+        } else {
+            let mut flat = Vec::new();
+            for &(_, blobs) in groups {
+                flat.extend_from_slice(blobs);
+            }
+            owned_flat = flat;
+            &owned_flat
+        };
+        if all_blobs.is_empty() {
+            return Ok(());
+        }
+        // Keep in-flight claims across `pin_inner` and delta-log persistence
+        // so `pin_inner` shard promotion/sync runs outside partition locks
+        // without racing against `release_placement_key_at` or `sweep_released`.
+        let in_flight = InFlightPins::acquire(&shared.pin_refs, groups);
+        let start = out.len();
+        self.pin_inner(all_blobs, out)?;
+        if shared.failed() {
+            return Err(stopped());
+        }
+        let partition_lock = match shared.partition_pins(partition) {
+            Ok(lock) => lock,
+            Err(e) => {
                 shared.stop();
                 return Err(e.into());
             }
+        };
+        let mut pins = partition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.failed() {
+            return Err(stopped());
         }
-        // A released blob a fact names again is kept for good again.
-        let named = blobs
+        let mut cursor = 0usize;
+        let mut newly_added = Vec::new();
+        let mut added_blobs = Vec::new();
+        let mut group_ranges = Vec::new();
+        for &(pk, blobs) in groups {
+            let group_start = added_blobs.len();
+            for (blob, found) in blobs
+                .iter()
+                .zip(&out[start + cursor..start + cursor + blobs.len()])
+            {
+                if matches!(found, BlobPin::Pinned | BlobPin::Kept) && pins.set.insert(pk, *blob)? {
+                    newly_added.push((blob.hash, blob.len));
+                    added_blobs.push(*blob);
+                }
+            }
+            if added_blobs.len() > group_start {
+                group_ranges.push((pk, group_start, added_blobs.len()));
+            }
+            cursor += blobs.len();
+        }
+        if !group_ranges.is_empty() {
+            let ops: Vec<PinLogOp<'_>> = group_ranges
+                .iter()
+                .map(|&(pk, gstart, gend)| PinLogOp::InsertGroup {
+                    key: pk,
+                    blobs: &added_blobs[gstart..gend],
+                })
+                .collect();
+            if let Err(e) = pins.append_and_maybe_compact(&*shared.root, partition, &ops) {
+                shared.stop();
+                return Err(e);
+            }
+        }
+        // Promote newly added pins into `refcounts` and release `in_flight`
+        // under one lock so `refcounts + in_flight` never dips to zero.
+        in_flight.commit_and_release(newly_added);
+        // Clear any released mark while holding this partition's mutex so a
+        // later release on the same partition cannot be undone.
+        let named = all_blobs
             .iter()
             .zip(&out[start..])
             .filter(|(_, found)| matches!(found, BlobPin::Pinned | BlobPin::Kept))
@@ -3369,44 +3681,52 @@ impl BlobStore for FileBlobStore {
         if shared.failed() {
             return Err(stopped());
         }
-        // Hold `pin_keys` across the release, so that no concurrent
-        // `pin_for_key` records a pin between the table dropping the last
-        // pin of a blob and the blob being marked as released.
-        let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(partition_lock) = shared.existing_partition_pins(partition) else {
+            return Ok(0);
+        };
+        let mut pins = partition_lock.lock().unwrap_or_else(|e| e.into_inner());
         if shared.failed() {
             return Err(stopped());
         }
-        let (removed, orphans) = table.release_placement_key(partition, placement_key);
-        // The marks first: a crash before the table is written leaves the
+        let removed_blobs = pins.set.release_key(placement_key);
+        if removed_blobs.is_empty() {
+            return Ok(0);
+        }
+        let removed = removed_blobs.len();
+        let mut orphans = Vec::new();
+        {
+            let mut refs = shared.pin_refs();
+            for blob in &removed_blobs {
+                if crate::pins::dec_ref(&mut refs.refcounts, (blob.hash, blob.len)) {
+                    orphans.push(*blob);
+                }
+            }
+        }
+        // The marks first: a crash before the delta log is written leaves the
         // pins in place, and the release is done again from the log.
         if !orphans.is_empty()
-            && let Err(e) = self.hold_orphans(&table, &orphans, at)
+            && let Err(e) = self.hold_orphans(&orphans, at)
         {
             shared.stop();
             return Err(e.into());
         }
-        if removed > 0 {
-            let encoded = table.encode_partition(partition);
-            if let Err(e) = write_atomic_bytes(
-                &*shared.root,
-                &pin_keys_tmp(partition),
-                &pin_keys_name(partition),
-                &encoded,
-            ) {
-                shared.stop();
-                return Err(e.into());
-            }
+        if let Err(e) = pins.append_and_maybe_compact(
+            &*shared.root,
+            partition,
+            &[PinLogOp::ReleaseKey { key: placement_key }],
+        ) {
+            shared.stop();
+            return Err(e);
         }
         Ok(removed)
     }
 
     fn pin_entries_snapshot(&self, partition: PartitionId) -> Result<Vec<u8>, StoreError> {
-        let table = self
-            .shared
-            .pin_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Ok(table.encode_partition(partition))
+        let Some(partition_lock) = self.shared.existing_partition_pins(partition) else {
+            return Ok(encode_entries(&BTreeSet::new()));
+        };
+        let pins = partition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(pins.set.encode())
     }
 
     /// Pins every blob staged when it is called, a batch at a time. See the
@@ -3517,8 +3837,7 @@ impl BlobStore for FileBlobStore {
         for (blob, expires) in expired_corrupt {
             let _ = remove_if_present(&*shared.root, &corrupt_staged_name(expires, &blob));
         }
-        // The released blobs once no staged blob is held busy any more,
-        // since a pin waiting for one may hold `pin_keys`.
+        // The released blobs once no staged blob is held busy any more.
         if failure.is_none() && removed < max {
             match self.sweep_released(before, max - removed) {
                 Ok(gone) => removed += gone,
@@ -4742,6 +5061,7 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
             || is_write_name(&name)
             || is_pinned_tmp(&name)
             || is_pin_keys_tmp(&name)
+            || is_pin_log_tmp(&name)
             || is_sync_tmp(&name)
         {
             report.findings.push(BlobFinding::new(
@@ -4756,6 +5076,30 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
                         report.pinned_marks_checked += 1;
                         report.bytes_checked += bytes.len() as u64;
                     }
+                    Err(other) => {
+                        report
+                            .findings
+                            .push(BlobFinding::new(name, 0, other.to_string()))
+                    }
+                },
+                Ok(None) => {}
+                Err(StoreError::Io(e)) => return Err(e),
+                Err(other) => report
+                    .findings
+                    .push(BlobFinding::new(name, 0, other.to_string())),
+            }
+        } else if parse_pin_log_name(&name).is_some() {
+            match read_all_bytes(dir, &name) {
+                Ok(Some(bytes)) => match replay_pin_log(&bytes, &mut PartitionPinSet::default()) {
+                    Ok(info) if info.valid_len == bytes.len() as u64 => {
+                        report.pinned_marks_checked += 1;
+                        report.bytes_checked += bytes.len() as u64;
+                    }
+                    Ok(info) => report.findings.push(BlobFinding::new(
+                        name,
+                        info.valid_len,
+                        "pin log has a torn or corrupt tail",
+                    )),
                     Err(other) => {
                         report
                             .findings
@@ -8014,7 +8358,8 @@ mod tests {
         // with no record of their pins.
         let root = disk.dir("b");
         let _ = root.remove("expiry.time");
-        root.remove(&pin_keys_name(0)).unwrap();
+        let _ = remove_if_present(&*root, &pin_keys_name(0));
+        let _ = remove_if_present(&*root, &pin_log_name(0));
         let mut store = FileBlobStore::open(root, BlobConfig::default()).unwrap();
         out.clear();
         store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();

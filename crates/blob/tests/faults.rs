@@ -2135,7 +2135,7 @@ fn out_of_space_on_temp_upload_refuses_with_full_without_stopping_store() {
     let keep_bytes = b"keep-me-forever".to_vec();
     let keep = put(&mut store, &keep_bytes);
 
-    let expiring_bytes = vec![0x5au8; 4096];
+    let expiring_bytes = vec![0x5au8; 12_288];
     let id = store.begin().expect("begin expiring");
     store.write(id, &expiring_bytes).expect("write expiring");
     let expiring = store

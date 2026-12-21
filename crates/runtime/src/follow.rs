@@ -22,12 +22,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use zr_cluster::{SnapDone, SnapInstallOutcome};
 use zr_core::{
-    App, CodecError, LogAnchor, LogError, LogReader, Lsn, PartitionId, Projection, StateStore,
-    StoreError, Submitted, Timestamp, ViewBatch, ViewRead, ViewReader, ViewStore,
+    App, CodecError, LogAnchor, LogError, LogReader, Lsn, PartitionId, PartitionRule, Projection,
+    StateStore, StoreError, Submitted, Timestamp, ViewBatch, ViewRead, ViewReader, ViewStore,
 };
 use zr_engine::{
-    CatchUpFollower, Core, EngineError, Follower, Replica, SharedView, SinkLead, ViewFollower,
+    CatchUpFollower, Core, EngineError, Follower, IdemStoreFactory, Replica, SharedView, SinkLead,
+    TimerStoreFactory, ViewFollower,
 };
 use zr_io::Dir;
 use zr_state::DiskStore;
@@ -39,6 +41,7 @@ use zr_state::merge::{
 };
 use zr_state::reader::default_export_bytes;
 use zr_state::run::RunError;
+use zr_state::transfer::{InstallCleanup, ReceiverError};
 use zr_store::MemViewStore;
 
 use crate::admin::MembershipError;
@@ -46,6 +49,7 @@ use crate::admin::MembershipError;
 use crate::catchup::deliver;
 use crate::config::RuntimeConfig;
 use crate::error::RuntimeError;
+use crate::events::{EventKind, EventLevel};
 use crate::group::{self, StandbyStart};
 use crate::load::{
     CHECKPOINTS, DiskTablesLink, FollowerTables, SharedDeviceState, StateScrubNotice,
@@ -56,6 +60,7 @@ use crate::scrub::Paced;
 use crate::shared::{Shared, later};
 use crate::stats::{FollowerKind, FollowerLag};
 use crate::system::{SystemEvent, set_of};
+use crate::transfer::{PartitionTransferHandle, TransferDriverError};
 use crate::watch;
 
 /// How long a follower that failed waits before it tries again.
@@ -1519,7 +1524,17 @@ pub(crate) struct DiskStandby<A: App> {
     dispatched_pieces: BTreeMap<Piece, PlannedPiece>,
     withheld_pieces: Vec<(PlannedPiece, Instant)>,
     device: Option<Arc<SharedDeviceState>>,
+    partition_rule: PartitionRule,
+    timer_factory: Option<TimerStoreFactory>,
+    idem_factory: Option<IdemStoreFactory>,
+    need_peer_snapshot: bool,
+    l0_hard: u64,
+    pending_seal_notes: BTreeMap<u64, SealNote>,
+    transfer: Option<Arc<PartitionTransferHandle>>,
+    is_group: bool,
 }
+
+type SealNote = (Lsn, Timestamp, Vec<(u32, Lsn, u64)>, (u64, bool));
 
 impl<A: App> Drop for DiskStandby<A> {
     fn drop(&mut self) {
@@ -1575,7 +1590,54 @@ impl<A: App> DiskStandby<A> {
             dispatched_pieces: BTreeMap::new(),
             withheld_pieces: Vec::new(),
             device: None,
+            partition_rule: PartitionRule::default(),
+            timer_factory: None,
+            idem_factory: None,
+            need_peer_snapshot: false,
+            l0_hard: cfg.disk_state.as_ref().map_or(16, |d| d.l0_hard),
+            pending_seal_notes: BTreeMap::new(),
+            transfer: None,
+            is_group: false,
         }
+    }
+
+    /// Configures group-mode metadata, factories, transfer handle, and D376
+    /// peer-repair gating on this disk standby.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn configure_group(
+        &mut self,
+        partition_rule: PartitionRule,
+        timer_factory: Option<TimerStoreFactory>,
+        idem_factory: Option<IdemStoreFactory>,
+        need_peer_snapshot: bool,
+        transfer: Option<Arc<PartitionTransferHandle>>,
+    ) {
+        self.partition_rule = partition_rule;
+        self.timer_factory = timer_factory;
+        self.idem_factory = idem_factory;
+        self.need_peer_snapshot = need_peer_snapshot;
+        self.transfer = transfer;
+        self.is_group = true;
+    }
+
+    pub(crate) fn need_peer_snapshot(&self) -> bool {
+        self.need_peer_snapshot
+    }
+
+    pub(crate) fn core(&self) -> &Core<A> {
+        &self.core
+    }
+
+    pub(crate) fn store_mut(&mut self) -> &mut DiskStore {
+        &mut self.store
+    }
+
+    pub(crate) fn clear_dirty_version(&mut self) {
+        self.dirty_version = false;
+    }
+
+    pub(crate) fn apply_batch_for_copy(&mut self) -> (bool, Option<String>, Option<LogError>) {
+        self.apply_batch(DISK_APPLY_BATCH)
     }
 
     fn pieces_busy(&self) -> bool {
@@ -1640,7 +1702,7 @@ impl<A: App> DiskStandby<A> {
         }
     }
 
-    fn applied(&self) -> Lsn {
+    pub(crate) fn applied(&self) -> Lsn {
         self.core.applied()
     }
 
@@ -1656,19 +1718,22 @@ impl<A: App> DiskStandby<A> {
         self.newest_sealed_lsn
     }
 
-    fn duplicate_core(&mut self) -> Result<Core<A>, String> {
+    pub(crate) fn duplicate_core(&mut self) -> Result<Core<A>, String> {
         if !self.core.snapshot_kernel(&mut self.small_buf) {
             return Err("application does not support kernel snapshots".to_string());
         }
-        let mut copy = Core::restore(
+        let mut copy = Core::restore_with_aux_factories(
             self.core.app().clone(),
             self.partition,
             self.idem_entries,
             self.idem_bytes,
             self.core.applied(),
             &self.small_buf,
+            self.timer_factory.clone(),
+            self.idem_factory.clone(),
         )
         .map_err(|e| e.to_string())?;
+        copy.set_partition_rule(self.partition_rule);
         copy.set_idem_legacy_max_records(self.legacy_max);
         Ok(copy)
     }
@@ -1708,6 +1773,7 @@ impl<A: App> DiskStandby<A> {
             store,
             reader,
             small_buf,
+            pending_seal_notes,
             ..
         } = self;
         let mut applied_any = false;
@@ -1734,7 +1800,8 @@ impl<A: App> DiskStandby<A> {
             let plen = payload.len() as u64;
             store.record_log_write(plen);
             read_bytes = read_bytes.saturating_add(plen);
-            let small = if store.will_freeze_checkpoint() {
+            let will_cp = store.will_freeze_checkpoint();
+            let small = if will_cp {
                 if !core.snapshot_kernel(small_buf) {
                     let detail = "application does not support kernel snapshots".to_string();
                     fatal = Some(detail.clone());
@@ -1744,7 +1811,20 @@ impl<A: App> DiskStandby<A> {
             } else {
                 Vec::new()
             };
-            let _ = store.end_record(small);
+            if let Some(boundary) = store.end_record(small)
+                && will_cp
+            {
+                let rof = core.read_only_fence();
+                pending_seal_notes.insert(
+                    boundary,
+                    (
+                        lsn,
+                        core.at(),
+                        core.incarnations().to_vec(),
+                        (rof.current_epoch(), rof.is_fenced()),
+                    ),
+                );
+            }
             applied_any = true;
             if store.must_wait() {
                 // Stop reading further records immediately once frozen tables or
@@ -2464,7 +2544,17 @@ impl<A: App> PartFollowers<A> {
             self.report(shared);
         });
         if let Err(text) = dropped {
-            self.set_note(shared, THREAD, Some(format!("panicked: {text}")));
+            let reason = format!("panicked: {text}");
+            self.set_note(shared, THREAD, Some(reason.clone()));
+            shared.emit_event(
+                EventLevel::Error,
+                Some(self.partition),
+                EventKind::ComponentStopped {
+                    component: "follower",
+                    id: Some(self.partition),
+                    reason: &reason,
+                },
+            );
         }
     }
 
@@ -2531,6 +2621,14 @@ impl<A: App> PartFollowers<A> {
         self.set_note(shared, &name, Some(format!("out of service: {reason}")));
         if !already {
             shared.views_out_of_service.fetch_add(1, Ordering::Release);
+            shared.emit_event(
+                EventLevel::Error,
+                Some(self.partition),
+                EventKind::ViewOutOfService {
+                    view: &name,
+                    reason: &reason,
+                },
+            );
         }
     }
 
@@ -2589,7 +2687,35 @@ impl<A: App> PartFollowers<A> {
     /// replica's snapshot horizon so it seeds again from a peer if needed.
     fn sync_boundaries(&mut self, shared: &Shared<A>) -> Result<bool, EngineError> {
         let part = &shared.parts[self.partition as usize];
-        let (Some(begin), Some(inbox)) = (&self.restart, part.group.get()) else {
+        let Some(inbox) = part.group.get() else {
+            return Ok(false);
+        };
+        if let Some(ds) = &mut self.disk_standby {
+            let generation = inbox.boundaries_gen();
+            if generation == self.boundaries_gen {
+                return Ok(false);
+            }
+            let chosen = inbox.boundaries();
+            if chosen.is_empty() {
+                self.boundaries_gen = generation;
+                return Ok(false);
+            }
+            if ds.core.check_snapshot_against(&chosen).is_ok() {
+                self.boundaries_gen = generation;
+                return Ok(false);
+            }
+            inbox.note_snapshot_discarded();
+            ds.pending_seal_notes.clear();
+            ds.need_peer_snapshot = true;
+            inbox.reset_newest(Lsn::ZERO, true);
+            if ds.newest_sealed_lsn > Lsn::ZERO {
+                inbox.request_erasure_snapshot_at(ds.newest_sealed_lsn);
+            }
+            part.wake();
+            self.boundaries_gen = generation;
+            return Ok(true);
+        }
+        let Some(begin) = &self.restart else {
             return Ok(false);
         };
         let generation = inbox.boundaries_gen();
@@ -2789,7 +2915,11 @@ impl<A: App> PartFollowers<A> {
         {
             link.set_health(ds.store.health());
         }
-        part.report_stop(reason.clone());
+        if let Some(inbox) = part.group.get() {
+            inbox.standby_failed(reason.clone());
+        } else {
+            part.report_stop(reason.clone());
+        }
         part.wake();
         self.set_note(shared, SNAPSHOTS, Some(reason));
     }
@@ -2814,6 +2944,21 @@ impl<A: App> PartFollowers<A> {
         let mut transient_fail = false;
         let mut made_clean_progress = false;
         let mut sealed_new = false;
+        let mut needs_peer_repair = false;
+        let mut newest_sealed_for_repair = Lsn::ZERO;
+        let mut sealed_note: Option<SealNote> = None;
+        let mut installed_report: Option<(
+            u64,
+            zr_cluster::SnapId,
+            SnapInstallOutcome,
+            Option<SealNote>,
+        )> = None;
+        let group_inbox = shared.parts[self.partition as usize].group.get();
+        let pending_cancel = group_inbox.is_some_and(|i| i.take_snap_cancel());
+        let pending_install = group_inbox.and_then(|i| i.take_snap_install());
+        let admission_bounded = shared.parts[self.partition as usize]
+            .leads
+            .load(Ordering::Relaxed);
         let (before, after, log_last);
 
         {
@@ -2886,6 +3031,8 @@ impl<A: App> PartFollowers<A> {
                             Ok(RepairDisposition::NeedsPeer { file, reason, .. }) => {
                                 ds.had_sticky_note = true;
                                 ds.had_transient_note = false;
+                                needs_peer_repair = true;
+                                newest_sealed_for_repair = ds.newest_sealed_lsn;
                                 note_update = Some(Some(format!(
                                     "run file {file} requires peer repair: {reason}"
                                 )));
@@ -3145,7 +3292,112 @@ impl<A: App> PartFollowers<A> {
                     }
                 }
 
-                if stop_reason.is_none() && !waits {
+                if stop_reason.is_none()
+                    && pending_cancel
+                    && let Some(ref xfer) = ds.transfer
+                {
+                    let _ = xfer.cancel_receive(&mut ds.store);
+                    progress = true;
+                }
+
+                if stop_reason.is_none()
+                    && let Some((req_id, id)) = pending_install
+                    && let Some(ref xfer) = ds.transfer
+                {
+                    ds.store.set_reader_pins(tables.collect_disk_pins());
+                    match xfer.install_received(
+                        &mut ds.store,
+                        shared.clock.as_ref(),
+                        InstallCleanup::PruneSuperseded,
+                    ) {
+                        Ok(outcome) => {
+                            let new_pos = Lsn(outcome.position);
+                            match Core::restore_with_aux_factories(
+                                ds.core.app().clone(),
+                                ds.partition,
+                                ds.idem_entries,
+                                ds.idem_bytes,
+                                new_pos,
+                                &outcome.small,
+                                ds.timer_factory.clone(),
+                                ds.idem_factory.clone(),
+                            ) {
+                                Ok(mut new_core) => {
+                                    new_core.set_partition_rule(ds.partition_rule);
+                                    new_core.set_idem_legacy_max_records(ds.legacy_max);
+                                    let rof = new_core.read_only_fence();
+                                    let meta = (
+                                        new_pos,
+                                        new_core.at(),
+                                        new_core.incarnations().to_vec(),
+                                        (rof.current_epoch(), rof.is_fenced()),
+                                    );
+                                    ds.core = new_core;
+                                    ds.dispatched_pieces.clear();
+                                    ds.withheld_pieces.clear();
+                                    ds.pending_seal_notes.clear();
+                                    ds.last_sealed_boundary = outcome.boundary;
+                                    ds.newest_sealed_lsn = new_pos;
+                                    ds.need_peer_snapshot = false;
+                                    ds.dirty_version = false;
+                                    if ds.had_sticky_note
+                                        && ds.store.damage_tracker().marks().is_empty()
+                                    {
+                                        ds.had_sticky_note = false;
+                                        note_update = Some(None);
+                                    }
+                                    let fresh_ver = Arc::new(
+                                        ds.store.disk_version().with_dir(view_dir_dyn.clone()),
+                                    );
+                                    tables.slot_or_note_disk(fresh_ver);
+                                    let cp_ver = Arc::new(
+                                        ds.store
+                                            .checkpoint_version()
+                                            .with_dir(view_dir_dyn.clone()),
+                                    );
+                                    tables.note_disk_checkpoint(cp_ver);
+                                    ds.store.refresh_incoming_pins();
+                                    progress = true;
+                                    made_clean_progress = true;
+                                    installed_report =
+                                        Some((req_id, id, SnapInstallOutcome::Done, Some(meta)));
+                                }
+                                Err(err) => {
+                                    stop_reason =
+                                        Some(format!("disk checkpoint core restore failed: {err}"));
+                                    installed_report =
+                                        Some((req_id, id, SnapInstallOutcome::Failed, None));
+                                }
+                            }
+                        }
+                        Err(TransferDriverError::Receiver(
+                            ReceiverError::FileVerificationFailed { retry_offset, .. }
+                            | ReceiverError::UntrustedCheckpoint { retry_offset, .. },
+                        )) => {
+                            installed_report = Some((
+                                req_id,
+                                id,
+                                SnapInstallOutcome::Rewind {
+                                    next_offset: retry_offset,
+                                },
+                                None,
+                            ));
+                        }
+                        Err(TransferDriverError::Receiver(
+                            ReceiverError::StorageFull(_) | ReceiverError::InsufficientDiskRoom(_),
+                        ))
+                        | Err(TransferDriverError::NoActiveReceiver) => {
+                            installed_report =
+                                Some((req_id, id, SnapInstallOutcome::Refused, None));
+                        }
+                        Err(err) => {
+                            stop_reason = Some(format!("disk checkpoint install failed: {err}"));
+                            installed_report = Some((req_id, id, SnapInstallOutcome::Failed, None));
+                        }
+                    }
+                }
+
+                if stop_reason.is_none() && !waits && !ds.need_peer_snapshot {
                     let (applied_any, fatal, log_err) = ds.apply_batch(DISK_APPLY_BATCH);
                     if applied_any {
                         progress = true;
@@ -3167,12 +3419,39 @@ impl<A: App> PartFollowers<A> {
                 if let Some(seal) = ds.store.levels().kept_seals().last()
                     && seal.boundary > ds.last_sealed_boundary
                 {
-                    ds.last_sealed_boundary = seal.boundary;
-                    ds.newest_sealed_lsn = Lsn(seal.position);
+                    let boundary = seal.boundary;
+                    let seal_pos = seal.position;
+                    ds.last_sealed_boundary = boundary;
+                    ds.newest_sealed_lsn = Lsn(seal_pos);
                     sealed_new = true;
+                    if let Some(ref xfer) = ds.transfer
+                        && let Some(hash) = ds.store.checkpoint_manager().ring().get(boundary)
+                    {
+                        let _ = xfer.on_local_seal(boundary, hash);
+                    }
+                    sealed_note = ds.pending_seal_notes.remove(&boundary);
+                    ds.pending_seal_notes.retain(|&b, _| b > boundary);
+                    if sealed_note.is_none() && Lsn(seal_pos) == ds.core.applied() {
+                        let rof = ds.core.read_only_fence();
+                        sealed_note = Some((
+                            Lsn(seal_pos),
+                            ds.core.at(),
+                            ds.core.incarnations().to_vec(),
+                            (rof.current_epoch(), rof.is_fenced()),
+                        ));
+                    }
                     let cp_ver =
                         Arc::new(ds.store.checkpoint_version().with_dir(view_dir_dyn.clone()));
                     tables.note_disk_checkpoint(cp_ver);
+                }
+
+                if stop_reason.is_none()
+                    && let Some(ref xfer) = ds.transfer
+                {
+                    if made_clean_progress || sealed_new || installed_report.is_some() {
+                        xfer.sync_store_position(&ds.store);
+                    }
+                    xfer.step_housekeeping(&mut ds.store, now_ns, admission_bounded, ds.l0_hard);
                 }
 
                 if stop_reason.is_none()
@@ -3190,15 +3469,17 @@ impl<A: App> PartFollowers<A> {
 
                 if stop_reason.is_none() {
                     progress |= ds.step_rate_and_background(&disk_link, now_ns);
-                    let applied = ds.applied();
-                    let dir_copy = view_dir_dyn.clone();
-                    progress |= tables.answer_disk_copy(shared, applied, || {
-                        let _ = ds.store.publish();
-                        ds.dirty_version = false;
-                        let copy = ds.duplicate_core()?;
-                        let ver = Arc::new(ds.store.disk_version().with_dir(dir_copy));
-                        Ok((copy, ver))
-                    });
+                    if !ds.is_group {
+                        let applied = ds.applied();
+                        let dir_copy = view_dir_dyn.clone();
+                        progress |= tables.answer_disk_copy(shared, applied, || {
+                            let _ = ds.store.publish();
+                            ds.dirty_version = false;
+                            let copy = ds.duplicate_core()?;
+                            let ver = Arc::new(ds.store.disk_version().with_dir(dir_copy));
+                            Ok((copy, ver))
+                        });
+                    }
                     let wanted = ds.store.wanted() || ds.dirty_version;
                     let dir_pub = view_dir_dyn;
                     progress |= tables.step_disk(shared, now, wanted, || {
@@ -3247,6 +3528,40 @@ impl<A: App> PartFollowers<A> {
         }
 
         let done_at = Instant::now();
+        if let Some(inbox) = group_inbox {
+            let part = &shared.parts[self.partition as usize];
+            let mut wake_part = false;
+            if let Some((req_id, id, outcome, inst_meta)) = installed_report {
+                if let Some((pos, time, incs, rof)) = inst_meta {
+                    inbox.installed_with_fence(pos, time, incs, rof);
+                    inbox.set_standby_applied(pos);
+                }
+                inbox.push_snap_done(SnapDone::Installed {
+                    req_id,
+                    id,
+                    outcome,
+                });
+                wake_part = true;
+            }
+            if after != before {
+                inbox.set_standby_applied(after);
+            }
+            if let Some((lsn, time, incs, rof)) = sealed_note {
+                inbox.saved_with_fence(lsn, time, incs, rof);
+                wake_part = true;
+            }
+            if needs_peer_repair {
+                let is_backup = !part.leads.load(Ordering::Acquire);
+                inbox.reset_newest(Lsn::ZERO, is_backup);
+                if is_backup && newest_sealed_for_repair > Lsn::ZERO {
+                    inbox.request_erasure_snapshot_at(newest_sealed_for_repair);
+                }
+                wake_part = true;
+            }
+            if wake_part {
+                part.wake();
+            }
+        }
         if already_stopped {
             if let Some(note) = note_update {
                 self.set_note(shared, SNAPSHOTS, note);
@@ -4012,6 +4327,9 @@ impl<A: App> PartFollowers<A> {
             if result.is_ok() {
                 self.released = upto;
                 self.damage_passed(shared);
+                if shared.parts[self.partition as usize].group.get().is_some() {
+                    shared.parts[self.partition as usize].wake();
+                }
             }
             return;
         }
@@ -4095,8 +4413,9 @@ impl<A: App> PartFollowers<A> {
             // a copy of the standby.
             let partition = self.partition;
             let standby = self.replica.as_mut();
+            let disk_standby = self.disk_standby.as_mut();
             let tables = self.tables.as_mut();
-            match guarded(|| group::answer_copy(shared, partition, standby, tables)) {
+            match guarded(|| group::answer_copy(shared, partition, standby, disk_standby, tables)) {
                 Ok(moved) => progress |= moved,
                 Err(text) => self.replica_panicked(shared, now, text),
             }

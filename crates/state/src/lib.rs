@@ -66,23 +66,28 @@ pub use disk::{DiskStore, DiskStoreConfig, DiskVersion};
 pub use format::{FORMAT_VERSION, FileId, FormatError, Parity, Settings, TableSettings};
 pub use idem_store::{
     CountingBloomFilter, DEFAULT_BLOOM_PARTITIONS, DEFAULT_BLOOM_SLICE_COUNTERS,
-    DEFAULT_IDEM_RAM_CAPACITY, DEFAULT_IDEM_TTL_MS, IDEM_EXP_END, IDEM_EXP_KEY_LEN,
-    IDEM_EXP_PREFIX, IDEM_KEY_LEN, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit, IdemRecord,
-    TtlIdemConfig, TtlIdemStats, TtlIdempotencyStore, decode_idem_exp_key, decode_idem_key,
-    derive_idem_key_32, encode_idem_exp_key, encode_idem_key, idem_table_spec,
+    DEFAULT_IDEM_PURGE_BATCH, DEFAULT_IDEM_RAM_CAPACITY, DEFAULT_IDEM_TTL_MS, IDEM_EXP_END,
+    IDEM_EXP_KEY_LEN, IDEM_EXP_PREFIX, IDEM_KEY_LEN, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit,
+    IdemRecord, TtlIdemConfig, TtlIdemStats, TtlIdempotencyStore, decode_idem_exp_key,
+    decode_idem_key, derive_idem_key_32, encode_idem_exp_key, encode_idem_key, idem_table_spec,
 };
 pub use mem::{
     DEVICE_RATE_ASSUMED, LOG_ROOM_FACTOR, MemStore, Watch, check_log_room, checkpoint_bound,
 };
 pub use ns_migration::{
+    DEFAULT_EXPORT_PAGE_BYTES, DEFAULT_IMPORT_BATCH_BYTES, DEFAULT_IMPORT_BATCH_ENTRIES,
     DropNamespaceReport, DroppedNamespaces, NS_DATA_HEADER_LEN, NS_DATA_PREFIX,
-    NS_INDEX_HEADER_LEN, NamespaceCompactionReport, NamespaceExportConfig, NamespaceImportReport,
-    NamespaceMigrationError, NamespaceSnapshot, NamespaceSnapshotChunk, NamespaceSnapshotHeader,
-    SealedNamespaceCompactionReport, SealedReclaimReport, WalDeltaEntry, WalDeltaOp,
-    compact_dropping_namespaces, compact_sealed_runs_dropping_namespaces, compute_snapshot_digest,
-    decode_ns_data_key, decode_ns_index_key, decode_ns_internal_key, drop_namespace,
-    encode_ns_data_key, encode_ns_data_tombstone_key, encode_ns_index_key, encode_ns_internal_key,
-    export_namespace_snapshot, export_namespace_snapshot_stream, import_namespace_snapshot,
+    NS_IMPORT_MARKER_END, NS_IMPORT_MARKER_LEN, NS_IMPORT_MARKER_PREFIX, NS_INDEX_HEADER_LEN,
+    NamespaceBatchImporter, NamespaceCompactionReport, NamespaceExportConfig,
+    NamespaceImportOptions, NamespaceImportReport, NamespaceMigrationError, NamespaceSnapshot,
+    NamespaceSnapshotChunk, NamespaceSnapshotHeader, SealedNamespaceCompactionReport,
+    SealedReclaimReport, WalDeltaEntry, WalDeltaOp, compact_dropping_namespaces,
+    compact_sealed_runs_dropping_namespaces, compute_snapshot_digest, decode_ns_data_key,
+    decode_ns_import_marker_key, decode_ns_index_key, decode_ns_internal_key, drop_namespace,
+    encode_ns_data_key, encode_ns_data_tombstone_key, encode_ns_import_marker_key,
+    encode_ns_index_key, encode_ns_internal_key, export_namespace_snapshot,
+    export_namespace_snapshot_stream, export_namespace_snapshot_stream_with_budget,
+    import_namespace_snapshot, import_namespace_snapshot_stream, is_namespace_importing,
     ns_data_prefix, ns_data_scope_prefix, ns_index_prefix, reclaim_dropped_sealed_runs,
     seal_namespace_key_scopes, verify_namespace_snapshot,
 };
@@ -102,16 +107,16 @@ pub use reader::{
 pub use sealed_block::{
     BatchCompactionReport, BlockContext, BlockScope, BlockSealError, BlockSealHeader, BlockSealer,
     DiskStoreSealing, SEALED_BLOCK_OVERHEAD, ScopeCompactionJob, SealedBlocks,
-    SealedCompactionOptions, SealedCompactionOutcome, SealedRun, SealedRunError, SealedRunImage,
-    SetAside, ValueCompaction, ValueCompactionHook, compact_scopes_with_set_aside,
+    SealedCompactionOptions, SealedCompactionOutcome, SealedCursor, SealedRun, SealedRunError,
+    SealedRunImage, SetAside, ValueCompaction, ValueCompactionHook, compact_scopes_with_set_aside,
     compact_sealed_runs, compact_sealed_runs_with,
 };
 pub use timer_wheel::{
     DEFAULT_MAX_PREFETCH_ENTRIES, DEFAULT_PREFETCH_WINDOW_MS, DEFAULT_TIMER_BUDGET_US,
-    DiskTimerWheel, DrainReport, TIMER_ID_INDEX_LEN, TIMER_ID_INDEX_PREFIX, TIMER_KEY_END,
-    TIMER_KEY_LEN, TIMER_KEY_PREFIX, TIMER_TABLE_ID, TimerBudgetConfig, TimerRecord,
-    TimerWheelConfig, decode_timer_id_key, decode_timer_key, decode_timer_namespace,
-    encode_timer_id_key, encode_timer_key, timer_table_spec,
+    DEFAULT_TIMER_PURGE_BATCH, DiskTimerWheel, DrainReport, TIMER_ID_INDEX_LEN,
+    TIMER_ID_INDEX_PREFIX, TIMER_KEY_END, TIMER_KEY_LEN, TIMER_KEY_PREFIX, TIMER_TABLE_ID,
+    TimerBudgetConfig, TimerRecord, TimerWheelConfig, decode_timer_id_key, decode_timer_key,
+    decode_timer_namespace, encode_timer_id_key, encode_timer_key, timer_table_spec,
 };
 pub use version::Version;
 #[doc(hidden)]

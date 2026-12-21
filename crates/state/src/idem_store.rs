@@ -15,7 +15,7 @@
 //! Expired entries are reclaimed both lazily on lookup and in bounded batches
 //! via [`TtlIdempotencyStore::expire_batch`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 
 use sha2::{Digest, Sha256};
@@ -64,6 +64,10 @@ pub const DEFAULT_BLOOM_PARTITIONS: usize = 4;
 /// Default number of 1-byte counters per Bloom partition (64 KiB total across
 /// 4 partitions).
 pub const DEFAULT_BLOOM_SLICE_COUNTERS: usize = 16_384;
+
+/// Default number of primary idempotency entries purged per durable batch
+/// during [`TtlIdempotencyStore::purge_namespace`].
+pub const DEFAULT_IDEM_PURGE_BATCH: usize = 512;
 
 /// Binary value version for spilled idempotency entries.
 const VALUE_VERSION: u8 = 1;
@@ -196,7 +200,7 @@ fn encode_value_into(
     Ok(())
 }
 
-fn decode_value(bytes: &[u8]) -> Result<(u64, Lsn, Vec<u8>), StoreError> {
+pub(crate) fn decode_value(bytes: &[u8]) -> Result<(u64, Lsn, Vec<u8>), StoreError> {
     if bytes.len() < VALUE_HEADER_LEN {
         return Err(StoreError::Corrupt(
             "truncated idempotency spillover value".into(),
@@ -230,7 +234,7 @@ fn decode_value(bytes: &[u8]) -> Result<(u64, Lsn, Vec<u8>), StoreError> {
     ))
 }
 
-fn decode_value_expiry(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn decode_value_expiry(bytes: &[u8]) -> Option<u64> {
     if bytes.len() < VALUE_HEADER_LEN || bytes[0] != VALUE_VERSION {
         return None;
     }
@@ -1386,6 +1390,46 @@ impl TtlIdempotencyStore {
         Ok(by_key.into_values().collect())
     }
 
+    /// Returns sorted `(key_32, slot_idx)` references for every occupied RAM
+    /// ring slot belonging to `namespace_id` without cloning cached replies.
+    pub(crate) fn ring_entries_for_namespace_sorted(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Vec<([u8; 32], usize)> {
+        let mut refs: Vec<([u8; 32], usize)> = self
+            .ring
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                (slot.occupied && slot.namespace_id == namespace_id).then_some((slot.key, idx))
+            })
+            .collect();
+        refs.sort_unstable_by_key(|&(key, _)| key);
+        refs
+    }
+
+    #[inline]
+    pub(crate) fn ring_entry_expiry_at(&self, slot_idx: usize) -> Option<u64> {
+        self.ring
+            .get(slot_idx)
+            .filter(|s| s.occupied)
+            .map(|s| s.expires_at_ms)
+    }
+
+    #[inline]
+    pub(crate) fn ring_entry_at(&self, slot_idx: usize) -> Option<IdemRecord> {
+        self.ring
+            .get(slot_idx)
+            .filter(|s| s.occupied)
+            .map(|s| IdemRecord {
+                namespace_id: s.namespace_id,
+                key_32: s.key,
+                lsn: s.lsn,
+                expires_at_ms: s.expires_at_ms,
+                reply: s.reply.clone(),
+            })
+    }
+
     /// Imports a single [`IdemRecord`] preserving its exact `expires_at_ms` and
     /// `lsn` relative to `now_ms`.
     ///
@@ -1413,17 +1457,215 @@ impl TtlIdempotencyStore {
         Ok(true)
     }
 
-    /// Purges every idempotency entry belonging to `namespace_id` from both
-    /// the hot RAM ring and `zr-state` spillover (including expiry index keys),
-    /// updating the counting Bloom filter without disturbing any other namespace.
+    /// Imports a batch of [`IdemRecord`]s into spillover in bounded durable
+    /// `zr-state` records, preserving each unexpired record's exact
+    /// `expires_at_ms` and `lsn` while keeping the counting Bloom filter and
+    /// expiry index strictly consistent.
     ///
-    /// Returns the total number of RAM and spilled primary entries removed.
+    /// Already-expired records (`expires_at_ms <= now_ms`) are skipped. Returns
+    /// the number of unexpired records written.
+    pub fn import_batch<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        records: &[IdemRecord],
+        now_ms: u64,
+    ) -> Result<usize, StoreError> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let max_entries = (zr_core::limits::RECORD_ENTRIES / 4).max(1);
+        let max_bytes = (zr_core::limits::RECORD_BYTES / 2).max(1);
+        let table = self.config.table;
+        let mut imported = 0usize;
+        let mut start = 0usize;
+
+        while start < records.len() {
+            let mut end = start;
+            let mut batch_entries = 0usize;
+            let mut batch_bytes = 0usize;
+            while end < records.len() {
+                let rec = &records[end];
+                let est_bytes =
+                    IDEM_KEY_LEN + IDEM_EXP_KEY_LEN + VALUE_HEADER_LEN + rec.reply.len();
+                if batch_entries > 0
+                    && (batch_entries >= max_entries
+                        || batch_bytes.saturating_add(est_bytes) > max_bytes)
+                {
+                    break;
+                }
+                if rec.expires_at_ms > now_ms {
+                    batch_entries += 1;
+                    batch_bytes = batch_bytes.saturating_add(est_bytes);
+                }
+                end += 1;
+            }
+
+            let slice = &records[start..end];
+            start = end;
+
+            // Keep only the last occurrence of each `(namespace_id, key_32)` in this sub-batch.
+            let mut last_idx: HashMap<(NamespaceId, [u8; 32]), usize> =
+                HashMap::with_capacity(batch_entries);
+            for (i, rec) in slice.iter().enumerate() {
+                if rec.expires_at_ms > now_ms {
+                    last_idx.insert((rec.namespace_id, rec.key_32), i);
+                }
+            }
+            if last_idx.is_empty() {
+                continue;
+            }
+
+            struct ImportPlan {
+                idx: usize,
+                in_ring: bool,
+                has_overflow: bool,
+                replaced: bool,
+                old_exp: Option<u64>,
+            }
+            let mut plan: Vec<ImportPlan> = Vec::with_capacity(last_idx.len());
+            {
+                let version = store.version();
+                for (i, rec) in slice.iter().enumerate() {
+                    if last_idx.get(&(rec.namespace_id, rec.key_32)) != Some(&i) {
+                        continue;
+                    }
+                    let _ = u32::try_from(rec.reply.len()).map_err(|_| {
+                        StoreError::Invalid("idempotency reply exceeds u32::MAX bytes".into())
+                    })?;
+                    let in_ring = self.find_ram_probe(rec.namespace_id, &rec.key_32).is_ok();
+                    let has_overflow = !in_ring
+                        && self.ram_overflow_count > 0
+                        && self.bloom.may_contain(rec.namespace_id, &rec.key_32)
+                        && {
+                            let ram_k = encode_idem_ram_key(rec.namespace_id, &rec.key_32);
+                            self.scratch_val.clear();
+                            version.get(table, &ram_k, &mut self.scratch_val)?
+                        };
+                    let mut replaced = false;
+                    let mut old_exp = None;
+                    if self.spilled_count > 0
+                        && self.bloom.may_contain(rec.namespace_id, &rec.key_32)
+                    {
+                        let idem_k = encode_idem_key(rec.namespace_id, &rec.key_32);
+                        self.scratch_val.clear();
+                        if version.get(table, &idem_k, &mut self.scratch_val)? {
+                            replaced = true;
+                            old_exp = decode_value_expiry(&self.scratch_val);
+                        }
+                    }
+                    plan.push(ImportPlan {
+                        idx: i,
+                        in_ring,
+                        has_overflow,
+                        replaced,
+                        old_exp,
+                    });
+                }
+            }
+
+            let next_lsn = Lsn(store.position().0.saturating_add(1));
+            {
+                let Some(writer) = store.record_durable(next_lsn) else {
+                    return Err(StoreError::Invalid(
+                        "state store refused batched idempotency import".into(),
+                    ));
+                };
+                for item in &plan {
+                    let rec = &slice[item.idx];
+                    if item.in_ring || item.has_overflow {
+                        writer.delete(table, &encode_idem_ram_key(rec.namespace_id, &rec.key_32));
+                    }
+                    if let Some(prev_exp) = item.old_exp
+                        && prev_exp != rec.expires_at_ms
+                    {
+                        writer.delete(
+                            table,
+                            &encode_idem_exp_key(prev_exp, &rec.key_32, rec.namespace_id),
+                        );
+                    }
+                    encode_value_into(
+                        rec.expires_at_ms,
+                        rec.lsn,
+                        &rec.reply,
+                        &mut self.scratch_val,
+                    )?;
+                    writer.put(
+                        table,
+                        &encode_idem_key(rec.namespace_id, &rec.key_32),
+                        &self.scratch_val,
+                    );
+                    writer.put(
+                        table,
+                        &encode_idem_exp_key(rec.expires_at_ms, &rec.key_32, rec.namespace_id),
+                        &[],
+                    );
+                }
+            }
+            store.commit_durable()?;
+
+            for item in &plan {
+                let rec = &slice[item.idx];
+                if item.in_ring
+                    && let Ok((pos, slot_idx)) = self.find_ram_probe(rec.namespace_id, &rec.key_32)
+                {
+                    let slot_idx = slot_idx as usize;
+                    self.delete_ram_hash_at(pos);
+                    self.ram_reply_bytes = self
+                        .ram_reply_bytes
+                        .saturating_sub(self.ring[slot_idx].reply.len());
+                    self.ring[slot_idx].occupied = false;
+                    self.ring[slot_idx].reply.clear();
+                    self.ram_live -= 1;
+                    self.bloom.remove(rec.namespace_id, &rec.key_32);
+                }
+                if item.has_overflow {
+                    self.ram_overflow_count = self.ram_overflow_count.saturating_sub(1);
+                    self.bloom.remove(rec.namespace_id, &rec.key_32);
+                }
+                if !item.replaced {
+                    self.spilled_count += 1;
+                    self.bloom.insert(rec.namespace_id, &rec.key_32);
+                }
+                self.stats.spilled_total += 1;
+            }
+            imported += plan.len();
+        }
+        Ok(imported)
+    }
+
+    /// Purges every idempotency entry belonging to `namespace_id` from both
+    /// the hot RAM ring and `zr-state` spillover (including expiry index keys)
+    /// in strictly `O(N_tenant)` paged batches without scanning other tenants'
+    /// `idem_exp:` keys, updating the counting Bloom filter without disturbing
+    /// any other namespace.
+    ///
+    /// Returns the total number of RAM, spilled primary, and overflow entries removed.
     pub fn purge_namespace<S: StateStore>(
         &mut self,
         store: &mut S,
         namespace_id: NamespaceId,
     ) -> Result<usize, StoreError> {
+        self.purge_namespace_bounded(store, namespace_id, DEFAULT_IDEM_PURGE_BATCH)
+    }
+
+    /// Bounded variant of [`Self::purge_namespace`] that deletes at most
+    /// `batch_limit` primary/expiry or RAM-ring entries per durable commit
+    /// (clamped to `1..=zr_core::limits::RECORD_ENTRIES / 2`) and steps `store`
+    /// after each batch.
+    pub fn purge_namespace_bounded<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        batch_limit: usize,
+    ) -> Result<usize, StoreError> {
+        let max_pairs = (zr_core::limits::RECORD_ENTRIES / 2).max(1);
+        let batch_cap = batch_limit.clamp(1, max_pairs);
+        let table = self.config.table;
+
+        // 1. Evict matching entries from the hot RAM ring and record their exact keys
+        //    so Step 3 only decrements Bloom counters for overflow `idem_ram:` keys.
         let mut removed_ram = 0usize;
+        let mut removed_from_ring: HashSet<[u8; 32]> = HashSet::new();
         for idx in 0..self.ring.len() {
             if self.ring[idx].occupied && self.ring[idx].namespace_id == namespace_id {
                 let key_32 = self.ring[idx].key;
@@ -1437,96 +1679,140 @@ impl TtlIdempotencyStore {
                 self.ring[idx].reply.clear();
                 self.ram_live -= 1;
                 self.bloom.remove(namespace_id, &key_32);
+                removed_from_ring.insert(key_32);
                 removed_ram += 1;
             }
         }
 
+        // 2. Page strictly `idem:<namespace_id><00..=FF>` in bounded batches,
+        //    deriving each exact `idem_exp:` key directly from value bytes 1..9
+        //    without ever scanning other tenants' `idem_exp:` entries.
         let lo = encode_idem_key(namespace_id, &[0u8; 32]);
         let hi = encode_idem_key(namespace_id, &[0xFFu8; 32]);
+        let mut pk_cursor = [0u8; IDEM_KEY_LEN];
+        let mut has_pk_cursor = false;
+        let mut pk_batch: Vec<([u8; 32], Option<u64>)> = Vec::with_capacity(batch_cap.min(512));
+        let mut removed_spilled = 0usize;
+
+        loop {
+            pk_batch.clear();
+            let mut visited = 0usize;
+            let version = store.version();
+            let prev_pk_cursor = pk_cursor;
+            let lo_bound = if has_pk_cursor {
+                Bound::Excluded(prev_pk_cursor.as_slice())
+            } else {
+                Bound::Included(lo.as_slice())
+            };
+            let done = version.range(
+                table,
+                KeyRange::new(lo_bound, Bound::Included(hi.as_slice())),
+                batch_cap,
+                &mut |k, v| {
+                    visited += 1;
+                    if let Some((ns, key_32)) = decode_idem_key(k)
+                        && ns == namespace_id
+                    {
+                        pk_cursor.copy_from_slice(k);
+                        has_pk_cursor = true;
+                        let exp_ms = decode_value_expiry(v);
+                        pk_batch.push((key_32, exp_ms));
+                    }
+                },
+            )?;
+            drop(version);
+
+            if !pk_batch.is_empty() {
+                let next_lsn = Lsn(store.position().0.saturating_add(1));
+                let Some(writer) = store.record_durable(next_lsn) else {
+                    return Err(StoreError::Invalid(
+                        "state store refused namespace idempotency purge".into(),
+                    ));
+                };
+                for &(ref key_32, exp_ms) in &pk_batch {
+                    writer.delete(table, &encode_idem_key(namespace_id, key_32));
+                    if let Some(exp) = exp_ms {
+                        writer.delete(table, &encode_idem_exp_key(exp, key_32, namespace_id));
+                    }
+                }
+                store.commit_durable()?;
+
+                for &(ref key_32, exp_ms) in &pk_batch {
+                    if exp_ms.is_some() {
+                        self.bloom.remove(namespace_id, key_32);
+                        self.spilled_count = self.spilled_count.saturating_sub(1);
+                    }
+                }
+                removed_spilled += pk_batch.len();
+                while store.step()? {}
+            }
+
+            if done || visited == 0 {
+                break;
+            }
+        }
+
+        // 3. Page strictly `idem_ram:<namespace_id><00..=FF>` in bounded batches,
+        //    decrementing Bloom and `ram_overflow_count` strictly for keys that
+        //    were NOT already evicted from `self.ring` in Step 1.
         let ram_lo = encode_idem_ram_key(namespace_id, &[0u8; 32]);
         let ram_hi = encode_idem_ram_key(namespace_id, &[0xFFu8; 32]);
-        let mut primary_keys: Vec<[u8; IDEM_KEY_LEN]> = Vec::new();
-        let mut ram_keys: Vec<([u8; IDEM_RAM_KEY_LEN], [u8; 32])> = Vec::new();
-        let mut exp_entries: Vec<(u64, [u8; 32])> = Vec::new();
-        let version = store.version();
-        let _ = version.range(
-            self.config.table,
-            KeyRange::new(
-                Bound::Included(lo.as_slice()),
-                Bound::Included(hi.as_slice()),
-            ),
-            usize::MAX,
-            &mut |k, _| {
-                if let Some((ns, key_32)) = decode_idem_key(k)
-                    && ns == namespace_id
-                {
-                    primary_keys.push(encode_idem_key(ns, &key_32));
-                }
-            },
-        )?;
-        let _ = version.range(
-            self.config.table,
-            KeyRange::new(
-                Bound::Included(ram_lo.as_slice()),
-                Bound::Included(ram_hi.as_slice()),
-            ),
-            usize::MAX,
-            &mut |k, _| {
-                if let Some((ns, key_32)) = decode_idem_ram_key(k)
-                    && ns == namespace_id
-                {
-                    ram_keys.push((encode_idem_ram_key(ns, &key_32), key_32));
-                }
-            },
-        )?;
-        let _ = version.range(
-            self.config.table,
-            KeyRange::between(IDEM_EXP_PREFIX, IDEM_EXP_END),
-            usize::MAX,
-            &mut |k, _| {
-                if let Some((exp_ms, key_32, ns)) = decode_idem_exp_key(k)
-                    && ns == namespace_id
-                {
-                    exp_entries.push((exp_ms, key_32));
-                }
-            },
-        )?;
-        drop(version);
+        let mut rk_cursor = [0u8; IDEM_RAM_KEY_LEN];
+        let mut has_rk_cursor = false;
+        let mut rk_batch: Vec<[u8; 32]> = Vec::with_capacity(batch_cap.min(512));
+        let mut overflow_removed = 0usize;
 
-        let removed_spilled = primary_keys.len();
-        let overflow_removed = ram_keys.len().saturating_sub(removed_ram);
-        if !primary_keys.is_empty() || !ram_keys.is_empty() || !exp_entries.is_empty() {
-            let next_lsn = Lsn(store.position().0.saturating_add(1));
-            let Some(writer) = store.record_durable(next_lsn) else {
-                return Err(StoreError::Invalid(
-                    "state store refused namespace idempotency purge".into(),
-                ));
+        loop {
+            rk_batch.clear();
+            let mut visited = 0usize;
+            let version = store.version();
+            let prev_rk_cursor = rk_cursor;
+            let lo_bound = if has_rk_cursor {
+                Bound::Excluded(prev_rk_cursor.as_slice())
+            } else {
+                Bound::Included(ram_lo.as_slice())
             };
-            for pk in &primary_keys {
-                writer.delete(self.config.table, pk);
-            }
-            for (rk, _) in &ram_keys {
-                writer.delete(self.config.table, rk);
-            }
-            for &(exp_ms, ref key_32) in &exp_entries {
-                writer.delete(
-                    self.config.table,
-                    &encode_idem_exp_key(exp_ms, key_32, namespace_id),
-                );
-            }
-            store.commit_durable()?;
+            let done = version.range(
+                table,
+                KeyRange::new(lo_bound, Bound::Included(ram_hi.as_slice())),
+                batch_cap,
+                &mut |k, _| {
+                    visited += 1;
+                    if let Some((ns, key_32)) = decode_idem_ram_key(k)
+                        && ns == namespace_id
+                    {
+                        rk_cursor.copy_from_slice(k);
+                        has_rk_cursor = true;
+                        rk_batch.push(key_32);
+                    }
+                },
+            )?;
+            drop(version);
 
-            for (_, key_32) in &exp_entries {
-                self.bloom.remove(namespace_id, key_32);
-            }
-            self.spilled_count = self.spilled_count.saturating_sub(exp_entries.len() as u64);
-            if overflow_removed > 0 {
-                for (_, key_32) in ram_keys.iter().take(overflow_removed) {
-                    self.bloom.remove(namespace_id, key_32);
+            if !rk_batch.is_empty() {
+                let next_lsn = Lsn(store.position().0.saturating_add(1));
+                let Some(writer) = store.record_durable(next_lsn) else {
+                    return Err(StoreError::Invalid(
+                        "state store refused namespace idempotency RAM purge".into(),
+                    ));
+                };
+                for key_32 in &rk_batch {
+                    writer.delete(table, &encode_idem_ram_key(namespace_id, key_32));
                 }
-                self.ram_overflow_count = self
-                    .ram_overflow_count
-                    .saturating_sub(overflow_removed as u64);
+                store.commit_durable()?;
+
+                for key_32 in &rk_batch {
+                    if !removed_from_ring.contains(key_32) {
+                        self.bloom.remove(namespace_id, key_32);
+                        self.ram_overflow_count = self.ram_overflow_count.saturating_sub(1);
+                        overflow_removed += 1;
+                    }
+                }
+                while store.step()? {}
+            }
+
+            if done || visited == 0 {
+                break;
             }
         }
 

@@ -27,24 +27,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use zr_cluster::StorePosition;
+use zr_cluster::{SnapWriteOutcome, StorePosition};
 use zr_core::{Nanos, Refusal, RefusalCode};
-use zr_io::Clock;
+use zr_io::{Clock, Dir};
 use zr_state::DiskStore;
 use zr_state::checkpoint::DEFAULT_L0_HARD;
-use zr_state::format::FormatError;
+use zr_state::format::{FormatError, Settings};
 use zr_state::listing::SEAL_HASH_LEN;
 use zr_state::merge::{DeviceScheduler, MergePool, PartitionId as MergePartitionId, SweepHold};
 use zr_state::run::Reads;
 use zr_state::transfer::{
     ChunkOutcome, Cl5Comparator, Cl5Divergence, Cl5Outcome, ConditionReport,
     DEFAULT_TRANSFER_QUEUE_TIME_NS, DiskRoomLedger, InstallCleanup, InstallOutcome, MeterGrant,
-    NowPlan, PacingOutcome, PacingPlan, ReceiverConfig, ReceiverError, RoomReservation,
-    RoundDecision, RoundTracker, SenderConfig, SenderError, SenderHoldCheck, StorePositionReport,
-    SweepHoldDecision, TRANSFER_CHUNK_BYTES, TransferChunk, TransferFigures, TransferMode,
-    TransferPacer, TransferPinRegistry, TransferProgress, TransferReceiver, TransferSender,
-    TransferWaitReport, WhenAbleStatus, WhenAbleTracker, derive_transfer_rate, device_chunk_limit,
-    device_queue_budget_bytes, evaluate_conditions,
+    NowPlan, PROGRESS_FILE_NAME, PacingOutcome, PacingPlan, ReceiverConfig, ReceiverError,
+    RoomReservation, RoundDecision, RoundTracker, SenderConfig, SenderError, SenderHoldCheck,
+    StorePositionReport, SweepHoldDecision, TRANSFER_CHUNK_BYTES, TransferChunk, TransferFigures,
+    TransferMode, TransferPacer, TransferPinRegistry, TransferProgress, TransferReceiver,
+    TransferSender, TransferWaitReport, WhenAbleStatus, WhenAbleTracker, derive_transfer_rate,
+    device_chunk_limit, device_queue_budget_bytes, evaluate_conditions, load_progress,
 };
 
 /// Canonical refusal detail reported with [`RefusalCode::Overloaded`] while a
@@ -1169,6 +1169,13 @@ impl SharedCl5 {
         Ok((guard.0, guard.1.clone(), out))
     }
 
+    fn replace_all(&self, comp: Cl5Comparator) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = comp;
+        guard.0
+    }
+
     fn status(&self) -> Cl5Status {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Cl5Status {
@@ -1202,6 +1209,35 @@ fn combine_sweep_holds<'a>(holds: impl IntoIterator<Item = &'a SweepHold>) -> Sw
     combined.unwrap_or_else(SweepHold::none)
 }
 
+/// Result of serving one chunk for a streaming snapshot read off the partition thread.
+pub(crate) enum SnapReadResult {
+    /// Read completed (empty `bytes` with `total > 0` signals EOF; `total == 0` signals missing).
+    Chunk { total: u64, bytes: bytes::Bytes },
+    /// Backoff until monotonic timestamp `wake_ns` without blocking worker threads.
+    WaitUntil(Nanos),
+}
+
+#[derive(Clone)]
+struct StoreTransferCtx {
+    dir: Arc<dyn Dir>,
+    settings: Settings,
+    reads: Reads,
+    transfer_pins: Arc<TransferPinRegistry>,
+    transfer_pin_bytes: u64,
+}
+
+impl StoreTransferCtx {
+    fn from_store(store: &DiskStore) -> StoreTransferCtx {
+        StoreTransferCtx {
+            dir: store.dir().clone(),
+            settings: store.settings().clone(),
+            reads: store.reads(),
+            transfer_pins: store.transfer_pins().clone(),
+            transfer_pin_bytes: u64::MAX,
+        }
+    }
+}
+
 /// Per-partition runtime driver coordinating disk checkpoint sending, receiving,
 /// sweep-hold propagation, CL5 seal-history comparison, `Now` admission pacing,
 /// `WhenAble` wait tracking, and retry round spacing.
@@ -1210,6 +1246,9 @@ pub struct PartitionTransferDriver {
     hub: Arc<DiskTransferHub>,
     next_stream_id: u64,
     senders: BTreeMap<u64, SenderSlot>,
+    active_peer_senders: BTreeMap<(u16, u64), u64>,
+    position_to_boundary: BTreeMap<u64, u64>,
+    store_ctx: Option<StoreTransferCtx>,
     store_sweep_hold_dirty: bool,
     receiver: ReceiverSlot,
     cl5_shared: Arc<SharedCl5>,
@@ -1229,6 +1268,9 @@ impl PartitionTransferDriver {
             hub,
             next_stream_id: 1,
             senders: BTreeMap::new(),
+            active_peer_senders: BTreeMap::new(),
+            position_to_boundary: BTreeMap::new(),
+            store_ctx: None,
             store_sweep_hold_dirty: false,
             receiver: ReceiverSlot::None,
             cl5_shared,
@@ -1246,6 +1288,12 @@ impl PartitionTransferDriver {
         hub: Arc<DiskTransferHub>,
         store: &DiskStore,
     ) -> PartitionTransferDriver {
+        let mut drv = PartitionTransferDriver::new(partition, hub);
+        drv.bind_store(store);
+        drv
+    }
+
+    fn bind_store(&mut self, store: &DiskStore) {
         let latest_boundary = store
             .levels()
             .kept_seals()
@@ -1253,19 +1301,23 @@ impl PartitionTransferDriver {
             .map_or(0, |seal| seal.boundary);
         let ring = store.checkpoint_manager().ring().clone();
         let cl5 = Cl5Comparator::from_ring(ring, latest_boundary);
-        let cl5_shared = SharedCl5::new(cl5.clone());
-        PartitionTransferDriver {
-            partition,
-            hub,
-            next_stream_id: 1,
-            senders: BTreeMap::new(),
-            store_sweep_hold_dirty: false,
-            receiver: ReceiverSlot::None,
-            cl5_shared,
-            cl5_cache: (1, cl5),
-            pacer: Arc::new(SharedPacerState::default()),
-            wait_tracker: None,
-            rounds: RoundTracker::new(),
+        let version = self.cl5_shared.replace_all(cl5.clone());
+        self.cl5_cache = (version, cl5);
+        self.store_ctx = Some(StoreTransferCtx::from_store(store));
+        self.record_kept_seals_from_store(store);
+    }
+
+    fn record_kept_seals_from_store(&mut self, store: &DiskStore) {
+        for seal in store.levels().kept_seals() {
+            self.position_to_boundary
+                .insert(seal.position, seal.boundary);
+        }
+        while self.position_to_boundary.len() > 64 {
+            if let Some(oldest) = self.position_to_boundary.keys().next().copied() {
+                self.position_to_boundary.remove(&oldest);
+            } else {
+                break;
+            }
         }
     }
 
@@ -2385,6 +2437,7 @@ pub struct PartitionTransferHandle {
     receiver_io: Mutex<()>,
     cl5: Arc<SharedCl5>,
     pacer: Arc<SharedPacerState>,
+    cancel_gen: AtomicU64,
     receiving: AtomicBool,
     has_store_pos: AtomicBool,
     local_store_pos: Mutex<StorePosition>,
@@ -2419,12 +2472,51 @@ impl PartitionTransferHandle {
             receiver_io: Mutex::new(()),
             cl5,
             pacer,
+            cancel_gen: AtomicU64::new(0),
             receiving: AtomicBool::new(false),
             has_store_pos: AtomicBool::new(false),
             local_store_pos: Mutex::new(StorePosition::NONE),
             log_truncation_floor: AtomicU64::new(0),
             max_driver_lock_hold_ns: AtomicU64::new(0),
         })
+    }
+
+    /// Creates a handle for `partition` attached to `hub`, bound to `store`'s
+    /// immutable handles, kept-seal index, 64-seal CL5 ring, and initial position.
+    pub fn from_store(
+        partition: MergePartitionId,
+        hub: Arc<DiskTransferHub>,
+        store: &DiskStore,
+    ) -> Arc<PartitionTransferHandle> {
+        let handle = Self::new(partition, hub);
+        handle.bind_store(store);
+        handle
+    }
+
+    /// Binds (or re-binds on restart) `store`'s immutable handles, kept-seal
+    /// index, 64-seal CL5 ring, and published position onto this handle.
+    pub fn bind_store(&self, store: &DiskStore) {
+        {
+            let mut drv = self.lock_driver();
+            drv.bind_store(store);
+            self.sync_atomics(&drv);
+        }
+        self.sync_store_position(store);
+    }
+
+    /// Current cancellation generation stamped on queued background receive writes.
+    #[inline]
+    pub(crate) fn cancel_gen(&self) -> u64 {
+        self.cancel_gen.load(Ordering::Acquire)
+    }
+
+    /// Advances the cancellation generation so queued background writes from a
+    /// cancelled transfer round become no-ops before executing.
+    #[inline]
+    pub(crate) fn bump_cancel_gen(&self) -> u64 {
+        self.cancel_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
     }
 
     fn lock_driver(&self) -> TimedDriverGuard<'_> {
@@ -2511,11 +2603,13 @@ impl PartitionTransferHandle {
     }
 
     /// Synchronizes both the published outbound [`StorePosition`] and the
-    /// `log_truncation_floor` from `store`.
+    /// `log_truncation_floor` from `store`, and updates the kept-seal position map.
     pub fn sync_store_position(&self, store: &DiskStore) {
         let pos = cluster_store_position(store, false);
         self.set_local_store_position(pos);
         self.set_log_truncation_floor(PartitionTransferDriver::log_truncation_floor(store));
+        let mut drv = self.lock_driver();
+        drv.record_kept_seals_from_store(store);
     }
 
     /// Reads the currently published outbound [`StorePosition`], reflecting
@@ -2878,6 +2972,333 @@ impl PartitionTransferHandle {
     /// Cumulative commands refused with [`TRANSFER_PACED_DETAIL`].
     pub fn refused_transfer_paced(&self) -> u64 {
         self.pacer.refused_transfer_paced()
+    }
+
+    /// Serves one chunk for peer `to` at sealed checkpoint `lsn` and stream `offset`
+    /// completely off the partition and follower threads using the bound immutable
+    /// store context.
+    pub(crate) fn serve_snap_chunk(
+        &self,
+        to: u16,
+        lsn: u64,
+        offset: u64,
+        max_len: usize,
+        now_ns: Nanos,
+    ) -> SnapReadResult {
+        for attempt in 0..2 {
+            let (existing_id, existing_total, boundary, ctx, sender_cfg) = {
+                let drv = self.lock_driver();
+                let Some(boundary) = drv.position_to_boundary.get(&lsn).copied() else {
+                    return SnapReadResult::Chunk {
+                        total: 0,
+                        bytes: bytes::Bytes::new(),
+                    };
+                };
+                let Some(ctx) = drv.store_ctx.clone() else {
+                    return SnapReadResult::Chunk {
+                        total: 0,
+                        bytes: bytes::Bytes::new(),
+                    };
+                };
+                let existing = drv.active_peer_senders.get(&(to, lsn)).copied();
+                let total = existing
+                    .and_then(|sid| drv.senders.get(&sid))
+                    .map_or(0, |slot| match slot {
+                        SenderSlot::Idle(a) => a.sender.total(),
+                        SenderSlot::InUse { total, .. } => *total,
+                    });
+                let sender_cfg = drv.hub.default_sender_config(ctx.transfer_pin_bytes);
+                (existing, total, boundary, ctx, sender_cfg)
+            };
+            let (stream_id, known_total) = match existing_id {
+                Some(sid) => (sid, existing_total),
+                None => {
+                    let sender = match TransferSender::open(
+                        ctx.dir,
+                        boundary,
+                        ctx.reads,
+                        sender_cfg,
+                        ctx.transfer_pins,
+                        now_ns,
+                    ) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            return SnapReadResult::Chunk {
+                                total: 0,
+                                bytes: bytes::Bytes::new(),
+                            };
+                        }
+                    };
+                    let mut drv = self.lock_driver();
+                    let stale: Vec<(u16, u64)> = drv
+                        .active_peer_senders
+                        .keys()
+                        .copied()
+                        .filter(|&(peer, prev_lsn)| peer == to && prev_lsn != lsn)
+                        .collect();
+                    for key in stale {
+                        if let Some(old_sid) = drv.active_peer_senders.remove(&key) {
+                            drv.remove_sender_without_store(old_sid);
+                        }
+                    }
+                    let total = sender.total();
+                    let offer = drv.register_prepared_sender(sender);
+                    drv.active_peer_senders.insert((to, lsn), offer.stream_id);
+                    (offer.stream_id, total)
+                }
+            };
+            match self.serve_chunk(stream_id, offset, max_len, now_ns) {
+                Ok(ServeOutcome::Chunk(frame, permit)) => {
+                    let total = frame.chunk.total;
+                    let bytes = bytes::Bytes::from(frame.chunk.data);
+                    drop(permit);
+                    return SnapReadResult::Chunk { total, bytes };
+                }
+                Ok(ServeOutcome::EndOfStream) => {
+                    let mut drv = self.lock_driver();
+                    if drv.active_peer_senders.get(&(to, lsn)) == Some(&stream_id) {
+                        drv.active_peer_senders.remove(&(to, lsn));
+                    }
+                    return SnapReadResult::Chunk {
+                        total: known_total,
+                        bytes: bytes::Bytes::new(),
+                    };
+                }
+                Ok(ServeOutcome::DeviceBusy(_)) => {
+                    return SnapReadResult::WaitUntil(now_ns.saturating_add(1_000_000));
+                }
+                Ok(ServeOutcome::MeterBusy(MeterGrant::WindowFull | MeterGrant::Granted)) => {
+                    return SnapReadResult::WaitUntil(now_ns.saturating_add(500_000));
+                }
+                Ok(ServeOutcome::MeterBusy(MeterGrant::WaitRate(wait_ns))) => {
+                    return SnapReadResult::WaitUntil(now_ns.saturating_add(wait_ns.max(100_000)));
+                }
+                Err(TransferDriverError::UnknownStream(_)) if attempt == 0 => {
+                    let mut drv = self.lock_driver();
+                    if drv.active_peer_senders.get(&(to, lsn)) == Some(&stream_id) {
+                        drv.active_peer_senders.remove(&(to, lsn));
+                    }
+                }
+                Err(_) => {
+                    let mut drv = self.lock_driver();
+                    if drv.active_peer_senders.get(&(to, lsn)) == Some(&stream_id) {
+                        drv.active_peer_senders.remove(&(to, lsn));
+                    }
+                    drv.remove_sender_without_store(stream_id);
+                    return SnapReadResult::Chunk {
+                        total: 0,
+                        bytes: bytes::Bytes::new(),
+                    };
+                }
+            }
+        }
+        SnapReadResult::Chunk {
+            total: 0,
+            bytes: bytes::Bytes::new(),
+        }
+    }
+
+    /// Stages one incoming checkpoint chunk off the partition and follower threads.
+    ///
+    /// Lazily opens or resumes `TransferReceiver` against the bound store
+    /// directory and resets prior metadata (while keeping completed `.run` files
+    /// in `incoming/`) if an existing progress note targets a different checkpoint
+    /// of equal byte length.
+    pub(crate) fn write_snap_chunk(
+        &self,
+        job_gen: u64,
+        lsn: u64,
+        announced_total: u64,
+        offset: u64,
+        data: &[u8],
+        now_ns: Nanos,
+    ) -> SnapWriteOutcome {
+        if job_gen != self.cancel_gen() {
+            return SnapWriteOutcome::Refused;
+        }
+        let _rx_guard = self.receiver_io.lock().unwrap_or_else(|e| e.into_inner());
+        if job_gen != self.cancel_gen() {
+            return SnapWriteOutcome::Refused;
+        }
+        let (checked_out, ctx, room, mut rx_cfg) = {
+            let mut drv = self.lock_driver();
+            let Some(ctx) = drv.store_ctx.clone() else {
+                return SnapWriteOutcome::Failed;
+            };
+            let room = drv.hub.room_reservation().clone();
+            let rx_cfg = drv
+                .hub
+                .default_receiver_config(ctx.reads, Some(ctx.transfer_pins.clone()));
+            let existing = match std::mem::replace(&mut drv.receiver, ReceiverSlot::InUse) {
+                ReceiverSlot::Idle(recv) => {
+                    let p = recv.progress();
+                    let matches = p.announced_total == announced_total
+                        && (!p.seal_verified || p.position == lsn);
+                    if matches {
+                        Some(recv)
+                    } else {
+                        drop(recv);
+                        None
+                    }
+                }
+                ReceiverSlot::None => None,
+                ReceiverSlot::InUse => {
+                    drv.receiver = ReceiverSlot::InUse;
+                    return SnapWriteOutcome::Refused;
+                }
+            };
+            self.sync_atomics(&drv);
+            (existing, ctx, room, rx_cfg)
+        };
+        let mut recv = match checked_out {
+            Some(r) => r,
+            None => {
+                // Guard against equal-size different-checkpoint resume while preserving
+                // verified `.run` files inside `incoming/`.
+                if let Ok(Some(existing)) = load_progress(&*ctx.dir, ctx.reads)
+                    && (existing.announced_total != announced_total
+                        || (existing.seal_verified && existing.position != lsn))
+                    && let Ok(incoming) = ctx.dir.subdir("incoming")
+                {
+                    for name in [
+                        PROGRESS_FILE_NAME,
+                        "seal.bin",
+                        "seal.part",
+                        "intent.bin",
+                        "intent.part",
+                    ] {
+                        let _ = incoming.remove(name);
+                    }
+                    let _ = incoming.sync();
+                }
+                rx_cfg.allow_seal_probe_before_reserve = true;
+                match TransferReceiver::begin(
+                    ctx.dir,
+                    ctx.settings,
+                    announced_total,
+                    rx_cfg,
+                    Some(room),
+                ) {
+                    Ok(r) => Box::new(r),
+                    Err(ReceiverError::InsufficientDiskRoom(_) | ReceiverError::StorageFull(_)) => {
+                        let mut drv = self.lock_driver();
+                        drv.receiver = ReceiverSlot::None;
+                        self.sync_atomics(&drv);
+                        return SnapWriteOutcome::Refused;
+                    }
+                    Err(_) => {
+                        let mut drv = self.lock_driver();
+                        drv.receiver = ReceiverSlot::None;
+                        self.sync_atomics(&drv);
+                        return SnapWriteOutcome::Failed;
+                    }
+                }
+            }
+        };
+        let res = write_receiver_chunk(&mut recv, offset, data, now_ns);
+        let mut drv = self.lock_driver();
+        drv.receiver = ReceiverSlot::Idle(recv);
+        let outcome = match res {
+            Ok(ChunkOutcome::NeedOffset {
+                next_offset,
+                skipped_bytes,
+            }) => SnapWriteOutcome::NeedOffset {
+                next_offset,
+                skipped_bytes,
+            },
+            Ok(ChunkOutcome::ReadyToInstall) => SnapWriteOutcome::ReadyToInstall,
+            Err(ReceiverError::FileVerificationFailed {
+                was_held,
+                retry_offset,
+                ..
+            }) => {
+                if was_held {
+                    drv.rounds.mark_held_check_failed();
+                }
+                SnapWriteOutcome::NeedOffset {
+                    next_offset: retry_offset,
+                    skipped_bytes: 0,
+                }
+            }
+            Err(ReceiverError::UntrustedCheckpoint { retry_offset, .. }) => {
+                SnapWriteOutcome::NeedOffset {
+                    next_offset: retry_offset,
+                    skipped_bytes: 0,
+                }
+            }
+            Err(ReceiverError::UnexpectedOffset { expected, .. }) => SnapWriteOutcome::NeedOffset {
+                next_offset: expected,
+                skipped_bytes: 0,
+            },
+            Err(ReceiverError::StorageFull(_) | ReceiverError::InsufficientDiskRoom(_)) => {
+                SnapWriteOutcome::Refused
+            }
+            Err(_) => SnapWriteOutcome::Failed,
+        };
+        self.sync_atomics(&drv);
+        outcome
+    }
+
+    /// Expires stale sender pin leases and evaluates active sweep holds against
+    /// `store`, pushing unioned holds to the hub's [`SweepHoldSink`].
+    pub(crate) fn step_housekeeping(
+        &self,
+        store: &mut DiskStore,
+        now_ns: Nanos,
+        admission_bounded: bool,
+        l0_hard: u64,
+    ) {
+        let (expired, active_ids, pin_budget_bytes, transfer_rate_bps) = {
+            let mut drv = self.lock_driver();
+            let expired = drv.expire_stale_pins(store, now_ns);
+            if !expired.is_empty() {
+                drv.active_peer_senders
+                    .retain(|_, sid| !expired.contains(sid));
+            }
+            let active_ids: Vec<u64> = drv
+                .senders
+                .iter()
+                .filter_map(|(&id, slot)| (!slot.is_closing()).then_some(id))
+                .collect();
+            let pin_budget = drv
+                .store_ctx
+                .as_ref()
+                .map_or(u64::MAX, |c| c.transfer_pin_bytes);
+            let rate = drv.hub.derived_transfer_rate_bps();
+            self.sync_atomics(&drv);
+            (expired, active_ids, pin_budget, rate)
+        };
+        let _ = expired;
+        if active_ids.is_empty() {
+            return;
+        }
+        let conditions = evaluate_conditions(&TransferFigures {
+            transfer_rate_bps,
+            pin_budget_bytes,
+            cl1_offsets_enabled: true,
+            ..TransferFigures::default()
+        });
+        for stream_id in active_ids {
+            let dec = self.evaluate_sweep_hold(
+                stream_id,
+                store,
+                SweepHoldEvalParams {
+                    now_ns,
+                    disk_free_bytes: None,
+                    store_reserves_bytes: None,
+                    conditions: &conditions,
+                    admission_bounded,
+                    l0_hard: Some(l0_hard),
+                },
+            );
+            if matches!(
+                dec,
+                Ok(SweepHoldDecision::YieldPin(_)) | Err(TransferDriverError::UnknownStream(_))
+            ) {
+                let mut drv = self.lock_driver();
+                drv.active_peer_senders.retain(|_, sid| *sid != stream_id);
+            }
+        }
     }
 
     /// Most recent terminal [`PacingOutcome`], if a `Now` window has ended.

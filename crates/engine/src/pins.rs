@@ -1082,24 +1082,45 @@ impl<A: App> BlobPinFollower<A> {
         stamp.max(self.pins.latest())
     }
 
-    /// Pins every gathered blob with its record's placement key, grouping
+    /// Pins every gathered blob with its record's placement key in one batched
+    /// [`BlobStore::pin_batch_for_keys`] call per follower step, grouping
     /// contiguous blobs that share the same placement key.
     fn pin_gathered(&mut self) -> Result<(), EngineError> {
+        const STACK_GROUPS: usize = 128;
         self.found.clear();
         if self.blobs.is_empty() {
             return Ok(());
         }
-        let mut store = lock(&self.store);
+        let mut stack: [(&[u8], &[BlobRef]); STACK_GROUPS] = [(&[], &[]); STACK_GROUPS];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<(&[u8], &[BlobRef])> = Vec::new();
         let mut start = 0usize;
         while start < self.blobs.len() {
-            let pk = &self.blob_keys[start];
+            let pk = self.blob_keys[start].as_slice();
             let mut end = start + 1;
-            while end < self.blobs.len() && self.blob_keys[end] == *pk {
+            while end < self.blobs.len() && self.blob_keys[end].as_slice() == pk {
                 end += 1;
             }
-            store.pin_for_key(self.partition, pk, &self.blobs[start..end], &mut self.found)?;
+            let entry = (pk, &self.blobs[start..end]);
+            if !overflow.is_empty() {
+                overflow.push(entry);
+            } else if stack_len < STACK_GROUPS {
+                stack[stack_len] = entry;
+                stack_len += 1;
+            } else {
+                overflow.reserve(stack_len + 16);
+                overflow.extend_from_slice(&stack[..stack_len]);
+                overflow.push(entry);
+            }
             start = end;
         }
+        let groups = if overflow.is_empty() {
+            &stack[..stack_len]
+        } else {
+            &overflow
+        };
+        let mut store = lock(&self.store);
+        store.pin_batch_for_keys(self.partition, groups, &mut self.found)?;
         Ok(())
     }
 

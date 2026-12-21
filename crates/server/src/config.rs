@@ -11,7 +11,7 @@ use zr_h2::H2Config;
 use zr_h3::H3Config;
 use zr_io::shm::{DEFAULT_MAX_FRAME, DEFAULT_RING_CAP};
 use zr_mqtt::MqttConfig;
-use zr_runtime::{CoreSet, Profile, RuntimeConfig};
+use zr_runtime::{CoreSet, EventSinkHandle, Profile, RuntimeConfig};
 use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
@@ -1095,15 +1095,16 @@ pub struct ServerConfig {
     /// them is not counted (DX11112). What QUIC holds for HTTP/3 clients
     /// is counted as input, from the moment a client is taken in, before
     /// its handshake: for each connection,
-    /// [`QuicConfig::connection_memory`], 1,600 KiB with the defaults (two
-    /// and a half times `quic.receive_window`, `quic.send_window`, and
-    /// 704 KiB for its state and its handshake data), and for each stream the client opens, while data may
-    /// still arrive on it, [`QuicConfig::stream_memory`], 480 KiB, since
-    /// the QUIC library keeps data that arrives out of order in the pieces
-    /// it came in, and within [`ServerConfig::quic_memory`] of the budget.
+    /// [`QuicConfig::connection_memory`], 64 KiB with the defaults (`48 KiB`
+    /// fixed state plus a `16 KiB` local dynamic quantum), and for each stream
+    /// the client opens, while data may still arrive on it,
+    /// [`QuicConfig::stream_memory`], 1 KiB, plus dynamic buffered bytes above
+    /// the connection's `16 KiB` local quantum (and excess handshake `CRYPTO`
+    /// frames beyond the normal handshake allowance), within
+    /// [`ServerConfig::quic_memory`] of the budget.
     /// A client there is no room for is refused, and a stream is refused
-    /// with `H3_REQUEST_REJECTED` (docs/SIZING.md, "QUIC memory"; D641,
-    /// D642). The default is 1 GiB.
+    /// with `H3_REQUEST_REJECTED` (docs/SIZING.md, "QUIC memory"; D809).
+    /// The default is 1 GiB.
     pub memory_budget: usize,
     /// The part of [`ServerConfig::memory_budget`] that what clients send
     /// ahead of the server may not take, in bytes, or `None`, the default,
@@ -1191,13 +1192,14 @@ pub struct ServerConfig {
     /// Where the system cannot, they go out one at a time.
     ///
     /// The server's defaults differ from [`QuicConfig::default`] where
-    /// what QUIC holds is charged to the budget (D641):
-    /// `receive_window` and `send_window` are 256 KiB, not 1 MiB, so that
-    /// a connection is charged 1,600 KiB; `max_bidi_streams` is 32, not
-    /// 128, and `max_uni_streams` 8, not 100 (HTTP/3 needs three), since
-    /// each open stream is charged, so that one client may take about
-    /// 20 MiB; and `retry_above` is 16, not 1,024, so that clients that
-    /// give an address not their own hold at most 25 MiB for each edge.
+    /// what QUIC holds is charged to the budget (D641, D809):
+    /// `receive_window` and `send_window` are 256 KiB, not 1 MiB;
+    /// each connection starts at [`QuicConfig::connection_memory`] (64 KiB:
+    /// 48 KiB fixed state plus a 16 KiB local dynamic quantum) and each open
+    /// stream at [`QuicConfig::stream_memory`] (1 KiB), plus dynamic buffered
+    /// bytes above the local quantum; `max_bidi_streams` is 32, not 128, and
+    /// `max_uni_streams` 8, not 100 (HTTP/3 needs three); and `retry_above`
+    /// is 16, not 1,024, bounding pre-validation handshake memory per edge.
     pub quic: QuicConfig,
     /// The HTTP handler shared by every HTTP version.
     pub web: WebLimits,
@@ -1421,6 +1423,12 @@ pub struct ServerConfig {
     /// Defaults to [`ServerConfig::DEFAULT_MAX_ATTACHED`] (`1_024`). Must be at
     /// least `1` when [`ServerConfig::attach_to_partitions`] is `true`.
     pub max_attached: usize,
+    /// Optional structured operational event sink.
+    ///
+    /// When unset ([`EventSinkHandle::none`]), [`Server::builder`](crate::Server::builder)
+    /// inherits the runtime's event sink automatically unless overridden with
+    /// [`ServerBuilder::event_sink`](crate::ServerBuilder::event_sink).
+    pub event_sink: EventSinkHandle,
 }
 
 impl ServerConfig {
@@ -1975,6 +1983,7 @@ impl Default for ServerConfig {
             shm_socket_mode: Self::DEFAULT_SHM_SOCKET_MODE,
             attach_to_partitions: false,
             max_attached: Self::DEFAULT_MAX_ATTACHED,
+            event_sink: EventSinkHandle::none(),
         }
     }
 }

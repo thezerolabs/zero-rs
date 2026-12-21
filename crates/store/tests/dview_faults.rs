@@ -2426,3 +2426,4 @@ macro_rules! dview_faults_over {
 
 dview_faults_over!(mem_back, zero_rs_store::dview::MemBackDisk);
 dview_faults_over!(run_back, zero_rs_store::dview::RunsUnderTest);
+dview_faults_over!(state_back, zero_rs_store::dview::StateRunsUnderTest);

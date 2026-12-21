@@ -20,7 +20,7 @@
 //! writes, while durably deleting fired timers so crash/restart delivers
 //! exactly-once firing semantics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use zr_base::NamespaceId;
@@ -52,6 +52,39 @@ pub const TIMER_ID_INDEX_PREFIX: &[u8] = b"timer_id:";
 
 /// Fixed byte length of a companion timer-id index key: `9 + 8 = 17` bytes.
 pub const TIMER_ID_INDEX_LEN: usize = 17;
+
+/// Key prefix marking a namespace whose bounded-batch import is still in progress:
+/// `__zr_ns_meta__:importing:<namespace_id: 16 BE>`.
+pub const NS_IMPORT_MARKER_PREFIX: &[u8] = b"__zr_ns_meta__:importing:";
+
+/// Exclusive upper bound immediately following [`NS_IMPORT_MARKER_PREFIX`].
+pub const NS_IMPORT_MARKER_END: &[u8] = b"__zr_ns_meta__:importing;";
+
+/// Fixed byte length of an import-in-progress marker key: `25 + 16 = 41` bytes.
+pub const NS_IMPORT_MARKER_LEN: usize = 41;
+
+/// Default number of `(timer_key, timer_id_key)` pairs deleted per durable batch
+/// during [`DiskTimerWheel::purge_namespace`].
+pub const DEFAULT_TIMER_PURGE_BATCH: usize = 512;
+
+/// Encodes `namespace_id` into the 41-byte durable import-in-progress marker key
+/// `__zr_ns_meta__:importing:<namespace_id: 16 BE>`.
+#[inline]
+pub fn encode_ns_import_marker_key(namespace_id: NamespaceId) -> [u8; NS_IMPORT_MARKER_LEN] {
+    let mut out = [0u8; NS_IMPORT_MARKER_LEN];
+    out[..NS_IMPORT_MARKER_PREFIX.len()].copy_from_slice(NS_IMPORT_MARKER_PREFIX);
+    out[NS_IMPORT_MARKER_PREFIX.len()..].copy_from_slice(&namespace_id.to_be_bytes());
+    out
+}
+
+/// Decodes a 41-byte import-in-progress marker key into `namespace_id`.
+#[inline]
+pub fn decode_ns_import_marker_key(key: &[u8]) -> Option<NamespaceId> {
+    if key.len() != NS_IMPORT_MARKER_LEN || !key.starts_with(NS_IMPORT_MARKER_PREFIX) {
+        return None;
+    }
+    NamespaceId::from_slice(&key[NS_IMPORT_MARKER_PREFIX.len()..])
+}
 
 /// Binary value encoding version for [`TimerRecord`].
 const RECORD_VERSION: u8 = 1;
@@ -322,6 +355,11 @@ pub struct DiskTimerWheel {
     min_seen_id: u64,
     /// Inclusive upper bound on `timer_id` values ever persisted in `store`.
     max_seen_id: u64,
+    /// Namespaces whose durable import-in-progress marker is currently set.
+    /// Cached in RAM so hot-path timer firing pays zero disk reads.
+    importing_namespaces: BTreeSet<NamespaceId>,
+    /// Whether `importing_namespaces` has been hydrated from `store`.
+    importing_loaded: bool,
     /// Reusable scratch buffer for encoding/lookup values.
     scratch_val: Vec<u8>,
 }
@@ -342,6 +380,8 @@ impl DiskTimerWheel {
             filtered_skip_cursor: None,
             min_seen_id: u64::MAX,
             max_seen_id: 0,
+            importing_namespaces: BTreeSet::new(),
+            importing_loaded: false,
             scratch_val: Vec::with_capacity(128),
         }
     }
@@ -381,6 +421,106 @@ impl DiskTimerWheel {
         self.filtered_skip_cursor = None;
         self.min_seen_id = 0;
         self.max_seen_id = u64::MAX;
+        self.importing_namespaces.clear();
+        self.importing_loaded = false;
+    }
+
+    /// Rehydrates the cached set of importing namespaces from
+    /// [`NS_IMPORT_MARKER_PREFIX`] markers persisted in `store`.
+    pub fn refresh_importing_namespaces<S: StateStore>(
+        &mut self,
+        store: &S,
+    ) -> Result<usize, StoreError> {
+        const PAGE: usize = 256;
+        let table = self.config.table;
+        let mut loaded = BTreeSet::new();
+        let mut cursor = [0u8; NS_IMPORT_MARKER_LEN];
+        let mut has_cursor = false;
+        let mut fallback_cursor: Option<Vec<u8>> = None;
+        let version = store.version();
+        loop {
+            let prev_cursor = cursor;
+            let prev_fb = fallback_cursor.clone();
+            let lo_bound = if let Some(ref fb) = prev_fb {
+                Bound::Excluded(fb.as_slice())
+            } else if has_cursor {
+                Bound::Excluded(prev_cursor.as_slice())
+            } else {
+                Bound::Included(NS_IMPORT_MARKER_PREFIX)
+            };
+            let mut visited = 0usize;
+            let done = version.range(
+                table,
+                KeyRange::new(lo_bound, Bound::Excluded(NS_IMPORT_MARKER_END)),
+                PAGE,
+                &mut |k, _| {
+                    visited += 1;
+                    if k.len() == NS_IMPORT_MARKER_LEN {
+                        cursor.copy_from_slice(k);
+                        has_cursor = true;
+                        fallback_cursor = None;
+                    } else {
+                        fallback_cursor = Some(k.to_vec());
+                    }
+                    if let Some(ns) = decode_ns_import_marker_key(k) {
+                        loaded.insert(ns);
+                    }
+                },
+            )?;
+            if done || visited == 0 {
+                break;
+            }
+        }
+        let count = loaded.len();
+        self.importing_namespaces = loaded;
+        self.importing_loaded = true;
+        Ok(count)
+    }
+
+    /// Returns the cached set of namespaces currently marked as importing.
+    #[inline]
+    pub fn importing_namespaces(&self) -> &BTreeSet<NamespaceId> {
+        &self.importing_namespaces
+    }
+
+    /// Returns `true` when `namespace_id` currently has an import in progress
+    /// (zero disk cost once hydrated).
+    pub fn is_namespace_importing<S: StateStore>(
+        &self,
+        store: &S,
+        namespace_id: NamespaceId,
+    ) -> Result<bool, StoreError> {
+        if self.importing_namespaces.contains(&namespace_id) {
+            return Ok(true);
+        }
+        if self.importing_loaded || store.position().0 == 0 {
+            return Ok(false);
+        }
+        let key = encode_ns_import_marker_key(namespace_id);
+        let mut buf = Vec::new();
+        store.version().get(self.config.table, &key, &mut buf)
+    }
+
+    #[inline]
+    pub(crate) fn mark_importing(&mut self, namespace_id: NamespaceId) {
+        self.importing_namespaces.insert(namespace_id);
+    }
+
+    #[inline]
+    pub(crate) fn clear_importing(&mut self, namespace_id: NamespaceId) {
+        self.importing_namespaces.remove(&namespace_id);
+    }
+
+    fn ensure_importing_loaded<S: StateStore>(&mut self, store: &S) -> Result<(), StoreError> {
+        if self.importing_loaded {
+            return Ok(());
+        }
+        if store.position().0 == 0 {
+            self.importing_loaded = true;
+            return Ok(());
+        }
+        let _ = self.refresh_importing_namespaces(store)?;
+        Ok(())
     }
 
     /// Durably schedules (or replaces, if `record.timer_id` already exists) a
@@ -687,6 +827,7 @@ impl DiskTimerWheel {
         store: &S,
         now_ms: u64,
     ) -> Result<usize, StoreError> {
+        self.ensure_importing_loaded(store)?;
         let horizon = now_ms.saturating_add(self.config.prefetch_window_ms);
         let room = self
             .config
@@ -786,6 +927,10 @@ impl DiskTimerWheel {
         C: FnMut() -> u64,
         F: FnMut(&TimerRecord),
     {
+        self.ensure_importing_loaded(store)?;
+        if !self.importing_namespaces.is_empty() {
+            return self.drain_due_filtered(store, now_ms, clock_us_fn, budget, |_| true, on_fire);
+        }
         let start_us = clock_us_fn();
         let horizon = now_ms.saturating_add(self.config.prefetch_window_ms);
         let low_water = (self.config.max_prefetch_entries / 4).max(1);
@@ -919,6 +1064,7 @@ impl DiskTimerWheel {
         P: FnMut(NamespaceId) -> bool,
         F: FnMut(&TimerRecord),
     {
+        self.ensure_importing_loaded(store)?;
         let start_us = clock_us_fn();
         let horizon = now_ms.saturating_add(self.config.prefetch_window_ms);
         let low_water = (self.config.max_prefetch_entries / 4).max(1);
@@ -984,7 +1130,7 @@ impl DiskTimerWheel {
                         budget_exhausted = true;
                         break;
                     }
-                    if !can_fire(ns) {
+                    if self.importing_namespaces.contains(&ns) || !can_fire(ns) {
                         resume_after = Some(key);
                         continue;
                     }
@@ -1089,7 +1235,7 @@ impl DiskTimerWheel {
                         budget_exhausted = true;
                         break;
                     }
-                    if !can_fire(ns) {
+                    if self.importing_namespaces.contains(&ns) || !can_fire(ns) {
                         resume_after = Some(key);
                         continue;
                     }
@@ -1187,7 +1333,7 @@ impl DiskTimerWheel {
                                 ));
                                 return;
                             };
-                            if !can_fire(ns) {
+                            if self.importing_namespaces.contains(&ns) || !can_fire(ns) {
                                 last_scanned = Some((fire_at_ms, timer_id));
                                 if page_candidates.is_empty() {
                                     last_frozen_prefix = Some((fire_at_ms, timer_id));
@@ -1297,42 +1443,123 @@ impl DiskTimerWheel {
     }
 
     /// Durably removes every timer belonging to `namespace_id` from both
-    /// `store` and the RAM prefetch cache, returning the number of timers purged.
+    /// `store` and the RAM prefetch cache in bounded batches, returning the
+    /// number of timers purged.
     pub fn purge_namespace<S: StateStore>(
         &mut self,
         store: &mut S,
         namespace_id: NamespaceId,
     ) -> Result<usize, StoreError> {
-        let timers = self.list_by_namespace(store, namespace_id, usize::MAX)?;
-        if !timers.is_empty() {
-            let table = self.config.table;
-            let next_lsn = Lsn(store.position().0.saturating_add(1));
-            let Some(writer) = store.record_durable(next_lsn) else {
-                return Err(StoreError::Invalid(
-                    "state store refused namespace timer purge record".into(),
-                ));
+        self.purge_namespace_bounded(store, namespace_id, DEFAULT_TIMER_PURGE_BATCH)
+    }
+
+    /// Durably removes every timer belonging to `namespace_id` from both
+    /// `store` and the RAM prefetch cache, committing at most `batch_limit`
+    /// `(timer_key, timer_id_key)` delete pairs per durable record (clamped to
+    /// `1..=zr_core::limits::RECORD_ENTRIES / 2`) and stepping `store` after
+    /// each batch so memory stays bounded.
+    pub fn purge_namespace_bounded<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        batch_limit: usize,
+    ) -> Result<usize, StoreError> {
+        let max_pairs_per_record = (zr_core::limits::RECORD_ENTRIES / 2).max(1);
+        let batch_cap = batch_limit.clamp(1, max_pairs_per_record);
+        let scan_page = batch_cap.clamp(64, 512);
+        let table = self.config.table;
+        let mut cursor = [0u8; TIMER_KEY_LEN];
+        let mut has_cursor = false;
+        let mut fallback_cursor: Option<Vec<u8>> = None;
+        let mut batch: Vec<(u64, u64)> = Vec::with_capacity(batch_cap.min(512));
+        let mut total_purged = 0usize;
+
+        loop {
+            batch.clear();
+            let mut batch_full = false;
+            let mut visited = 0usize;
+            let version = store.version();
+            let prev_cursor = cursor;
+            let prev_fb = fallback_cursor.clone();
+            let lo_bound = if let Some(ref fb) = prev_fb {
+                Bound::Excluded(fb.as_slice())
+            } else if has_cursor {
+                Bound::Excluded(prev_cursor.as_slice())
+            } else {
+                Bound::Included(TIMER_KEY_PREFIX)
             };
-            for rec in &timers {
-                writer.delete(table, &encode_timer_key(rec.fire_at_ms, rec.timer_id));
-                writer.delete(table, &encode_timer_id_key(rec.timer_id));
+            let done = version.range(
+                table,
+                KeyRange::new(lo_bound, Bound::Excluded(TIMER_KEY_END)),
+                scan_page,
+                &mut |k, v| {
+                    if batch_full {
+                        return;
+                    }
+                    visited += 1;
+                    if k.len() == TIMER_KEY_LEN {
+                        cursor.copy_from_slice(k);
+                        has_cursor = true;
+                        fallback_cursor = None;
+                    } else {
+                        fallback_cursor = Some(k.to_vec());
+                    }
+                    if decode_timer_namespace(v) == Some(namespace_id)
+                        && let Some((fire_at_ms, timer_id)) = decode_timer_key(k)
+                    {
+                        batch.push((fire_at_ms, timer_id));
+                        if batch.len() >= batch_cap {
+                            batch_full = true;
+                        }
+                    }
+                },
+            )?;
+            drop(version);
+
+            if !batch.is_empty() {
+                let next_lsn = Lsn(store.position().0.saturating_add(1));
+                let Some(writer) = store.record_durable(next_lsn) else {
+                    return Err(StoreError::Invalid(
+                        "state store refused namespace timer purge record".into(),
+                    ));
+                };
+                for &(fire_at_ms, timer_id) in &batch {
+                    writer.delete(table, &encode_timer_key(fire_at_ms, timer_id));
+                    writer.delete(table, &encode_timer_id_key(timer_id));
+                }
+                store.commit_durable()?;
+                for &(fire_at_ms, timer_id) in &batch {
+                    self.prefetch.remove(&(fire_at_ms, timer_id));
+                }
+                total_purged += batch.len();
+                while store.step()? {}
             }
-            store.commit_durable()?;
+
+            if (done && !batch_full) || visited == 0 {
+                break;
+            }
         }
+
         self.prefetch
             .retain(|_, rec| rec.namespace_id != namespace_id);
-        Ok(timers.len())
+        if total_purged > 0 {
+            self.filtered_skip_cursor = None;
+        }
+        Ok(total_purged)
     }
 
     /// Scans durable timers in `store` belonging to `namespace_id` (up to `limit`
     /// records), using [`decode_timer_namespace`] to skip non-matching entries
     /// without decoding their payloads.
+    ///
+    /// Returns an empty list while `namespace_id` has an import in progress.
     pub fn list_by_namespace<S: StateStore>(
         &self,
         store: &S,
         namespace_id: NamespaceId,
         limit: usize,
     ) -> Result<Vec<TimerRecord>, StoreError> {
-        if limit == 0 {
+        if limit == 0 || self.is_namespace_importing(store, namespace_id)? {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();

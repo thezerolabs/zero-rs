@@ -177,6 +177,15 @@ impl BlobStore for BlockingNamesStore {
         self.inner.pin_for_key(partition, key, blobs, out)
     }
 
+    fn pin_batch_for_keys(
+        &mut self,
+        partition: PartitionId,
+        groups: &[(&[u8], &[BlobRef])],
+        out: &mut Vec<BlobPin>,
+    ) -> Result<(), StoreError> {
+        self.inner.pin_batch_for_keys(partition, groups, out)
+    }
+
     fn keep_staged(&mut self) -> Result<usize, StoreError> {
         self.inner.keep_staged()
     }

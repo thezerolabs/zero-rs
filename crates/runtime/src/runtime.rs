@@ -39,6 +39,7 @@ use crate::blob::{self, BlobJob, BlobShared, LoadTo, StoreTo};
 use crate::config::{Profile, RuntimeConfig, RuntimeWatermarkConfig};
 use crate::edge::{EdgePort, Notify, Origin};
 use crate::error::RuntimeError;
+use crate::events::{EventKind, EventLevel, EventSink};
 use crate::follow::{self, DiskStandby, OpenedViewsStart, PartFollowers, open_view};
 use crate::group::{GroupConfig, GroupTimeNote};
 use crate::held::{Lease, Thread};
@@ -72,7 +73,56 @@ pub(crate) type MakeView<A> = Box<
     dyn FnMut(PartitionId) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>
         + Send,
 >;
+pub(crate) type MakeStateView<A> = Box<
+    dyn FnMut(
+            PartitionId,
+            &zr_store::StateViewResources,
+        ) -> Result<(Box<dyn Projection<A>>, zr_store::DiskViewStore), StoreError>
+        + Send,
+>;
 pub(crate) type MakeSink = Box<dyn FnMut(PartitionId) -> Box<dyn Sink> + Send>;
+
+pub(crate) fn build_state_view_resources(
+    cfg: &RuntimeConfig,
+    disk_block_cache: Option<&Arc<BlockCache>>,
+    has_state_views: bool,
+    clock: &Arc<dyn Clock>,
+) -> Option<zr_store::StateViewResources> {
+    if !has_state_views && cfg.view_cache_bytes.is_none() {
+        return None;
+    }
+    Some(match (cfg.view_cache_bytes, disk_block_cache) {
+        (None, Some(cache)) => zr_store::StateViewResources::from_shared_cache(
+            cache.clone(),
+            cfg.view_merge_write_rate_bps,
+            clock.clone(),
+        ),
+        (explicit, _) => zr_store::StateViewResources::new(
+            explicit.unwrap_or(zr_store::dview::DEFAULT_CACHE_BYTES),
+            cfg.view_merge_write_rate_bps,
+            clock.clone(),
+        ),
+    })
+}
+
+pub(crate) fn bind_state_views<A: App>(
+    views: &mut Vec<MakeView<A>>,
+    state_views: Vec<MakeStateView<A>>,
+    resources: Option<&zr_store::StateViewResources>,
+) {
+    if state_views.is_empty() {
+        return;
+    }
+    let res =
+        resources.expect("state_view_resources must be initialized when state_views is non-empty");
+    for mut make in state_views {
+        let res = res.clone();
+        views.push(Box::new(move |partition| {
+            let (proj, store) = make(partition, &res)?;
+            Ok((proj, Box::new(store)))
+        }));
+    }
+}
 
 /// Readers of each partition's log kept for subscriptions that catch up.
 const CATCH_UP_READERS: usize = 2;
@@ -89,6 +139,7 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     storage: Option<Result<Box<dyn Storage>, RuntimeError>>,
     hooks: Box<dyn FnMut(PartitionId) -> H>,
     views: Vec<MakeView<A>>,
+    state_views: Vec<MakeStateView<A>>,
     sinks: Vec<MakeSink>,
     blobs: Option<Box<dyn BlobStore>>,
     clock: Arc<dyn Clock>,
@@ -227,6 +278,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             storage: self.storage,
             hooks: Box::new(make),
             views: self.views,
+            state_views: self.state_views,
             sinks: self.sinks,
             blobs: self.blobs,
             clock: self.clock,
@@ -294,6 +346,38 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         + 'static,
     ) -> Self {
         self.views.push(Box::new(make));
+        self
+    }
+
+    /// Adds a durable `StateBack` view backed by `zero-rs-state` sorted runs,
+    /// passing the node-wide [`zr_store::StateViewResources`] handle so every
+    /// partition's view shares one block cache and merge pacer.
+    pub fn state_view(
+        mut self,
+        make: impl FnMut(
+            PartitionId,
+            &zr_store::StateViewResources,
+        )
+            -> Result<(Box<dyn Projection<A>>, zr_store::DiskViewStore), StoreError>
+        + Send
+        + 'static,
+    ) -> Self {
+        self.state_views.push(Box::new(make));
+        self
+    }
+
+    /// Sets [`RuntimeConfig::view_cache_bytes`]: the node-wide block-cache byte
+    /// ceiling shared by all views registered via [`Builder::state_view`].
+    pub fn view_cache_bytes(mut self, bytes: u64) -> Self {
+        self.cfg.view_cache_bytes = Some(bytes);
+        self
+    }
+
+    /// Sets [`RuntimeConfig::view_merge_write_rate_bps`]: the shared merge
+    /// write-rate cap (bytes/sec, `0` unpaced) for views registered via
+    /// [`Builder::state_view`].
+    pub fn view_merge_write_rate_bps(mut self, bytes_per_sec: u64) -> Self {
+        self.cfg.view_merge_write_rate_bps = bytes_per_sec;
         self
     }
 
@@ -453,6 +537,15 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Attaches a structured operational event sink to this runtime.
+    ///
+    /// A `Server::builder(&runtime)` created from this runtime inherits the
+    /// sink automatically unless overridden.
+    pub fn event_sink(mut self, sink: impl EventSink) -> Self {
+        self.cfg.event_sink = crate::events::EventSinkHandle::new(sink);
+        self
+    }
+
     /// Attaches an [`EraseKeyStore`] (such as `zero_rs_seal::KeyRingEraseStore`)
     /// driven automatically by each partition's erasure gate to tombstone
     /// erased scope keys once durable and wipe them once the replay low-water
@@ -518,6 +611,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             storage,
             mut hooks,
             mut views,
+            state_views,
             mut sinks,
             blobs,
             clock,
@@ -570,6 +664,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         cfg.check_follower_caps()?;
         cfg.check_sink_poll()?;
         cfg.check_tables(!app.tables().is_empty())?;
+        cfg.check_state_memory(!app.tables().is_empty(), !state_views.is_empty())?;
         // Before anything is opened: a partition pinned where its thread
         // cannot run refuses the start. Where nothing can be pinned, the
         // partitions run unpinned and health says so.
@@ -718,13 +813,6 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             0 => (cfg.partitions as usize).clamp(1, AUTO_FOLLOWER_THREADS),
             threads => threads,
         };
-        if group.is_some() && cfg.disk_state.is_some() {
-            return bad(
-                "disk_state is not yet supported in a replication group: the checkpoint stream \
-                 transfer a lagging backup needs is a preview library API with no runtime \
-                 caller yet (issue #173)",
-            );
-        }
         if group.is_some() && observer_worker.is_some() {
             return bad("observer_worker is supported on single-node runtimes only");
         }
@@ -774,6 +862,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 hooks,
                 clone_hooks,
                 views,
+                state_views,
                 sinks,
                 blobs,
                 clock,
@@ -796,6 +885,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 disk_timer_wheel,
                 ttl_idempotency,
                 aux_root_dir,
+                disk_state_sealing,
             })?;
             let watch = crate::watch::spawn(
                 &runtime
@@ -903,6 +993,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         } else {
             (None, None)
         };
+        let state_view_resources = build_state_view_resources(
+            &cfg,
+            disk_ctx.as_ref().map(|c| &c.block_cache),
+            !state_views.is_empty(),
+            &clock,
+        );
+        bind_state_views(&mut views, state_views, state_view_resources.as_ref());
         let mut device_state: Option<Arc<SharedDeviceState>> = None;
         let mut tables_shared = Vec::new();
         let mut part_tables = Vec::new();
@@ -1589,9 +1686,41 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             disk_timer_wheel,
             ttl_idempotency,
             aux_root_dir,
+            disk_device: {
+                let cell = OnceLock::new();
+                if let Some(dev) = device_state {
+                    let _ = cell.set(dev);
+                }
+                cell
+            },
+            view_pool: {
+                let cell = OnceLock::new();
+                if let Some(pool) = view_pool {
+                    let _ = cell.set(pool);
+                }
+                cell
+            },
+            state_view_resources,
+            node_id: None,
+            event_sink: cfg.event_sink.as_arc().cloned(),
             cfg,
             system: Arc::new(SystemShared::new(0)),
         });
+        shared.bind_part_event_sinks();
+        if shared.event_sink.is_some() {
+            for (partition, view, reason) in shared
+                .follower_errors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+            {
+                shared.emit_event(
+                    EventLevel::Error,
+                    Some(*partition),
+                    EventKind::ViewOutOfService { view, reason },
+                );
+            }
+        }
         for (part, tables) in shared.parts.iter().zip(tables_shared) {
             if let Some(tables) = tables {
                 let _ = part.set_tables(Some(tables));
@@ -2521,6 +2650,7 @@ impl<A: App> Runtime<A> {
             storage: None,
             hooks: Box::new(|_| ()),
             views: Vec::new(),
+            state_views: Vec::new(),
             sinks: Vec::new(),
             blobs: None,
             clock: Arc::new(SystemClock::new()),
@@ -2972,6 +3102,11 @@ impl<A: App> Runtime<A> {
         &self.shared.cfg
     }
 
+    /// Returns the attached structured operational event sink, if any.
+    pub fn event_sink(&self) -> Option<&Arc<dyn EventSink>> {
+        self.shared.event_sink.as_ref()
+    }
+
     /// The system records of partition 0: a writer of them, and the one
     /// feed of what partition 0 applies ([`System`]).
     pub fn system(&self) -> System {
@@ -3199,6 +3334,13 @@ impl<A: App> Runtime<A> {
         view_pool_of(&self.shared)
     }
 
+    /// Shared node-wide cache and merge-pacer handle for `StateBack` views,
+    /// when [`Builder::state_view`] or [`RuntimeConfig::view_cache_bytes`] is
+    /// configured.
+    pub fn state_view_resources(&self) -> Option<&zr_store::StateViewResources> {
+        self.shared.state_view_resources.as_ref()
+    }
+
     /// Point-in-time statistics for the shared device-wide reader view pool,
     /// or `None` when `disk_state` is disabled.
     pub fn view_pool_stats(&self) -> Option<ViewPoolStats> {
@@ -3413,13 +3555,13 @@ impl<A: App> Runtime<A> {
                 leave(&self.shared, handle);
             }
         }
-        if let Some(dev) = self
-            .shared
-            .parts
-            .iter()
-            .filter_map(|part| part.tables())
-            .find_map(|tables| Some(Arc::clone(&tables.disk.as_ref()?.device)))
-        {
+        if let Some(dev) = self.shared.disk_device.get().cloned().or_else(|| {
+            self.shared
+                .parts
+                .iter()
+                .filter_map(|part| part.tables())
+                .find_map(|tables| Some(Arc::clone(&tables.disk.as_ref()?.device)))
+        }) {
             dev.shutdown_merge_pool();
         }
         // Last, so that a replica winding down could still reach its group.
@@ -3599,7 +3741,17 @@ fn report_left<A: App>(shared: &Shared<A>, name: &str) {
             Some(given) => format!("{given}; {note}"),
             None => note,
         });
+        drop(reason);
         part.stopped.store(true, Ordering::SeqCst);
+        shared.emit_event(
+            EventLevel::Error,
+            Some(partition as u32),
+            EventKind::ComponentStopped {
+                component: "partition",
+                id: Some(partition as u32),
+                reason: LEFT,
+            },
+        );
     } else if let Some(thread) = number("zr-follow-") {
         let mut errors = shared
             .follower_errors
@@ -3612,6 +3764,16 @@ fn report_left<A: App>(shared: &Shared<A>, name: &str) {
                 LEFT.to_string(),
             ));
         }
+        drop(errors);
+        shared.emit_event(
+            EventLevel::Error,
+            None,
+            EventKind::ComponentStopped {
+                component: "follower",
+                id: Some(thread as u32),
+                reason: LEFT,
+            },
+        );
     } else if let Some(loader) = number("zr-load-") {
         let mut errors = shared
             .follower_errors
@@ -3624,19 +3786,56 @@ fn report_left<A: App>(shared: &Shared<A>, name: &str) {
                 LEFT.to_string(),
             ));
         }
+        drop(errors);
+        shared.emit_event(
+            EventLevel::Error,
+            None,
+            EventKind::ComponentStopped {
+                component: "loader",
+                id: Some(loader as u32),
+                reason: LEFT,
+            },
+        );
     } else if let Some(worker) = number("zr-blobs-")
         && let Some(blobs) = &shared.blobs
     {
         blobs.left_running(worker);
+        shared.emit_event(
+            EventLevel::Error,
+            None,
+            EventKind::ComponentStopped {
+                component: "blob_worker",
+                id: Some(worker as u32),
+                reason: LEFT,
+            },
+        );
     } else if (name == blob::COPIER_THREAD || name == blob::NAMES_THREAD)
         && let Some(blobs) = &shared.blobs
     {
         blobs.copier_failed(LEFT.to_string());
+        shared.emit_event(
+            EventLevel::Error,
+            None,
+            EventKind::ComponentStopped {
+                component: "blob_copier",
+                id: None,
+                reason: LEFT,
+            },
+        );
     } else if name == crate::watch::THREAD {
         *shared
             .watch_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(LEFT.to_string());
+        shared.emit_event(
+            EventLevel::Error,
+            None,
+            EventKind::ComponentStopped {
+                component: "watch",
+                id: None,
+                reason: LEFT,
+            },
+        );
     }
 }
 
@@ -3805,28 +4004,42 @@ fn disk_store_full_guard_of<A: App>(
 
 fn disk_store_scrub_stats_of<A: App>(shared: &Shared<A>) -> Option<zr_state::scrub::ScrubStats> {
     shared
-        .parts
-        .iter()
-        .filter_map(|part| part.tables())
-        .find_map(|tables| tables.disk.as_ref()?.device.state_scrub_stats())
+        .disk_device
+        .get()
+        .and_then(|dev| dev.state_scrub_stats())
+        .or_else(|| {
+            shared
+                .parts
+                .iter()
+                .filter_map(|part| part.tables())
+                .find_map(|tables| tables.disk.as_ref()?.device.state_scrub_stats())
+        })
 }
 
 fn disk_store_merge_pool_stats_of<A: App>(
     shared: &Shared<A>,
 ) -> Option<zr_state::merge::DeviceStats> {
     shared
-        .parts
-        .iter()
-        .filter_map(|part| part.tables())
-        .find_map(|tables| tables.disk.as_ref()?.device.merge_pool_stats())
+        .disk_device
+        .get()
+        .and_then(|dev| dev.merge_pool_stats())
+        .or_else(|| {
+            shared
+                .parts
+                .iter()
+                .filter_map(|part| part.tables())
+                .find_map(|tables| tables.disk.as_ref()?.device.merge_pool_stats())
+        })
 }
 
 fn view_pool_of<A: App>(shared: &Shared<A>) -> Option<Arc<ViewPool>> {
-    shared
-        .parts
-        .iter()
-        .filter_map(|part| part.tables())
-        .find_map(|tables| tables.disk.as_ref().map(|disk| Arc::clone(&disk.view_pool)))
+    shared.view_pool.get().cloned().or_else(|| {
+        shared
+            .parts
+            .iter()
+            .filter_map(|part| part.tables())
+            .find_map(|tables| tables.disk.as_ref().map(|disk| Arc::clone(&disk.view_pool)))
+    })
 }
 
 fn disk_cache_declared_bytes_of<A: App>(shared: &Shared<A>) -> Option<u64> {
@@ -5157,6 +5370,13 @@ impl<A: App> Handle<A> {
     /// Shared device-wide reader view pool handle when `disk_state` is active.
     pub fn view_pool(&self) -> Option<Arc<ViewPool>> {
         view_pool_of(&self.shared)
+    }
+
+    /// Shared node-wide cache and merge-pacer handle for `StateBack` views,
+    /// when [`Builder::state_view`] or [`RuntimeConfig::view_cache_bytes`] is
+    /// configured.
+    pub fn state_view_resources(&self) -> Option<&zr_store::StateViewResources> {
+        self.shared.state_view_resources.as_ref()
     }
 
     /// Point-in-time statistics for the shared device-wide reader view pool,

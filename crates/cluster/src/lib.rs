@@ -93,7 +93,10 @@ pub use delta_sync::{
     DeltaSyncMsg, DeltaSyncOutput, DeltaSyncPeer, DeltaSyncSession, DeltaSyncStats,
     negotiate_delta_wire_version,
 };
-pub use disk::{Boot, BootError, DiskDone, DiskOp, Found, FoundIncarnation};
+pub use disk::{
+    Boot, BootError, DiskDone, DiskOp, Found, FoundIncarnation, SnapDone, SnapId,
+    SnapInstallOutcome, SnapOp, SnapWriteOutcome,
+};
 pub use erasure::{
     DestroyReason, ErasureAction, ErasureEntry, ErasureGate, ErasureGateError, ErasurePhase,
 };
@@ -119,7 +122,7 @@ pub use ns_fence::{
 };
 pub use replica::{
     BatchState, Counters, IncarnationCause, IncarnationChange, LAST_VIEW, MemoryStats, Output,
-    Replica, Role, TransferError, TransferStatus,
+    Replica, ReplicaEvent, Role, TransferError, TransferStatus,
 };
 pub use replicated::{Bounded, Feed, OpenReader, ReadPoint, ReplicatedLog, replicated};
 pub use rolling_upgrade::{

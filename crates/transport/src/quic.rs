@@ -69,27 +69,51 @@ const TRANSMIT_TRIES: usize = 3;
 
 const SECOND: Nanos = 1_000_000_000;
 
-/// What the protocol library and the endpoint keep for one connection
-/// beside the data of its streams, at most: its state, the TLS session and
-/// the endpoint's entry.
-const CONNECTION_STATE: usize = 128 << 10;
+/// Fixed state kept for one connection: `Entry`, `QuicConn`, the protocol
+/// library's `Connection`, the TLS session, up to 8 normal handshake
+/// `CRYPTO` frames, and 512 pre-allocated stream slots.
+const CONNECTION_STATE: usize = 48 << 10;
 
-/// What the protocol library may keep of a connection's handshake data
-/// that arrives out of order, in the one packet space that takes it at a
-/// time: 2,048 pieces, as for a stream, at 288 bytes each, room for a
+/// Pre-charged dynamic buffer quantum bundled into each connection's base
+/// charge. Exchanges whose combined dynamic inbound and outbound buffering
+/// stays at or below this threshold perform zero atomic updates on the
+/// shared budget.
+const DYNAMIC_QUANTUM: usize = 16 << 10;
+
+/// Pre-allocated stream map slots (`2 * max_bidi_streams + max_uni_streams`)
+/// covered by [`CONNECTION_STATE`].
+const BASE_STREAM_SLOTS: u64 = 512;
+
+/// Bytes charged per pre-allocated stream slot beyond [`BASE_STREAM_SLOTS`].
+const STREAM_SLOT_BYTES: usize = 32;
+
+/// Normal handshake `CRYPTO` frames covered by [`CONNECTION_STATE`].
+const BASE_CRYPTO_FRAMES: u64 = 8;
+
+/// Maximum excess handshake `CRYPTO` frames charged dynamically, matching the
+/// protocol library's assembler compaction threshold.
+const MAX_EXCESS_CRYPTO_FRAMES: u64 = 2_048;
+
+/// Bytes charged per excess handshake `CRYPTO` frame, leaving room for a
 /// packet whose header carries an address token.
-const HANDSHAKE_DATA: usize = 2048 * 288;
+const CRYPTO_FRAME_BYTES: usize = 288;
 
-/// What the protocol library may keep for one stream the peer opened beside
-/// its part of the receive window. Data that arrives out of order is kept
-/// as it came, each piece in the packet it came in, until the stream has
-/// 2,048 pieces or the packets hold 32 KiB more than the data; only then
-/// are the pieces copied together. A piece of one byte in a packet of its
-/// own costs about 190 bytes, and pieces that repeat data not yet read cost
-/// no flow control credit, so a stream may hold 2,048 such pieces (at 192
-/// bytes each), the 32 KiB, and room beside them for packets with longer
-/// headers, whatever the windows are.
-const STREAM_MEMORY: usize = 2048 * 192 + (96 << 10);
+/// Maximum disjoint out-of-order segments kept per receive stream, matching
+/// the protocol library's `MAX_CHUNKS`.
+const MAX_STREAM_GAPS: usize = 1_024;
+
+/// Overhead charged per disjoint out-of-order segment, covering both the
+/// transport's gap map node and the protocol library's `RangeSet` entry.
+const GAP_ENTRY_OVERHEAD: usize = 256;
+
+/// Base charge for one open stream the peer started while data may still
+/// arrive on it.
+const STREAM_MEMORY: usize = 1 << 10;
+
+/// Receive window parked inside the protocol library so `add_read_credits`
+/// never evaluates `0 >= 0` as `ShouldTransmit(true)` while absorbing
+/// unordered-drain credits into `receive_window_shrink_debt`.
+const PARKED_RECEIVE_WINDOW: u64 = 8;
 
 /// Settings of a [`QuicEndpoint`]. They apply to every connection it accepts
 /// or makes.
@@ -174,28 +198,30 @@ impl Default for QuicConfig {
 impl QuicConfig {
     /// What a connection a client starts is charged to the budget given
     /// with [`QuicEndpoint::set_budget`], from the moment it is taken in
-    /// until it is gone: two and a half times
-    /// [`receive_window`](QuicConfig::receive_window) (what the client may
-    /// send ahead of the reader, and what the datagrams that carried it may
-    /// hold beside it before the protocol library copies it together),
-    /// [`send_window`](QuicConfig::send_window), 128 KiB for the
-    /// connection's own state, and 576 KiB for handshake data that arrives
-    /// out of order in small pieces.
+    /// until it is gone: 48 KiB for fixed connection state (including up
+    /// to 8 handshake `CRYPTO` frames and 512 stream slots), a 16 KiB
+    /// pre-charged local dynamic buffer quantum, and 32 bytes for each
+    /// pre-allocated stream slot (`2 * max_bidi_streams + max_uni_streams`)
+    /// beyond 512. Buffered stream bytes, out-of-order gap metadata, excess
+    /// handshake `CRYPTO` frames, and unacknowledged outbound bytes beyond
+    /// the 16 KiB quantum are charged dynamically.
     pub fn connection_memory(&self) -> usize {
-        let receive = usize::try_from(self.receive_window)
+        let base = CONNECTION_STATE + DYNAMIC_QUANTUM;
+        let slots = self
+            .max_bidi_streams
+            .saturating_mul(2)
+            .saturating_add(self.max_uni_streams);
+        let extra_slots = slots.saturating_sub(BASE_STREAM_SLOTS);
+        let extra_bytes = usize::try_from(extra_slots)
             .unwrap_or(usize::MAX)
-            .saturating_mul(5)
-            / 2;
-        let send = usize::try_from(self.send_window).unwrap_or(usize::MAX);
-        receive
-            .saturating_add(send)
-            .saturating_add(CONNECTION_STATE + HANDSHAKE_DATA)
+            .saturating_mul(STREAM_SLOT_BYTES);
+        base.saturating_add(extra_bytes)
     }
 
     /// What each stream such a client opens is charged besides, while
-    /// data may still arrive on it: 480 KiB, what the protocol library may
-    /// keep of data that arrives out of order in small pieces, whatever the
-    /// windows are.
+    /// data may still arrive on it: 1 KiB for per-stream state. Buffered
+    /// bytes and gap metadata are charged dynamically above the
+    /// connection's 16 KiB local quantum.
     pub fn stream_memory(&self) -> usize {
         STREAM_MEMORY
     }
@@ -483,6 +509,195 @@ impl SendHalf {
     }
 }
 
+/// Compact per-stream receive buffer populated by unordered reads from the
+/// protocol library, dropping packet-slice `Bytes` immediately so tiny
+/// frames never pin full UDP packet allocations.
+#[derive(Debug, Default)]
+struct StreamRecvBuf {
+    /// Stream offset of the next byte to deliver from `ready`.
+    read_offset: u64,
+    /// Contiguous bytes starting at `read_offset`.
+    ready: VecDeque<u8>,
+    /// Non-overlapping, non-adjacent out-of-order segments strictly past
+    /// `read_offset + ready.len()`. `VecDeque` allows O(1) amortized growth
+    /// at both ends so reverse-order 1-byte frames cannot trigger quadratic
+    /// shifting.
+    gaps: BTreeMap<u64, VecDeque<u8>>,
+    /// Exact stream end offset once the protocol library reports EOF after
+    /// all preceding bytes have been drained.
+    fin_offset: Option<u64>,
+    /// Unique unread bytes held across `ready` and `gaps`.
+    unique_bytes: u64,
+    /// Sum of `seg.capacity() + GAP_ENTRY_OVERHEAD` across `gaps`.
+    gap_charged_bytes: usize,
+}
+
+impl StreamRecvBuf {
+    /// Copies `data` starting at `offset` into `ready` or coalesced `gaps`,
+    /// deduplicating any overlap with previously received bytes.
+    fn insert(&mut self, offset: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let Some(end) = offset.checked_add(data.len() as u64) else {
+            return;
+        };
+        let contiguous_end = self.read_offset.saturating_add(self.ready.len() as u64);
+        if end <= contiguous_end {
+            return;
+        }
+        if offset <= contiguous_end {
+            let skip = (contiguous_end - offset) as usize;
+            let old_ready = self.ready.len();
+            self.ready.extend(&data[skip..]);
+            let mut new_end = self.read_offset.saturating_add(self.ready.len() as u64);
+            while let Some((&gap_start, _)) = self.gaps.first_key_value() {
+                if gap_start > new_end {
+                    break;
+                }
+                let gap = self.gaps.remove(&gap_start).expect("first key exists");
+                self.gap_charged_bytes = self
+                    .gap_charged_bytes
+                    .saturating_sub(gap.capacity().saturating_add(GAP_ENTRY_OVERHEAD));
+                self.unique_bytes = self.unique_bytes.saturating_sub(gap.len() as u64);
+                let gap_end = gap_start.saturating_add(gap.len() as u64);
+                if gap_end > new_end {
+                    let overlap = (new_end - gap_start) as usize;
+                    let (a, b) = gap.as_slices();
+                    if overlap < a.len() {
+                        self.ready.extend(&a[overlap..]);
+                        self.ready.extend(b);
+                    } else {
+                        self.ready.extend(&b[overlap - a.len()..]);
+                    }
+                    new_end = gap_end;
+                }
+            }
+            self.unique_bytes = self
+                .unique_bytes
+                .saturating_add((self.ready.len() - old_ready) as u64);
+            return;
+        }
+
+        // Out-of-order segment strictly past `contiguous_end`.
+        let mut seg_start = offset;
+        let mut seg = if let Some((&prev_start, _)) = self.gaps.range(..=offset).next_back() {
+            let prev_len = self.gaps[&prev_start].len() as u64;
+            let prev_end = prev_start.saturating_add(prev_len);
+            if prev_end >= end {
+                return;
+            }
+            if prev_end >= offset {
+                let mut prev = self.gaps.remove(&prev_start).expect("prev key exists");
+                self.gap_charged_bytes = self
+                    .gap_charged_bytes
+                    .saturating_sub(prev.capacity().saturating_add(GAP_ENTRY_OVERHEAD));
+                self.unique_bytes = self.unique_bytes.saturating_sub(prev.len() as u64);
+                let overlap = (prev_end - offset) as usize;
+                prev.extend(&data[overlap..]);
+                seg_start = prev_start;
+                prev
+            } else {
+                let mut v = VecDeque::with_capacity(data.len());
+                v.extend(data);
+                v
+            }
+        } else {
+            let mut v = VecDeque::with_capacity(data.len());
+            v.extend(data);
+            v
+        };
+
+        let mut seg_end = seg_start.saturating_add(seg.len() as u64);
+        while let Some((&next_start, _)) = self.gaps.range(seg_start..=seg_end).next() {
+            let mut next = self.gaps.remove(&next_start).expect("next key exists");
+            self.gap_charged_bytes = self
+                .gap_charged_bytes
+                .saturating_sub(next.capacity().saturating_add(GAP_ENTRY_OVERHEAD));
+            self.unique_bytes = self.unique_bytes.saturating_sub(next.len() as u64);
+            let next_end = next_start.saturating_add(next.len() as u64);
+            if next_end > seg_end {
+                let overlap = (seg_end - next_start) as usize;
+                if overlap == 0 && next.len() > seg.len() {
+                    let (a, b) = seg.as_slices();
+                    for &byte in b.iter().rev().chain(a.iter().rev()) {
+                        next.push_front(byte);
+                    }
+                    seg = next;
+                } else {
+                    let (a, b) = next.as_slices();
+                    if overlap < a.len() {
+                        seg.extend(&a[overlap..]);
+                        seg.extend(b);
+                    } else {
+                        seg.extend(&b[overlap - a.len()..]);
+                    }
+                }
+                seg_end = next_end;
+            }
+        }
+        self.unique_bytes = self.unique_bytes.saturating_add(seg.len() as u64);
+        self.gap_charged_bytes = self
+            .gap_charged_bytes
+            .saturating_add(seg.capacity().saturating_add(GAP_ENTRY_OVERHEAD));
+        self.gaps.insert(seg_start, seg);
+    }
+
+    /// Copies up to `dst.len()` contiguous bytes into `dst`, releasing
+    /// `ready`'s allocation immediately when emptied.
+    fn take(&mut self, dst: &mut [u8]) -> usize {
+        if dst.is_empty() || self.ready.is_empty() {
+            return 0;
+        }
+        let n = dst.len().min(self.ready.len());
+        let (front, back) = self.ready.as_slices();
+        let first = n.min(front.len());
+        dst[..first].copy_from_slice(&front[..first]);
+        if first < n {
+            let rest = n - first;
+            dst[first..n].copy_from_slice(&back[..rest]);
+        }
+        self.ready.drain(..n);
+        self.read_offset = self.read_offset.saturating_add(n as u64);
+        self.unique_bytes = self.unique_bytes.saturating_sub(n as u64);
+        if self.ready.is_empty() {
+            self.ready = VecDeque::new();
+        }
+        n
+    }
+
+    /// Drops all buffered bytes and returns how many unique bytes were freed.
+    fn clear(&mut self) -> u64 {
+        let freed = self.unique_bytes;
+        self.ready = VecDeque::new();
+        self.gaps.clear();
+        self.fin_offset = None;
+        self.unique_bytes = 0;
+        self.gap_charged_bytes = 0;
+        freed
+    }
+
+    /// Highest buffered offset minus `read_offset`.
+    fn buffered_span(&self) -> u64 {
+        let end = self
+            .gaps
+            .last_key_value()
+            .map(|(&offset, seg)| offset.saturating_add(seg.len() as u64))
+            .unwrap_or_else(|| self.read_offset.saturating_add(self.ready.len() as u64));
+        end.saturating_sub(self.read_offset)
+    }
+
+    /// Total bytes charged toward `inbound_dynamic`.
+    fn charged_bytes(&self) -> usize {
+        self.ready.capacity().saturating_add(self.gap_charged_bytes)
+    }
+
+    /// Whether EOF has been reached and every byte has been delivered.
+    fn is_ended(&self) -> bool {
+        self.fin_offset.is_some() && self.ready.is_empty() && self.gaps.is_empty()
+    }
+}
+
 /// What a connection remembers about one stream.
 #[derive(Debug)]
 struct Stream {
@@ -508,6 +723,14 @@ struct Stream {
     writable_due: bool,
     /// A write was cut short, so its writer waits for room.
     waiting: bool,
+    /// The write was cut short by the shared dynamic budget rather than the
+    /// protocol library's send window.
+    budget_waiting: bool,
+    /// Unordered receive buffer drained from the protocol library.
+    buf: StreamRecvBuf,
+    /// Bytes written to the protocol library and not yet released by
+    /// `Finished`, `reset`, or peer `STOP_SENDING`.
+    send_unacked: usize,
     /// What a stream the peer opened is charged while data may still
     /// arrive on it (see [`QuicEndpoint::set_budget`]).
     charge: Charge,
@@ -537,6 +760,9 @@ impl Stream {
             stopped_due: false,
             writable_due: false,
             waiting: false,
+            budget_waiting: false,
+            buf: StreamRecvBuf::default(),
+            send_unacked: 0,
             charge: Charge::new(),
         }
     }
@@ -570,53 +796,12 @@ fn quinn_id(raw: u64) -> quinn::StreamId {
     quinn::StreamId::from(varint(raw))
 }
 
-/// What a look at a stream's receiving half found.
-enum Probe {
+/// Result of attempting to drain one stream unordered from `quinn-proto`.
+enum DrainOutcome {
     Nothing,
-    Readable,
     Ended,
     Reset(u64),
-}
-
-/// Looks at the receiving half of a stream without taking any bytes. With
-/// `data` unset, only a reset is looked for.
-fn probe(inner: &mut quinn::Connection, id: quinn::StreamId, data: bool) -> Probe {
-    let mut recv = inner.recv_stream(id);
-    match recv.received_reset() {
-        Ok(Some(code)) => return Probe::Reset(code.into_inner()),
-        Ok(None) => {}
-        Err(_) => return Probe::Nothing,
-    }
-    if !data {
-        return Probe::Nothing;
-    }
-    let Ok(mut chunks) = recv.read(true) else {
-        return Probe::Nothing;
-    };
-    // Asking for no bytes takes none.
-    let found = match chunks.next(0) {
-        Ok(Some(_)) => Probe::Readable,
-        Ok(None) => Probe::Ended,
-        Err(quinn::ReadError::Blocked) => Probe::Nothing,
-        Err(quinn::ReadError::Reset(code)) => Probe::Reset(code.into_inner()),
-    };
-    let _ = chunks.finalize();
-    found
-}
-
-/// How one read from the protocol library ended.
-#[derive(Copy, Clone)]
-enum ReadEnd {
-    /// The buffer is full.
-    Full,
-    /// The stream ended.
-    End,
-    /// Nothing more has arrived.
-    Blocked,
-    /// The peer abandoned the stream.
-    Reset(u64),
-    /// The protocol library no longer has the receiving half.
-    Gone,
+    Closed,
 }
 
 /// A close the carrier asked for that has not been put on the wire yet.
@@ -698,8 +883,38 @@ pub struct QuicConn {
     attention: VecDeque<u64>,
     /// Events about streams the connection no longer keeps.
     notices: VecDeque<ConnEvent>,
+    /// Streams needing an unordered drain from the protocol library.
+    drain_queue: VecDeque<u64>,
+    /// Streams whose unordered drain paused because connection `drain_room`
+    /// reached zero.
+    pending_drain: BTreeSet<u64>,
     /// Something happened that the carrier has not been pointed to yet.
     wake: bool,
+    /// At least one stream is waiting on the shared budget to write.
+    budget_waiting: bool,
+    /// Dynamic or stream charges decreased outside `absorb`, signaling the
+    /// endpoint to wake any other connections waiting on the shared budget.
+    budget_freed: bool,
+    /// Configured connection receive window (`W`).
+    receive_window: u64,
+    /// Unique bytes drained from the protocol library into `StreamRecvBuf`
+    /// across all streams and not yet consumed or discarded.
+    inbound_buffered_bytes: u64,
+    /// Bytes consumed or discarded from `StreamRecvBuf` since the last
+    /// `set_receive_window` credit pulse.
+    released_credit: u64,
+    /// Sum of `stream.buf.charged_bytes()` across all streams.
+    inbound_stream_charged: usize,
+    /// Excess handshake `CRYPTO` frame charge.
+    excess_crypto_bytes: usize,
+    /// Last observed `stats().frame_rx.crypto` value.
+    last_crypto_frames: u64,
+    /// Sum of `stream.send_unacked` across all streams.
+    outbound_dynamic: usize,
+    /// Dynamic inbound charge beyond the unused part of `DYNAMIC_QUANTUM`.
+    in_charge: Charge,
+    /// Dynamic outbound charge beyond the unused part of `DYNAMIC_QUANTUM`.
+    out_charge: Charge,
     /// What each stream the peer opens is charged, if anything.
     stream_charge: Option<StreamCharge>,
 }
@@ -710,7 +925,20 @@ impl QuicConn {
     /// it: QUIC codes are below 2^62.
     pub const EARLY_DATA_REJECTED: u64 = u64::MAX;
 
-    fn new(inner: quinn::Connection, info: ConnInfo, server: bool, config: &QuicConfig) -> Self {
+    fn new(
+        mut inner: quinn::Connection,
+        info: ConnInfo,
+        server: bool,
+        config: &QuicConfig,
+    ) -> Self {
+        let receive_window = config.receive_window;
+        if receive_window > PARKED_RECEIVE_WINDOW {
+            // Park quinn-proto's internal receive_window at 8 bytes (never 0,
+            // so `0 >= 0` never triggers spurious MAX_DATA transmissions).
+            // The resulting `W - 8` shrink debt absorbs credits issued by
+            // unordered draining until the caller actually consumes bytes.
+            inner.set_receive_window(varint(PARKED_RECEIVE_WINDOW));
+        }
         QuicConn {
             inner,
             info,
@@ -733,7 +961,20 @@ impl QuicConn {
             streams: BTreeMap::new(),
             attention: VecDeque::new(),
             notices: VecDeque::new(),
+            drain_queue: VecDeque::new(),
+            pending_drain: BTreeSet::new(),
             wake: false,
+            budget_waiting: false,
+            budget_freed: false,
+            receive_window,
+            inbound_buffered_bytes: 0,
+            released_credit: 0,
+            inbound_stream_charged: 0,
+            excess_crypto_bytes: 0,
+            last_crypto_frames: 0,
+            outbound_dynamic: 0,
+            in_charge: Charge::new(),
+            out_charge: Charge::new(),
             stream_charge: None,
         }
     }
@@ -777,10 +1018,475 @@ impl QuicConn {
             .filter(|chain| !chain.is_empty())
     }
 
+    fn inbound_dynamic(&self) -> usize {
+        self.inbound_stream_charged
+            .saturating_add(self.excess_crypto_bytes)
+    }
+
+    /// Maximum buffered bytes that may be drained out of `quinn-proto`
+    /// without advancing `local_max_data` past `self.receive_window`.
+    fn drain_room(&self) -> usize {
+        let cap = if self.receive_window > PARKED_RECEIVE_WINDOW {
+            self.receive_window - PARKED_RECEIVE_WINDOW
+        } else {
+            self.receive_window
+        };
+        let used = self
+            .inbound_buffered_bytes
+            .saturating_add(self.released_credit);
+        usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX)
+    }
+
+    /// Attempts to charge inbound dynamic growth above `DYNAMIC_QUANTUM`
+    /// (and above any bytes already covered by `in_charge + out_charge`).
+    /// Always uses `hold_input`, so inbound bytes never dip into the
+    /// budget's reserve.
+    fn grow_inbound_from(&mut self, old_inbound: usize) -> bool {
+        let Some(each) = &self.stream_charge else {
+            return true;
+        };
+        let new_inbound = self.inbound_dynamic();
+        if new_inbound <= old_inbound {
+            return true;
+        }
+        let needed = new_inbound
+            .saturating_add(self.outbound_dynamic)
+            .saturating_sub(DYNAMIC_QUANTUM);
+        let already = self
+            .in_charge
+            .bytes()
+            .saturating_add(self.out_charge.bytes());
+        if needed <= already {
+            return true;
+        }
+        let delta = needed - already;
+        let target = self
+            .in_charge
+            .bytes()
+            .saturating_add(delta)
+            .next_multiple_of(DYNAMIC_QUANTUM);
+        self.in_charge.hold_input(&each.budget, target)
+    }
+
+    /// Releases dynamic charges when `inbound_dynamic + outbound_dynamic`
+    /// drops below what `in_charge + out_charge` currently hold.
+    fn shrink_dynamic_charges(&mut self) {
+        let held_in = self.in_charge.bytes();
+        let held_out = self.out_charge.bytes();
+        if held_in == 0 && held_out == 0 {
+            return;
+        }
+        let inbound = self.inbound_dynamic();
+        let outbound = self.outbound_dynamic;
+        let needed = inbound
+            .saturating_add(outbound)
+            .saturating_sub(DYNAMIC_QUANTUM);
+        let target = if needed == 0 || held_in == 0 {
+            needed
+        } else {
+            needed.next_multiple_of(DYNAMIC_QUANTUM)
+        };
+        let mut excess = held_in.saturating_add(held_out).saturating_sub(target);
+        if excess == 0 {
+            return;
+        }
+        let out_over = held_out.saturating_sub(outbound);
+        let give_out = out_over.min(excess);
+        if give_out > 0 {
+            self.out_charge.shrink(held_out - give_out);
+            excess -= give_out;
+        }
+        let held_out = self.out_charge.bytes();
+        if excess > 0 {
+            let in_over = held_in.saturating_sub(inbound);
+            let give_in = in_over.min(excess);
+            if give_in > 0 {
+                self.in_charge.shrink(held_in - give_in);
+                excess -= give_in;
+            }
+        }
+        let held_in = self.in_charge.bytes();
+        if excess > 0 {
+            let give_in = held_in.min(excess);
+            if give_in > 0 {
+                self.in_charge.shrink(held_in - give_in);
+                excess -= give_in;
+            }
+        }
+        if excess > 0 {
+            self.out_charge.shrink(held_out.saturating_sub(excess));
+        }
+        self.budget_freed = true;
+        if self.budget_waiting {
+            self.wake_budget_waiters();
+        }
+    }
+
+    /// Wakes streams that were blocked on the shared budget. Returns whether
+    /// any stream was woken.
+    fn wake_budget_waiters(&mut self) -> bool {
+        if !self.budget_waiting {
+            return false;
+        }
+        let mut woke = false;
+        for (&raw, stream) in &mut self.streams {
+            if stream.budget_waiting {
+                stream.budget_waiting = false;
+                if stream.waiting && stream.send == SendHalf::Open {
+                    stream.writable_due = true;
+                    enqueue(stream, &mut self.attention, raw);
+                    woke = true;
+                }
+            }
+        }
+        self.budget_waiting = false;
+        if woke {
+            self.wake = true;
+        }
+        woke
+    }
+
+    /// Accounts for handshake `CRYPTO` frames beyond the base 8 covered by
+    /// `CONNECTION_STATE`. Returns `true` if the connection was closed due to
+    /// budget exhaustion.
+    fn charge_crypto_frames(&mut self, instant: Instant) -> bool {
+        if !self.server || self.closed {
+            return false;
+        }
+        let crypto = self.inner.stats().frame_rx.crypto;
+        if crypto == self.last_crypto_frames {
+            return false;
+        }
+        self.last_crypto_frames = crypto;
+        let excess = crypto
+            .saturating_sub(BASE_CRYPTO_FRAMES)
+            .min(MAX_EXCESS_CRYPTO_FRAMES) as usize
+            * CRYPTO_FRAME_BYTES;
+        if excess <= self.excess_crypto_bytes {
+            return false;
+        }
+        let old_inbound = self.inbound_dynamic();
+        let old_crypto = self.excess_crypto_bytes;
+        self.excess_crypto_bytes = excess;
+        if !self.grow_inbound_from(old_inbound) {
+            self.excess_crypto_bytes = old_crypto;
+            let code = self.stream_charge.as_ref().map_or(0x01, |each| each.refuse);
+            self.inner.close(instant, varint(code), Bytes::new());
+            self.closed = true;
+            self.local_close = true;
+            self.wake = true;
+            if !self.done && self.close_due.is_none() {
+                self.close_due = Some(CloseReason::Local);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Records `credits` bytes consumed or discarded from `StreamRecvBuf`.
+    /// Once accumulated credit reaches `(W / 8).max(1)` (or nothing remains
+    /// buffered while streams wait to drain), pulses `set_receive_window` to
+    /// advance wire `MAX_DATA` and replenish `receive_window_shrink_debt`,
+    /// then drains any streams held back by `drain_room == 0`.
+    fn release_credit(&mut self, credits: u64) {
+        if credits == 0 || self.receive_window <= PARKED_RECEIVE_WINDOW {
+            return;
+        }
+        self.released_credit = self.released_credit.saturating_add(credits);
+        let threshold = (self.receive_window / 8).max(1);
+        let flush_empty = self.inbound_buffered_bytes == 0 && !self.pending_drain.is_empty();
+        if self.released_credit >= threshold || flush_empty {
+            let released = self.released_credit;
+            self.released_credit = 0;
+            self.inner
+                .set_receive_window(varint(PARKED_RECEIVE_WINDOW.saturating_add(released)));
+            self.inner.set_receive_window(varint(PARKED_RECEIVE_WINDOW));
+            self.drain_pending();
+        }
+    }
+
+    /// Drains streams previously deferred because connection `drain_room`
+    /// reached zero.
+    fn drain_pending(&mut self) {
+        if self.pending_drain.is_empty() || self.closed {
+            return;
+        }
+        let pending: Vec<u64> = self.pending_drain.iter().copied().collect();
+        for raw in pending {
+            if self.drain_room() == 0 {
+                break;
+            }
+            self.drain_stream(raw);
+        }
+    }
+
+    /// Discards `raw`'s buffered inbound bytes, stops its receiving half,
+    /// resets its sending half if two-way, and releases its stream charge.
+    fn refuse_stream(&mut self, raw: u64, code: u64) {
+        let Some(stream) = self.streams.get_mut(&raw) else {
+            return;
+        };
+        let old_charged = stream.buf.charged_bytes();
+        let freed = stream.buf.clear();
+        let silent = stream.opened;
+        let send_was = stream.send;
+        let unacked = std::mem::take(&mut stream.send_unacked);
+        stream.charge.shrink(0);
+        stream.check_recv = false;
+        stream.waiting = false;
+        stream.budget_waiting = false;
+        stream.writable_due = false;
+        self.pending_drain.remove(&raw);
+        self.inbound_buffered_bytes = self.inbound_buffered_bytes.saturating_sub(freed);
+        self.inbound_stream_charged = self.inbound_stream_charged.saturating_sub(old_charged);
+        self.outbound_dynamic = self.outbound_dynamic.saturating_sub(unacked);
+        if send_was == SendHalf::Finished {
+            self.awaiting_ack = self.awaiting_ack.saturating_sub(1);
+        }
+        if silent {
+            self.streams.remove(&raw);
+            self.remote_streams = self.remote_streams.saturating_sub(1);
+        } else if let Some(stream) = self.streams.get_mut(&raw) {
+            stream.recv = RecvHalf::Reset(code);
+            stream.reset_due = true;
+            if matches!(send_was, SendHalf::Open | SendHalf::Finished) {
+                stream.send = SendHalf::Reset;
+            }
+            enqueue(stream, &mut self.attention, raw);
+            self.wake = true;
+        }
+        self.shrink_dynamic_charges();
+        if freed > 0 {
+            self.release_credit(freed);
+        }
+        let id = quinn_id(raw);
+        let qcode = varint(code);
+        let _ = self.inner.recv_stream(id).stop(qcode);
+        if id.dir() == quinn::Dir::Bi {
+            let _ = self.inner.send_stream(id).reset(qcode);
+        }
+    }
+
+    /// Drains stream `raw` unordered from `quinn-proto` into its compact
+    /// `StreamRecvBuf`, coalescing segments and enforcing gap, stream-window,
+    /// and shared-budget caps. Returns whether the stream's caller-visible
+    /// state changed.
+    fn drain_stream(&mut self, raw: u64) -> bool {
+        if self.closed {
+            return false;
+        }
+        let Some(recv_half) = self.streams.get(&raw).map(|s| s.recv) else {
+            self.pending_drain.remove(&raw);
+            return false;
+        };
+        if recv_half != RecvHalf::Open {
+            self.pending_drain.remove(&raw);
+            return false;
+        }
+        let id = quinn_id(raw);
+        // Check resets before checking `drain_room` so resets are never
+        // delayed when the connection window is full.
+        match self.inner.recv_stream(id).received_reset() {
+            Ok(Some(code)) => {
+                let code = code.into_inner();
+                self.pending_drain.remove(&raw);
+                if let Some(stream) = self.streams.get_mut(&raw) {
+                    let old_charged = stream.buf.charged_bytes();
+                    let freed = stream.buf.clear();
+                    stream.recv = RecvHalf::Reset(code);
+                    stream.charge.shrink(0);
+                    stream.check_recv = false;
+                    stream.reset_due = true;
+                    enqueue(stream, &mut self.attention, raw);
+                    self.inbound_buffered_bytes = self.inbound_buffered_bytes.saturating_sub(freed);
+                    self.inbound_stream_charged =
+                        self.inbound_stream_charged.saturating_sub(old_charged);
+                    self.shrink_dynamic_charges();
+                    if freed > 0 {
+                        self.release_credit(freed);
+                    }
+                    self.wake = true;
+                }
+                return true;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.pending_drain.remove(&raw);
+                return false;
+            }
+        }
+
+        let mut room = self.drain_room();
+        let mut paused = false;
+        let mut outcome = DrainOutcome::Nothing;
+        let mut refused = None;
+        let mut newly_ready = false;
+        let old_inbound = self.inbound_dynamic();
+        let had_ready = self
+            .streams
+            .get(&raw)
+            .is_some_and(|s| !s.buf.ready.is_empty());
+
+        let mut recv = self.inner.recv_stream(id);
+        match recv.read(false) {
+            Err(_) => outcome = DrainOutcome::Closed,
+            Ok(mut chunks) => {
+                if let Some(stream) = self.streams.get_mut(&raw) {
+                    let mut stream_old_charged = stream.buf.charged_bytes();
+                    let mut stream_old_unique = stream.buf.unique_bytes;
+                    loop {
+                        if room == 0 {
+                            match chunks.next(0) {
+                                Ok(Some(_)) => {
+                                    paused = true;
+                                    break;
+                                }
+                                Ok(None) => {
+                                    outcome = DrainOutcome::Ended;
+                                    break;
+                                }
+                                Err(quinn::ReadError::Blocked) => break,
+                                Err(quinn::ReadError::Reset(code)) => {
+                                    outcome = DrainOutcome::Reset(code.into_inner());
+                                    break;
+                                }
+                            }
+                        }
+                        match chunks.next(room) {
+                            Ok(Some(chunk)) => {
+                                let len = chunk.bytes.len();
+                                if len == 0 {
+                                    continue;
+                                }
+                                stream.buf.insert(chunk.offset, &chunk.bytes);
+                                // Drop `chunk.bytes` immediately so the UDP
+                                // packet backing buffer is released.
+                                drop(chunk);
+                                let new_unique = stream.buf.unique_bytes;
+                                let added_unique = new_unique.saturating_sub(stream_old_unique);
+                                stream_old_unique = new_unique;
+                                self.inbound_buffered_bytes =
+                                    self.inbound_buffered_bytes.saturating_add(added_unique);
+                                room = room.saturating_sub(len);
+                                let new_charged = stream.buf.charged_bytes();
+                                if new_charged >= stream_old_charged {
+                                    self.inbound_stream_charged = self
+                                        .inbound_stream_charged
+                                        .saturating_add(new_charged - stream_old_charged);
+                                } else {
+                                    self.inbound_stream_charged = self
+                                        .inbound_stream_charged
+                                        .saturating_sub(stream_old_charged - new_charged);
+                                }
+                                stream_old_charged = new_charged;
+                                // `quinn-proto` advances `MAX_STREAM_DATA` on unordered reads
+                                // with no setter to hold it back, so `receive_window` is the
+                                // tightest per-stream span bound that will not reset an honest
+                                // sender after packet loss when `stream_receive_window < receive_window`.
+                                if stream.buf.gaps.len() > MAX_STREAM_GAPS
+                                    || stream.buf.buffered_span() > self.receive_window
+                                {
+                                    refused = Some(
+                                        self.stream_charge
+                                            .as_ref()
+                                            .map_or(0x01, |each| each.refuse),
+                                    );
+                                    break;
+                                }
+                            }
+                            Ok(None) => {
+                                outcome = DrainOutcome::Ended;
+                                break;
+                            }
+                            Err(quinn::ReadError::Blocked) => break,
+                            Err(quinn::ReadError::Reset(code)) => {
+                                outcome = DrainOutcome::Reset(code.into_inner());
+                                break;
+                            }
+                        }
+                    }
+                    newly_ready = !had_ready && !stream.buf.ready.is_empty();
+                }
+                let _ = chunks.finalize();
+            }
+        }
+
+        if let Some(code) = refused {
+            self.refuse_stream(raw, code);
+            return true;
+        }
+        if paused {
+            self.pending_drain.insert(raw);
+        } else {
+            self.pending_drain.remove(&raw);
+        }
+        if !self.grow_inbound_from(old_inbound) {
+            let code = self.stream_charge.as_ref().map_or(0x01, |each| each.refuse);
+            self.refuse_stream(raw, code);
+            return true;
+        }
+        self.shrink_dynamic_charges();
+
+        match outcome {
+            DrainOutcome::Reset(code) => {
+                if let Some(stream) = self.streams.get_mut(&raw) {
+                    let old_charged = stream.buf.charged_bytes();
+                    let freed = stream.buf.clear();
+                    stream.recv = RecvHalf::Reset(code);
+                    stream.charge.shrink(0);
+                    stream.check_recv = false;
+                    stream.reset_due = true;
+                    enqueue(stream, &mut self.attention, raw);
+                    self.inbound_buffered_bytes = self.inbound_buffered_bytes.saturating_sub(freed);
+                    self.inbound_stream_charged =
+                        self.inbound_stream_charged.saturating_sub(old_charged);
+                    self.shrink_dynamic_charges();
+                    if freed > 0 {
+                        self.release_credit(freed);
+                    }
+                    self.wake = true;
+                }
+                true
+            }
+            DrainOutcome::Ended => {
+                let Some(stream) = self.streams.get_mut(&raw) else {
+                    return false;
+                };
+                if stream.buf.gaps.is_empty() {
+                    let end = stream
+                        .buf
+                        .read_offset
+                        .saturating_add(stream.buf.ready.len() as u64);
+                    stream.buf.fin_offset = Some(end);
+                }
+                stream.check_recv = true;
+                enqueue(stream, &mut self.attention, raw);
+                self.wake = true;
+                true
+            }
+            DrainOutcome::Nothing => {
+                if newly_ready
+                    && let Some(stream) = self.streams.get_mut(&raw)
+                    && stream.armed
+                {
+                    stream.check_recv = true;
+                    enqueue(stream, &mut self.attention, raw);
+                    self.wake = true;
+                    return true;
+                }
+                false
+            }
+            DrainOutcome::Closed => false,
+        }
+    }
+
     /// Takes in what the protocol library has to report. Returns whether
     /// there was anything.
-    fn absorb(&mut self) -> bool {
+    fn absorb(&mut self, instant: Instant) -> bool {
         let mut stirred = false;
+        if self.charge_crypto_frames(instant) {
+            return true;
+        }
         // Nothing below adds to the events being taken, so this ends.
         while let Some(event) = self.inner.poll() {
             stirred = true;
@@ -791,7 +1497,17 @@ impl QuicConn {
                 _ => {}
             }
         }
+        if self.charge_crypto_frames(instant) {
+            return true;
+        }
         self.accept_streams();
+        let mut to_drain = std::mem::take(&mut self.drain_queue);
+        for raw in to_drain.drain(..) {
+            if self.drain_stream(raw) {
+                stirred = true;
+            }
+        }
+        self.drain_queue = to_drain;
         self.learn_handshake();
         self.info.peer = self.inner.remote_address();
         stirred
@@ -820,6 +1536,13 @@ impl QuicConn {
                 continue;
             };
             let code = QuicConn::EARLY_DATA_REJECTED;
+            let unacked = stream.send_unacked;
+            self.outbound_dynamic = self.outbound_dynamic.saturating_sub(unacked);
+            self.pending_drain.remove(&raw);
+            let old_charged = stream.buf.charged_bytes();
+            let freed = stream.buf.unique_bytes;
+            self.inbound_buffered_bytes = self.inbound_buffered_bytes.saturating_sub(freed);
+            self.inbound_stream_charged = self.inbound_stream_charged.saturating_sub(old_charged);
             if matches!(stream.send, SendHalf::Open | SendHalf::Finished) {
                 self.notices.push_back(ConnEvent::Stopped {
                     stream: StreamId(raw),
@@ -839,6 +1562,7 @@ impl QuicConn {
         self.local_streams = 0;
         let streams = &self.streams;
         self.attention.retain(|raw| streams.contains_key(raw));
+        self.shrink_dynamic_charges();
     }
 
     fn on_lost(&mut self, reason: quinn::ConnectionError) {
@@ -859,9 +1583,7 @@ impl QuicConn {
                 if let Some(stream) = self.streams.get_mut(&raw)
                     && stream.recv == RecvHalf::Open
                 {
-                    stream.check_recv = true;
-                    enqueue(stream, &mut self.attention, raw);
-                    self.wake = true;
+                    self.drain_queue.push_back(raw);
                 }
             }
             quinn::StreamEvent::Writable { id } => {
@@ -870,6 +1592,7 @@ impl QuicConn {
                     && stream.waiting
                     && stream.send == SendHalf::Open
                 {
+                    stream.budget_waiting = false;
                     stream.writable_due = true;
                     enqueue(stream, &mut self.attention, raw);
                     self.wake = true;
@@ -877,11 +1600,17 @@ impl QuicConn {
             }
             quinn::StreamEvent::Finished { id } => {
                 let raw = u64::from(id);
+                let mut released = 0;
                 if let Some(stream) = self.streams.get_mut(&raw)
                     && stream.send == SendHalf::Finished
                 {
                     stream.send = SendHalf::Done;
+                    released = std::mem::take(&mut stream.send_unacked);
                     self.awaiting_ack = self.awaiting_ack.saturating_sub(1);
+                }
+                if released > 0 {
+                    self.outbound_dynamic = self.outbound_dynamic.saturating_sub(released);
+                    self.shrink_dynamic_charges();
                 }
                 self.settle(raw);
             }
@@ -912,10 +1641,16 @@ impl QuicConn {
         stream.send = SendHalf::Stopped(code.into_inner());
         stream.stopped_due = true;
         stream.waiting = false;
+        stream.budget_waiting = false;
         stream.writable_due = false;
+        let released = std::mem::take(&mut stream.send_unacked);
         enqueue(stream, &mut self.attention, raw);
         if was == SendHalf::Finished {
             self.awaiting_ack = self.awaiting_ack.saturating_sub(1);
+        }
+        if released > 0 {
+            self.outbound_dynamic = self.outbound_dynamic.saturating_sub(released);
+            self.shrink_dynamic_charges();
         }
         self.wake = true;
     }
@@ -949,6 +1684,7 @@ impl QuicConn {
                 }
                 enqueue(&mut stream, &mut self.attention, raw);
                 self.streams.insert(raw, stream);
+                self.drain_queue.push_back(raw);
                 self.remote_streams += 1;
                 self.wake = true;
             }
@@ -1019,24 +1755,18 @@ impl QuicConn {
         }
         if stream.check_recv {
             stream.check_recv = false;
-            if stream.recv == RecvHalf::Open {
-                match probe(&mut self.inner, quinn_id(raw), stream.armed) {
-                    Probe::Nothing => {}
-                    Probe::Readable => {
-                        stream.armed = false;
-                        return Some(ConnEvent::Readable { stream: id });
-                    }
-                    Probe::Ended => {
-                        stream.armed = false;
-                        stream.recv = RecvHalf::Finishing;
+            if stream.recv == RecvHalf::Open && stream.armed {
+                if !stream.buf.ready.is_empty() {
+                    stream.armed = false;
+                    return Some(ConnEvent::Readable { stream: id });
+                } else if stream.buf.is_ended() {
+                    stream.armed = false;
+                    stream.recv = RecvHalf::Finishing;
+                    if stream.charge.bytes() > 0 {
                         stream.charge.shrink(0);
-                        return Some(ConnEvent::Readable { stream: id });
+                        self.budget_freed = true;
                     }
-                    Probe::Reset(code) => {
-                        stream.recv = RecvHalf::Reset(code);
-                        stream.charge.shrink(0);
-                        return Some(ConnEvent::Reset { stream: id, code });
-                    }
+                    return Some(ConnEvent::Readable { stream: id });
                 }
             }
         }
@@ -1066,6 +1796,7 @@ impl QuicConn {
     /// protocol library, not an event, was the first to say so.
     fn stopped_by_call(&mut self, raw: u64, code: quinn::VarInt) -> StreamError {
         let _ = self.inner.send_stream(quinn_id(raw)).reset(code);
+        let mut released = 0;
         if let Some(stream) = self.streams.get_mut(&raw) {
             if stream.send == SendHalf::Finished {
                 self.awaiting_ack = self.awaiting_ack.saturating_sub(1);
@@ -1073,8 +1804,14 @@ impl QuicConn {
             stream.send = SendHalf::Stopped(code.into_inner());
             stream.stopped_due = true;
             stream.waiting = false;
+            stream.budget_waiting = false;
             stream.writable_due = false;
+            released = std::mem::take(&mut stream.send_unacked);
             enqueue(stream, &mut self.attention, raw);
+        }
+        if released > 0 {
+            self.outbound_dynamic = self.outbound_dynamic.saturating_sub(released);
+            self.shrink_dynamic_charges();
         }
         StreamError::Stopped(code.into_inner())
     }
@@ -1222,6 +1959,7 @@ impl Connection for QuicConn {
             RecvHalf::Ended => return Ok(Read::End),
             RecvHalf::Finishing => {
                 state.recv = RecvHalf::Ended;
+                state.charge.shrink(0);
                 self.settle(raw);
                 return Ok(Read::End);
             }
@@ -1235,62 +1973,87 @@ impl Connection for QuicConn {
             return Ok(Read::Blocked);
         }
         let mut taken = 0;
-        let mut recv = self.inner.recv_stream(quinn_id(raw));
-        let end = match recv.read(true) {
-            Err(_) => ReadEnd::Gone,
-            Ok(mut chunks) => {
-                // An empty chunk is taken off as well, so this ends.
-                let end = loop {
-                    if taken == buf.len() {
-                        break ReadEnd::Full;
-                    }
-                    match chunks.next(buf.len() - taken) {
-                        Ok(Some(chunk)) => {
-                            let n = chunk.bytes.len().min(buf.len() - taken);
-                            buf[taken..taken + n].copy_from_slice(&chunk.bytes[..n]);
-                            taken += n;
-                        }
-                        Ok(None) => break ReadEnd::End,
-                        Err(quinn::ReadError::Blocked) => break ReadEnd::Blocked,
-                        Err(quinn::ReadError::Reset(code)) => {
-                            break ReadEnd::Reset(code.into_inner());
-                        }
-                    }
+        loop {
+            let (n, old_charged, new_charged, ended) = {
+                let Some(state) = self.streams.get_mut(&raw) else {
+                    break;
                 };
-                let _ = chunks.finalize();
-                end
+                if state.recv != RecvHalf::Open {
+                    break;
+                }
+                let old_charged = state.buf.charged_bytes();
+                let n = state.buf.take(&mut buf[taken..]);
+                let new_charged = state.buf.charged_bytes();
+                let ended = state.buf.is_ended();
+                (n, old_charged, new_charged, ended)
+            };
+            if n == 0 {
+                if let Some(state) = self.streams.get_mut(&raw) {
+                    if ended {
+                        state.recv = if taken > 0 {
+                            RecvHalf::Finishing
+                        } else {
+                            RecvHalf::Ended
+                        };
+                        state.charge.shrink(0);
+                    } else if taken == 0 {
+                        state.armed = true;
+                    }
+                }
+                break;
             }
+            taken += n;
+            self.inbound_buffered_bytes = self.inbound_buffered_bytes.saturating_sub(n as u64);
+            self.inbound_stream_charged = self
+                .inbound_stream_charged
+                .saturating_sub(old_charged.saturating_sub(new_charged));
+            self.shrink_dynamic_charges();
+            self.release_credit(n as u64);
+            if taken == buf.len() {
+                if let Some(state) = self.streams.get_mut(&raw)
+                    && state.recv == RecvHalf::Open
+                    && state.buf.is_ended()
+                {
+                    state.recv = RecvHalf::Finishing;
+                    state.charge.shrink(0);
+                }
+                break;
+            }
+        }
+        let Some(state) = self.streams.get(&raw) else {
+            return if taken > 0 {
+                Ok(Read::Data(taken))
+            } else {
+                Err(StreamError::Unknown)
+            };
         };
-        match end {
-            ReadEnd::Full => {}
-            ReadEnd::End if taken > 0 => state.recv = RecvHalf::Finishing,
-            ReadEnd::End => state.recv = RecvHalf::Ended,
-            ReadEnd::Blocked if taken == 0 => state.armed = true,
-            ReadEnd::Blocked => {}
-            ReadEnd::Reset(code) => {
-                // The event still follows, once.
-                state.recv = RecvHalf::Reset(code);
-                state.reset_due = true;
-                enqueue(state, &mut self.attention, raw);
-            }
-            ReadEnd::Gone => state.recv = RecvHalf::Stopped,
-        }
-        if state.recv != RecvHalf::Open {
-            // The protocol library keeps nothing more for it.
-            state.charge.shrink(0);
-        }
+        let recv_state = state.recv;
         if taken > 0 {
+            if recv_state == RecvHalf::Open
+                && state.buf.ready.is_empty()
+                && let Some(state) = self.streams.get_mut(&raw)
+            {
+                state.armed = true;
+            }
             return Ok(Read::Data(taken));
         }
-        match end {
-            ReadEnd::End => {
+        match recv_state {
+            RecvHalf::Ended => {
                 self.settle(raw);
                 Ok(Read::End)
             }
-            ReadEnd::Reset(code) => Err(StreamError::Reset(code)),
-            ReadEnd::Gone => Err(StreamError::Unknown),
-            ReadEnd::Blocked | ReadEnd::Full if self.closed => Err(StreamError::Closed),
-            ReadEnd::Blocked | ReadEnd::Full => Ok(Read::Blocked),
+            RecvHalf::Finishing => {
+                if let Some(state) = self.streams.get_mut(&raw) {
+                    state.recv = RecvHalf::Ended;
+                    state.charge.shrink(0);
+                }
+                self.settle(raw);
+                Ok(Read::End)
+            }
+            RecvHalf::Reset(code) => Err(StreamError::Reset(code)),
+            RecvHalf::None | RecvHalf::Stopped => Err(StreamError::Unknown),
+            RecvHalf::Open if self.closed => Err(StreamError::Closed),
+            RecvHalf::Open => Ok(Read::Blocked),
         }
     }
 
@@ -1315,18 +2078,98 @@ impl Connection for QuicConn {
         // The protocol library promises a `Writable` only to a writer it
         // turned away, so a short write is followed by one more try.
         while taken < data.len() {
-            match self.inner.send_stream(id).write(&data[taken..]) {
-                Ok(n) if n > 0 => taken += n,
+            let chunk = &data[taken..];
+            let (to_try, clamped_by_budget) = if let Some(each) = &self.stream_charge {
+                let already_covered = DYNAMIC_QUANTUM
+                    .saturating_add(self.in_charge.bytes())
+                    .saturating_add(self.out_charge.bytes());
+                let current_total = self.inbound_dynamic().saturating_add(self.outbound_dynamic);
+                let free_already = already_covered.saturating_sub(current_total);
+                if chunk.len() <= free_already {
+                    (chunk.len(), false)
+                } else {
+                    let extra_needed = chunk.len() - free_already;
+                    let room = each.budget.room();
+                    let extra = extra_needed.min(room);
+                    if extra == 0 {
+                        if free_already == 0 {
+                            // Record the refusal once on the shared budget.
+                            let _ = self
+                                .out_charge
+                                .hold(&each.budget, self.out_charge.bytes().saturating_add(1));
+                            if let Some(state) = self.streams.get_mut(&raw) {
+                                state.waiting = true;
+                                state.budget_waiting = true;
+                            }
+                            self.budget_waiting = true;
+                            break;
+                        }
+                        (free_already, true)
+                    } else if self
+                        .out_charge
+                        .hold(&each.budget, self.out_charge.bytes().saturating_add(extra))
+                    {
+                        (free_already.saturating_add(extra), extra < extra_needed)
+                    } else {
+                        if free_already == 0 {
+                            if let Some(state) = self.streams.get_mut(&raw) {
+                                state.waiting = true;
+                                state.budget_waiting = true;
+                            }
+                            self.budget_waiting = true;
+                            break;
+                        }
+                        (free_already, true)
+                    }
+                }
+            } else {
+                (chunk.len(), false)
+            };
+
+            match self.inner.send_stream(id).write(&chunk[..to_try]) {
+                Ok(n) if n > 0 => {
+                    taken += n;
+                    if let Some(state) = self.streams.get_mut(&raw) {
+                        state.send_unacked = state.send_unacked.saturating_add(n);
+                        state.budget_waiting = false;
+                    }
+                    self.outbound_dynamic = self.outbound_dynamic.saturating_add(n);
+                    if n < to_try {
+                        self.shrink_dynamic_charges();
+                    } else if clamped_by_budget {
+                        if let Some(state) = self.streams.get_mut(&raw) {
+                            state.waiting = true;
+                            state.budget_waiting = true;
+                        }
+                        self.budget_waiting = true;
+                        break;
+                    }
+                }
                 Ok(_) | Err(quinn::WriteError::Blocked) => {
-                    state.waiting = true;
+                    self.shrink_dynamic_charges();
+                    if let Some(state) = self.streams.get_mut(&raw) {
+                        state.waiting = true;
+                        state.budget_waiting = false;
+                    }
                     break;
                 }
                 Err(quinn::WriteError::Stopped(code)) => {
+                    self.shrink_dynamic_charges();
                     let error = self.stopped_by_call(raw, code);
                     return if taken > 0 { Ok(taken) } else { Err(error) };
                 }
                 Err(quinn::WriteError::ClosedStream) => {
-                    state.send = SendHalf::Reset;
+                    self.shrink_dynamic_charges();
+                    let mut released = 0;
+                    if let Some(state) = self.streams.get_mut(&raw) {
+                        state.send = SendHalf::Reset;
+                        state.budget_waiting = false;
+                        released = std::mem::take(&mut state.send_unacked);
+                    }
+                    if released > 0 {
+                        self.outbound_dynamic = self.outbound_dynamic.saturating_sub(released);
+                        self.shrink_dynamic_charges();
+                    }
                     return if taken > 0 {
                         Ok(taken)
                     } else {
@@ -1385,9 +2228,15 @@ impl Connection for QuicConn {
         let _ = self.inner.send_stream(quinn_id(raw)).reset(varint(code));
         state.send = SendHalf::Reset;
         state.waiting = false;
+        state.budget_waiting = false;
         state.writable_due = false;
+        let released = std::mem::take(&mut state.send_unacked);
         if was == SendHalf::Finished {
             self.awaiting_ack = self.awaiting_ack.saturating_sub(1);
+        }
+        if released > 0 {
+            self.outbound_dynamic = self.outbound_dynamic.saturating_sub(released);
+            self.shrink_dynamic_charges();
         }
         self.settle(raw);
     }
@@ -1400,17 +2249,33 @@ impl Connection for QuicConn {
         let Some(state) = self.streams.get_mut(&raw) else {
             return;
         };
-        match state.recv {
-            RecvHalf::Open => {
-                let _ = self.inner.recv_stream(quinn_id(raw)).stop(varint(code));
-            }
+        let was_open = match state.recv {
+            RecvHalf::Open => true,
             // The peer already sent everything; there is nothing to stop.
-            RecvHalf::Finishing => {}
+            RecvHalf::Finishing => false,
             _ => return,
-        }
+        };
+        let old_charged = state.buf.charged_bytes();
+        let freed = state.buf.clear();
         state.recv = RecvHalf::Stopped;
         state.check_recv = false;
+        let freed_stream = state.charge.bytes() > 0;
         state.charge.shrink(0);
+        if freed_stream {
+            self.budget_freed = true;
+        }
+        self.pending_drain.remove(&raw);
+        self.inbound_buffered_bytes = self.inbound_buffered_bytes.saturating_sub(freed);
+        self.inbound_stream_charged = self.inbound_stream_charged.saturating_sub(old_charged);
+        self.shrink_dynamic_charges();
+        // Advance shrink debt before `quinn`'s `stop` releases any residual
+        // bytes still held inside the protocol library.
+        if freed > 0 {
+            self.release_credit(freed);
+        }
+        if was_open {
+            let _ = self.inner.recv_stream(quinn_id(raw)).stop(varint(code));
+        }
         self.settle(raw);
     }
 
@@ -1554,6 +2419,8 @@ pub struct QuicEndpoint {
     /// charged to, and the code a stream is refused with when there is no
     /// room.
     budget: Option<(Budget, u64)>,
+    /// Connections with at least one stream waiting for room in `budget`.
+    budget_waiters: BTreeSet<u64>,
 }
 
 impl QuicEndpoint {
@@ -1693,6 +2560,7 @@ impl QuicEndpoint {
             due: Vec::new(),
             client: None,
             budget: None,
+            budget_waiters: BTreeSet::new(),
         })
     }
 
@@ -1722,21 +2590,21 @@ impl QuicEndpoint {
         self.limit = max.min(self.config.max_connections);
     }
 
-    /// Has what the protocol library may hold for clients count against
-    /// `budget`, for the connections clients start from now on.
+    /// Has what a client's connection holds count against `budget`, for the
+    /// connections clients start from now on.
     ///
-    /// Each connection is charged [`QuicConfig::connection_memory`] from
-    /// the moment it is taken in, before its handshake, until it is gone,
-    /// and each stream the client opens [`QuicConfig::stream_memory`] more
-    /// until no more data can arrive on it. Both are charged as input
-    /// ([`Charge::hold_input`]): any client may take them, so they leave
-    /// the budget's reserve free. A client the budget has no room for is
-    /// refused, as when the endpoint is full; a client asked to prove its
-    /// address is charged when it comes back. A stream there is no room for
-    /// is stopped and, if two-way, reset, with `refuse` (for HTTP/3,
-    /// `H3_REQUEST_REJECTED`), before anything that arrived on it is kept,
-    /// and the carrier never hears of it. Each refusal is counted in the
-    /// budget's [`Budget::refused`]. Connections made with
+    /// Each connection is charged [`QuicConfig::connection_memory`] (which
+    /// includes a 16 KiB local dynamic buffer quantum) from the moment it is
+    /// taken in until it is gone, and each stream the client opens
+    /// [`QuicConfig::stream_memory`] more while data may still arrive on it.
+    /// Inbound buffered bytes, gap metadata, and excess handshake `CRYPTO`
+    /// frames beyond the 16 KiB quantum are charged as input
+    /// ([`Charge::hold_input`]); unacknowledged outbound bytes beyond the
+    /// unused portion of that quantum are charged via [`Charge::hold`]. A
+    /// client or handshake `CRYPTO` growth the budget has no room for is
+    /// refused or closed; a stream with no room is stopped and, if two-way,
+    /// reset, with `refuse` (for HTTP/3, `H3_REQUEST_REJECTED`). Each refusal
+    /// is counted in [`Budget::refused`]. Connections made with
     /// [`connect`](QuicEndpoint::connect) are not charged.
     pub fn set_budget(&mut self, budget: Budget, refuse: u64) {
         self.budget = Some((budget, refuse));
@@ -2087,15 +2955,21 @@ impl QuicEndpoint {
         self.ready.remove(&key);
         self.accepted.remove(&key);
         self.drained.remove(&key);
-        if !entry.in_endpoint {
+        self.budget_waiters.remove(&key);
+        let in_endpoint = entry.in_endpoint;
+        let ch = entry.ch;
+        let instant = self.instant;
+        if !in_endpoint {
+            drop(entry);
+            self.wake_budget_waiters();
             return;
         }
-        entry.conn.abort(self.instant);
+        entry.conn.abort(instant);
         self.scratch.clear();
         if let Some(sent) = entry
             .conn
             .inner
-            .poll_transmit(self.instant, 1, &mut self.scratch)
+            .poll_transmit(instant, 1, &mut self.scratch)
         {
             self.respond(&sent);
         }
@@ -2107,15 +2981,38 @@ impl QuicEndpoint {
                 break;
             };
             drained = event.is_drained();
-            if let Some(reply) = self.inner.handle_event(entry.ch, event) {
+            if let Some(reply) = self.inner.handle_event(ch, event) {
                 entry.conn.inner.handle_event(reply);
             }
         }
         if !drained {
-            self.inner
-                .handle_event(entry.ch, quinn::EndpointEvent::drained());
+            self.inner.handle_event(ch, quinn::EndpointEvent::drained());
         }
-        self.unmap(entry.ch, key);
+        self.unmap(ch, key);
+        drop(entry);
+        self.wake_budget_waiters();
+    }
+
+    fn wake_budget_waiters(&mut self) {
+        if self.budget_waiters.is_empty() {
+            return;
+        }
+        let Some((budget, _)) = &self.budget else {
+            self.budget_waiters.clear();
+            return;
+        };
+        if budget.room() == 0 {
+            return;
+        }
+        let waiters = std::mem::take(&mut self.budget_waiters);
+        for key in waiters {
+            if let Some(entry) = self.conns.get_mut(key)
+                && entry.conn.wake_budget_waiters()
+            {
+                self.ready.insert(key);
+                self.dirty.insert(key);
+            }
+        }
     }
 
     /// Whether the endpoint holds as many connections as it may.
@@ -2388,7 +3285,15 @@ impl QuicEndpoint {
             return false;
         };
         let entry = &mut **entry;
-        let stirred = entry.conn.absorb();
+        let old_held = entry.conn.in_charge.bytes() + entry.conn.out_charge.bytes();
+        let stirred = entry.conn.absorb(self.instant);
+        let new_held = entry.conn.in_charge.bytes() + entry.conn.out_charge.bytes();
+        let freed_budget = std::mem::take(&mut entry.conn.budget_freed) || new_held < old_held;
+        if entry.conn.budget_waiting {
+            self.budget_waiters.insert(key);
+        } else {
+            self.budget_waiters.remove(&key);
+        }
         // Nothing in the loop adds to the events it takes, so it ends.
         while entry.in_endpoint {
             let Some(event) = entry.conn.inner.poll_endpoint_events() else {
@@ -2442,8 +3347,13 @@ impl QuicEndpoint {
             self.conns.remove(key);
             self.dirty.remove(&key);
             self.accepted.remove(&key);
+            self.budget_waiters.remove(&key);
+            self.wake_budget_waiters();
         } else if entry.conn.acceptable() {
             self.accepted.insert(key);
+        }
+        if freed_budget {
+            self.wake_budget_waiters();
         }
         stirred
     }
@@ -2838,5 +3748,63 @@ mod tests {
         assert_eq!(endpoint.next_timeout(), None);
         endpoint.handle_timeout(u64::MAX);
         assert_eq!(endpoint.poll_transmit(u64::MAX, &mut Vec::new()), None);
+    }
+
+    #[test]
+    fn stream_recv_buf_coalesces_forward_reverse_and_overlapping_segments() {
+        let mut buf = StreamRecvBuf::default();
+        // Forward contiguous out-of-order bytes coalesce into one segment.
+        for off in 1..=100u64 {
+            buf.insert(off, &[off as u8]);
+        }
+        assert_eq!(buf.gaps.len(), 1);
+        assert_eq!(buf.unique_bytes, 100);
+        assert_eq!(buf.buffered_span(), 101);
+        assert!(buf.ready.is_empty());
+
+        // Reverse contiguous out-of-order bytes coalesce into one segment.
+        for off in (102..=200u64).rev() {
+            buf.insert(off, &[off as u8]);
+        }
+        assert_eq!(buf.gaps.len(), 2);
+        assert_eq!(buf.unique_bytes, 199);
+
+        // Duplicate overlap leaves counts unchanged.
+        buf.insert(50, &[50; 20]);
+        assert_eq!(buf.gaps.len(), 2);
+        assert_eq!(buf.unique_bytes, 199);
+
+        // Bridge the gap at 101 and fill byte 0 -> everything becomes ready.
+        buf.insert(101, &[101]);
+        assert_eq!(buf.gaps.len(), 1);
+        buf.insert(0, &[0]);
+        assert!(buf.gaps.is_empty());
+        assert_eq!(buf.unique_bytes, 201);
+        assert_eq!(buf.ready.len(), 201);
+        assert_eq!(buf.gap_charged_bytes, 0);
+
+        let mut out = vec![0u8; 201];
+        assert_eq!(buf.take(&mut out), 201);
+        for (i, &byte) in out.iter().enumerate() {
+            assert_eq!(byte, i as u8);
+        }
+        assert_eq!(buf.unique_bytes, 0);
+        assert_eq!(buf.charged_bytes(), 0);
+    }
+
+    #[test]
+    fn stream_recv_buf_tracks_stride_two_gaps_and_clear() {
+        let mut buf = StreamRecvBuf::default();
+        for k in 0..10u64 {
+            buf.insert(2 * k + 1, &[k as u8]);
+        }
+        assert_eq!(buf.gaps.len(), 10);
+        assert_eq!(buf.unique_bytes, 10);
+        assert_eq!(buf.buffered_span(), 20);
+        assert!(buf.charged_bytes() >= 10 * (1 + GAP_ENTRY_OVERHEAD));
+        assert_eq!(buf.clear(), 10);
+        assert_eq!(buf.gaps.len(), 0);
+        assert_eq!(buf.charged_bytes(), 0);
+        assert_eq!(buf.unique_bytes, 0);
     }
 }

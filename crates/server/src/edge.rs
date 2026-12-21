@@ -47,7 +47,7 @@ use zr_io::{Clock, SystemClock};
 use zr_mqtt::MqttCarrier;
 #[cfg(feature = "latency-breakdown")]
 use zr_runtime::{AtomicLatencyBreakdown, RequestStamps, stamp_now};
-use zr_runtime::{EdgePort, Profile};
+use zr_runtime::{EdgePort, EventKind, EventLevel, Profile};
 use zr_smtp::SmtpCarrier;
 use zr_transport::pki_types::CertificateDer;
 use zr_transport::shm::{
@@ -1144,8 +1144,17 @@ pub(crate) fn guarded<A: App>(parts: EdgeParts<A>, wakers: Arc<[Arc<Waker>]>) {
             .unwrap_or_else(PoisonError::into_inner);
         // Its UDP sockets are closed, so none of them is failing any more.
         health.udp.clear();
-        health.dead = Some(reason);
+        health.dead = Some(reason.clone());
     }
+    shared.emit_event(
+        EventLevel::Error,
+        None,
+        EventKind::ComponentStopped {
+            component: "edge",
+            id: Some(index as u32),
+            reason: &reason,
+        },
+    );
     if shared.config.on_edge_failure == EdgeFailure::Stop {
         shared.stop.store(true, Ordering::SeqCst);
         for waker in wakers.iter() {
@@ -1156,6 +1165,20 @@ pub(crate) fn guarded<A: App>(parts: EdgeParts<A>, wakers: Arc<[Arc<Waker>]>) {
                 dock.wake_partition();
             }
         }
+    }
+}
+
+/// Maps a server listener protocol to the static label emitted in operational
+/// events.
+const fn listener_protocol_name(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Http => "http",
+        Protocol::Https => "https",
+        Protocol::Http3 => "h3",
+        Protocol::Native => "native",
+        Protocol::Mqtt => "mqtt",
+        Protocol::Smtp => "smtp",
+        Protocol::Smtps => "smtps",
     }
 }
 
@@ -2318,11 +2341,44 @@ impl<A: App> Edge<A> {
             .filter_map(|side| Some((side.index, side.reads.lasting(now)?)))
             .eq(told);
         if !same {
-            self.failing = self
+            let next_failing: Vec<(usize, String)> = self
                 .quic
                 .iter()
                 .filter_map(|side| Some((side.index, side.reads.lasting(now)?.to_string())))
                 .collect();
+            if self.shared.event_sink.is_some() {
+                for (at, err) in &next_failing {
+                    if !self.failing.iter().any(|(prev_at, _)| prev_at == at) {
+                        let addr = self.shared.config.listeners[*at].addr;
+                        self.shared.emit_event(
+                            EventLevel::Warn,
+                            None,
+                            EventKind::EdgeUdpReadError {
+                                edge: self.index,
+                                addr,
+                                failing: true,
+                                reason: err,
+                            },
+                        );
+                    }
+                }
+                for (prev_at, _) in &self.failing {
+                    if !next_failing.iter().any(|(at, _)| at == prev_at) {
+                        let addr = self.shared.config.listeners[*prev_at].addr;
+                        self.shared.emit_event(
+                            EventLevel::Info,
+                            None,
+                            EventKind::EdgeUdpReadError {
+                                edge: self.index,
+                                addr,
+                                failing: false,
+                                reason: "recovered",
+                            },
+                        );
+                    }
+                }
+            }
+            self.failing = next_failing;
             let mut health = self.shared.health[self.index]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -4504,6 +4560,21 @@ impl<A: App> Edge<A> {
                                 self.shared
                                     .certificates
                                     .note_untrusted(untrusted_line(self.index, &info));
+                                let listener_cfg = &self.shared.config.listeners[conn.listener];
+                                self.shared.emit_event(
+                                    EventLevel::Warn,
+                                    None,
+                                    EventKind::ClientTlsRefused {
+                                        listener: listener_cfg.addr,
+                                        protocol: listener_protocol_name(listener_cfg.protocol),
+                                        peer: info.peer,
+                                        reason: if admin_cert_denied {
+                                            "admin_cert_denied"
+                                        } else {
+                                            "client_cert_untrusted_on_reload"
+                                        },
+                                    },
+                                );
                                 break;
                             }
                             #[cfg(test)]
@@ -4537,6 +4608,20 @@ impl<A: App> Edge<A> {
                             break;
                         }
                         Some(false) => {
+                            if self.shared.event_sink.is_some() {
+                                let listener_cfg = &self.shared.config.listeners[conn.listener];
+                                let peer = conn.link.info().peer;
+                                self.shared.emit_event(
+                                    EventLevel::Warn,
+                                    None,
+                                    EventKind::ClientTlsRefused {
+                                        listener: listener_cfg.addr,
+                                        protocol: listener_protocol_name(listener_cfg.protocol),
+                                        peer,
+                                        reason: "tls_handshake_failed",
+                                    },
+                                );
+                            }
                             conn.phase = Phase::Closing;
                             break;
                         }
@@ -7513,6 +7598,8 @@ pub mod edge_turn {
                 resident_breakdown: Vec::new().into(),
                 resident_health: Vec::new().into(),
                 edge_lent: Arc::from([AtomicUsize::new(0)]),
+                node_id: None,
+                event_sink: None,
                 #[cfg(test)]
                 faults: Faults::default(),
                 config,

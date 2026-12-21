@@ -53,6 +53,8 @@
 //!          [--count 200] [--warmup N] [--threads 1]
 //!          [--verify-on-read off|on] [--read-back on|off]
 //!          [--max-open-reads 4] [--matrix] [--path DIR]
+//! zr-bench blob-sync [--counts 1000000,10000000] [--names-page 256]
+//! zr-bench blob-pins [--count 1000000] [--batch 1024] [--windows 4] [--dir PATH]
 //! zr-bench scoped [--case all|partition|publish|catchup|archive|erasure|admit|subscribers]
 //!          [--seconds 1.0] [--partitions 4]
 //! zr-bench archive-manifest [--checkpoints 1000,100000,500000,1000000]
@@ -372,6 +374,9 @@ fn main() {
         }
         Some("blob-sync") => {
             std::process::exit(zero_rs_bench::blob_sync::run_cli(std::env::args().skip(2)));
+        }
+        Some("blob-pins") => {
+            std::process::exit(zero_rs_bench::blob_pins::run_cli(std::env::args().skip(2)));
         }
         Some("scoped") => {
             std::process::exit(zero_rs_bench::scoped::run_cli_with_allocator(

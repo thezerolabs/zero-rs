@@ -1238,6 +1238,38 @@ impl<'a, S: BlockSealer + ?Sized> SealedRun<'a, S> {
         }
         Ok(out)
     }
+
+    /// Returns a streaming cursor over this run's entries in sorted key order
+    /// starting at or after `from`, decrypting and holding only one data block
+    /// (or one large entry) in memory at a time.
+    pub fn cursor<'r>(&'r self, from: &[u8]) -> Result<SealedCursor<'r, 'a, S>, SealedRunError> {
+        let inner = self
+            .run
+            .cursor(&self.blocks, from)
+            .map_err(|e| self.blocks.map_err(e))?;
+        Ok(SealedCursor {
+            blocks: &self.blocks,
+            inner,
+        })
+    }
+}
+
+/// Streaming iterator over a [`SealedRun`]'s entries in sorted key order.
+///
+/// Decrypts and buffers only one data block (or one large entry) at a time.
+pub struct SealedCursor<'r, 'a, S: BlockSealer + ?Sized> {
+    blocks: &'r SealedBlocks<'a, S>,
+    inner: crate::run::Cursor<'r, SealedBlocks<'a, S>>,
+}
+
+impl<S: BlockSealer + ?Sized> Iterator for SealedCursor<'_, '_, S> {
+    type Item = Result<OwnedEntry, SealedRunError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner
+            .next()
+            .map(|res| res.map_err(|e| self.blocks.map_err(e)))
+    }
 }
 
 /// Options governing sealed run compaction and lazy re-encryption.

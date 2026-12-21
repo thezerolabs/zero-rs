@@ -49,6 +49,7 @@
 
 pub mod archive_manifest;
 pub mod blob;
+pub mod blob_pins;
 pub mod blob_sync;
 mod cluster;
 pub mod compare;

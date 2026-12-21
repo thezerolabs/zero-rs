@@ -54,6 +54,7 @@ use zr_core::{
 use zr_engine::{BlobPins, Wanted};
 
 use crate::edge::EdgeEvent;
+use crate::events::{EventKind, EventLevel, EventSink, OperationalEvent};
 use crate::links::PeerLinks;
 use crate::partition::panic_text;
 use crate::scrub::{Paced, ScrubCounts};
@@ -782,6 +783,9 @@ pub(crate) struct BlobShared {
     /// Present for a group replica whose store replicates bodies over peer
     /// links (`!store.shared_by_group()`).
     pub(crate) group: Option<Arc<GroupBlobs>>,
+    /// Optional structured event sink metadata (`(node_id, sink)`), set once
+    /// when a sink is attached.
+    event_sink: OnceLock<(Option<u64>, Arc<dyn EventSink>)>,
 }
 
 /// The bytes of the edge ports' blobs that name a tenant and wait, by
@@ -836,7 +840,15 @@ impl BlobShared {
             locks: AtomicUsize::new(0),
             scrub: ScrubCounts::default(),
             group: None,
+            event_sink: OnceLock::new(),
         }
+    }
+
+    /// Binds an operational event sink to this blob worker pool and its scrub
+    /// counter.
+    pub(crate) fn set_event_sink(&self, node_id: Option<u64>, sink: Arc<dyn EventSink>) {
+        let _ = self.event_sink.set((node_id, sink.clone()));
+        self.scrub.set_event_sink(node_id, None, "blob", sink);
     }
 
     /// Attaches peer blob replication queues for a replication group node.
@@ -1271,13 +1283,29 @@ fn quarantine_local_blob(
         Some(None) | None => 0,
     };
     if quarantined.is_some() {
+        let event_reason = pool.event_sink.get().map(|_| why.clone());
         pool.scrub.count_damage(ScrubDamage {
+            // D440: keep raw capability digests out of structured event logs;
+            // `ScrubCounts::event_sink` omits `unit`.
             unit: blob.to_string(),
             offset: 0,
             why,
             expected: String::new(),
             found: String::new(),
         });
+        if let (Some((node_id, sink)), Some(reason)) =
+            (pool.event_sink.get(), event_reason.as_deref())
+        {
+            sink.emit(&OperationalEvent::now(
+                EventLevel::Warn,
+                *node_id,
+                None,
+                EventKind::BlobQuarantined {
+                    kind: "blob",
+                    reason,
+                },
+            ));
+        }
     }
     Ok((expires, qgen))
 }
@@ -1427,10 +1455,22 @@ fn sweep<A: App>(
     {
         group.trip_stop(group_store_refusal(err), err.to_string(), pool);
     }
+    let sweep_err = result.err().map(|e| e.to_string());
+    if let Some(reason) = sweep_err.as_deref() {
+        shared.emit_event(
+            EventLevel::Error,
+            None,
+            EventKind::ComponentStopped {
+                component: "sweep",
+                id: None,
+                reason,
+            },
+        );
+    }
     *shared
         .sweep_error
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = result.err().map(|e| e.to_string());
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = sweep_err;
 }
 
 /// What the caller of a job is told when the store panicked while the job

@@ -37,8 +37,161 @@ use crate::parity::{self, Layout};
 
 mod file;
 
-pub(crate) use file::read_exact;
 pub use file::{Checked, FileBlocks, READ_TRIES, Reads, RunWriter, repair};
+
+/// Reads `buf.len()` bytes at `offset` of `file` as `reads` says, falling back transparently from
+/// [`Reads::Direct`] to [`Reads::ThroughCache`] when the file returns
+/// [`std::io::ErrorKind::Unsupported`] (for example under fault-injection wrappers or file systems
+/// without direct I/O).
+pub(crate) fn read_exact(
+    file: &dyn zr_io::File,
+    offset: u64,
+    buf: &mut [u8],
+    reads: Reads,
+) -> std::io::Result<()> {
+    match file::read_exact(file, offset, buf, reads) {
+        Err(e) if reads == Reads::Direct && e.kind() == std::io::ErrorKind::Unsupported => {
+            file::read_exact(file, offset, buf, Reads::ThroughCache)
+        }
+        other => other,
+    }
+}
+
+/// Writes `run`'s file under its temporary name, syncs it, reads it back and verifies it on the
+/// calling thread (without spawning a `"run-read-back"` background thread), renames it to
+/// [`FileId::file_name`], and syncs `dir`.
+///
+/// If `reads` is [`Reads::Direct`] and the underlying file returns
+/// [`std::io::ErrorKind::Unsupported`], the read-back falls back transparently to
+/// [`Reads::ThroughCache`]. Keeping the entire write and read-back on the calling thread keeps
+/// deterministic I/O fault-injection step indices stable across replays.
+pub fn write_run_sync(dir: &dyn zr_io::Dir, run: &BuiltRun, reads: Reads) -> Result<(), RunError> {
+    use std::io;
+    use zr_io::{AlignedBuf, IoBuf};
+
+    const MOST_A_WRITE: usize = 4 << 20;
+    const MOST_A_READ: usize = 4 << 20;
+
+    let id = run.footer.id;
+    let layout = &run.layout;
+    let image = &run.image;
+    let bs = layout.block_size();
+    let piece = (layout.groups() as usize * bs).min(MOST_A_WRITE).max(bs) / bs * bs;
+    let temp = id.temp_name();
+    let write_err = |e: io::Error| {
+        if e.kind() == io::ErrorKind::StorageFull {
+            RunError::Full(e)
+        } else {
+            RunError::Io(e)
+        }
+    };
+
+    if dir.exists(&temp).map_err(RunError::Io)? {
+        dir.remove(&temp).map_err(RunError::Io)?;
+    }
+    let mut file = dir.create(&temp).map_err(write_err)?;
+    let write_res = (|| -> io::Result<()> {
+        let align = file.direct_align();
+        if align <= 1 || !image.len().is_multiple_of(align) || !piece.is_multiple_of(align) {
+            for (i, chunk) in image.chunks(piece).enumerate() {
+                file.write_at((i * piece) as u64, chunk)?;
+            }
+            return file.sync();
+        }
+        let mem = file.direct_mem_align().max(1);
+        let mut spare: Vec<IoBuf> = Vec::new();
+        let mut in_flight = false;
+        let wait_write = |f: &mut dyn zr_io::File| -> io::Result<IoBuf> {
+            loop {
+                if let Some((buf, done)) = f.poll_write_sync() {
+                    return done.map(|()| buf);
+                }
+                f.wait_write_sync(std::time::Duration::from_millis(10));
+            }
+        };
+        for (i, chunk) in image.chunks(piece).enumerate() {
+            let mut buf = spare.pop().unwrap_or_default();
+            buf.clear();
+            buf.reserve(chunk.len() + mem);
+            let from = buf.as_ptr().addr().next_multiple_of(mem) - buf.as_ptr().addr();
+            buf.resize(from, 0);
+            buf.extend_from_slice(chunk);
+            if in_flight {
+                spare.push(wait_write(&mut *file)?);
+            }
+            file.begin_write_sync_from((i * piece) as u64, buf, from, 0)?;
+            in_flight = true;
+        }
+        if in_flight {
+            spare.push(wait_write(&mut *file)?);
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = dir.remove(&temp);
+        return Err(write_err(e));
+    }
+
+    let check_res = (|| -> Result<Vec<u32>, RunError> {
+        let rf = dir.open(&temp).map_err(RunError::Io)?;
+        if rf.len().map_err(RunError::Io)? != layout.file_len() {
+            return Ok((0..layout.blocks()).collect());
+        }
+        let len = layout.file_len() as usize;
+        let mut active_reads = reads;
+        let align = match active_reads {
+            Reads::Direct => rf.write_unit(),
+            Reads::ThroughCache => 1,
+        };
+        let mut buf = AlignedBuf::new(len, align);
+        let read_back = &mut buf.as_mut_slice()[..len];
+        let mut damaged = Vec::new();
+        for (i, chunk) in read_back.chunks_mut(MOST_A_READ).enumerate() {
+            let at = (i * MOST_A_READ) as u64;
+            let first = file::read_exact(&*rf, at, chunk, active_reads);
+            let resolved = match first {
+                Err(e)
+                    if active_reads == Reads::Direct && e.kind() == io::ErrorKind::Unsupported =>
+                {
+                    active_reads = Reads::ThroughCache;
+                    file::read_exact(&*rf, at, chunk, Reads::ThroughCache)
+                }
+                other => other,
+            };
+            if resolved.is_err() {
+                for (j, block) in chunk.chunks_mut(bs).enumerate() {
+                    let off = at + (j * bs) as u64;
+                    if read_exact(&*rf, off, block, active_reads).is_err() {
+                        block.fill(0);
+                        damaged.push((off / bs as u64) as u32);
+                    }
+                }
+            }
+        }
+        let bytes = &buf.as_slice()[..len];
+        if damaged.is_empty() && parity::check_written(bytes, layout, id).is_ok() {
+            return Ok(damaged);
+        }
+        damaged.extend(parity::find_damage(bytes, layout, id));
+        damaged.sort_unstable();
+        damaged.dedup();
+        Ok(damaged)
+    })();
+    let damaged = match check_res {
+        Ok(damaged) => damaged,
+        Err(e) => {
+            let _ = dir.remove(&temp);
+            return Err(e);
+        }
+    };
+    if !damaged.is_empty() {
+        let _ = dir.remove(&temp);
+        return Err(RunError::ReadBack { file: id, damaged });
+    }
+    dir.rename(&temp, &id.file_name()).map_err(RunError::Io)?;
+    dir.sync().map_err(RunError::Io)
+}
 
 /// The most data blocks one filter part covers.
 pub const PART_BLOCKS: u32 = 64;
