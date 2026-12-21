@@ -454,7 +454,17 @@ pub fn on_primary<T>(
     nodes: u16,
     first: u16,
     wait: Duration,
+    call: impl FnMut(u16) -> Result<T, ChangeError>,
+) -> Result<(u16, T), (u16, ChangeError)> {
+    on_primary_with_sleep(nodes, first, wait, call, std::thread::sleep)
+}
+
+fn on_primary_with_sleep<T>(
+    nodes: u16,
+    first: u16,
+    wait: Duration,
     mut call: impl FnMut(u16) -> Result<T, ChangeError>,
+    mut sleep: impl FnMut(Duration),
 ) -> Result<(u16, T), (u16, ChangeError)> {
     let nodes = nodes.max(1);
     let deadline = Instant::now().checked_add(wait);
@@ -491,7 +501,7 @@ pub fn on_primary<T>(
         if rest {
             let pause = jitter(step);
             let pause = deadline.map_or(pause, |d| pause.min(d.saturating_duration_since(now)));
-            std::thread::sleep(pause);
+            sleep(pause);
             step = (step * 2).min(LAST_STEP);
         }
         named = !rest;
@@ -521,40 +531,54 @@ mod tests {
 
     #[test]
     fn a_change_follows_the_named_primary_at_once() {
-        let began = Instant::now();
         let mut asked = Vec::new();
-        let done = on_primary(3, 0, PRIMARY_WAIT, |node| {
-            asked.push(node);
-            if node == 2 {
-                Ok("taken")
-            } else {
-                Err(not_leader(Some(2)))
-            }
-        });
+        let mut sleeps = Vec::new();
+        let done = on_primary_with_sleep(
+            3,
+            0,
+            PRIMARY_WAIT,
+            |node| {
+                asked.push(node);
+                if node == 2 {
+                    Ok("taken")
+                } else {
+                    Err(not_leader(Some(2)))
+                }
+            },
+            |pause| sleeps.push(pause),
+        );
         assert_eq!(done, Ok((2, "taken")));
         assert_eq!(asked, vec![0, 2]);
-        assert!(began.elapsed() < FIRST_STEP, "it waited");
+        assert!(sleeps.is_empty(), "expected no sleep, got {sleeps:?}");
     }
 
     #[test]
     fn with_no_primary_named_each_other_node_is_asked_in_turn_after_a_growing_wait() {
         let mut asked = Vec::new();
-        let mut times = Vec::new();
-        let done = on_primary(3, 1, PRIMARY_WAIT, |node| {
-            asked.push(node);
-            times.push(Instant::now());
-            if asked.len() == 5 {
-                Ok(())
-            } else {
-                Err(not_leader(None))
-            }
-        });
+        let mut sleeps = Vec::new();
+        let done = on_primary_with_sleep(
+            3,
+            1,
+            PRIMARY_WAIT,
+            |node| {
+                asked.push(node);
+                if asked.len() == 5 {
+                    Ok(())
+                } else {
+                    Err(not_leader(None))
+                }
+            },
+            |pause| sleeps.push(pause),
+        );
         assert_eq!(done, Ok((2, ())));
         assert_eq!(asked, vec![1, 2, 0, 1, 2]);
-        // Each wait is at least half its step: 10, 20, 40 and 80 ms.
-        let waits: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
-        for (wait, step) in waits.iter().zip([10u64, 20, 40, 80]) {
-            assert!(*wait >= Duration::from_millis(step / 2), "{waits:?}");
+        assert_eq!(sleeps.len(), 4, "{sleeps:?}");
+        // Each wait is between half its step and the whole: 10, 20, 40 and 80 ms.
+        for (wait, step) in sleeps.iter().zip([10u64, 20, 40, 80]) {
+            assert!(
+                *wait >= Duration::from_millis(step / 2) && *wait <= Duration::from_millis(step),
+                "{sleeps:?}"
+            );
         }
     }
 

@@ -2857,3 +2857,453 @@ fn forget_requires_durable_next_epoch_quorum_unless_forced() {
         }
     }
 }
+
+#[test]
+fn forget_replica_is_crash_safe_across_sync_and_remove_faults() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use zr_io::{Dir, DirLock, File, IoBuf, Pending, Ready, SimClock, SimDisk};
+
+    struct ForgetCtl {
+        disk: SimDisk,
+        armed: AtomicBool,
+        stopped: AtomicBool,
+        syncs: AtomicUsize,
+        limit: AtomicUsize,
+        fail_meta_remove: AtomicBool,
+    }
+
+    impl ForgetCtl {
+        fn new(disk: SimDisk) -> Self {
+            Self {
+                disk,
+                armed: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                syncs: AtomicUsize::new(0),
+                limit: AtomicUsize::new(0),
+                fail_meta_remove: AtomicBool::new(false),
+            }
+        }
+        fn arm(&self, limit: usize) {
+            self.syncs.store(0, Ordering::SeqCst);
+            self.limit.store(limit, Ordering::SeqCst);
+            self.stopped.store(false, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+        fn disarm(&self) {
+            self.armed.store(false, Ordering::SeqCst);
+            self.stopped.store(false, Ordering::SeqCst);
+            self.fail_meta_remove.store(false, Ordering::SeqCst);
+        }
+        fn check_open(&self) -> io::Result<()> {
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(io::Error::other("simulated forget stop"));
+            }
+            Ok(())
+        }
+        fn before_sync(&self) -> io::Result<()> {
+            self.check_open()?;
+            if self.armed.load(Ordering::SeqCst) && self.limit.load(Ordering::SeqCst) == 0 {
+                self.stopped.store(true, Ordering::SeqCst);
+                self.disk.crash();
+                return Err(io::Error::other("simulated crash before sync"));
+            }
+            Ok(())
+        }
+        fn after_sync(&self) -> io::Result<()> {
+            if !self.armed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let done = self.syncs.fetch_add(1, Ordering::SeqCst) + 1;
+            if done >= self.limit.load(Ordering::SeqCst) {
+                self.stopped.store(true, Ordering::SeqCst);
+                self.disk.crash();
+                return Err(io::Error::other(format!(
+                    "simulated crash after sync {done}"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    struct ForgetFile {
+        inner: Box<dyn File>,
+        ctl: Arc<ForgetCtl>,
+    }
+    impl File for ForgetFile {
+        fn len(&self) -> io::Result<u64> {
+            self.ctl.check_open()?;
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.ctl.check_open()?;
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.ctl.check_open()?;
+            self.inner.write_at(offset, data)
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            self.ctl.before_sync()?;
+            self.inner.sync()?;
+            self.ctl.after_sync()
+        }
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.ctl.check_open()?;
+            self.inner.set_len(len)
+        }
+        fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+            self.ctl.before_sync()?;
+            self.inner.begin_write_sync(offset, buf)
+        }
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+            let (buf, res) = self.inner.poll_write_sync()?;
+            let out = match res {
+                Ok(()) => self.ctl.after_sync(),
+                Err(e) => Err(e),
+            };
+            Some((buf, out))
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    struct ForgetDir {
+        inner: Arc<dyn Dir>,
+        ctl: Arc<ForgetCtl>,
+        in_meta: bool,
+    }
+    impl Dir for ForgetDir {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.ctl.check_open()?;
+            self.inner.list()
+        }
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.ctl.check_open()?;
+            self.inner.exists(name)
+        }
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.ctl.check_open()?;
+            Ok(Box::new(ForgetFile {
+                inner: self.inner.open(name)?,
+                ctl: self.ctl.clone(),
+            }))
+        }
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.ctl.check_open()?;
+            Ok(Box::new(ForgetFile {
+                inner: self.inner.create(name)?,
+                ctl: self.ctl.clone(),
+            }))
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.ctl.check_open()?;
+            if self.in_meta && self.ctl.fail_meta_remove.load(Ordering::SeqCst) {
+                return Err(io::Error::other("injected meta remove failure"));
+            }
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.ctl.check_open()?;
+            self.inner.rename(from, to)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.ctl.before_sync()?;
+            self.inner.sync()?;
+            self.ctl.after_sync()
+        }
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            self.ctl.check_open()?;
+            Ok(Arc::new(ForgetDir {
+                inner: self.inner.subdir(name)?,
+                ctl: self.ctl.clone(),
+                in_meta: name == "meta",
+            }))
+        }
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            self.ctl.check_open()?;
+            Ok(self.inner.open_subdir(name)?.map(|inner| {
+                Arc::new(ForgetDir {
+                    inner,
+                    ctl: self.ctl.clone(),
+                    in_meta: name == "meta",
+                }) as Arc<dyn Dir>
+            }))
+        }
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            Box::new(Ready(Some(
+                self.inner
+                    .begin_prepare(name, len)
+                    .poll()
+                    .unwrap_or_else(|| Err(io::Error::other("unexpected pending"))),
+            )))
+        }
+        fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+            self.inner.lock(name)
+        }
+        fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    let setup_retired = |seed: u64, cluster_id: u64| {
+        use zr_cluster::Role;
+
+        let clock = SimClock::new(1_000_000_000);
+        let disks: Vec<SimDisk> = (0..4)
+            .map(|i| SimDisk::new(seed + i * 100, clock.clone()))
+            .collect();
+        for d in &disks {
+            d.set_faults(zr_io::Faults {
+                latency: (0, 0),
+                ..zr_io::Faults::default()
+            });
+        }
+        let ctl = Arc::new(ForgetCtl::new(disks[0].clone()));
+        let listeners: Vec<TcpListener> = (0..4).map(|_| bind_ephemeral()).collect();
+        let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let mut nodes: Vec<Option<Runtime<Ledger>>> = Vec::new();
+        for i in 0..3usize {
+            let links = Arc::new(
+                TcpLinks::listen(
+                    i as u16,
+                    listeners[i].try_clone().unwrap(),
+                    LinkConfig::default(),
+                )
+                .unwrap(),
+            );
+            let mut cfg = GroupConfig::node(cluster_id, i as u16, SEED)
+                .with_peer_address(addrs[i].to_string());
+            cfg.tune = quick;
+            let root: Arc<dyn Dir> = if i == 0 {
+                Arc::new(ForgetDir {
+                    inner: disks[0].dir("node0"),
+                    ctl: ctl.clone(),
+                    in_meta: false,
+                })
+            } else {
+                disks[i].dir("node")
+            };
+            let rt = Runtime::builder(Ledger)
+                .partitions(1)
+                .configure(|rc| {
+                    rc.snapshot_every = 2;
+                })
+                .storage(DirStorage::new(root))
+                .group(cfg, links)
+                .start()
+                .unwrap();
+            nodes.push(Some(rt));
+        }
+        let init_members =
+            Members::from_vec((0..3).map(|i| peer_member(i as u16, 0, addrs[i])).collect())
+                .unwrap();
+        for slot in &nodes {
+            slot.as_ref()
+                .unwrap()
+                .new_group(0, init_members.clone())
+                .unwrap();
+        }
+        for seq in 1..=6u128 {
+            let _ = deposit(&nodes, "a", seq, 1);
+        }
+        let snap_dir = disks[0]
+            .dir("node0")
+            .subdir("p0000")
+            .unwrap()
+            .subdir("replica")
+            .unwrap()
+            .subdir("snap")
+            .unwrap();
+        wait_for("node 0 snapshot persisted before replace", || {
+            !snap_dir.list().unwrap().is_empty()
+        });
+
+        // Join node 3 and replace node 0 so node 0 genuinely persists MemberRole::Retired.
+        let links3 = Arc::new(
+            TcpLinks::listen(3, listeners[3].try_clone().unwrap(), LinkConfig::default()).unwrap(),
+        );
+        let mut cfg3 =
+            GroupConfig::node(cluster_id, 3, SEED).with_peer_address(addrs[3].to_string());
+        cfg3.tune = quick;
+        let rt3 = Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::new(disks[3].dir("node")))
+            .group(cfg3, links3)
+            .start()
+            .unwrap();
+        let rec0 = nodes[0]
+            .as_ref()
+            .unwrap()
+            .members(0)
+            .unwrap()
+            .active()
+            .unwrap()
+            .info
+            .record
+            .clone();
+        let j3 = rt3
+            .join(
+                0,
+                rec0,
+                LearnerMove {
+                    replace: Some((0, 0)),
+                },
+            )
+            .unwrap();
+        nodes.push(Some(rt3));
+        let m3 = peer_member(3, j3.stint, addrs[3]);
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(Instant::now() < deadline, "replace node 0 timed out");
+            let Some(p_rt) = nodes.iter().flatten().find(|rt| {
+                rt.members(0)
+                    .ok()
+                    .and_then(|pm| pm.active().cloned())
+                    .is_some_and(|a| a.consensus_role == Role::Primary)
+            }) else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            match p_rt.change(
+                0,
+                MemberChange::Replace {
+                    old_node: 0,
+                    old_stint: 0,
+                    new: m3.clone(),
+                },
+                DEFAULT_CHANGE_HOLD,
+            ) {
+                Ok(_) => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(15)),
+            }
+        }
+        wait_for("node 0 retired on disk", || {
+            matches!(
+                nodes[0].as_ref().unwrap().members(0),
+                Ok(pm) if matches!(pm.state, PartitionSlotState::Retired { durable_epoch, .. } if durable_epoch >= 1)
+            )
+        });
+        for node in nodes.iter_mut().take(4).skip(1) {
+            node.take().unwrap().shutdown();
+        }
+        let rt0 = nodes[0].take().unwrap();
+        assert!(rt0.replica_retired(0));
+        let members_single = Members::from_vec(vec![peer_member(0, 0, addrs[0])]).unwrap();
+        (disks[0].clone(), ctl, rt0, addrs[0], members_single)
+    };
+
+    let replica_dirs_empty = |disk: &SimDisk| {
+        let base = disk
+            .dir("node0")
+            .subdir("p0000")
+            .unwrap()
+            .subdir("replica")
+            .unwrap();
+        ["batches", "snap", "meta"].iter().all(|name| {
+            base.open_subdir(name)
+                .unwrap()
+                .is_none_or(|d| d.list().unwrap().is_empty())
+        })
+    };
+
+    // Part 1: Crash on sync fault at every step (`limit = 0, 1, 2, ...`).
+    for (saw_sync_stop, limit) in (0..16usize).enumerate() {
+        let (disk, ctl, mut rt1, addr, members1) =
+            setup_retired(45_600 + limit as u64, 45_601 + limit as u64);
+        ctl.arm(limit);
+        let res = rt1.forget_replica(0);
+        if res.is_ok() {
+            ctl.disarm();
+            assert!(replica_dirs_empty(&disk));
+            rt1.shutdown();
+            assert!(
+                saw_sync_stop >= 3,
+                "expected at least 3 sync stops (log, snap, meta), got {saw_sync_stop}"
+            );
+            break;
+        }
+        assert!(
+            rt1.replica_retired(0),
+            "limit {limit}: in-memory retired state must stay intact when clear_dir fails"
+        );
+        ctl.disarm();
+        rt1.shutdown();
+
+        let l2 = rebind(addr);
+        let links2 = Arc::new(TcpLinks::listen(0, l2, LinkConfig::default()).unwrap());
+        let mut cfg2 =
+            GroupConfig::node(45_601 + limit as u64, 0, SEED).with_peer_address(addr.to_string());
+        cfg2.tune = quick;
+        let mut rt2 = Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::new(disk.dir("node0")))
+            .group(cfg2, links2)
+            .start()
+            .unwrap_or_else(|e| panic!("restart after forget sync stop {limit} failed: {e}"));
+        assert!(
+            rt2.health().stopped.is_empty(),
+            "limit {limit}: {:?}",
+            rt2.health()
+        );
+        rt2.forget_replica(0)
+            .unwrap_or_else(|e| panic!("forget_replica retry after restart {limit} failed: {e}"));
+        assert!(replica_dirs_empty(&disk));
+        rt2.new_group(0, members1)
+            .unwrap_or_else(|e| panic!("new_group after forget {limit} failed: {e}"));
+        rt2.shutdown();
+    }
+
+    // Part 2: Failing `remove` inside `meta` preserves retired state and allows in-process retry.
+    let (disk, ctl, mut rt, _addr, members1) = setup_retired(46_700, 46_702);
+    ctl.fail_meta_remove.store(true, Ordering::SeqCst);
+    assert!(rt.forget_replica(0).is_err());
+    assert!(rt.replica_retired(0));
+    ctl.disarm();
+    rt.forget_replica(0).unwrap();
+    assert!(replica_dirs_empty(&disk));
+    rt.new_group(0, members1).unwrap();
+    rt.shutdown();
+}
+
+#[test]
+fn replica_log_dir_sync_retry_surfaces_in_disk_stats_and_health() {
+    use zr_io::{Faults, SimClock, SimDisk};
+
+    let disk = SimDisk::new(47_701, SimClock::new(1_000_000_000));
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let listener = bind_ephemeral();
+    let addr = listener.local_addr().unwrap();
+    let links = Arc::new(TcpLinks::listen(0, listener, LinkConfig::default()).unwrap());
+    let mut cfg = GroupConfig::new(47_701, 0, 1, SEED).with_peer_address(addr.to_string());
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let rt = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(DirStorage::new(disk.dir("node0")))
+        .group(cfg, links)
+        .start()
+        .unwrap();
+
+    // Prime the replica so it is primary, then fail the next log dir sync once.
+    let mut slot = [Some(rt)];
+    assert_eq!(deposit(&slot, "a", 1, 1), 1);
+    disk.fail_next_dir_syncs_in("node0/p0000/replica/batches", 1);
+    assert_eq!(deposit(&slot, "a", 2, 1), 2);
+    let rt = slot[0].take().unwrap();
+    assert!(
+        rt.health().stopped.is_empty(),
+        "transient dir sync failure must retry: {:?}",
+        rt.health()
+    );
+    let disk_stats = rt.handle().stats_snapshot(0).unwrap().group.unwrap().disk;
+    assert_eq!(disk_stats.retried, 1);
+    assert_eq!(rt.health().dir_sync_retries, 1);
+    rt.shutdown();
+}

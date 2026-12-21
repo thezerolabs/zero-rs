@@ -1130,6 +1130,22 @@ impl PublishBuf {
             start: 0,
         }
     }
+
+    /// Returns the `(topic, body)` pair at `index`, if present.
+    #[doc(hidden)]
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
+        let &(topic_end, body_end) = self.spans.get(index)?;
+        let start = if index == 0 {
+            0
+        } else {
+            self.spans.get(index - 1)?.1
+        };
+        Some((
+            self.data.get(start..topic_end)?,
+            self.data.get(topic_end..body_end)?,
+        ))
+    }
 }
 
 /// Iterator over the `(topic, body)` pairs stored in a [`PublishBuf`].

@@ -841,3 +841,180 @@ impl Run<'_> {
         short
     }
 }
+
+/// Why [`plan_drain_transfers`] could not build a drain plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DrainPlanError {
+    /// `drain_node` is not a valid fleet node identifier (`u16::MAX`).
+    InvalidNode {
+        /// The rejected node identifier.
+        node: NodeId,
+    },
+    /// One or more partitions led by `drain_node` have no replacement member.
+    UndrainablePartitions {
+        /// The node being drained.
+        drain_node: NodeId,
+        /// The partitions that have no other member to take leadership.
+        partitions: Vec<u32>,
+    },
+}
+
+impl std::fmt::Display for DrainPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DrainPlanError::InvalidNode { node } => {
+                write!(f, "invalid node id {node}")
+            }
+            DrainPlanError::UndrainablePartitions {
+                drain_node,
+                partitions,
+            } => {
+                if let [p] = partitions.as_slice() {
+                    write!(
+                        f,
+                        "cannot drain node {drain_node} off partition {p}: partition has no other member"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "cannot drain node {drain_node} off partitions {partitions:?}: no other member"
+                    )
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for DrainPlanError {}
+
+/// Plans leadership transfers to move each partition onto its
+/// [`preferred_leaders`] choice.
+///
+/// Partitions without a known current primary or without an eligible preferred
+/// leader are omitted because leadership transfer must be initiated on the
+/// partition's active primary.
+pub fn plan_leader_transfers(
+    cluster_id: u64,
+    lists: &Lists,
+    marks: &Marks,
+    current_primaries: &[Option<NodeId>],
+) -> Vec<(u32, NodeId)> {
+    let mut seeded = lists.clone();
+    for p in 0..seeded.partitions() {
+        let cur = current_primaries.get(p as usize).copied().flatten();
+        let valid = cur.filter(|node| seeded.members(p).contains(node));
+        let _ = seeded.set_leader(p, valid);
+    }
+    let chosen = preferred_leaders(cluster_id, &seeded, marks);
+    let mut plan = Vec::new();
+    for p in 0..seeded.partitions() {
+        let Some(cur) = current_primaries
+            .get(p as usize)
+            .copied()
+            .flatten()
+            .filter(|node| seeded.members(p).contains(node))
+        else {
+            continue;
+        };
+        if let Some(target) = chosen.get(p)
+            && target != cur
+        {
+            plan.push((p, target));
+        }
+    }
+    plan
+}
+
+/// Plans leadership transfers to drain `drain_node` so it leads zero
+/// partitions, preferring [`preferred_leaders`] and falling back to the
+/// least-loaded other member when every remaining member is excluded by marks.
+///
+/// Returns [`DrainPlanError::InvalidNode`] if `drain_node` is `u16::MAX`, or
+/// [`DrainPlanError::UndrainablePartitions`] if any partition currently led by
+/// `drain_node` has no other member.
+pub fn plan_drain_transfers(
+    cluster_id: u64,
+    lists: &Lists,
+    marks: &Marks,
+    drain_node: NodeId,
+    current_primaries: &[Option<NodeId>],
+) -> Result<Vec<(u32, NodeId)>, DrainPlanError> {
+    let mut drain_marks = marks.clone();
+    let (version, counter, caught_up, archive_full, unheard) = match drain_marks.get(drain_node) {
+        Some(prev) => (
+            prev.version().saturating_add(1),
+            prev.counter().saturating_add(1),
+            prev.caught_up(),
+            prev.archive_full(),
+            prev.unheard().to_vec(),
+        ),
+        None => (1, 1, true, false, Vec::new()),
+    };
+    let entry = NodeEntry::new(drain_node, version, counter, true, caught_up, unheard)
+        .map_err(|_| DrainPlanError::InvalidNode { node: drain_node })?;
+    drain_marks.insert(entry.with_archive_full(archive_full));
+
+    let mut seeded = lists.clone();
+    let mut load: BTreeMap<NodeId, u32> = BTreeMap::new();
+    for p in 0..seeded.partitions() {
+        let cur = current_primaries
+            .get(p as usize)
+            .copied()
+            .flatten()
+            .filter(|node| seeded.members(p).contains(node));
+        let _ = seeded.set_leader(p, cur);
+        if let Some(node) = cur
+            && node != drain_node
+        {
+            *load.entry(node).or_insert(0) += 1;
+        }
+    }
+
+    let chosen = preferred_leaders(cluster_id, &seeded, &drain_marks);
+    let down: BTreeSet<NodeId> = drain_marks.down(&seeded).into_iter().collect();
+    let mut transfers = Vec::new();
+    let mut undrainable = Vec::new();
+    for p in 0..seeded.partitions() {
+        if current_primaries.get(p as usize).copied().flatten() != Some(drain_node) {
+            continue;
+        }
+        let members = seeded.members(p);
+        if !members.contains(&drain_node) {
+            continue;
+        }
+        let target = chosen
+            .get(p)
+            .filter(|&t| t != drain_node && members.contains(&t))
+            .or_else(|| {
+                members
+                    .iter()
+                    .copied()
+                    .filter(|&m| m != drain_node)
+                    .min_by_key(|&m| {
+                        (
+                            u8::from(down.contains(&m)),
+                            u8::from(drain_marks.get(m).is_some_and(|e| !e.caught_up())),
+                            u8::from(drain_marks.get(m).is_some_and(NodeEntry::draining)),
+                            u8::from(drain_marks.get(m).is_some_and(NodeEntry::archive_full)),
+                            load.get(&m).copied().unwrap_or(0),
+                            m,
+                        )
+                    })
+            });
+        match target {
+            Some(node) => {
+                *load.entry(node).or_insert(0) += 1;
+                transfers.push((p, node));
+            }
+            None => undrainable.push(p),
+        }
+    }
+    if !undrainable.is_empty() {
+        return Err(DrainPlanError::UndrainablePartitions {
+            drain_node,
+            partitions: undrainable,
+        });
+    }
+    Ok(transfers)
+}

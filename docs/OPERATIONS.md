@@ -152,6 +152,7 @@ exits `1` for `degraded` or `stopped`.
 | `boundary_hash` | `last_incarnation_changes[]` | `u64` | — | Chained log hash at `boundary` (`0` when `boundary == 0`). | Cross-check boundary identity across replicas. |
 | `decided_at` | `last_incarnation_changes[]` | `u64` | — | Wall-clock decision timestamp in milliseconds since the Unix epoch. | Compare against `incarnation_auto_window_ms` and outage timeline. |
 | `cause` | `last_incarnation_changes[]` | `"automatic"`, `"operator"` | — | Whether the new incarnation opened automatically or via an operator `accept-loss` quorum. | Verify expected `OnLoss` policy (`Automatic` vs `Operator`). |
+| `dir_sync_retries` | root | `u64` | No | Cumulative single-batch directory-sync retries across group partitions (`BatchStore` and `SegmentStore` park `doubt.mark` + fresh `.part` rewrite, D835). | Non-zero indicates transient filesystem/storage directory-sync faults that succeeded on their single retry; inspect kernel/SMART logs. |
 | `edges` | root | `usize` | No | Number of edge threads the server started with. | Compare against `dead_edges` length and `ServerConfig::edges`. |
 | `udp` | root | array of objects | `degraded` when non-empty | UDP sockets whose reads failed continuously for at least one second with no successful read between. Clears automatically when a read succeeds. | Check socket buffers, interface link state, firewall/ICMP errors, and `zr_edge_udp_read_errors_total`. |
 | `edge` | `udp[]`, `dead_edges[]` | `usize` | — | Zero-based edge thread index. | Correlate with `edge="<id>"` in `/metrics`. |
@@ -212,6 +213,7 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 | `incarnation_changes_auto` | `u64` | No | Yes (`incarnation_changes_auto`) | Cumulative automatic memory-ack incarnation changes decided on this node since start. |
 | `incarnation_changes_operator` | `u64` | No | Yes (`incarnation_changes_operator`) | Cumulative operator-waived (`accept_loss`) memory-ack incarnation changes decided on this node since start. |
 | `last_incarnation_changes` | `Vec<IncarnationChange>` | No | Yes (`last_incarnation_changes`) | Up to `16` most recent `IncarnationChange` entries per partition (`partition`, `view`, `incarnation`, `boundary`, `boundary_hash`, `decided_at`, `cause`), each also logged once to `stderr` when decided. |
+| `dir_sync_retries` | `u64` | No | Yes (`dir_sync_retries`) | Cumulative single-batch directory-sync retries across all group partitions since start (D835). |
 
 ### Server `ServerHealth` fields (`Server::health`)
 
@@ -274,6 +276,7 @@ All 31 families carry label `partition="<id>"`.
 | `zr_partition_incarnation_changes_total` | counter | changes | Memory-ack incarnation changes decided by this partition's replica as view-change collector since start (`0` on single-node or `MemoryAcks::Off` partitions). | Inspect `last_incarnation_changes` in `/healthz` (`zr-ctl health`) and runtime logs for `boundary` and lost span. |
 | `zr_partition_incarnation_changes_auto_total` | counter | changes | Incarnation changes decided automatically (`OnLoss::Automatic`, all `n` members anchored, outside `incarnation_auto_window_ms`) by this partition's replica. | Correlate with simultaneous restart or power-loss events. |
 | `zr_partition_incarnation_changes_operator_total` | counter | changes | Incarnation changes decided under an operator `accept-loss` quorum (`POST /admin/accept-loss`) by this partition's replica. | Audit operator loss-waiver invocation and reconcile positions above `boundary`. |
+| `zr_partition_dir_sync_retries_total` | counter | retries | Single-batch directory-sync failures rewritten once via `doubt.mark` and a fresh `.part` file on this partition's replica log store (D835). | Non-zero signals transient directory-sync faults; inspect kernel logs, mount state, and drive health before a second failure halts the partition. |
 
 ### Follower lag Prometheus families
 
@@ -491,6 +494,8 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
     (`Times`), `steps`, `unplaced`, `others`, `other_calls` (`DiskCalls`),
     `other` (`Times`), `reader_lists`, `uncopied` (starts that lacked disk room
     to copy the last batch file — non-zero indicates disk-full start recovery),
+    `retried` (single-batch directory-sync failures rewritten once via
+    `doubt.mark` and a fresh `.part` file, D835),
     `segments` (segment-backed replica log counters; all zero on per-batch files).
   - `DiskCalls`: `creates`, `writes`, `file_syncs`, `dir_syncs`, `write_syncs`,
     `prepares`, `lists`, `durable_writes`.
@@ -864,9 +869,16 @@ and reject HTTP/TLS options (exit `2`).
 
 ### Partition halted after a failed write or sync
 
-A partition never retries a failed write or sync; it halts immediately (D41)
+A partition never re-syncs a failed write or sync in place; it halts immediately (D41)
 and returns `RefusalCode::Stopped` (`2`) for every subsequent request until
-restarted. Commands that were waiting for disk durability when the write failed
+restarted. Two narrow fresh-file exceptions apply: a single-node WAL segment
+roll removes a failed unwritten spare and prepares it once more before stopping
+on a second failure (D202), and a replica single-batch file or park write
+records `doubt.mark` and rewrites, syncs, and renames a fresh `.part` file once
+after a failed directory sync (counted in `DiskStats::retried`,
+`Health::dir_sync_retries`, and `zr_partition_dir_sync_retries_total`; D835),
+halting on any second failure or any failed cut, removal, release, superblock,
+or segment-unit write. Commands that were waiting for disk durability when the write failed
 have an unknown outcome: clients must retry with the **same idempotency key**
 once service resumes. In a replication group, the rest of the group continues
 while a quorum remains up (D350).

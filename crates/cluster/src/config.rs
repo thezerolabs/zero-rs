@@ -378,6 +378,32 @@ impl Config {
             .unwrap_or_else(|| self.election_timeout.saturating_mul(2))
     }
 
+    /// Checked upper bound on outstanding disk operations before appends, reads,
+    /// and repairs wait (`2 * pipeline + 4 * fetch_window + 64`, D320).
+    #[doc(hidden)]
+    pub const fn checked_max_disk_ops(&self) -> Option<usize> {
+        let Some(pipe) = self.pipeline.checked_mul(2) else {
+            return None;
+        };
+        let Some(fetch) = self.fetch_window.checked_mul(4) else {
+            return None;
+        };
+        let Some(sum) = pipe.checked_add(fetch) else {
+            return None;
+        };
+        sum.checked_add(64)
+    }
+
+    /// Upper bound on outstanding disk operations before appends, reads, and
+    /// repairs wait (`2 * pipeline + 4 * fetch_window + 64`, D320).
+    #[doc(hidden)]
+    pub const fn max_disk_ops(&self) -> usize {
+        self.pipeline
+            .saturating_mul(2)
+            .saturating_add(self.fetch_window.saturating_mul(4))
+            .saturating_add(64)
+    }
+
     /// Checks configuration fields that do not depend on a formation member
     /// list (used when membership comes from a durable superblock record).
     pub fn check_common(&self) -> Result<(), &'static str> {
@@ -413,6 +439,9 @@ impl Config {
             || self.restart_quorum == Some(0)
         {
             return Err("a bound is zero");
+        }
+        if self.checked_max_disk_ops().is_none() {
+            return Err("the disk operation bound overflows");
         }
         if self
             .catch_up_room

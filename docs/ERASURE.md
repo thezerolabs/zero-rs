@@ -240,7 +240,7 @@ Every cryptographic erasure executes in strict order:
    legally mandated erasure past `erase_deadline`. The tombstone `(key_id, q)`
    remains permanently. In `Runtime` (`Builder::erase_key_store`), each
    partition drives a durable `ErasureGate` persisted in `erasure_gate.bin`
-   (`ZREG0001`, CRC-32C-checked) across two `EraseKeyStore` stages
+   (`ZREG0002`, reading `ZREG0001` as well; CRC-32C-checked) across two `EraseKeyStore` stages
    (`KeyRingEraseStore` over `KeyRing::{mark_tombstoned, tombstone}`): Stage 1
    (`tombstone_scope` at `q <= durable_commit`) blocks new sealing immediately
    while keeping decryption material alive so live standbys apply `q` and save

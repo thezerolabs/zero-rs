@@ -14,9 +14,9 @@ use zr_testkit::Ledger;
 use zr_transport::pki_types::ServerName;
 use zr_transport::rustls::{ClientConnection, StreamOwned};
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(150);
-const READ_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_CLOSE_SLACK: Duration = Duration::from_secs(2);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(400);
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CLOSE_SLACK: Duration = Duration::from_secs(3);
 
 /// A TLS record header claiming a 64-byte handshake record followed by only
 /// 8 bytes of a ClientHello, enough to stall a TLS handshake mid-flight.

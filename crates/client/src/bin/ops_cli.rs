@@ -24,7 +24,7 @@ use zero_rs_client::move_state::{
 use zr_core::placement::{
     Change, JoinAnswer, Learner, Lists, MAX_PARTITIONS, Marks, MemberState, Move, MoveStep,
     NodeEntry, NodeId, Plan, PlanStop, Step, Stop, Wait, join as check_learner_join,
-    plan as plan_rebalance, preferred_leaders, ring as placement_ring,
+    plan as plan_rebalance, ring as placement_ring,
 };
 use zr_core::{PartitionRule, RoutingSeed};
 use zr_io::{Dir, StdDir, StdOptions, check_write_unit};
@@ -2712,92 +2712,6 @@ fn cmd_format(
 // Command 2: `zr-ctl drain <node>`
 // ---------------------------------------------------------------------------
 
-fn plan_drain_targets(
-    cluster_id: u64,
-    lists: &Lists,
-    base_marks: &Marks,
-    drain_node: u16,
-    current_primaries: &[Option<u16>],
-) -> Result<Vec<(u32, u16)>, (i32, String)> {
-    let mut seeded = lists.clone();
-    for p in 0..seeded.partitions() {
-        let cur = current_primaries
-            .get(p as usize)
-            .copied()
-            .flatten()
-            .filter(|n| seeded.members(p).contains(n));
-        let _ = seeded.set_leader(p, cur);
-    }
-    let mut drain_marks = base_marks.clone();
-    let (version, counter, caught_up, archive_full, unheard) = match drain_marks.get(drain_node) {
-        Some(prev) => (
-            prev.version().saturating_add(1),
-            prev.counter().saturating_add(1),
-            prev.caught_up(),
-            prev.archive_full(),
-            prev.unheard().to_vec(),
-        ),
-        None => (1, 1, true, false, Vec::new()),
-    };
-    if let Ok(entry) = NodeEntry::new(drain_node, version, counter, true, caught_up, unheard) {
-        drain_marks.insert(entry.with_archive_full(archive_full));
-    }
-
-    let chosen = preferred_leaders(cluster_id, &seeded, &drain_marks);
-    let mut load: BTreeMap<u16, u32> = BTreeMap::new();
-    for p in 0..seeded.partitions() {
-        if let Some(cur) = current_primaries.get(p as usize).copied().flatten()
-            && cur != drain_node
-        {
-            *load.entry(cur).or_insert(0) += 1;
-        }
-    }
-
-    let mut transfers = Vec::new();
-    for p in 0..seeded.partitions() {
-        if current_primaries.get(p as usize).copied().flatten() != Some(drain_node) {
-            continue;
-        }
-        let members = seeded.members(p);
-        if members.len() <= 1 {
-            return Err((
-                EXIT_REFUSED,
-                format!(
-                    "cannot drain node {drain_node} off partition {p}: partition has only 1 member"
-                ),
-            ));
-        }
-        let target = chosen
-            .get(p)
-            .filter(|&t| t != drain_node && members.contains(&t))
-            .or_else(|| {
-                members
-                    .iter()
-                    .copied()
-                    .filter(|&m| m != drain_node)
-                    .min_by_key(|&m| {
-                        (
-                            u8::from(drain_marks.get(m).is_some_and(NodeEntry::archive_full)),
-                            load.get(&m).copied().unwrap_or(0),
-                            m,
-                        )
-                    })
-            })
-            .ok_or_else(|| {
-                (
-                    EXIT_REFUSED,
-                    format!(
-                        "cannot drain node {drain_node} off partition {p}: no eligible replacement \
-                         member"
-                    ),
-                )
-            })?;
-        *load.entry(target).or_insert(0) += 1;
-        transfers.push((p, target));
-    }
-    Ok(transfers)
-}
-
 fn wait_leader_changed(
     client: &HttpClient,
     seed_addr: &str,
@@ -2929,13 +2843,14 @@ fn cmd_drain(
 
     let lists = Lists::new(member_lists)
         .map_err(|e| (EXIT_REFUSED, format!("invalid partition member lists: {e}")))?;
-    let plan = plan_drain_targets(
+    let plan = zr_core::placement::plan_drain_transfers(
         cluster_id,
         &lists,
         &base_marks,
         drain_node,
         &current_primaries,
-    )?;
+    )
+    .map_err(|e| (EXIT_REFUSED, e.to_string()))?;
 
     let mut transferred: Vec<(u32, u16, u16)> = Vec::with_capacity(plan.len());
     for (p, target) in &plan {

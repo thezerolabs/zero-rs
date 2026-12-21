@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use zr_core::{Lsn, StoreError, ViewReader};
+use zr_io::DirLock;
 
 use super::back::{BackError, BackVersion, ChangeIter, Entry, JournalMark};
 use super::mark::Health;
@@ -508,6 +509,9 @@ impl Shared {
 /// Reads a store from other threads.
 pub(crate) struct Reader {
     pub shared: Arc<Shared>,
+    /// Keeps the view directory lock held while a reader outlives the store
+    /// (readers may still record `DAMAGE` on disk).
+    pub _lock: Arc<Option<DirLock>>,
 }
 
 impl ViewReader for Reader {

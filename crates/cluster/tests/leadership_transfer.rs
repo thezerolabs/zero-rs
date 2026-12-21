@@ -403,7 +403,7 @@ fn plan_leader_transfers_and_drain_spread_primaries_evenly() {
         }
 
         // 4. Drain node 1 -> node 1 leads 0 partitions.
-        let drain_plan = plan_drain_transfers(CLUSTER, &lists, &marks, 1, &primaries);
+        let drain_plan = plan_drain_transfers(CLUSTER, &lists, &marks, 1, &primaries).unwrap();
         assert!(!drain_plan.is_empty());
         for (p, target) in drain_plan {
             assert_eq!(primaries[p as usize], Some(1));
@@ -424,6 +424,68 @@ fn plan_leader_transfers_and_drain_spread_primaries_evenly() {
             "non-member stale primary must not emit a transfer"
         );
     }
+}
+
+#[test]
+fn plan_drain_transfers_errors_and_fallback() {
+    use zero_rs_cluster::{DrainPlanError, plan_drain_transfers};
+    use zr_core::placement::{Lists, Marks, NodeEntry};
+
+    const CLUSTER: u64 = 77;
+
+    // 1. Invalid drain node (u16::MAX).
+    let lists = Lists::new(vec![vec![0, 1, 2]]).unwrap();
+    let marks = Marks::new();
+    assert_eq!(
+        plan_drain_transfers(CLUSTER, &lists, &marks, u16::MAX, &[Some(0)]),
+        Err(DrainPlanError::InvalidNode { node: u16::MAX })
+    );
+
+    // 2. Sole-member partition led by drain_node cannot be drained.
+    let sole = Lists::new(vec![vec![0, 1], vec![0]]).unwrap();
+    assert_eq!(
+        plan_drain_transfers(CLUSTER, &sole, &marks, 0, &[Some(0), Some(0)]),
+        Err(DrainPlanError::UndrainablePartitions {
+            drain_node: 0,
+            partitions: vec![1],
+        })
+    );
+
+    // 3. All remaining members excluded from preferred_leaders (all draining):
+    // falls back to least-loaded non-drain_node member, ranking archive_full last.
+    let mut all_drain_marks = Marks::new();
+    all_drain_marks.insert(NodeEntry::new(1, 1, 1, true, true, vec![]).unwrap());
+    all_drain_marks.insert(
+        NodeEntry::new(2, 1, 1, true, true, vec![])
+            .unwrap()
+            .with_archive_full(true),
+    );
+    let fallback_lists = Lists::new(vec![vec![0, 1, 2], vec![0, 1, 2]]).unwrap();
+    // Node 1 already leads partition 0, node 0 leads partition 1.
+    // Because node 2 has archive_full=true, partition 1 falls back to node 1.
+    let plan = plan_drain_transfers(
+        CLUSTER,
+        &fallback_lists,
+        &all_drain_marks,
+        0,
+        &[Some(1), Some(0)],
+    )
+    .unwrap();
+    assert_eq!(plan, vec![(1, 1)]);
+
+    // Without archive_full, least-loaded fallback picks node 2 (0 primaries) over node 1 (1).
+    let mut even_drain_marks = Marks::new();
+    even_drain_marks.insert(NodeEntry::new(1, 1, 1, true, true, vec![]).unwrap());
+    even_drain_marks.insert(NodeEntry::new(2, 1, 1, true, true, vec![]).unwrap());
+    let even_plan = plan_drain_transfers(
+        CLUSTER,
+        &fallback_lists,
+        &even_drain_marks,
+        0,
+        &[Some(1), Some(0)],
+    )
+    .unwrap();
+    assert_eq!(even_plan, vec![(1, 2)]);
 }
 
 #[test]

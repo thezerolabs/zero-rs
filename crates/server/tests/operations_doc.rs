@@ -795,6 +795,7 @@ fn every_in_process_stats_field_is_documented() {
         other: _,
         reader_lists: _,
         uncopied: _,
+        retried: _,
         segments: _,
     } = DiskStats::default();
     for field in [
@@ -808,6 +809,7 @@ fn every_in_process_stats_field_is_documented() {
         "other",
         "reader_lists",
         "uncopied",
+        "retried",
         "segments",
     ] {
         assert_backticked(&doc, field, "DiskStats field");

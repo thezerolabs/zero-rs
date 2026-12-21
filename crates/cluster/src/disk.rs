@@ -3,9 +3,10 @@
 //!
 //! The store carries out operations one after another, in the order they
 //! were given, and reports each in that order (D308). An operation that
-//! completes is durable: a write is synced before it is reported. A write or
-//! sync that fails is never retried; the store reports the failure and the
-//! replica stops.
+//! completes is durable: a write is synced before it is reported. A failed
+//! write or sync is never re-synced in place; apart from the single-batch
+//! fresh-file directory-sync rewrite recorded under `doubt.mark` (D835),
+//! the store reports the failure and the replica stops.
 //!
 //! The store also keeps the replica's snapshots, which its standby saves:
 //! it reads them in chunks for a peer that needs one, and writes one that

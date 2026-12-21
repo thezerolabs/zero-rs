@@ -40,9 +40,13 @@ zr-base.workspace = true
 zr-io.workspace = true
 zr-wal.workspace = true
 zr-store.workspace = true
+zr-state.workspace = true
 zr-blob.workspace = true
+zr-archive.workspace = true
+zr-cluster.workspace = true
 zr-engine.workspace = true
 zr-runtime.workspace = true
+bytes.workspace = true
 zr-server = { workspace = true, optional = true }
 zr-gateway = { workspace = true, optional = true }
 zr-transport = { workspace = true, optional = true }

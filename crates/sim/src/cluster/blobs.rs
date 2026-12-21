@@ -1548,6 +1548,7 @@ impl ServedBlobs {
             };
             let op_blob = match &op {
                 BlobOp::FinishCopy { blob, .. }
+                | BlobOp::Restage { blob, .. }
                 | BlobOp::Stat { blob }
                 | BlobOp::ReadRaw { blob, .. } => Some(*blob),
                 _ => None,
@@ -2140,6 +2141,23 @@ fn exec_sim_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
                 Err(_) => BlobDone::Failed,
             }
         }
+        BlobOp::Restage {
+            blob,
+            expected_sha256,
+            expires,
+        } => {
+            let exp = (expires != 0).then_some(Timestamp(expires));
+            match store.restage(&blob, expected_sha256, exp) {
+                Ok(st) => BlobDone::Stat(st.map(|s| ClusterBlobStat {
+                    sha256: s.sha256,
+                    expires: s.staged.map_or(0, |t| t.0.max(1)),
+                })),
+                Err(StoreError::Invalid(_)) => BlobDone::Mismatch,
+                Err(StoreError::Full(_)) => BlobDone::Full,
+                Err(StoreError::Corrupt(_)) => quarantine_sim_op(store, &blob),
+                Err(_) => BlobDone::Failed,
+            }
+        }
         BlobOp::Abort { id } => {
             store.abort(id);
             BlobDone::Done
@@ -2160,6 +2178,7 @@ fn exec_sim_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
                 Err(_) => BlobDone::Failed,
             }
         }
+        _ => BlobDone::Failed,
     }
 }
 

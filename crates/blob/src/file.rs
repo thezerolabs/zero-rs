@@ -2618,7 +2618,7 @@ impl FileBlobStore {
         drop(staged);
         let outcome = match before {
             Some(before) => self
-                .restage(name, content, id, written, kept, before, expires)
+                .restage_write(name, content, id, written, kept, before, expires)
                 .map(Some),
             None => self.stage_new(name, content, id, written, kept, expires),
         };
@@ -2690,7 +2690,7 @@ impl FileBlobStore {
         clippy::too_many_arguments,
         reason = "the parts of one finished write, as publish takes them, and two expiries"
     )]
-    fn restage(
+    fn restage_write(
         &mut self,
         name: &BlobRef,
         content: &BlobRef,
@@ -4051,6 +4051,209 @@ impl BlobStore for FileBlobStore {
             }
         }
         settled
+    }
+
+    /// Verifies a locally held copy of `name` and extends its staged expiry to
+    /// at least `expires` (or promotes it to permanent when `expires` is
+    /// `None`) in place without rewriting or re-transferring its bytes.
+    fn restage(
+        &mut self,
+        name: &BlobRef,
+        expected_sha256: Option<[u8; 32]>,
+        expires: Option<Timestamp>,
+    ) -> Result<Option<BlobStat>, StoreError> {
+        let shared = self.shared.clone();
+        if shared.failed() {
+            return Err(stopped());
+        }
+        if name.len > MAX_BLOB_BYTES {
+            return Ok(None);
+        }
+        let is_shared = matches!(shared.config.scope, BlobScope::Shared);
+        let index = name.hash[0] as usize;
+        let file_name = blob_name(name);
+        let check_shard = |this: &mut FileBlobStore| -> Result<Option<BlobStat>, StoreError> {
+            let file = {
+                let _names = shared.names_for(index, name);
+                if shared.failed() {
+                    return Err(stopped());
+                }
+                match shared.shards[index].open(&file_name) {
+                    Ok(file) => Some(file),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            let Some(file) = file else {
+                return Ok(None);
+            };
+            let sha256 = Self::header_sha256(&*file, name, is_shared)?;
+            if expected_sha256.is_some_and(|exp| exp != sha256) {
+                return Err(StoreError::Invalid(format!(
+                    "blob {name} did not match expected SHA-256"
+                )));
+            }
+            let content = BlobRef {
+                hash: sha256,
+                len: name.len,
+            };
+            if !this.intact(&*file, &content) {
+                return Err(StoreError::Corrupt(format!(
+                    "blob file {file_name} is damaged"
+                )));
+            }
+            drop(file);
+            let covered = match expires {
+                None => shared
+                    .cover_expiry(Timestamp(0))
+                    .and_then(|()| shared.keep_released([name])),
+                Some(until) => shared
+                    .cover_expiry(until)
+                    .and_then(|()| shared.hold_released(name, until)),
+            };
+            if let Err(e) = covered {
+                shared.stop();
+                return Err(e.into());
+            }
+            Ok(Some(BlobStat {
+                sha256,
+                staged: None,
+            }))
+        };
+        if let Some(stat) = check_shard(self)? {
+            return Ok(Some(stat));
+        }
+
+        let claimed = {
+            let mut staged = shared.staged();
+            loop {
+                if shared.failed() {
+                    return Err(stopped());
+                }
+                match staged.blobs.get_mut(name) {
+                    Some(entry) if entry.busy => staged = shared.wait(staged),
+                    Some(entry) => {
+                        entry.busy = true;
+                        break Some(entry.expires);
+                    }
+                    None => break None,
+                }
+            }
+        };
+        let settle = || {
+            let mut staged = shared.staged();
+            staged.settle(name);
+            drop(staged);
+            shared.settled.notify_all();
+        };
+        if let Some(before) = claimed {
+            let old_name = staged_name(before, name);
+            let file = match shared.root.open(&old_name) {
+                Ok(file) => Some(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let mut staged = shared.staged();
+                    staged.remove(name);
+                    drop(staged);
+                    shared.settled.notify_all();
+                    None
+                }
+                Err(e) => {
+                    settle();
+                    return Err(e.into());
+                }
+            };
+            if let Some(file) = file {
+                let sha256 = match Self::header_sha256(&*file, name, is_shared) {
+                    Ok(sha) => sha,
+                    Err(e) => {
+                        drop(file);
+                        settle();
+                        return Err(e);
+                    }
+                };
+                if expected_sha256.is_some_and(|exp| exp != sha256) {
+                    drop(file);
+                    settle();
+                    return Err(StoreError::Invalid(format!(
+                        "blob {name} did not match expected SHA-256"
+                    )));
+                }
+                let content = BlobRef {
+                    hash: sha256,
+                    len: name.len,
+                };
+                if !self.intact(&*file, &content) {
+                    drop(file);
+                    settle();
+                    return Err(StoreError::Corrupt(format!(
+                        "staged blob file {old_name} is damaged"
+                    )));
+                }
+                drop(file);
+                let covered = match expires {
+                    None => shared
+                        .cover_expiry(Timestamp(0))
+                        .and_then(|()| shared.keep_released([name])),
+                    Some(until) => shared
+                        .cover_expiry(until)
+                        .and_then(|()| shared.hold_released(name, until)),
+                };
+                if let Err(e) = covered {
+                    shared.stop();
+                    settle();
+                    return Err(e.into());
+                }
+                match expires {
+                    Some(until) => {
+                        let later = before.max(until);
+                        if later != before {
+                            let renamed = shared
+                                .root
+                                .rename(&old_name, &staged_name(later, name))
+                                .and_then(|()| shared.root.sync());
+                            if let Err(e) = renamed {
+                                shared.stop();
+                                settle();
+                                return Err(e.into());
+                            }
+                        }
+                        {
+                            let mut staged = shared.staged();
+                            if let Some(entry) = staged.blobs.get_mut(name) {
+                                entry.expires = later;
+                                entry.busy = false;
+                                entry.durable = true;
+                            }
+                            staged.durable.insert((name.hash, name.len), later);
+                        }
+                        shared.settled.notify_all();
+                        return Ok(Some(BlobStat {
+                            sha256,
+                            staged: Some(later),
+                        }));
+                    }
+                    None => {
+                        let mut claimed_slice = [(0usize, before)];
+                        if let Err(e) =
+                            self.pin_claimed(std::slice::from_ref(name), &mut claimed_slice)
+                        {
+                            settle();
+                            return Err(e);
+                        }
+                        let mut staged = shared.staged();
+                        staged.remove(name);
+                        drop(staged);
+                        shared.settled.notify_all();
+                        return Ok(Some(BlobStat {
+                            sha256,
+                            staged: None,
+                        }));
+                    }
+                }
+            }
+        }
+        // A concurrent pin may have moved it from staged into its shard.
+        check_shard(self)
     }
 
     /// Lists up to `max` durable blobs strictly after `after` in canonical

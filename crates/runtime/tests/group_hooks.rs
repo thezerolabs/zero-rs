@@ -1341,7 +1341,7 @@ fn leadership_transfer_moves_primary_and_planners_spread_and_drain() {
     let count_on = |n: u16| after_spread.iter().filter(|&&p| p == Some(n)).count();
     assert_eq!((count_on(0), count_on(1), count_on(2)), (2, 2, 2));
 
-    let drain_plan = plan_drain_transfers(46, &lists, &marks, 0, &after_spread);
+    let drain_plan = plan_drain_transfers(46, &lists, &marks, 0, &after_spread).unwrap();
     assert_eq!(
         drain_plan.len(),
         2,

@@ -440,6 +440,13 @@ impl RollingUpgradeState {
             .count()
     }
 
+    const fn effective(&self) -> SuperblockWireVersions {
+        match self.pending_superblock {
+            Some(p) => p,
+            None => self.persisted,
+        }
+    }
+
     /// Requests advancing `min_supported_ver` to `new_min` (at most
     /// `active_wire_ver`).
     ///
@@ -457,19 +464,20 @@ impl RollingUpgradeState {
                 active_wire_ver: self.persisted.active_wire_ver,
             });
         }
-        if new_min <= self.persisted.min_supported_ver {
+        let base = self.effective();
+        if new_min <= base.min_supported_ver {
             return Ok(None);
         }
         let next = SuperblockWireVersions {
             min_supported_ver: new_min,
-            active_wire_ver: self.persisted.active_wire_ver,
+            active_wire_ver: base.active_wire_ver,
         };
         if self.pending_superblock == Some(next) {
             return Ok(None);
         }
         self.pending_superblock = Some(next);
         Ok(Some(SuperblockUpgradeAction {
-            previous: self.persisted,
+            previous: base,
             next,
         }))
     }
@@ -477,12 +485,26 @@ impl RollingUpgradeState {
     /// Marks `persisted` as durable in the VSR superblock, updating
     /// [`Self::active_wire_ver`] and [`Self::min_supported_ver`].
     pub fn confirm_superblock_persisted(&mut self, persisted: SuperblockWireVersions) {
+        if SuperblockWireVersions::new(persisted.min_supported_ver, persisted.active_wire_ver)
+            .is_none()
+            || persisted.min_supported_ver < self.persisted.min_supported_ver
+            || persisted.active_wire_ver < self.persisted.active_wire_ver
+            || persisted.active_wire_ver > self.local_max_supported
+        {
+            return;
+        }
         self.persisted = persisted;
-        if self.pending_superblock.is_some_and(|p| {
-            p.active_wire_ver <= persisted.active_wire_ver
-                && p.min_supported_ver <= persisted.min_supported_ver
-        }) {
-            self.pending_superblock = None;
+        if let Some(pending) = self.pending_superblock {
+            if pending.active_wire_ver <= persisted.active_wire_ver
+                && pending.min_supported_ver <= persisted.min_supported_ver
+            {
+                self.pending_superblock = None;
+            } else {
+                self.pending_superblock = Some(SuperblockWireVersions {
+                    min_supported_ver: pending.min_supported_ver.max(persisted.min_supported_ver),
+                    active_wire_ver: pending.active_wire_ver.max(persisted.active_wire_ver),
+                });
+            }
         }
     }
 
@@ -493,8 +515,36 @@ impl RollingUpgradeState {
         superblock: &mut Superblock,
         action: SuperblockUpgradeAction,
     ) -> Result<u64, LogError> {
-        let gen_written = superblock.write_wire_versions(action.next)?;
-        self.confirm_superblock_persisted(action.next);
+        if SuperblockWireVersions::new(action.next.min_supported_ver, action.next.active_wire_ver)
+            .is_none()
+        {
+            return Err(LogError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid superblock wire versions: min_supported_ver={}, active_wire_ver={}",
+                    action.next.min_supported_ver, action.next.active_wire_ver
+                ),
+            )));
+        }
+        let current = superblock.wire_versions();
+        let merged = SuperblockWireVersions {
+            min_supported_ver: action
+                .next
+                .min_supported_ver
+                .max(self.persisted.min_supported_ver)
+                .max(current.min_supported_ver),
+            active_wire_ver: action
+                .next
+                .active_wire_ver
+                .max(self.persisted.active_wire_ver)
+                .max(current.active_wire_ver),
+        };
+        let gen_written = if merged == current {
+            superblock.generation()
+        } else {
+            superblock.write_wire_versions(merged)?
+        };
+        self.confirm_superblock_persisted(merged);
         Ok(gen_written)
     }
 
@@ -519,11 +569,12 @@ impl RollingUpgradeState {
 
     fn maybe_plan_phase2(&mut self) -> Option<SuperblockUpgradeAction> {
         let target = self.group_confirmed_target()?;
-        if target <= self.persisted.active_wire_ver {
+        let base = self.effective();
+        if target <= base.active_wire_ver {
             return None;
         }
         let next = SuperblockWireVersions {
-            min_supported_ver: self.persisted.min_supported_ver,
+            min_supported_ver: base.min_supported_ver,
             active_wire_ver: target,
         };
         if self.pending_superblock == Some(next) {
@@ -531,7 +582,7 @@ impl RollingUpgradeState {
         }
         self.pending_superblock = Some(next);
         Some(SuperblockUpgradeAction {
-            previous: self.persisted,
+            previous: base,
             next,
         })
     }
@@ -608,5 +659,90 @@ mod tests {
         assert!(PeerWireCaps::new(0, 2, 1).is_none());
         assert!(PeerWireCaps::new(3, 2, 2).is_none());
         assert!(PeerWireCaps::new(2, 3, 4).is_none());
+    }
+
+    #[test]
+    fn concurrent_phase2_and_min_bump_join_monotonically_in_all_orders_and_refuse_downgrades() {
+        let initial = SuperblockWireVersions::new(1, 2).unwrap();
+        let target = SuperblockWireVersions::new(2, 3).unwrap();
+        let peer_v3 = PeerWireCaps::new(1, 3, 2).unwrap();
+
+        for phase2_first_request in [true, false] {
+            let mut state = RollingUpgradeState::new(0, 3, initial, [0, 1, 2]).unwrap();
+            let (a1, a2) = if phase2_first_request {
+                assert_eq!(state.record_peer_caps(1, peer_v3), Ok(None));
+                let p2 = state
+                    .record_peer_caps(2, peer_v3)
+                    .unwrap()
+                    .expect("phase 2 action");
+                assert_eq!(p2.previous, initial);
+                assert_eq!(p2.next, SuperblockWireVersions::new(1, 3).unwrap());
+                let min_a = state
+                    .advance_min_supported(2)
+                    .unwrap()
+                    .expect("min bump action");
+                assert_eq!(min_a.previous, SuperblockWireVersions::new(1, 3).unwrap());
+                assert_eq!(min_a.next, target);
+                (p2, min_a)
+            } else {
+                let min_a = state
+                    .advance_min_supported(2)
+                    .unwrap()
+                    .expect("min bump action");
+                assert_eq!(min_a.previous, initial);
+                assert_eq!(min_a.next, SuperblockWireVersions::new(2, 2).unwrap());
+                assert_eq!(state.record_peer_caps(1, peer_v3), Ok(None));
+                let p2 = state
+                    .record_peer_caps(2, peer_v3)
+                    .unwrap()
+                    .expect("phase 2 action");
+                assert_eq!(p2.previous, SuperblockWireVersions::new(2, 2).unwrap());
+                assert_eq!(p2.next, target);
+                (min_a, p2)
+            };
+
+            // Confirming the earlier action first preserves the higher pending component.
+            let mut s_forward = state.clone();
+            s_forward.confirm_superblock_persisted(a1.next);
+            assert_eq!(s_forward.persisted(), a1.next);
+            assert_eq!(s_forward.pending_superblock(), Some(target));
+            s_forward.confirm_superblock_persisted(a2.next);
+            assert_eq!(s_forward.persisted(), target);
+            assert_eq!(s_forward.pending_superblock(), None);
+
+            // Confirming the joined action first ignores the stale earlier confirmation.
+            let mut s_reverse = state.clone();
+            s_reverse.confirm_superblock_persisted(a2.next);
+            assert_eq!(s_reverse.persisted(), target);
+            assert_eq!(s_reverse.pending_superblock(), None);
+            s_reverse.confirm_superblock_persisted(a1.next);
+            assert_eq!(s_reverse.persisted(), target);
+
+            // Out-of-range and lowering confirmations leave `persisted` unchanged.
+            s_reverse.confirm_superblock_persisted(SuperblockWireVersions::new(1, 3).unwrap());
+            assert_eq!(s_reverse.persisted(), target);
+            s_reverse.confirm_superblock_persisted(SuperblockWireVersions::new(2, 2).unwrap());
+            assert_eq!(s_reverse.persisted(), target);
+            s_reverse.confirm_superblock_persisted(SuperblockWireVersions::new(2, 4).unwrap());
+            assert_eq!(s_reverse.persisted(), target);
+        }
+
+        // Confirming an unrelated component-wise partial advance merges pending bounds.
+        let mut s_partial = RollingUpgradeState::new(0, 3, initial, [0, 1, 2]).unwrap();
+        assert_eq!(s_partial.record_peer_caps(1, peer_v3), Ok(None));
+        let _ = s_partial.record_peer_caps(2, peer_v3).unwrap().unwrap();
+        let _ = s_partial.advance_min_supported(2).unwrap().unwrap();
+        s_partial.confirm_superblock_persisted(SuperblockWireVersions::new(2, 2).unwrap());
+        assert_eq!(
+            s_partial.persisted(),
+            SuperblockWireVersions::new(2, 2).unwrap()
+        );
+        assert_eq!(s_partial.pending_superblock(), Some(target));
+        s_partial.confirm_superblock_persisted(SuperblockWireVersions::new(1, 3).unwrap());
+        assert_eq!(
+            s_partial.persisted(),
+            SuperblockWireVersions::new(2, 2).unwrap()
+        );
+        assert_eq!(s_partial.pending_superblock(), Some(target));
     }
 }

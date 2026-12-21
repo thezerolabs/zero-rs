@@ -615,6 +615,71 @@ impl BlobStore for MemBlobStore {
         Ok(None)
     }
 
+    fn restage(
+        &mut self,
+        name: &BlobRef,
+        expected_sha256: Option<[u8; 32]>,
+        expires: Option<Timestamp>,
+    ) -> Result<Option<BlobStat>, StoreError> {
+        let mut state = self.lock();
+        if let Some(content) = state.stored.get(name) {
+            let sha256: [u8; 32] = Sha256::digest(content).into();
+            if expected_sha256.is_some_and(|exp| exp != sha256) {
+                return Err(StoreError::Invalid(format!(
+                    "blob {name} did not match expected SHA-256"
+                )));
+            }
+            match expires {
+                None => {
+                    state.released.remove(name);
+                }
+                Some(until) => {
+                    state.expiry = state.expiry.max(until);
+                    state.hold_released(name, until);
+                }
+            }
+            return Ok(Some(BlobStat {
+                sha256,
+                staged: None,
+            }));
+        }
+        let Some(existing_sha) = state
+            .staged
+            .get(name)
+            .map(|(content, _)| <[u8; 32]>::from(Sha256::digest(content)))
+        else {
+            return Ok(None);
+        };
+        if expected_sha256.is_some_and(|exp| exp != existing_sha) {
+            return Err(StoreError::Invalid(format!(
+                "blob {name} did not match expected SHA-256"
+            )));
+        }
+        match expires {
+            None => {
+                state.released.remove(name);
+                if let Some(content) = state.unstage(name) {
+                    state.stored.entry(*name).or_insert(content);
+                }
+                Ok(Some(BlobStat {
+                    sha256: existing_sha,
+                    staged: None,
+                }))
+            }
+            Some(until) => {
+                state.expiry = state.expiry.max(until);
+                state.hold_released(name, until);
+                let (_, slot) = state.staged.get_mut(name).unwrap();
+                *slot = (*slot).max(until);
+                let later = *slot;
+                Ok(Some(BlobStat {
+                    sha256: existing_sha,
+                    staged: Some(later),
+                }))
+            }
+        }
+    }
+
     fn read_raw(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
         let state = self.lock();
         let Some(content) = state.find(blob) else {

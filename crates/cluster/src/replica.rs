@@ -880,8 +880,8 @@ struct Sync {
     source: u16,
     /// For a new primary: the source's log must be the one it offered.
     exact: bool,
-    /// How far the source's log goes, as far as it has shown.
-    goal: u64,
+    /// How far the source's log goes, once the source has reported a head.
+    goal: Option<u64>,
     /// This log equals the source's up to here.
     matched: u64,
     /// The source's headers have been seen up to here.
@@ -900,6 +900,12 @@ struct Sync {
     /// was last asked for the headers after this log's head, which keeps
     /// the source's log for it until it can fetch again.
     renewed: Option<Nanos>,
+}
+
+impl Sync {
+    fn raise_goal(&mut self, head: u64) {
+        self.goal = Some(self.goal.map_or(head, |g| g.max(head)));
+    }
 }
 
 /// Learning, while no sync shows it, where the batches of a run without
@@ -1899,11 +1905,12 @@ impl Replica {
             Some(sb) if !sb.recovering && broken.is_none() => (0..kept).find(|&idx| {
                 let b = &found[idx];
                 b.first > sb.commit_lsn.0
+                    && b.first > record.q
                     && inc_map.contains_key(&b.first)
                     && b.header.is_some_and(|h| h.view > sb.view)
                     && found[idx..kept]
                         .iter()
-                        .all(|nb| nb.header.is_none_or(|nh| nh.view > sb.view))
+                        .all(|nb| !nb.marked && nb.header.is_none_or(|nh| nh.view > sb.view))
             }),
             _ => None,
         };
@@ -5789,10 +5796,15 @@ impl Replica {
     /// floor across this replica and every voting member (plus any active
     /// incoming learner) in the current view.
     ///
-    /// Returns `Lsn::ZERO` on non-primaries, or whenever any peer has not yet
-    /// reported a mark to **this** primary (for example, right after a view
-    /// change or primary failover). On a single-node group while leading,
-    /// returns this replica's own [`Replica::local_replay_floor`].
+    /// Returns `Lsn::ZERO` whenever any peer has not yet reported a mark to
+    /// **this** primary (for example, right after a view change or primary
+    /// failover), or on a non-primary that is idle, outside `Status::Normal`,
+    /// or has not yet received a `LowWater` broadcast from the current view's
+    /// primary. On a normal non-idle backup once the current view's primary has
+    /// broadcast a `LowWater` mark, returns
+    /// `min(leader_low_water, local_replay_floor)`. On a single-node group
+    /// while leading, returns this replica's own
+    /// [`Replica::local_replay_floor`].
     pub fn replay_low_water(&self) -> Lsn {
         if !self.is_primary() {
             if self.status == Status::Normal && !self.idle && self.leader_low_water > 0 {
@@ -7971,7 +7983,9 @@ impl Replica {
                 self.log_view == self.view
                     && self.past.is_empty()
                     && self.sync.as_ref().is_some_and(|s| {
-                        s.want.is_empty() && s.matched == self.log.head() && s.matched >= s.goal
+                        s.want.is_empty()
+                            && s.matched == self.log.head()
+                            && s.goal.is_none_or(|g| s.matched >= g)
                     })
             }
             _ => false,
@@ -8703,7 +8717,7 @@ impl Replica {
     /// The most disk operations outstanding before appends, reads and
     /// repairs wait (D320).
     fn room(&self) -> bool {
-        self.ops.len() < 2 * self.cfg.pipeline + 4 * self.cfg.fetch_window + 64
+        self.ops.len() < self.cfg.max_disk_ops()
     }
 
     // ----- Keeping the log for a peer catching up -----
@@ -9553,6 +9567,10 @@ impl Replica {
             self.maybe_clear_exposure_for_shutdown(out);
             return;
         }
+        let vote_pending = self.member_role == MemberRole::Member
+            && self.anchored
+            && !self.sb_durable.recovering
+            && self.sb_durable.voted_view < self.view;
         match self.status {
             Status::Stopped => return,
             Status::Crossing => {
@@ -9583,9 +9601,11 @@ impl Replica {
             Status::ViewChange => {
                 self.view_change_progress(now, out);
                 if self.install.is_some() {
-                    self.sync_progress(now, out);
-                    if self.status == Status::Stopped {
-                        return;
+                    if !vote_pending {
+                        self.sync_progress(now, out);
+                        if self.status == Status::Stopped {
+                            return;
+                        }
                     }
                     self.finish_install(now, out);
                     if self.status == Status::Stopped {
@@ -9601,7 +9621,9 @@ impl Replica {
                     self.try_commit(now, out);
                     self.leadership_transfer_progress(now, out);
                 } else {
-                    self.sync_progress(now, out);
+                    if !vote_pending {
+                        self.sync_progress(now, out);
+                    }
                     self.check_view_incarnation(out);
                     if self.status == Status::Stopped {
                         return;
@@ -9613,12 +9635,16 @@ impl Replica {
                 }
             }
         }
-        self.probe_progress(now, out);
+        if !vote_pending {
+            self.probe_progress(now, out);
+        }
         self.drain_repairs(out);
         if self.status == Status::Stopped {
             return;
         }
-        self.request_repairs(now, out);
+        if !vote_pending {
+            self.request_repairs(now, out);
+        }
         if self.snapshot_needed
             && self.transfer.is_none()
             && self.status != Status::Crossing
@@ -9627,7 +9653,9 @@ impl Replica {
         {
             self.start_local_snapshot_repair(now);
         }
-        self.transfer_progress(now, out);
+        if !vote_pending {
+            self.transfer_progress(now, out);
+        }
         self.advance_readable();
         self.maybe_clear_exposure_for_shutdown(out);
     }
@@ -10362,6 +10390,12 @@ impl Replica {
         heard < need && !self.leased(now)
     }
 
+    fn can_follow(&self, from: u16, view: u64) -> bool {
+        view >= self.view
+            && from == self.primary_of(view)
+            && (view > self.view || matches!(self.status, Status::Normal | Status::ViewChange))
+    }
+
     /// A message from the primary of `view`: follows it into that view if
     /// it is a later one, or out of a view change into normal status.
     /// Returns whether the message is to be acted on.
@@ -10434,7 +10468,7 @@ impl Replica {
             self.record_anomaly("on_prepare");
             return;
         }
-        if !self.follow(now, from, view, out) {
+        if !self.can_follow(from, view) {
             return;
         }
         match mark {
@@ -10452,6 +10486,9 @@ impl Replica {
                     return;
                 }
             }
+        }
+        if !self.follow(now, from, view, out) {
+            return;
         }
         let effective_want = if want == 0 {
             0
@@ -10479,7 +10516,7 @@ impl Replica {
         let Some(s) = self.sync.as_mut() else {
             return;
         };
-        s.goal = s.goal.max(h.last().0);
+        s.raise_goal(h.last().0);
         self.offer(
             now,
             MarkedHeader { header: h, mark },
@@ -10510,7 +10547,7 @@ impl Replica {
         self.seen_round = self.seen_round.max(round);
         self.echo = true;
         if let Some(s) = self.sync.as_mut() {
-            s.goal = s.goal.max(head);
+            s.raise_goal(head);
         }
     }
 
@@ -10553,7 +10590,7 @@ impl Replica {
             self.lost_goal = Some((view, head));
         }
         if let Some(s) = self.sync.as_mut() {
-            s.goal = s.goal.max(head);
+            s.raise_goal(head);
         }
     }
 
@@ -10594,7 +10631,10 @@ impl Replica {
         let Some(s) = &self.sync else {
             return;
         };
-        if !s.want.is_empty() || s.matched < s.goal || s.matched < self.commit {
+        let Some(goal) = s.goal else {
+            return;
+        };
+        if !s.want.is_empty() || s.matched < goal || s.matched < self.commit {
             return;
         }
         if self
@@ -10701,6 +10741,9 @@ impl Replica {
         if (self.record.epoch > 0 || self.members.len() == 2)
             && (!self.anchored || self.sb_durable.recovering)
         {
+            return;
+        }
+        if self.anchored && !self.sb_durable.recovering && self.sb_durable.voted_view < self.view {
             return;
         }
         let Some(s) = &self.sync else {
@@ -11326,7 +11369,7 @@ impl Replica {
         });
         if best.0 != me {
             let mut s = self.new_sync(best.0, true);
-            s.goal = best.1.head;
+            s.goal = Some(best.1.head);
             self.sync = Some(s);
         }
         self.wait_on(now);
@@ -11785,7 +11828,7 @@ impl Replica {
             }
             self.lost_goal = Some((view, head));
             if let Some(s) = self.sync.as_mut() {
-                s.goal = s.goal.max(head);
+                s.raise_goal(head);
             }
             self.maybe_clear_lost_memory();
             return;
@@ -11868,7 +11911,7 @@ impl Replica {
         self.primary_commit = commit;
         self.view_head = self.view_head.min(head);
         if let Some(s) = self.sync.as_mut() {
-            s.goal = head;
+            s.goal = Some(head);
         }
     }
 
@@ -11937,7 +11980,7 @@ impl Replica {
             last_progress: now,
         });
         let mut s = self.new_sync(from, true);
-        s.goal = head;
+        s.goal = Some(head);
         self.sync = Some(s);
         self.primary_commit = commit;
         if is_v2 {
@@ -11970,7 +12013,7 @@ impl Replica {
                     self.primary_commit = pr.commit;
                     self.view_head = self.view_head.min(pr.head);
                     if let Some(s) = self.sync.as_mut() {
-                        s.goal = pr.head;
+                        s.goal = Some(pr.head);
                         s.matched = pr.head;
                         s.shown = pr.head;
                         s.shown_hash = pr.head_hash;
@@ -12179,7 +12222,7 @@ impl Replica {
         Sync {
             source,
             exact,
-            goal: 0,
+            goal: None,
             matched: floor,
             shown: floor,
             shown_hash: hash,
@@ -12214,7 +12257,10 @@ impl Replica {
         // takes no view as its log view, and what lies past the source's
         // head is neither dropped nor taken as the view's.
         let learn_base = !base_known && s.shown == base;
-        if s.asked.is_none() && s.want.len() < window && (s.shown < s.goal || learn_base) {
+        if s.asked.is_none()
+            && s.want.len() < window
+            && (s.goal.is_some_and(|g| s.shown < g) || learn_base)
+        {
             let after = s.shown;
             // The next batch of this log cannot be read, and the source's
             // batch for its position is on its way or a batch is in the
@@ -13002,7 +13048,7 @@ impl Replica {
         }
         s.answered = Some(now);
         if !s.exact {
-            s.goal = s.goal.max(head);
+            s.raise_goal(head);
         }
         if base > after {
             let want_empty = s.want.is_empty();
@@ -14328,7 +14374,10 @@ impl Replica {
                 stream_write = Some((id, offset, bytes));
             }
         } else if room {
-            while let Some(bytes) = t.ahead.remove(&t.written) {
+            let max_ops = self.cfg.max_disk_ops();
+            while self.ops.len().saturating_add(writes.len()) < max_ops
+                && let Some(bytes) = t.ahead.remove(&t.written)
+            {
                 let offset = t.written;
                 t.written += bytes.len() as u64;
                 t.idle = 0;
@@ -14546,7 +14595,9 @@ impl Replica {
             Some(cur) if cur != id => return,
             Some(_) => {}
         }
-        let end = t.written + window as u64 * chunk_bytes;
+        let end = t
+            .written
+            .saturating_add((window as u64).saturating_mul(chunk_bytes));
         if crc32c(&chunk) != crc
             || chunk.is_empty()
             || chunk.len() as u64 > chunk_bytes
@@ -14628,12 +14679,17 @@ impl Replica {
         }
         let chunk = self.cfg.snapshot_chunk as u64;
         for k in 0..self.cfg.snapshot_window as u64 {
+            let Some(at) = k
+                .checked_mul(chunk)
+                .and_then(|step| offset.checked_add(step))
+            else {
+                break;
+            };
             if !self.can_serve_snap_read(from, disk_member) {
                 break;
             }
             self.serving += 1;
             self.account_non_member_read(from, disk_member);
-            let at = offset + k * chunk;
             if self.streaming_snapshots {
                 let req_id = self.alloc_snap_req_id();
                 self.snap_reads.insert(
@@ -15928,6 +15984,8 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::MemoryQuorum;
+    use crate::members::{ChangeKind, Member, encode_group_entry_batch};
     use zr_wal::batch::check_batch;
 
     const CLUSTER: u64 = 7;
@@ -16531,7 +16589,7 @@ mod tests {
         r.sync = Some(Sync {
             source: 2,
             exact: false,
-            goal: 2,
+            goal: Some(2),
             matched: 2,
             shown: 2,
             shown_hash: h2.hash(),
@@ -16684,6 +16742,8 @@ mod tests {
             r.anchored = true;
             r.sb.recovering = false;
             r.sb_durable.recovering = false;
+            r.sb.voted_view = 3;
+            r.sb_durable.voted_view = 3;
             r.view = 3;
             r.log_view = 1;
             r.commit = 8;
@@ -16709,7 +16769,7 @@ mod tests {
         r.sync = Some(Sync {
             source: 0,
             exact: false,
-            goal: 8,
+            goal: Some(8),
             matched: 2,
             shown: 2,
             shown_hash: 0,
@@ -17724,5 +17784,1097 @@ mod tests {
         r.take_snap_ops(&mut snaps);
         assert_eq!(snaps, vec![SnapOp::CancelReceive]);
         assert!(r.transfer.is_none());
+    }
+
+    #[test]
+    fn snap_request_u64_max_offset_emits_at_most_one_read_without_overflow() {
+        let mut cfg = Config::new(CLUSTER, 0, 0, 3, 5);
+        cfg.snapshot_window = 4;
+        cfg.snapshot_chunk = 64;
+        let h1 = header(1, 0);
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 0,
+                voted_view: 0,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1.hash(),
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: vec![Found {
+                first: 1,
+                header: Some(h1),
+                intact: true,
+                marked: false,
+            }],
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        r.snapshot_saved(Lsn(1));
+
+        let count_reads = |out: &[Output]| {
+            out.iter()
+                .filter(|o| matches!(o, Output::Disk(DiskOp::SnapRead { .. })))
+                .count()
+        };
+
+        // Group member requesting offset = u64::MAX gets exactly 1 SnapRead and 1 serving slot.
+        out.clear();
+        r.receive(
+            10,
+            message(
+                1,
+                0,
+                Body::SnapRequest {
+                    snap_lsn: 0,
+                    offset: u64::MAX,
+                },
+            ),
+            &mut out,
+        );
+        assert_eq!(count_reads(&out), 1);
+        assert_eq!(r.serving, 1);
+
+        // Unlisted non-member routed through `serve_read_only` also gets 1 SnapRead and no leak.
+        out.clear();
+        r.receive(
+            11,
+            Message {
+                cluster_id: CLUSTER,
+                partition: 0,
+                from: 77,
+                epoch: 0,
+                stint: 0,
+                view: 0,
+                body: Body::SnapRequest {
+                    snap_lsn: 0,
+                    offset: u64::MAX,
+                },
+            },
+            &mut out,
+        );
+        assert_eq!(count_reads(&out), 1);
+        assert_eq!(r.serving, 2);
+        assert_eq!(r.non_member_serving.get(&77), Some(&1));
+
+        // Near-boundary offset where k=0 fits and k=1 overflows breaks cleanly without leaking slots.
+        out.clear();
+        r.receive(
+            12,
+            message(
+                2,
+                0,
+                Body::SnapRequest {
+                    snap_lsn: 0,
+                    offset: u64::MAX - 10,
+                },
+            ),
+            &mut out,
+        );
+        assert_eq!(count_reads(&out), 1);
+        assert_eq!(r.serving, 3);
+    }
+
+    #[test]
+    fn arbitrary_wire_decoded_bodies_across_all_replica_statuses_do_not_panic() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn pick_u64(&mut self, pool: &[u64]) -> u64 {
+                let x = self.next();
+                if x & 1 == 0 {
+                    pool[(x as usize) % pool.len()]
+                } else {
+                    x
+                }
+            }
+        }
+
+        let bounds = [0u64, 1, u64::MAX - (1 << 20), u64::MAX - 1, u64::MAX];
+        let mut rng = SplitMix64(0x436_5eed);
+        let (_, batch_frame) = encoded_batch(2, 1, header(1, 0).hash());
+        let batch_hdr = header(2, header(1, 0).hash());
+        let valid_epoch = GroupRecord {
+            epoch: 1,
+            q: 2,
+            hash: 0x1234,
+            first_view: 3,
+            members: Members::formation(3).expect("formation of 3"),
+        }
+        .to_bytes();
+
+        let make_replica = |kind: u8| -> Replica {
+            let mut cfg = Config::new(CLUSTER, 0, 0, 3, 5);
+            cfg.snapshot_window = 4;
+            cfg.snapshot_chunk = 64;
+            let h1 = header(1, 0);
+            let sb = SuperblockState {
+                cluster_id: CLUSTER,
+                view: 0,
+                voted_view: 0,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1.hash(),
+                ..SuperblockState::default()
+            };
+            let boot = Boot {
+                superblock: (kind != 3).then_some(sb),
+                area: None,
+                batches: vec![Found {
+                    first: 1,
+                    header: Some(h1),
+                    intact: true,
+                    marked: false,
+                }],
+                repairs: true,
+            };
+            let mut out = Vec::new();
+            let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+            r.snapshot_saved(Lsn(1));
+            match kind {
+                0 => {
+                    // Normal primary.
+                    r.status = Status::Normal;
+                    r.view = 0;
+                    r.log_view = 0;
+                    r.anchored = true;
+                }
+                1 => {
+                    // Normal backup.
+                    r.status = Status::Normal;
+                    r.view = 1;
+                    r.log_view = 0;
+                    r.anchored = true;
+                    r.sync = Some(r.new_sync(1, false));
+                }
+                2 => {
+                    // ViewChange.
+                    r.status = Status::ViewChange;
+                }
+                3 => {
+                    // Recovering.
+                    r.status = Status::Recovering;
+                }
+                4 => {
+                    // Crossing.
+                    let rec = GroupRecord {
+                        epoch: 1,
+                        q: 2,
+                        hash: 0x1234,
+                        first_view: 3,
+                        members: Members::formation(3).expect("formation of 3"),
+                    };
+                    r.status = Status::Crossing;
+                    r.crossing = Some(Crossing {
+                        record: rec.clone(),
+                        record_bytes: rec.to_bytes(),
+                        source: (1, 0),
+                        anchor_pos: 1,
+                        anchor_hash: h1.hash(),
+                        shown: 1,
+                        shown_hash: h1.hash(),
+                        headers: Vec::new(),
+                        verified: false,
+                        body_verified: false,
+                        asked: None,
+                        want: VecDeque::new(),
+                        fetching: BTreeMap::new(),
+                        check_view_only: false,
+                    });
+                }
+                5 => {
+                    // Stopped.
+                    r.status = Status::Stopped;
+                }
+                6 => {
+                    // Retired.
+                    r.status = Status::Normal;
+                    r.member_role = MemberRole::Retired;
+                }
+                _ => {
+                    // Adopting.
+                    let rec = GroupRecord {
+                        epoch: 1,
+                        q: 2,
+                        hash: 0x1234,
+                        first_view: 3,
+                        members: Members::formation(3).expect("formation of 3"),
+                    };
+                    r.status = Status::Crossing;
+                    r.adopting = Some(Adopting {
+                        record: rec.clone(),
+                        record_bytes: rec.to_bytes(),
+                        new_role: MemberRole::Member,
+                        commit_at: 1,
+                        commit_hash: h1.hash(),
+                        base_at: 0,
+                        base_hash: 0,
+                        clear_mark: false,
+                        phase: AdoptPhase::Writing { sb_seq: 1 },
+                        install_lsn: None,
+                        stay_primary: false,
+                    });
+                }
+            }
+            r
+        };
+
+        let mut replicas: Vec<Replica> = (0..8u8).map(make_replica).collect();
+        let mut wire = Vec::new();
+        let mut out = Vec::new();
+        let version = Versions::KNOWN.highest();
+
+        for iter in 0..80u64 {
+            let a = rng.pick_u64(&bounds);
+            let b = rng.pick_u64(&bounds);
+            let c = rng.pick_u64(&bounds);
+            let d = rng.pick_u64(&bounds);
+            let body = match iter % 20 {
+                0 => Body::Prepare {
+                    commit: a,
+                    commit_mem: b,
+                    want: (c % 4) as u8,
+                    frame: batch_frame.clone(),
+                },
+                1 => Body::PrepareOk {
+                    head: a,
+                    hash: b,
+                    round: c,
+                    lease: d,
+                    memory: a,
+                    memory_hash: b,
+                    low_water: c,
+                    store: StorePosition::NONE,
+                },
+                2 => Body::Commit {
+                    commit: a,
+                    commit_mem: b,
+                    head: c,
+                    round: d,
+                },
+                3 => Body::StartViewChange,
+                4 => Body::DoViewChange {
+                    log_view: a,
+                    commit: b,
+                    head: c,
+                    head_hash: d,
+                    whole: iter & 1 == 0,
+                    flags: 0,
+                    q_rec: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                },
+                5 => Body::StartView {
+                    commit: a,
+                    head: b,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                },
+                6 => Body::HeadersRequest { after: a },
+                7 => Body::Headers {
+                    normal: iter & 1 == 0,
+                    log_view: a,
+                    head: b,
+                    head_hash: c,
+                    after: d,
+                    after_hash: a,
+                    base: b,
+                    base_hash: c,
+                    headers: vec![MarkedHeader::plain(batch_hdr)],
+                },
+                8 => Body::RepairRequest { first: a, hash: b },
+                9 => Body::Repair {
+                    first: a,
+                    hash: b,
+                    base: c,
+                    frame: (iter & 1 == 0).then(|| batch_frame.clone()),
+                },
+                10 => Body::Recovery { nonce: a },
+                11 => Body::RecoveryResponse {
+                    nonce: a,
+                    commit: b,
+                    head: c,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                    normal: iter & 1 == 0,
+                    log_view: d,
+                    head_hash: a,
+                },
+                12 => Body::InstallSnap {
+                    snap_lsn: a.max(1),
+                    total_len: u64::MAX,
+                    base: b,
+                    base_hash: c,
+                    offset: u64::MAX - 4,
+                    crc: crc32c(b"abcd"),
+                    chunk: Bytes::from_static(b"abcd"),
+                },
+                13 => Body::SnapRequest {
+                    snap_lsn: a,
+                    offset: b,
+                },
+                14 => Body::PreVote { nonce: a },
+                15 => Body::PreVoteAnswer {
+                    nonce: a,
+                    yes: iter & 1 == 0,
+                },
+                16 => Body::Epoch {
+                    record: valid_epoch.clone(),
+                },
+                17 => Body::ArchiveSegRequest {
+                    first_lsn: a.max(1),
+                    incarnation: 0,
+                    offset: b,
+                    max_bytes: 64,
+                    digest: [0u8; 32],
+                },
+                18 => Body::ArchiveSegReply {
+                    first_lsn: a.max(1),
+                    incarnation: 0,
+                    total_len: 0,
+                    offset: 0,
+                    digest: [0u8; 32],
+                    found: false,
+                    chunk: Bytes::new(),
+                },
+                _ => Body::LowWater { low_water: a },
+            };
+
+            let raw_msg = Message {
+                cluster_id: CLUSTER,
+                partition: 0,
+                from: 1,
+                epoch: u32::from(iter % 20 == 16),
+                stint: 0,
+                view: 0,
+                body,
+            };
+            wire.clear();
+            raw_msg.encode_at(version, &mut wire).expect("body encodes");
+            let decoded = Message::decode_at(version, &Bytes::copy_from_slice(&wire))
+                .expect("encoded body decodes");
+
+            for r in &mut replicas {
+                out.clear();
+                r.receive(100 + iter, decoded.clone(), &mut out);
+                let mut targeted = decoded.clone();
+                targeted.view = r.view;
+                targeted.epoch = r.record.epoch;
+                out.clear();
+                r.receive(200 + iter, targeted, &mut out);
+            }
+        }
+
+        // Also exercise `on_install_snap` end-offset saturation directly near `u64::MAX`.
+        let mut r = make_replica(1);
+        r.want_snapshot(1, 1, 1);
+        let id = SnapId {
+            lsn: 2,
+            total: u64::MAX,
+            base: 1,
+            base_hash: header(1, 0).hash(),
+        };
+        if let Some(t) = r.transfer.as_mut() {
+            t.id = Some(id);
+            t.written = u64::MAX - 2;
+        }
+        let chunk = Bytes::from_static(b"x");
+        r.on_install_snap(2, 1, id, u64::MAX - 2, crc32c(&chunk), chunk);
+    }
+
+    #[test]
+    fn refused_group_marked_prepare_does_not_follow_or_truncate_with_empty_goal() {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        let h1 = header(1, 0);
+        let (h2, _) = encoded_batch(2, 1, h1.hash());
+        let (h3, _) = encoded_batch(3, 1, h2.hash());
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1.hash(),
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(h1),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 2,
+                    header: Some(h2),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 3,
+                    header: Some(h3),
+                    intact: true,
+                    marked: false,
+                },
+            ],
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        r.status = Status::Normal;
+        r.view = 1;
+        r.log_view = 1;
+        r.anchored = true;
+        r.sb_durable.view = 1;
+        r.sb_durable.voted_view = 1;
+        r.sb_durable.recovering = false;
+        r.sync = Some(r.new_sync(1, false));
+        assert_eq!(r.head(), Lsn(3));
+
+        // Build a group-marked Prepare for view 2 (primary is node 2) with a valid batch
+        // checksum but invalid epoch (9 != 1), so `validate_marked_frame` rejects it.
+        let bad_entry = EntryBody {
+            kind: ChangeKind::Add,
+            epoch: 9,
+            first_view: 2,
+            members: Members::formation(3).expect("formation of 3"),
+        };
+        let mut marked_bytes = Vec::new();
+        encode_group_entry_batch(
+            &mut marked_bytes,
+            4,
+            2,
+            h3.hash(),
+            Timestamp(10),
+            &bad_entry,
+        )
+        .expect("marked batch encodes");
+        let frame = Bytes::from(marked_bytes);
+        assert!(check_replica_batch_mark(&frame).is_ok());
+
+        out.clear();
+        r.receive(
+            10,
+            message(
+                2,
+                2,
+                Body::Prepare {
+                    commit: 1,
+                    commit_mem: 1,
+                    want: 0,
+                    frame,
+                },
+            ),
+            &mut out,
+        );
+        assert_eq!(r.counters().marked_refused, 1);
+        assert_eq!(r.view(), 1);
+        assert_eq!(r.head(), Lsn(3));
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { .. }))),
+            "refused Prepare must not truncate: {out:?}"
+        );
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Superblock(s)) if s.view == 2)),
+            "refused Prepare must not anchor log_view 2: {out:?}"
+        );
+
+        // Now deliver Commit { commit: 1, commit_mem: 1, head: 4, round: 1 } in view 2:
+        // backup enters view 2 with goal == Some(4), waiting to match through 4.
+        out.clear();
+        r.receive(
+            11,
+            message(
+                2,
+                2,
+                Body::Commit {
+                    commit: 1,
+                    commit_mem: 1,
+                    head: 4,
+                    round: 1,
+                },
+            ),
+            &mut out,
+        );
+        assert_eq!(r.view(), 2);
+        assert_eq!(r.log_view, 1);
+        assert_eq!(r.sync.as_ref().and_then(|s| s.goal), Some(4));
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { .. }))),
+            "must not truncate before matching head 4: {out:?}"
+        );
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Superblock(s)) if s.view == 2)),
+            "must not anchor log_view 2 before matching head 4: {out:?}"
+        );
+        // Complete the vote superblock for view 2.
+        for o in out.drain(..) {
+            if matches!(o, Output::Disk(_)) {
+                r.disk_done(12, DiskDone::Done, &mut Vec::new());
+            }
+        }
+        assert_eq!(r.log_view, 1);
+
+        // Supply headers and batch 4 so `matched` reaches 4; only then does `declare()`
+        // truncate/anchor `log_view = 2`.
+        let (h4, f4) = encoded_batch(4, 1, h3.hash());
+        out.clear();
+        r.receive(
+            13,
+            message(
+                2,
+                2,
+                Body::Headers {
+                    normal: true,
+                    log_view: 2,
+                    head: 4,
+                    head_hash: h4.hash(),
+                    after: 1,
+                    after_hash: h1.hash(),
+                    base: 0,
+                    base_hash: 0,
+                    headers: vec![
+                        MarkedHeader::plain(h2),
+                        MarkedHeader::plain(h3),
+                        MarkedHeader::plain(h4),
+                    ],
+                },
+            ),
+            &mut out,
+        );
+        assert_eq!(r.log_view, 1, "still waiting for batch 4");
+        out.clear();
+        r.receive(
+            14,
+            message(
+                2,
+                2,
+                Body::Repair {
+                    first: 4,
+                    hash: h4.hash(),
+                    base: 0,
+                    frame: Some(f4),
+                },
+            ),
+            &mut out,
+        );
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { after: 4 }))),
+            "expected Truncate after 4 once matched reached 4: {out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Superblock(s)) if s.view == 2)),
+            "expected log_view = 2 superblock once matched reached 4: {out:?}"
+        );
+        assert_eq!(r.log_view, 2);
+    }
+
+    #[test]
+    fn backup_waits_for_voted_view_superblock_before_sending_in_new_view() {
+        for mode in [QueryMode::Lease, QueryMode::Quorum] {
+            for commit_head in [1u64, 3u64] {
+                let mut cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+                cfg.query_mode = mode;
+                let h1 = header(1, 0);
+                let boot = Boot {
+                    superblock: Some(SuperblockState {
+                        cluster_id: CLUSTER,
+                        view: 1,
+                        voted_view: 1,
+                        commit_lsn: Lsn(1),
+                        commit_chain_hash: h1.hash(),
+                        ..SuperblockState::default()
+                    }),
+                    area: None,
+                    batches: vec![Found {
+                        first: 1,
+                        header: Some(h1),
+                        intact: true,
+                        marked: false,
+                    }],
+                    repairs: true,
+                };
+                let mut out = Vec::new();
+                let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+                r.status = Status::Normal;
+                r.view = 1;
+                r.log_view = 1;
+                r.anchored = true;
+                r.sb_durable.view = 1;
+                r.sb_durable.voted_view = 1;
+                r.sb_durable.recovering = false;
+                r.sync = Some(r.new_sync(1, false));
+
+                out.clear();
+                r.receive(
+                    10,
+                    message(
+                        2,
+                        2,
+                        Body::Commit {
+                            commit: 1,
+                            commit_mem: 1,
+                            head: commit_head,
+                            round: 1,
+                        },
+                    ),
+                    &mut out,
+                );
+                assert!(
+                    out.iter().any(
+                        |o| matches!(o, Output::Disk(DiskOp::Superblock(s)) if s.voted_view == 2)
+                    ),
+                    "mode={mode:?} head={commit_head}: expected vote superblock for view 2: {out:?}"
+                );
+                assert!(
+                    !out.iter()
+                        .any(|o| matches!(o, Output::Send { message, .. } if message.view == 2)),
+                    "mode={mode:?} head={commit_head}: must not send in view 2 before vote superblock lands: {out:?}"
+                );
+
+                // Complete the first (vote) superblock op and confirm expected sends fire immediately.
+                // When commit_head == 1, declare() also queued Truncate + log_view Superblock behind it.
+                let first_op = out
+                    .iter()
+                    .find_map(|o| match o {
+                        Output::Disk(op) => Some(op),
+                        _ => None,
+                    })
+                    .expect("expected vote superblock disk op");
+                assert!(
+                    matches!(first_op, DiskOp::Superblock(s) if s.voted_view == 2),
+                    "mode={mode:?} head={commit_head}: first disk op must be vote superblock: {first_op:?}"
+                );
+                let expected_disk_ops = if commit_head == 1 { 3 } else { 1 };
+                let disk_ops = out.iter().filter(|o| matches!(o, Output::Disk(_))).count();
+                assert_eq!(disk_ops, expected_disk_ops);
+                out.clear();
+                r.disk_done(11, DiskDone::Done, &mut out);
+                assert!(
+                    out.iter().any(|o| matches!(
+                        o,
+                        Output::Send {
+                            to: 2,
+                            message: Message {
+                                view: 2,
+                                body: Body::PrepareOk { .. },
+                                ..
+                            }
+                        }
+                    )),
+                    "mode={mode:?} head={commit_head}: expected PrepareOk in view 2 after vote superblock: {out:?}"
+                );
+                if commit_head == 3 {
+                    assert!(
+                        out.iter().any(|o| matches!(
+                            o,
+                            Output::Send {
+                                to: 2,
+                                message: Message {
+                                    view: 2,
+                                    body: Body::HeadersRequest { .. },
+                                    ..
+                                }
+                            }
+                        )),
+                        "mode={mode:?} head={commit_head}: expected HeadersRequest in view 2 after vote superblock: {out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn startup_truncates_only_uncommitted_incarnation_entry_above_durable_view() {
+        let mut cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        cfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+        let h1 = header(1, 0);
+        let h2 = header(2, h1.hash());
+        let inc_body = IncarnationBody {
+            incarnation: 1,
+            boundary: Lsn(2),
+            hash: h2.hash(),
+            decided_at: 1_700_000_000_000,
+        };
+        let mut inc_frame = Vec::new();
+        encode_incarnation_entry_batch(
+            &mut inc_frame,
+            3,
+            1, // view 1 > durable sb.view 0
+            h2.hash(),
+            Timestamp(1_700_000_000),
+            inc_body,
+        )
+        .expect("incarnation batch encodes");
+        let (h3, _) = check_replica_batch_mark(&inc_frame).expect("valid incarnation batch");
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 0,
+                voted_view: 1,
+                commit_lsn: Lsn(2),
+                commit_chain_hash: h2.hash(),
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(h1),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 2,
+                    header: Some(h2),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 3,
+                    header: Some(h3),
+                    intact: true,
+                    marked: false,
+                },
+            ],
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let r = Replica::new_with_incarnations(
+            cfg,
+            boot,
+            &[FoundIncarnation {
+                first: 3,
+                body: Some(inc_body),
+            }],
+            0,
+            &mut out,
+        )
+        .expect("replica restarts cleanly");
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { after: 2 }))),
+            "expected Truncate after 2 for uncommitted incarnation entry 3: {out:?}"
+        );
+        assert_eq!(r.head(), Lsn(2));
+        assert_eq!(r.commit(), Lsn(2));
+    }
+
+    #[test]
+    fn startup_after_epoch_change_never_truncates_old_epoch_incarnation_entry() {
+        let members = Members::from_vec(vec![
+            Member::formation(0),
+            Member::formation(1),
+            Member::formation(2),
+        ])
+        .expect("members");
+
+        // Part 1: Direct post-epoch-change Boot with an old-epoch incarnation entry at
+        // sb.commit_lsn < 3 <= record.q (5) whose batch view (4) exceeds sb.view (2).
+        let h1 = header(1, 0);
+        let h2 = header(2, h1.hash());
+        let inc3 = IncarnationBody {
+            incarnation: 1,
+            boundary: Lsn(2),
+            hash: h2.hash(),
+            decided_at: 1_700_000_000_000,
+        };
+        let mut inc3_frame = Vec::new();
+        let inc3_hash = encode_incarnation_entry_batch(
+            &mut inc3_frame,
+            3,
+            4, // old epoch reached view 4 > new epoch first_view/sb.view 2
+            h2.hash(),
+            Timestamp(10),
+            inc3,
+        )
+        .expect("inc3 encodes");
+        let (h3, _) = check_replica_batch_mark(&inc3_frame).expect("valid inc3");
+        let h4 = BatchHeader {
+            first: Lsn(4),
+            count: 1,
+            view: 4,
+            parent: inc3_hash,
+            body_len: 0,
+            body_crc: 0,
+        };
+        let rec = GroupRecord {
+            epoch: 1,
+            q: 5,
+            hash: 0xfeed_face,
+            first_view: 2,
+            members: members.clone(),
+        };
+        let area = GroupArea {
+            role: MemberRole::Member,
+            mark: AreaMark::None,
+            node: 1,
+            stint: 0,
+            record: rec,
+        };
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 2,
+                voted_view: 2,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1.hash(),
+                incarnation: 1,
+                incarnation_at: 1_700_000_000_000,
+                ..SuperblockState::default()
+            }),
+            area: Some(area.to_arc()),
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(h1),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 2,
+                    header: Some(h2),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 3,
+                    header: Some(h3),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 4,
+                    header: Some(h4),
+                    intact: true,
+                    marked: false,
+                },
+            ],
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        cfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+        let r = Replica::new_with_incarnations(
+            cfg.clone(),
+            boot,
+            &[FoundIncarnation {
+                first: 3,
+                body: Some(inc3),
+            }],
+            0,
+            &mut out,
+        )
+        .expect("post-epoch replica starts");
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { .. }))),
+            "must never truncate old-epoch incarnation entry <= record.q: {out:?}"
+        );
+        assert_eq!(r.head(), Lsn(4));
+
+        // Part 2: Full epoch change (epoch 0 -> epoch 1) with committed incarnation entry <= q
+        // and uncommitted incarnation entry > q cut during adoption, followed by restart.
+        let mut epoch0_h1_parent = 0u64;
+        let b1 = header(1, epoch0_h1_parent);
+        epoch0_h1_parent = b1.hash();
+        let inc2 = IncarnationBody {
+            incarnation: 1,
+            boundary: Lsn(1),
+            hash: epoch0_h1_parent,
+            decided_at: 1_700_000_000_100,
+        };
+        let mut inc2_frame = Vec::new();
+        let inc2_hash = encode_incarnation_entry_batch(
+            &mut inc2_frame,
+            2,
+            1,
+            epoch0_h1_parent,
+            Timestamp(20),
+            inc2,
+        )
+        .expect("inc2 encodes");
+        let (b2, _) = check_replica_batch_mark(&inc2_frame).expect("valid inc2");
+
+        let entry_body = EntryBody {
+            kind: ChangeKind::Add,
+            epoch: 1,
+            first_view: 2,
+            members: members.clone(),
+        };
+        let mut q3_frame = Vec::new();
+        let q3_hash =
+            encode_group_entry_batch(&mut q3_frame, 3, 1, inc2_hash, Timestamp(30), &entry_body)
+                .expect("q3 encodes");
+        let (b3, _) = check_replica_batch_mark(&q3_frame).expect("valid q3");
+
+        let inc4 = IncarnationBody {
+            incarnation: 2,
+            boundary: Lsn(3),
+            hash: q3_hash,
+            decided_at: 1_700_000_000_200,
+        };
+        let mut inc4_frame = Vec::new();
+        encode_incarnation_entry_batch(&mut inc4_frame, 4, 1, q3_hash, Timestamp(40), inc4)
+            .expect("inc4 encodes");
+        let (b4, _) = check_replica_batch_mark(&inc4_frame).expect("valid inc4");
+
+        let boot0 = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(2),
+                commit_chain_hash: inc2_hash,
+                incarnation: 1,
+                incarnation_at: inc2.decided_at,
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(b1),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 2,
+                    header: Some(b2),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 3,
+                    header: Some(b3),
+                    intact: true,
+                    marked: true,
+                },
+                Found {
+                    first: 4,
+                    header: Some(b4),
+                    intact: true,
+                    marked: false,
+                },
+            ],
+            repairs: true,
+        };
+        out.clear();
+        let mut live = Replica::new_with_incarnations(
+            cfg.clone(),
+            boot0,
+            &[
+                FoundIncarnation {
+                    first: 2,
+                    body: Some(inc2),
+                },
+                FoundIncarnation {
+                    first: 4,
+                    body: Some(inc4),
+                },
+            ],
+            0,
+            &mut out,
+        )
+        .expect("epoch 0 replica starts");
+        assert_eq!(live.head(), Lsn(4));
+        // Adopt epoch 1 at q = 3: truncates uncommitted incarnation entry 4, keeps 1..=3.
+        let rec1 = entry_body.into_record(3, q3_hash);
+        let raw1 = rec1.to_bytes();
+        out.clear();
+        live.begin_adoption(
+            10,
+            rec1,
+            raw1,
+            MemberRole::Member,
+            3,
+            q3_hash,
+            false,
+            None,
+            &mut out,
+        );
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { after: 3 }))),
+            "adoption at q=3 must truncate uncommitted entry 4: {out:?}"
+        );
+        // Complete the Truncate op -> emits SuperblockWithArea.
+        let mut adopted_sb = None;
+        let mut adopted_area = None;
+        for _ in 0..4 {
+            let mut next_out = Vec::new();
+            live.disk_done(11, DiskDone::Done, &mut next_out);
+            for o in next_out {
+                if let Output::Disk(DiskOp::SuperblockWithArea(s, a)) = o {
+                    adopted_sb = Some(s);
+                    adopted_area = Some(a);
+                }
+            }
+            if adopted_sb.is_some() {
+                break;
+            }
+        }
+        let adopted_sb = adopted_sb.expect("adoption emitted SuperblockWithArea");
+        let adopted_area = adopted_area.expect("adoption area bytes");
+        assert_eq!(adopted_sb.commit_lsn, Lsn(3));
+
+        // Restart from the adopted superblock, area, and kept batches 1..=3.
+        out.clear();
+        let restarted = Replica::new_with_incarnations(
+            cfg,
+            Boot {
+                superblock: Some(adopted_sb),
+                area: Some(adopted_area),
+                batches: vec![
+                    Found {
+                        first: 1,
+                        header: Some(b1),
+                        intact: true,
+                        marked: false,
+                    },
+                    Found {
+                        first: 2,
+                        header: Some(b2),
+                        intact: true,
+                        marked: false,
+                    },
+                    Found {
+                        first: 3,
+                        header: Some(b3),
+                        intact: true,
+                        marked: true,
+                    },
+                ],
+                repairs: true,
+            },
+            &[FoundIncarnation {
+                first: 2,
+                body: Some(inc2),
+            }],
+            20,
+            &mut out,
+        )
+        .expect("restarted epoch 1 replica starts");
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { .. }))),
+            "restart after epoch change must keep all committed batches 1..=3: {out:?}"
+        );
+        assert_eq!(restarted.head(), Lsn(3));
+        assert_eq!(restarted.commit(), Lsn(3));
     }
 }

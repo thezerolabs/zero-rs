@@ -375,3 +375,83 @@ fn a_full_online_queue_of_priority_admission_neither_loses_a_drop_nor_refuses_an
         });
     });
 }
+
+#[test]
+fn under_priority_admission_resuming_subscribe_and_unsubscribe_complete_under_online_saturation() {
+    let log = MemLog::new();
+    let runtime = start(&log, |cfg| {
+        cfg.intake_burst = 8;
+        cfg.engine.max_waiting = 4;
+        cfg.priority_admission =
+            Some(PriorityAdmissionConfig::new(25, 8, 256, 256).with_strict_cap(true));
+    });
+    let mut port = runtime.edge(|| {}).unwrap();
+    let mut seen = Seen::new();
+    subscribe(&mut port, &mut seen, STAYS);
+    let after: Position = match runtime.handle().command(ROOM, Command::Deposit(1)).wait() {
+        Outcome::Accepted { position, .. } => position,
+        other => panic!("expected initial deposit to be accepted, got {other:?}"),
+    };
+
+    // Hold MemLog, fill the engine, and stage a resuming subscribe (BackgroundCatchUp)
+    // immediately followed by its unsubscribe (staged behind it per D596).
+    log.hold(true);
+    fill_the_engine(&runtime, &mut port);
+    filler(&mut port);
+    port.subscribe_after(1, 1, ROOM, after).unwrap();
+    port.unsubscribe(1, 1, ROOM).unwrap();
+    port.flush();
+    log.hold(false);
+
+    let handle = runtime.handle();
+    let deadline = Instant::now() + LONG;
+    let mut req = 10_000u64;
+    while seen.answers((1, 1)).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "resuming subscribe/unsubscribe starved under online saturation: {:?}",
+            seen.answers((1, 1))
+        );
+        // Keep the online lane continuously saturated (>= tick_budget queued).
+        for _ in 0..16 {
+            if port
+                .query(
+                    COMMANDS,
+                    req,
+                    Origin::key(FILLER),
+                    None,
+                    zr_testkit::ledger::Query::Balance,
+                )
+                .is_ok()
+            {
+                req += 1;
+            } else {
+                break;
+            }
+        }
+        port.flush();
+        while let Some(event) = port.poll() {
+            if let EdgeEvent::Outcome {
+                conn,
+                request,
+                outcome,
+            } = event
+            {
+                seen.0.push((conn, request, outcome));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    assert!(
+        matches!(
+            seen.answers((1, 1))[..],
+            [Outcome::Subscribed { .. }, Outcome::Unsubscribed]
+        ),
+        "{:?}",
+        seen.answers((1, 1))
+    );
+    assert_eq!(handle.stats_snapshot(0).unwrap().engine.subscriptions, 1);
+    drop(port);
+    runtime.shutdown();
+}

@@ -18,10 +18,14 @@
 //! [`SegmentStore::begin`] issues the first step and each
 //! [`SegmentStore::step`] makes the one issued durable and issues the next,
 //! so a simulator can let a crash fall between any two. A start runs the
-//! steps its rule asks for through the same code. A write, a sync, a change
-//! of length, a removal or a preparation of a file that fails is never
-//! tried again: the store reports it and stops, and starting it again reads
-//! back what the files really hold.
+//! steps its rule asks for through the same code. A segment-unit write, a
+//! data sync, a change of length, a removal, a bulk park sync, or a
+//! preparation of a file that fails is never tried again: the store reports
+//! it and stops, and starting it again reads back what the files really
+//! hold. The sole exception is a first failed directory sync for a single
+//! parked batch (`ParkSyncSingle`), which records `park/doubt.mark` and
+//! rewrites, syncs, and renames a fresh `.part` file once (counted in
+//! `stats().retried`, D835).
 //!
 //! * An append is one write of a mark and the frame, then one write of the
 //!   mark that covers the frame, and is answered when that mark is durable.
@@ -1050,9 +1054,10 @@ impl Disk {
     }
 
     /// The error a look at a preparation that failed stops the store with.
-    /// Nothing of it is tried again: after a sync that failed, one that
-    /// succeeds proves nothing of what the first left, and the next start,
-    /// which syncs and reads back every file, is the only second try.
+    /// Segment preparations are never tried again: after a sync that failed,
+    /// one that succeeds proves nothing of what the first left, and the next
+    /// start, which syncs and reads back every file, is the only second try
+    /// (unlike the single parked batch directory-sync rewrite, D835).
     fn failed(&self, seq: u64) -> io::Error {
         let why = self.failure.as_ref().map(|e| (e.kind(), e.to_string()));
         let (kind, why) = why.unwrap_or((io::ErrorKind::Other, String::new()));

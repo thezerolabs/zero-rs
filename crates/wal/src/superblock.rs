@@ -1333,8 +1333,10 @@ impl Superblock {
     /// write, which then writes both copies durably in turn.
     ///
     /// Fails with [`LogError::Io`] of kind [`io::ErrorKind::InvalidInput`] if
-    /// `versions.min_supported_ver == 0` or
-    /// `versions.active_wire_ver < versions.min_supported_ver`.
+    /// `versions.min_supported_ver == 0`,
+    /// `versions.active_wire_ver < versions.min_supported_ver`, or either
+    /// bound moves backwards relative to the currently staged or persisted
+    /// wire versions.
     pub fn set_wire_versions(&mut self, versions: SuperblockWireVersions) -> Result<(), LogError> {
         if SuperblockWireVersions::new(versions.min_supported_ver, versions.active_wire_ver)
             .is_none()
@@ -1344,6 +1346,23 @@ impl Superblock {
                 format!(
                     "invalid superblock wire versions: min_supported_ver={}, active_wire_ver={}",
                     versions.min_supported_ver, versions.active_wire_ver
+                ),
+            ));
+        }
+        let current = self
+            .next_wire_versions
+            .unwrap_or_else(|| self.wire_versions());
+        if versions.min_supported_ver < current.min_supported_ver
+            || versions.active_wire_ver < current.active_wire_ver
+        {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "superblock wire versions cannot move backwards from ({}, {}) to ({}, {})",
+                    current.min_supported_ver,
+                    current.active_wire_ver,
+                    versions.min_supported_ver,
+                    versions.active_wire_ver
                 ),
             ));
         }
@@ -2247,6 +2266,32 @@ mod tests {
             read_superblock_wire_versions(&*disk.dir("sb")).unwrap(),
             Some(v2)
         );
+
+        // Downgrading either bound relative to persisted or staged versions is refused.
+        let v_min2_act3 = SuperblockWireVersions::new(2, 3).unwrap();
+        reopened.set_wire_versions(v_min2_act3).unwrap();
+        assert!(
+            reopened
+                .set_wire_versions(SuperblockWireVersions::new(1, 3).unwrap())
+                .is_err()
+        );
+        assert!(
+            reopened
+                .set_wire_versions(SuperblockWireVersions::new(2, 2).unwrap())
+                .is_err()
+        );
+        assert_eq!(reopened.write_wire_versions(v_min2_act3).unwrap(), 8);
+        assert!(
+            reopened
+                .write_wire_versions(SuperblockWireVersions::new(1, 3).unwrap())
+                .is_err()
+        );
+        assert!(
+            reopened
+                .write_wire_versions(SuperblockWireVersions::new(2, 2).unwrap())
+                .is_err()
+        );
+        assert_eq!(reopened.wire_versions(), v_min2_act3);
     }
 
     #[test]

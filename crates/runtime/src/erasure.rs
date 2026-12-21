@@ -1,10 +1,11 @@
 //! Durable per-partition [`ErasureGate`] driver for both replicated group
 //! partitions and single-node partitions.
 //!
-//! Persists `erasure_gate.bin` (`ZREG0001`, CRC-32C-verified, atomically
-//! renamed) in the partition's metadata directory whenever at least one
-//! cryptographic erasure is scheduled, preserving elapsed `erase_deadline`
-//! progress across restarts even when [`Clock::now`] resets to zero on reboot.
+//! Persists `erasure_gate.bin` (`ZREG0002`, CRC-32C-verified, atomically
+//! renamed; still reads `ZREG0001`) in the partition's metadata directory
+//! once erasure gate state has been recorded, preserving elapsed
+//! `erase_deadline` progress and high-water erasure/destruction LSNs across
+//! restarts even when [`Clock::now`] resets to zero on reboot.
 
 use std::io;
 use std::sync::Arc;
@@ -21,7 +22,8 @@ use zr_io::{Clock, Dir};
 pub(crate) const ERASURE_GATE_FILE: &str = "erasure_gate.bin";
 pub(crate) const ERASURE_GATE_TMP: &str = "erasure_gate.bin.tmp";
 
-const GATE_MAGIC: &[u8; 8] = b"ZREG0001";
+const GATE_MAGIC_V1: &[u8; 8] = b"ZREG0001";
+const GATE_MAGIC: &[u8; 8] = b"ZREG0002";
 const MAX_GATE_FILE_BYTES: usize = 64 << 20;
 const SCAN_BATCH_RECORDS: usize = 1024;
 
@@ -40,9 +42,10 @@ pub(crate) struct RuntimeErasureGate {
     clock_offset: u64,
     max_scanned_lsn: Lsn,
     max_erasure_lsn: Arc<AtomicU64>,
+    max_destroyed_lsn: Lsn,
     actions: Vec<ErasureAction>,
     dirty: bool,
-    has_entries: bool,
+    persisted: bool,
 }
 
 impl RuntimeErasureGate {
@@ -64,9 +67,10 @@ impl RuntimeErasureGate {
             clock_offset: 0,
             max_scanned_lsn: Lsn::ZERO,
             max_erasure_lsn,
+            max_destroyed_lsn: Lsn::ZERO,
             actions: Vec::new(),
             dirty: false,
-            has_entries: false,
+            persisted: false,
         };
         driver.load_from_disk(clock)?;
         Ok(driver)
@@ -81,7 +85,7 @@ impl RuntimeErasureGate {
     }
 
     pub(crate) fn has_entries(&self) -> bool {
-        self.has_entries
+        !self.gate.is_empty()
     }
 
     /// Reconciles persisted gate state against the partition's durable log
@@ -99,23 +103,13 @@ impl RuntimeErasureGate {
         if cancelled == 0 && !clamped_scan {
             return;
         }
-        let mut max_lsn = 0u64;
-        let mut any = false;
+        let mut max_lsn = self.max_destroyed_lsn.0;
         for entry in self.gate.entries() {
-            any = true;
             max_lsn = max_lsn.max(entry.at.lsn.0);
         }
-        self.has_entries = any;
         self.max_erasure_lsn.store(max_lsn, Ordering::Release);
-        if self.has_entries {
-            if self.persist(clock).is_err() {
-                self.dirty = true;
-            }
-        } else if let Some(dir) = &self.meta_dir {
-            let _ = dir.remove(ERASURE_GATE_TMP);
-            let _ = dir.remove(ERASURE_GATE_FILE);
-            let _ = dir.sync();
-            self.dirty = false;
+        if self.persisted || !self.gate.is_empty() {
+            self.dirty = self.persist(clock).is_err();
         }
     }
 
@@ -170,7 +164,6 @@ impl RuntimeErasureGate {
                                 if let Some(pk) = app.erases(&fact) {
                                     let pos = Position { partition, lsn };
                                     if self.gate.schedule(pk.to_vec(), pos) == Ok(true) {
-                                        self.has_entries = true;
                                         self.dirty = true;
                                     }
                                     self.max_erasure_lsn.fetch_max(lsn.0, Ordering::AcqRel);
@@ -186,7 +179,6 @@ impl RuntimeErasureGate {
                                         .is_some_and(|ks| ks.is_scope_destroyed(pk, by))
                                 {
                                     if self.gate.schedule(pk.to_vec(), by) == Ok(true) {
-                                        self.has_entries = true;
                                         self.dirty = true;
                                     }
                                     self.max_erasure_lsn.fetch_max(by.lsn.0, Ordering::AcqRel);
@@ -217,9 +209,13 @@ impl RuntimeErasureGate {
     /// `clock`, invoking [`EraseKeyStore`] hooks on transitions and persisting
     /// `erasure_gate.bin` when state changes.
     pub(crate) fn step(&mut self, durable_commit: Lsn, replay_low_water: Lsn, clock: &dyn Clock) {
-        if !self.has_entries {
+        if self.gate.is_empty() {
+            if self.dirty && self.persist(clock).is_ok() {
+                self.dirty = false;
+            }
             return;
         }
+        let before_len = self.gate.len();
         let now = self.gate_now(clock);
         self.actions.clear();
         self.gate.step(
@@ -229,21 +225,22 @@ impl RuntimeErasureGate {
             now,
             &mut self.actions,
         );
-        if !self.actions.is_empty() {
+        if !self.actions.is_empty() || self.gate.len() != before_len {
             self.dirty = true;
-            if let Some(ks) = &self.key_store {
-                for action in self.actions.drain(..) {
-                    match action {
-                        ErasureAction::Tombstone { key_id, at } => {
+            for action in self.actions.drain(..) {
+                match action {
+                    ErasureAction::Tombstone { key_id, at } => {
+                        if let Some(ks) = &self.key_store {
                             let _ = ks.tombstone_scope(&key_id, at);
                         }
-                        ErasureAction::Destroy { key_id, at, reason } => {
+                    }
+                    ErasureAction::Destroy { key_id, at, reason } => {
+                        self.max_destroyed_lsn = self.max_destroyed_lsn.max(at.lsn);
+                        if let Some(ks) = &self.key_store {
                             let _ = ks.destroy_scope(&key_id, at, map_reason(reason));
                         }
                     }
                 }
-            } else {
-                self.actions.clear();
             }
         }
         if self.dirty && self.persist(clock).is_ok() {
@@ -255,10 +252,11 @@ impl RuntimeErasureGate {
     /// key has already been destroyed (either by this gate or in `key_store`),
     /// or `Lsn::ZERO` when no destroyed scope lies ahead of `local_pos`.
     pub(crate) fn destroyed_snapshot_floor(&self, local_pos: Lsn) -> Lsn {
-        if !self.has_entries {
-            return Lsn::ZERO;
-        }
-        let mut floor = Lsn::ZERO;
+        let mut floor = if self.max_destroyed_lsn > local_pos {
+            self.max_destroyed_lsn
+        } else {
+            Lsn::ZERO
+        };
         for entry in self.gate.entries() {
             if entry.at.partition != self.partition || entry.at.lsn <= local_pos {
                 continue;
@@ -315,7 +313,8 @@ impl RuntimeErasureGate {
                 "erasure_gate.bin CRC-32C mismatch".to_string(),
             ));
         }
-        if &body[..8] != GATE_MAGIC {
+        let magic = &body[..8];
+        if magic != GATE_MAGIC && magic != GATE_MAGIC_V1 {
             return Err(StoreError::Corrupt(
                 "erasure_gate.bin invalid magic".to_string(),
             ));
@@ -330,7 +329,26 @@ impl RuntimeErasureGate {
         let saved_gate_now = u64::from_le_bytes(body[12..20].try_into().unwrap());
         let saved_wall_ns = u64::from_le_bytes(body[20..28].try_into().unwrap());
         let saved_max_scanned = u64::from_le_bytes(body[28..36].try_into().unwrap());
-        let count = u32::from_le_bytes(body[36..40].try_into().unwrap()) as usize;
+        let (saved_max_erasure, saved_max_destroyed, count, mut rest) = if magic == GATE_MAGIC {
+            if body.len() < 56 {
+                return Err(StoreError::Corrupt(
+                    "erasure_gate.bin v2 truncated".to_string(),
+                ));
+            }
+            (
+                u64::from_le_bytes(body[36..44].try_into().unwrap()),
+                u64::from_le_bytes(body[44..52].try_into().unwrap()),
+                u32::from_le_bytes(body[52..56].try_into().unwrap()) as usize,
+                &body[56..],
+            )
+        } else {
+            (
+                0u64,
+                0u64,
+                u32::from_le_bytes(body[36..40].try_into().unwrap()) as usize,
+                &body[40..],
+            )
+        };
 
         let boot_mono = clock.now();
         let boot_wall = clock.wall().0;
@@ -338,8 +356,11 @@ impl RuntimeErasureGate {
         let target_gate_now = saved_gate_now.saturating_add(offline_elapsed);
         self.clock_offset = target_gate_now.saturating_sub(boot_mono);
         self.max_scanned_lsn = Lsn(saved_max_scanned);
+        self.max_erasure_lsn
+            .fetch_max(saved_max_erasure, Ordering::AcqRel);
+        self.max_destroyed_lsn = self.max_destroyed_lsn.max(Lsn(saved_max_destroyed));
+        self.persisted = true;
 
-        let mut rest = &body[40..];
         for _ in 0..count {
             if rest.len() < 2 {
                 return Err(StoreError::Corrupt(
@@ -401,11 +422,13 @@ impl RuntimeErasureGate {
                     }
                 }
             }
+            if matches!(phase, ErasurePhase::Destroyed { .. }) {
+                self.max_destroyed_lsn = self.max_destroyed_lsn.max(at.lsn);
+            }
             self.max_erasure_lsn.fetch_max(at_lsn, Ordering::AcqRel);
             self.gate
                 .restore_entry(ErasureEntry { key_id, at, phase })
                 .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-            self.has_entries = true;
         }
         if !rest.is_empty() {
             return Err(StoreError::Corrupt(
@@ -415,22 +438,24 @@ impl RuntimeErasureGate {
         Ok(())
     }
 
-    fn persist(&self, clock: &dyn Clock) -> io::Result<()> {
+    fn persist(&mut self, clock: &dyn Clock) -> io::Result<()> {
         let Some(dir) = &self.meta_dir else {
             return Ok(());
         };
-        if !self.has_entries {
+        if !self.persisted && self.gate.is_empty() {
             return Ok(());
         }
         let entries: Vec<&ErasureEntry> = self.gate.entries().collect();
         let count = u32::try_from(entries.len())
             .map_err(|_| io::Error::other("too many erasure gate entries"))?;
-        let mut out = Vec::with_capacity(44 + entries.len() * 48);
+        let mut out = Vec::with_capacity(60 + entries.len() * 48);
         out.extend_from_slice(GATE_MAGIC);
         out.extend_from_slice(&self.partition.to_le_bytes());
         out.extend_from_slice(&self.gate_now(clock).to_le_bytes());
         out.extend_from_slice(&clock.wall().0.to_le_bytes());
         out.extend_from_slice(&self.max_scanned_lsn.0.to_le_bytes());
+        out.extend_from_slice(&self.max_erasure_lsn.load(Ordering::Acquire).to_le_bytes());
+        out.extend_from_slice(&self.max_destroyed_lsn.0.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
         for entry in entries {
             let key_len = u16::try_from(entry.key_id.len())
@@ -471,6 +496,7 @@ impl RuntimeErasureGate {
         drop(file);
         dir.rename(ERASURE_GATE_TMP, ERASURE_GATE_FILE)?;
         dir.sync()?;
+        self.persisted = true;
         Ok(())
     }
 }

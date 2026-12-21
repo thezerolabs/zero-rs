@@ -27,10 +27,14 @@
 //!
 //! Both follow one rule after a failure. When a write or a sync fails, the
 //! store stops and refuses every later change with an error. It never syncs
-//! again in the hope of a better answer, because a sync that succeeds after
+//! an unverified write again in place, because a sync that succeeds after
 //! one that failed says nothing about the data the failed one covered. The
-//! way forward is to open the store again, which reads back what the files
-//! really hold.
+//! sole exception is a first failed directory sync of a single-batch append,
+//! replace, or overwrite (`BatchStore` and `SegmentStore`'s park), which
+//! records `doubt.mark` and rewrites, syncs, and renames a fresh `.part`
+//! file once before stopping on any second failure (counted in
+//! `stats().retried`, D835). The way forward after a stop is to open the
+//! store again, which reads back what the files really hold.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

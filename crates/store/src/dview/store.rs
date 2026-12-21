@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
-use zr_io::{Clock, Dir, SystemClock};
+use zr_io::{Clock, Dir, DirLock, SystemClock};
 
 use super::back::{Back, BackError, BackupInfo, Damage, FoundBy, Identity, JournalMark, LogAnchor};
 use super::backup::{
@@ -37,6 +37,10 @@ use super::state_back::{
 };
 use super::table::{Account, Table, growth};
 use crate::util::{le_u32, le_u64, stopped};
+
+/// The lock file name in a view directory, matching `DirStorage` and offline
+/// view/dir tools.
+const LOCK_NAME: &str = "lock";
 
 /// The bytes of a record before its entries: the checkpoint and the two
 /// counts.
@@ -294,6 +298,8 @@ pub struct DiskViewStore {
     /// its view: the view was marked as damaged, or was found damaged
     /// while it was opened.
     front: Option<Front>,
+    /// Exclusive directory lock held while this store or any of its readers lives.
+    lock: Arc<Option<DirLock>>,
     /// The commits this store has taken since it was opened.
     commits: u64,
 }
@@ -390,11 +396,12 @@ impl DiskViewStore {
     /// other than the view's, and a journal written with another size of
     /// segment are [`StoreError::Invalid`].
     ///
-    /// One store at a time may have a view open, and the caller sees to
-    /// it: nothing yet refuses a second open of the same directory, in
-    /// this process or another, and two stores over one journal would
-    /// each write it. A reader of a store that was dropped counts as that
-    /// store while it lives: it may record damage it finds.
+    /// One store at a time may have a view open: opening acquires an exclusive
+    /// lock on `"lock"` via [`Dir::lock_anywhere`], failing with
+    /// [`StoreError::Io`] ([`io::ErrorKind::WouldBlock`]) while another store
+    /// or reader in this process or another holds it. A reader of a store that
+    /// was dropped keeps the lock held while it lives, because it may record
+    /// damage it finds.
     ///
     /// A view that is marked as damaged is opened all the same: the store
     /// that is returned refuses every call by the damage's name, and
@@ -509,12 +516,14 @@ impl DiskViewStore {
         clock: Arc<dyn Clock>,
     ) -> Result<DiskViewStore, StoreError> {
         config.check()?;
+        let (lock, _) = dir.lock_anywhere(LOCK_NAME)?;
+        let lock = Arc::new(lock);
         // The mark first: of a view that is marked nothing else is read except
         // its backup header (for the log pin) and the marks-cleared counter.
         let (health, marked) = Health::open(Arc::clone(&dir), clock, view_name(&config))?;
         if let Some(checkpoint) = marked {
             return Ok(DiskViewStore::unread_from_dir(
-                health, checkpoint, &config, &*dir, None,
+                health, checkpoint, &config, &*dir, None, lock,
             ));
         }
 
@@ -546,6 +555,7 @@ impl DiskViewStore {
                     &config,
                     &*dir,
                     None,
+                    lock,
                 ));
             }
         };
@@ -587,6 +597,7 @@ impl DiskViewStore {
                     &config,
                     &*dir,
                     back.manifest_generation(),
+                    lock,
                 ));
             }
         };
@@ -612,6 +623,7 @@ impl DiskViewStore {
                 &config,
                 &*dir,
                 back.manifest_generation(),
+                lock,
             ));
         }
 
@@ -636,6 +648,7 @@ impl DiskViewStore {
                     &config,
                     &*dir,
                     back.manifest_generation(),
+                    lock,
                 ));
             }
             Err(e) => return Err(e),
@@ -710,6 +723,7 @@ impl DiskViewStore {
             mailbox: Arc::new(BackupMailbox::default()),
             journal_meta,
             front: Some(front),
+            lock,
             commits: 0,
         })
     }
@@ -725,6 +739,7 @@ impl DiskViewStore {
         config: &DiskViewConfig,
         dir: &dyn Dir,
         known_gen: Option<u64>,
+        lock: Arc<Option<DirLock>>,
     ) -> DiskViewStore {
         let (marks_cleared, mc_note) = mark::read_marks_cleared_best_effort(dir);
         let fallback_gen = known_gen.or_else(|| {
@@ -755,6 +770,7 @@ impl DiskViewStore {
                 segment_bytes: config.journal_segment_bytes,
             },
             front: None,
+            lock,
             commits: 0,
         }
     }
@@ -860,6 +876,7 @@ impl DiskViewStore {
     /// a clean [`CheckReport`] for [`DiskViewStore::clear_damage_mark`]; passing
     /// never removes a mark on its own.
     pub fn check_dir(dir: &dyn Dir) -> Result<CheckReport, StoreError> {
+        let (_lock, _) = dir.lock_anywhere(LOCK_NAME)?;
         check::check_view_dir(dir)
     }
 
@@ -869,6 +886,7 @@ impl DiskViewStore {
         dir: &dyn Dir,
         clock: &dyn Clock,
     ) -> Result<CheckReport, StoreError> {
+        let (_lock, _) = dir.lock_anywhere(LOCK_NAME)?;
         check::check_view_dir_with_clock(dir, clock)
     }
 
@@ -897,6 +915,7 @@ impl DiskViewStore {
         report: &CheckReport,
         confirmation: LogPositionConfirmation,
     ) -> Result<u64, StoreError> {
+        let (_lock, _) = dir.lock_anywhere(LOCK_NAME)?;
         check::clear_damage_mark(dir, report, confirmation)
     }
 
@@ -1084,6 +1103,7 @@ impl DiskViewStore {
         local_replica: u64,
         log: &dyn LogOracle,
     ) -> Result<RestoreReport, StoreError> {
+        let (_lock, _) = view_dir.lock_anywhere(LOCK_NAME)?;
         restore::restore_from_backup(view_dir, generation, config, local_replica, log)
     }
 
@@ -1096,6 +1116,7 @@ impl DiskViewStore {
         local_replica: u64,
         log: &dyn LogOracle,
     ) -> Result<RestoreReport, StoreError> {
+        let (_lock, _) = view_dir.lock_anywhere(LOCK_NAME)?;
         restore::restore_from_copy(view_dir, from_dir, config, local_replica, log)
     }
 
@@ -1107,6 +1128,7 @@ impl DiskViewStore {
         from_dir: &dyn Dir,
         run_number: u64,
     ) -> Result<RestoreReport, StoreError> {
+        let (_lock, _) = view_dir.lock_anywhere(LOCK_NAME)?;
         restore::put_run(view_dir, from_dir, run_number)
     }
 
@@ -1120,6 +1142,7 @@ impl DiskViewStore {
         config: &DiskViewConfig,
         log: &dyn LogOracle,
     ) -> Result<RestoreReport, StoreError> {
+        let (_lock, _) = view_dir.lock_anywhere(LOCK_NAME)?;
         restore::restore_from_peer(view_dir, from_dir, config, log)
     }
 
@@ -1900,6 +1923,7 @@ impl ViewStore for DiskViewStore {
     fn reader(&self) -> Option<Arc<dyn ViewReader>> {
         Some(Arc::new(Reader {
             shared: Arc::clone(&self.shared),
+            _lock: Arc::clone(&self.lock),
         }))
     }
 
@@ -2046,5 +2070,65 @@ mod tests {
         }
         assert!(secrets.iter().all(|s| *s != 0), "secret 0: {secrets:x?}");
         assert_ne!(secrets[0], secrets[1]);
+    }
+
+    #[test]
+    fn open_and_reader_hold_exclusive_lock_in_process() {
+        let base = std::env::temp_dir().join(format!(
+            "zr-dview-lock-{}-{}",
+            std::process::id(),
+            fresh_journal_secret()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let run_path = base.join("runs");
+        let state_path = base.join("state");
+        std::fs::create_dir_all(&run_path).unwrap();
+        std::fs::create_dir_all(&state_path).unwrap();
+
+        let assert_would_block = |res: Result<DiskViewStore, StoreError>, what: &str| match res {
+            Err(StoreError::Io(e)) => assert_eq!(
+                e.kind(),
+                io::ErrorKind::WouldBlock,
+                "{what}: expected WouldBlock, got {e}"
+            ),
+            Ok(_) => panic!("{what}: expected WouldBlock, but open succeeded"),
+            Err(other) => panic!("{what}: expected WouldBlock, got {other}"),
+        };
+
+        // RunBack: held while store lives and while reader outlives store.
+        let run_dir = zr_io::StdDir::open(&run_path, zr_io::StdOptions::default()).unwrap();
+        let store = DiskViewStore::open_runs(run_dir.clone(), config()).unwrap();
+        assert_would_block(
+            DiskViewStore::open_runs(run_dir.clone(), config()),
+            "second open_runs while store lives",
+        );
+        let reader = store.reader().expect("reader");
+        drop(store);
+        assert_would_block(
+            DiskViewStore::open_runs(run_dir.clone(), config()),
+            "second open_runs while reader lives",
+        );
+        drop(reader);
+        let reopened = DiskViewStore::open_runs(run_dir, config()).unwrap();
+        drop(reopened);
+
+        // StateBack: held while store lives and while reader outlives store.
+        let state_dir = zr_io::StdDir::open(&state_path, zr_io::StdOptions::default()).unwrap();
+        let store = DiskViewStore::open_state(state_dir.clone(), config()).unwrap();
+        assert_would_block(
+            DiskViewStore::open_state(state_dir.clone(), config()),
+            "second open_state while store lives",
+        );
+        let reader = store.reader().expect("reader");
+        drop(store);
+        assert_would_block(
+            DiskViewStore::open_state(state_dir.clone(), config()),
+            "second open_state while reader lives",
+        );
+        drop(reader);
+        let reopened = DiskViewStore::open_state(state_dir, config()).unwrap();
+        drop(reopened);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

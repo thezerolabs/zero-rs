@@ -18,8 +18,16 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   hands the data to the drive without asking it to flush its cache.
 - **A log in memory survives nothing.** `Builder::memory()` is for tests and
   benchmarks.
-- **A failed write or sync stops the partition.** The sync is never retried
-  (fixed rule 2).
+- **A failed write or sync stops the partition.** The failed write or sync is
+  never re-synced in place (fixed rule 2). Two narrow fresh-file exceptions
+  exist: on a single-node WAL segment roll (D202), a failed unwritten spare
+  file is removed and prepared once more before stopping on a second failure;
+  and on a replica single-batch file or park write (`BatchStore` and
+  `SegmentStore` park, D835), a first failed directory sync records
+  `doubt.mark` and rewrites, syncs, and renames a fresh `.part` file once
+  (counted in `DiskStats::retried`, `Health::dir_sync_retries`, and
+  `zr_partition_dir_sync_retries_total`), stopping on a second failure or on
+  any failed cut, remove, release, superblock, or segment-unit write.
   - Everything waiting is answered `Refused(Stopped)`, and so is everything
     after it. `Stopped` means the outcome is unknown: the command may or may
     not be in the log.
@@ -557,9 +565,11 @@ runs one node, as before, and nothing in this section applies to it.
   that (D321). This is for a `Durable` answer, and nothing acknowledged
   durably depends on what was not synced. A `Replicated` answer does depend
   on it, and survives as "Answers from replicated memory (opt-in)" states.
-- **No replica votes twice in a view.** A replica writes each view it takes
-  part in to its superblock, and syncs it, before it says anything in that
-  view (D309). A view has at most one primary.
+- **No replica votes twice in a view.** An anchored replica writes each view
+  it takes part in to its superblock, and syncs it, before it says anything
+  in that view (D309; an unanchored replica recovering from peers writes no
+  view superblock and takes no part in elections until it has followed a
+  primary's log, D311, D318). A view has at most one primary.
 - **A replica that cannot trust its superblock takes no part until it has
   recovered.** It learns the group's view from f + 1 others, with a nonce,
   and takes no part in choosing a primary until its log has followed that
@@ -650,15 +660,41 @@ runs one node, as before, and nothing in this section applies to it.
   source replies `no_snapshot`. A partition whose store cannot be opened at
   startup (for example, an unreadable `doubt.mark`) is isolated to
   `Health::stopped` while healthy sibling partitions start and serve.
-- **Nothing is truncated without proof that it was never committed.** A
-  replica truncates its log only at a batch shown to differ from the
-  primary's, and never at or below its commit point. A committed batch
-  damaged on up to f replicas is repaired from the others, never truncated.
+- **Nothing is truncated without proof that it was never committed.** A replica
+  truncates its log only on four grounds, never at or below its commit point
+  (or `commit_mem` in the same incarnation):
+  - On catch-up or snapshot install, at a batch shown to differ from the
+    followed primary's log (or lying past the primary's head when anchoring
+    the view, or not chaining onto an installed snapshot's base, D316).
+  - On adopting a higher epoch, above the committed membership entry `q`
+    (past which the old epoch committed nothing) or above a cross-epoch
+    snapshot's `base >= q` (refused if `commit > base`, with any newer-epoch
+    batches above `base` fetched from peers after adoption) before writing
+    the adopting superblock pair.
+  - At start-up beside a trusted superblock, at a trailing incarnation entry
+    (and any batches after it) in the superblock's active epoch (`> q`, with
+    no marked epoch entry) above `commit_lsn` whose view exceeds the
+    superblock's durable log view — batches from a view never made durable
+    and therefore never acknowledged.
+  - At start-up with no trusted superblock, after `0` when the log does not
+    start at `1` or has a gap and its final unbroken run holds no readable
+    header (D369), after which the replica recovers committed state from its
+    peers before taking part (D310).
+
+  A committed batch damaged on up to f replicas is repaired from the others,
+  never truncated.
 - **A primary holding a damaged batch that no peer has steps down**
   (D322). Such a batch was never committed, and the group goes on without
   it.
-- **A write or a sync that fails is not tried again.** The replica stops, as
-  a single node does (D41), and the group goes on without it (D350). When
+- **A write or a sync that fails is not tried again in place.** The replica
+  stops, as a single node does (D41), and the group goes on without it (D350).
+  The sole exception is a first failed directory sync on a single-batch write
+  in `BatchStore` or a `SegmentStore` park: the store records `doubt.mark`,
+  writes and syncs a fresh `.part` inode, renames it over the batch file, and
+  syncs the directory once more (counted in `DiskStats::retried`,
+  `Health::dir_sync_retries`, and `zr_partition_dir_sync_retries_total`; D835).
+  Segment-unit writes, segment preparations, superblocks, bulk park syncs,
+  cuts, removals, and releases never retry. When
   it starts again on the same machine, what that write left may be in the
   page cache and not on the disk, so every store settles in-doubt directory
   and tail mutations before reporting state or releasing anything behind
