@@ -221,6 +221,34 @@ from scheduled due time.
 | `30,000/s` | `150,000` | `0` | `0` | `0` | `25.21 ms` | `27.26 ms` | `188.74 ms` | `222.30 ms` | `223.79 ms` |
 | `45,000/s` | `217,552` | `7,448` `Overloaded` `[not comparable]` | `0` | `0` | `37.08 ms` | `33.55 ms` | `620.76 ms` | `654.31 ms` | `656.49 ms` |
 
+### Blob placement-key pin log (`zr-bench blob-pins`, 0.4.1, D813, #211)
+
+Release build on Linux (in-memory root overlay with 256 synthetic read-only
+shards, `count=1,000,000` pins under distinct 24-byte placement keys,
+`batch=1,024`, 4 windows; `fdatasync` / `fsync` counts recorded via the root
+overlay):
+
+| window | end pin | elapsed | pins/s | ns/pin | bytes/pin | writes/step | syncs/step |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| 1/4 | `250,000` | `413.6 ms` | `604,459/s` | `1,654.4` | `72.02` | `1.00` | `1.00` |
+| 2/4 | `500,000` | `443.3 ms` | `563,929/s` | `1,773.3` | `72.01` | `1.00` | `1.00` |
+| 3/4 | `750,000` | `387.9 ms` | `644,571/s` | `1,551.4` | `72.01` | `1.00` | `1.00` |
+| 4/4 | `1,000,000` | `650.1 ms` | `384,586/s` | `2,600.2` | `72.01` | `1.00` | `1.00` |
+| total | `1,000,000` | `1,894.8 ms` | `527,754/s` | `1,894.8` | `72.01` | `980` writes | `980` syncs |
+
+- `last_vs_first_bytes_ratio=0.9998`, `pin_creates=1`, `pin_renames=1`, and
+  `dir_syncs=1` across all `1,000,000` pins (replacing `O(N)` full `pins-<p>.bin`
+  rewrites with two syncs per placement-key group).
+
+### Structured operational `EventSink` command-path check (0.4.1, D810, #269)
+
+`EventSink` has zero call sites on the hot command, query, publish, or
+TCP/QUIC read/write paths (cold transition branches check a single `Option`
+field). On the contended Linux host (`load average 2.64–3.01`), `zr-bench closed
+--partitions 4 --threads 4 --depth 64` ran cleanly in memory (`110,703/s` in
+`3.07 s` and `96,648/s` in `2.03 s`, `0` failed); a quiet-host A/B run remains
+to be recorded alongside the next full release baseline.
+
 ## 0.3.0
 
 All 0.3.0 measurements below were taken on **8 December 2026 (UTC)** on the

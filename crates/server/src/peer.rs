@@ -14,7 +14,8 @@ use bytes::Bytes;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use zr_runtime::rdma::{Direction, RdmaKeys, RdmaProvider, RdmaStats};
 use zr_runtime::{
-    Inbound, LinkConfig, LinkRefused, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks,
+    EventSink, Inbound, LinkConfig, LinkRefused, LinkSecurity, LinkStats, LinkStream, PeerLinks,
+    TcpLinks,
 };
 use zr_transport::pki_types::{
     CertificateDer, CertificateRevocationListDer, DnsName, ServerName, UnixTime,
@@ -1006,6 +1007,10 @@ impl PeerLinks for TlsLinks {
 
     fn bound_failure_detection(&self, within: Duration) {
         self.links.bound_failure_detection(within);
+    }
+
+    fn set_event_sink(&self, node_id: u64, sink: Arc<dyn EventSink>) {
+        self.links.set_event_sink(node_id, sink);
     }
 
     fn versions(&self, into: &mut [u16]) {

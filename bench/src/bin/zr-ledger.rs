@@ -5,6 +5,7 @@
 //!           [--h3 127.0.0.1:8443] [--native 127.0.0.1:7070] [--mqtt 127.0.0.1:1883]
 //!           [--smtp 127.0.0.1:2525] [--smtps 127.0.0.1:4465] [--metrics 127.0.0.1:9090]
 //!           [--partitions 4] [--edges 2] [--dir PATH] [--seconds N]
+//!           [--log stderr] [--log-file PATH] [--log-format text|json]
 //!           [--ws-echo /echo] [--mail-accept 127.0.0.1:2526] [--mail-http 127.0.0.1:8081]
 //! ```
 //!
@@ -52,7 +53,7 @@ use zr_blob::MemBlobStore;
 use zr_core::{Refusal, RefusalCode};
 use zr_gateway::{Check, CheckCtx, Checks, ConnInfo, Message, Reply, Slot, Verdict};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step, WsAction, WsSession};
-use zr_runtime::Runtime;
+use zr_runtime::{LogEventSink, LogFormat, Runtime};
 use zr_server::{Protocol, Server, TlsSettings};
 use zr_testkit::{Inbox, Ledger};
 
@@ -159,11 +160,38 @@ fn start_mail(args: &Args, smtp: SocketAddr) -> (Runtime<Inbox>, Server) {
     (runtime, server)
 }
 
+fn log_format(args: &Args) -> LogFormat {
+    match args.get("log-format") {
+        None | Some("text") => LogFormat::Text,
+        Some("json") => LogFormat::Json,
+        Some(other) => panic!("--log-format {other}: expected 'text' or 'json'"),
+    }
+}
+
+fn build_log_sink(args: &Args) -> Option<LogEventSink> {
+    let format = log_format(args);
+    match (args.get("log"), args.get("log-file")) {
+        (Some(_), Some(_)) => panic!("pass at most one of --log and --log-file"),
+        (Some("stderr"), None) => Some(LogEventSink::stderr(format)),
+        (Some(other), None) => panic!("--log {other}: expected 'stderr'"),
+        (None, Some(path)) => Some(
+            LogEventSink::append_file(path, format)
+                .unwrap_or_else(|e| panic!("--log-file {path}: {e}")),
+        ),
+        (None, None) => None,
+    }
+}
+
 fn main() {
     let args = Args::parse();
+    let log_sink = build_log_sink(&args);
     let builder = Runtime::builder(Ledger)
         .partitions(args.num("partitions", 4))
         .blobs(MemBlobStore::new());
+    let builder = match log_sink {
+        Some(sink) => builder.event_sink(sink),
+        None => builder,
+    };
     let builder = match args.get("dir") {
         Some(dir) => builder.dir(dir),
         None => builder.memory(),

@@ -309,34 +309,36 @@ your application's actual maximum request size plus framing headroom.
 What QUIC holds for HTTP/3 clients is charged to `M_budget`, as input, so it
 leaves `M_reserve` free, and within a part of its own, `M_quicpart`
 (`quic_memory`, half of what input may take by default), so it leaves the rest
-of input to the other protocols. The QUIC library keeps data that arrives out of order
-as it came, each piece in the datagram it came in, until a stream holds 2,048
-pieces or the datagrams hold `32 KiB` more than the data, and only then copies
-the pieces together. A piece of one byte in a datagram of its own costs about
-`190 B` (measured with the library's 0.11 releases), and pieces that repeat
-data not yet read cost no flow control credit, so the windows alone do not
-bound what a stream holds. The same goes for a connection's handshake data, in
-the one packet space that takes it at a time. QUIC packets that share a
-datagram are kept in buffers of their own, and a datagram longer than the
-`1,472` bytes the server tells clients to send at most is dropped. Each
-connection a client starts is charged from the moment it is taken in, before
-its handshake, until it is gone, and each stream it opens until no more data
-can arrive on it (all of it in, reset or stopped):
+of input to the other protocols. Instead of pre-charging every stream and
+handshake for worst-case fragmented datagrams (D641–D643), `QuicEndpoint`
+now uses **dynamic charging** (D809, #501): each connection pays a fixed base
+(`M_conn`: `48 KiB` state including up to `BASE_CRYPTO_FRAMES = 8` handshake
+`CRYPTO` frames and `BASE_STREAM_SLOTS = 512` stream slots, plus a `16 KiB`
+pre-charged local dynamic buffer quantum, plus `STREAM_SLOT_BYTES = 32 B` per
+pre-allocated stream slot `2 * max_bidi_streams + max_uni_streams` past `512`),
+and each open stream pays `M_stream = 1 KiB` while data may still arrive on it.
+Out-of-order stream data is drained into an unordered `StreamRecvBuf` that
+coalesces adjacent and overlapping segments while keeping
+`PARKED_RECEIVE_WINDOW = 8` inside the protocol library and bounding drained
+bytes plus released credits via `drain_room()`; dynamic inbound buffering,
+disjoint gap entries (`MAX_STREAM_GAPS = 1,024` per stream at
+`GAP_ENTRY_OVERHEAD = 256 B` plus segment capacity), excess handshake `CRYPTO`
+frames past `BASE_CRYPTO_FRAMES = 8` (up to `MAX_EXCESS_CRYPTO_FRAMES = 2,048`
+at `CRYPTO_FRAME_BYTES = 288 B`), and unacknowledged outbound bytes
+(`send_unacked`) beyond unused local quantum are charged dynamically against
+`M_quicpart` and `M_budget`. Datagrams longer than `1,472` bytes are dropped.
 
 ```text
-M_conn   = 2.5 * quic.receive_window + quic.send_window + 128 KiB
-           + 2,048 * 288 B (576 KiB)                                  (QuicConfig::connection_memory)
-M_stream = 2,048 * 192 B + 96 KiB = 480 KiB                         (QuicConfig::stream_memory)
-M_quic   = sum over clients of (M_conn + M_stream * streams open) <= M_quicpart
+M_conn     = 48 KiB + 16 KiB + 32 B * max(0, 2 * max_bidi + max_uni - 512)
+                                                                       (QuicConfig::connection_memory)
+M_stream   = 1 KiB                                                     (QuicConfig::stream_memory)
+M_quic     = sum over clients of (M_conn + M_stream * streams open + dynamic_over_quantum)
+             <= M_quicpart
 M_quicpart = quic_memory, or (M_budget - M_reserve) / 2                (ServerConfig::quic_part)
 ```
 
-The `2.5` is the data a client may send ahead of the reader and what its
-packets may hold beside it before the pieces are copied together; the
-`576 KiB`, handshake data in pieces, at `288 B` each, room for a header that
-carries an address token. A client
-there is no room for is refused as when the endpoint is full; a stream, with
-`H3_REQUEST_REJECTED`, before anything that arrived on it is kept, and the
+A client there is no room for is refused as when the endpoint is full; a stream,
+with `H3_REQUEST_REJECTED`, before anything that arrived on it is kept, and the
 client may send the request again. Both are counted in
 `zr_memory_refused_total`, with `reason="share"` when `M_quicpart` is full and
 `reason="budget"` when the budget has no more room for input.
@@ -346,33 +348,27 @@ client may send the request again. Both are counted in
 | `receive_window`, `send_window`, `stream_receive_window` | `256 KiB` each (`QuicConfig::default` has `1 MiB`, `1 MiB`, `256 KiB`) |
 | `max_bidi_streams`, `max_uni_streams` | `32`, `8` (HTTP/3 needs three one-way streams; `QuicConfig::default` has `128`, `100`) |
 | `retry_above` | `16` handshakes in progress on each edge |
-| `M_conn` | `1,600 KiB` |
-| `M_stream` | `480 KiB` |
+| `M_conn` | `64 KiB` (`48 KiB` state + `16 KiB` local dynamic quantum) |
+| `M_stream` | `1 KiB` |
 | `M_quicpart` for each GiB of `M_budget` | `384 MiB` |
-| A client with its three control streams and one request | about `3.4 MiB` |
-| HTTP/3 clients for each GiB of `M_budget` | about `111`, each with one request open |
-| The most one client may hold (`32 + 8` streams) | about `20.3 MiB` |
-| Clients that open every stream they may, to fill `M_quicpart` | `19` for each GiB of `M_budget` |
-| What clients that give an address not their own may hold, for each edge | `16 * M_conn = 25 MiB` |
+| Idle client (3 HTTP/3 control streams, 0 requests) | `67 KiB` base (`5,868` clients per GiB of `M_budget`; `6,144` bare 0-stream connections) |
+| Active client (3 control streams + 1 request stream) | `68 KiB` base (`5,782` clients per GiB of `M_budget`) |
+| Max-stream client (`32 + 8 = 40` streams, idle buffers) | `104 KiB` base (`3,780` clients per GiB of `M_budget`) |
+| Dynamic gap bound per stream | `MAX_STREAM_GAPS = 1,024`, `GAP_ENTRY_OVERHEAD = 256 B` (+ segment capacity) |
+| Dynamic handshake `CRYPTO` bound | `BASE_CRYPTO_FRAMES = 8`, `MAX_EXCESS_CRYPTO_FRAMES = 2,048`, `CRYPTO_FRAME_BYTES = 288 B` |
+| Unordered drain window guard | `PARKED_RECEIVE_WINDOW = 8`, bounded by `drain_room()` |
+| Unvalidated spoofed handshakes per edge | `16 * M_conn = 1 MiB` |
 | Throughput of one connection, `receive_window` per round trip | about `256 MiB/s` at `1 ms`, `5 MiB/s` (`42 Mbit/s`) at `50 ms` |
 
-A server that expects many HTTP/3 clients raises `M_budget`, or `quic_memory`
-within it: each client with one request costs about `3.4 MiB` of it. Lower `quic.max_bidi_streams` to
-lower what one client may take, and raise the windows for clients far away,
-each at the cost of `M_conn`. Beside the budget, the process keeps only what
-its edges keep for each connection apart from QUIC's buffers, a few KiB; the
-load test in `crates/server/tests/quic_memory.rs` holds data behind gaps on
-every connection and every stream the server lets a client open, and checks
-that the process grows by no more than the budget and `8 MiB`.
-
-The charge is what a stream may hold, not what it holds, so a few clients that open every stream they may, with a byte on each, take
-`M_quicpart`: `19` for each GiB of `M_budget` with the defaults. While they hold
-it, new HTTP/3 clients and streams are refused; bodies, frames and messages
-sent in pieces on the other protocols still have the rest of what input may
-take. `max_connections_per_address` and a lower `quic.max_bidi_streams` raise
-the number of addresses this takes. `M_stream` and the handshake part of
-`M_conn` are what pieces of one byte cost, each in a packet of its own, as the
-load test sends them on streams and in Initial packets (D643).
+Because active buffers and non-adjacent gaps charge dynamically only while held,
+idle and lightly loaded HTTP/3 clients fit over 50× more connections per GiB
+than D641–D643 while adversarial non-adjacent stride-2 gap senders still hit
+`M_quicpart` and `M_budget` bounds (`crates/server/tests/quic_memory.rs` checks
+process RSS stays within budget plus `8 MiB`). Clients that send large bodies
+or hold many unacknowledged outbound bytes draw additional `16 KiB` quanta from
+`M_quicpart` until drained or acknowledged. Lower `quic.max_bidi_streams` to
+bound one client's stream count, and raise `receive_window` / `send_window` for
+high-BDP links.
 
 ---
 
@@ -762,14 +758,17 @@ datacenter NVMe hardware** (see [TODO.md](../TODO.md)).
 | Active & frozen memory tables | `64 MiB` per flush table (bounded by `frozen_max`, plus engine hot table) | `derived` | Reserve `2–4 × 64 MiB` per actively written partition for burst absorption while flushes write and read back. |
 | Cross-thread reader pinning (`ViewPool`) | Bounded explicitly by birth-stamp version budget | `derived` | Long-lived snapshots/scans pin superseded versions until dropped; cap scan duration or budget extra RAM for concurrent readers. |
 
-**`DiskViewStore` figures are per view, and add up.** Views run their own
-storage engine (`zero-rs-store`'s `dview`, D761), not `zero-rs-state`: each
-`DiskViewStore` has its own block cache (`256 MiB` by default), its own
-memory tables, and its own merges, sharing neither the node's `BlockCache`
-nor the device merge budget of the disk-backed state store. A node with `V`
-views on `P` partitions budgets `V × P ×` (view cache + view memory tables)
-for views on top of the state store's figures, and sizes each view's
-`DiskViewConfig` cache accordingly (issue #330).
+**`DiskViewStore` cache sharing (`StateBack` vs legacy `open_runs`, D814, #330).**
+Views opened via `DiskViewStore::open_state_with_resources` (`StateBack` over
+`zero-rs-state` sorted runs with 15+1 XOR parity) or `Builder::state_view`
+share **one node-wide** `zr_state::cache::BlockCache`, merge `Pacer`, and
+`DeviceCounters` through `StateViewResources` (`Runtime::state_view_resources`),
+sharing `disk_state`'s `BlockCache` when `view_cache_bytes` is unset and
+enforcing `max_state_memory_bytes` at startup (`DiskViewStore::open_state`
+constructs a standalone `StateViewResources` sized from
+`DiskViewConfig::cache_bytes` when none is passed). Legacy views opened via
+`DiskViewStore::open_runs` still run `zero-rs-store`'s standalone `RunBack` and
+keep per-view caches, memory tables, and merges that add up across `V × P`.
 
 ### Disk space and I/O overhead (`DiskStore`)
 
@@ -780,9 +779,11 @@ merges; [STATE_STORE.md](STATE_STORE.md) §1.2):
 - **Peak disk space:** **`1.17–1.28×`** live logical state size per replica
   (`estimated`, including 15+1 parity and active merge working files) plus WAL
   segments retained between checkpoints (`snapshot_every`, default `100,000`
-  records) and any pinned `SweepHold` during streaming catch-up transfers (a
-  preview library path no runtime drives yet, issue #173; a transfer pin and
-  its sweep hold lapse after `transfer_hold` idle or `transfer_pin_max`). Add
+  records) and any pinned `SweepHold` during streaming checkpoint catch-up
+  transfers (now enabled in replication groups, D815 / #173; startup validates
+  `check_disk_log_room(group.max_batches, snapshot_every, dc.l0_max, 1)`, and
+  a transfer pin and its sweep hold lapse after `transfer_hold` idle or
+  `transfer_pin_max`). Add
   at least `25%` free filesystem headroom on top of peak disk space.
 - **Sustained write amplification (`100 GiB` full store, uniform overwrite):**
   - Logical write amplification `W = 11` (`derived`: `1` WAL + `1` flush + `9`

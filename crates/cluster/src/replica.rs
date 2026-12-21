@@ -71,7 +71,10 @@ use zr_wal::{SuperblockReadOnlyFence, SuperblockState, SuperblockWireVersions};
 use crate::blob::BlobWholeQuestion;
 
 use crate::config::{Config, MAX_REPLICAS, MemoryAcks, OnLoss, QueryMode};
-use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found, FoundIncarnation};
+use crate::disk::{
+    Boot, BootError, DiskDone, DiskOp, Found, FoundIncarnation, SnapDone, SnapId,
+    SnapInstallOutcome, SnapOp, SnapWriteOutcome,
+};
 use crate::log::{Entry, Log};
 use crate::members::{
     AddressUse, AreaMark, ChangeAccepted, ChangeError, ENTRY_BODY_MAX, EntryBody, GroupArea,
@@ -195,6 +198,50 @@ pub enum Output {
     Installed {
         /// The position the snapshot was taken at.
         lsn: Lsn,
+    },
+}
+
+/// Cold-path operational event recorded by [`Replica`] when enabled via
+/// [`Replica::set_record_events`].
+///
+/// Recording is disabled by default so callers that do not attach an event
+/// sink pay zero allocations and zero writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplicaEvent {
+    /// A consensus log batch was found damaged locally.
+    BatchDamaged {
+        /// First LSN in the damaged batch.
+        first_lsn: u64,
+        /// Last LSN in the damaged batch.
+        last_lsn: u64,
+        /// Concise damage reason.
+        reason: &'static str,
+    },
+    /// A damaged consensus log batch was repaired from a peer.
+    BatchRepaired {
+        /// First LSN in the repaired batch.
+        first_lsn: u64,
+        /// Last LSN in the repaired batch.
+        last_lsn: u64,
+        /// Batch view number.
+        view: u64,
+        /// Peer node ID that supplied the intact batch, when known.
+        from_peer: Option<u16>,
+    },
+    /// The primary stepped down from leadership.
+    PrimarySteppedDown {
+        /// View number in which the step-down occurred.
+        view: u64,
+        /// Concise step-down reason.
+        reason: &'static str,
+    },
+    /// The log beside the superblock was distrusted at open.
+    DistrustedLogAtOpen,
+    /// An unexpected replication protocol anomaly occurred.
+    ProtocolAnomaly {
+        /// Static call-site label.
+        site: &'static str,
     },
 }
 
@@ -490,6 +537,7 @@ enum Pending {
         inc_body: Option<IncarnationBody>,
         frame: Bytes,
         view: u64,
+        from_peer: u16,
     },
     /// A batch to be written over a headerless batch held past the log's
     /// head on an unanchored replica, asked for in `view`.
@@ -498,6 +546,7 @@ enum Pending {
         mark: BatchMark,
         frame: Bytes,
         view: u64,
+        from_peer: u16,
     },
     /// A read issued by a view-change collector deciding an incarnation change
     /// to extract the last record's timestamp from the boundary batch at `H_i`
@@ -705,13 +754,13 @@ enum Keep {
 /// that is not, as a peer asks that cannot use what it is sent, is not.
 type Marks = [Option<(u64, u64)>; 3];
 
-/// What a peer said a snapshot it sends is.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct SnapId {
+/// A snapshot read running outside the log disk FIFO in streaming snapshot mode.
+#[derive(Copy, Clone, Debug)]
+struct PendingSnapRead {
+    to: u16,
     lsn: u64,
-    total: u64,
-    base: u64,
-    base_hash: u64,
+    offset: u64,
+    non_member: bool,
 }
 
 /// A snapshot being received from a peer (D367).
@@ -742,6 +791,14 @@ struct Transfer {
     /// longer cover [`Replica::base`] (D376), allowing installation at
     /// `id.base == self.log.base()` when the base chain hash matches.
     local_repair: bool,
+    /// In-flight streaming `SnapOp::Write` request id and its sequential end offset.
+    pending_write: Option<(u64, u64)>,
+    /// In-flight streaming `SnapOp::Install` request id.
+    pending_install: Option<u64>,
+    /// True when at least one already-held run file was skipped during this round.
+    skipped_held: bool,
+    /// Optional `(lsn, offset)` sent by the initial hinted request on boot resume.
+    hint_start: Option<(u64, u64)>,
 }
 
 /// In-flight graceful leadership transfer on an active primary.
@@ -1650,6 +1707,19 @@ pub struct Replica {
     disk_stalled: bool,
     /// Whether a superblock write was deferred while `disk_stalled` or `!room()`.
     sb_deferred: bool,
+    /// Whether snapshot read, write, and install operations bypass the log
+    /// disk FIFO and are emitted through [`Replica::take_snap_ops`].
+    streaming_snapshots: bool,
+    /// Next request identifier assigned to a streaming [`SnapOp`].
+    next_snap_req_id: u64,
+    /// Buffered non-FIFO streaming snapshot operations awaiting [`Replica::take_snap_ops`].
+    snap_ops: Vec<SnapOp>,
+    /// Outstanding streaming snapshot reads awaiting [`SnapDone::Read`].
+    snap_reads: BTreeMap<u64, PendingSnapRead>,
+    /// Optional `(lsn, next_offset)` resume hint seeded from durable staging state.
+    resumed_transfer_hint: Option<(u64, u64)>,
+    record_events: bool,
+    events: Vec<ReplicaEvent>,
     counters: Counters,
 }
 
@@ -2066,6 +2136,13 @@ impl Replica {
             pending_fences: BTreeMap::new(),
             disk_stalled: false,
             sb_deferred: false,
+            streaming_snapshots: false,
+            next_snap_req_id: 1,
+            snap_ops: Vec::new(),
+            snap_reads: BTreeMap::new(),
+            resumed_transfer_hint: None,
+            record_events: false,
+            events: Vec::new(),
             counters: Counters::default(),
             cfg: config,
         };
@@ -2295,6 +2372,7 @@ impl Replica {
                 let cut = kept < found.len();
                 if damaged || cut {
                     r.counters.distrusted_logs += 1;
+                    r.push_event(ReplicaEvent::DistrustedLogAtOpen);
                 }
                 if let Some(sb) = boot.superblock.filter(|sb| !sb.recovering) {
                     let check = if sb.commit_lsn.0 == base {
@@ -2512,8 +2590,13 @@ impl Replica {
             Status::Normal => {
                 if self.is_primary() {
                     if self.disk_stalled && self.has_peers() {
+                        let old_view = self.view;
                         if self.raise(now, out) {
                             self.counters.step_downs += 1;
+                            self.push_event(ReplicaEvent::PrimarySteppedDown {
+                                view: old_view,
+                                reason: "disk_stalled",
+                            });
                         }
                     } else {
                         if self.snapshot_commit().is_some() {
@@ -2521,9 +2604,14 @@ impl Replica {
                         }
                         let blocked = self.blocked(now);
                         let deserted = !blocked && self.deserted(now);
+                        let old_view = self.view;
                         if (blocked || deserted) && self.raise(now, out) {
                             if deserted {
                                 self.counters.step_downs += 1;
+                                self.push_event(ReplicaEvent::PrimarySteppedDown {
+                                    view: old_view,
+                                    reason: "quorum_lost",
+                                });
                             }
                         } else if now >= self.next_heartbeat {
                             self.heartbeat(now, out);
@@ -2792,7 +2880,7 @@ impl Replica {
                 } = body
                 {
                     if view < self.record.first_view || view > LAST_VIEW {
-                        self.counters.anomalies += 1;
+                        self.record_anomaly("receive");
                         return;
                     }
                     self.on_learner_prepare_ok(
@@ -2829,7 +2917,7 @@ impl Replica {
                     if log_view > view || log_view < self.record.first_view
             );
         if beyond {
-            self.counters.anomalies += 1;
+            self.record_anomaly("receive");
             return;
         }
         match body {
@@ -2900,7 +2988,7 @@ impl Replica {
                         || usize::from(q_rec) > self.members.len());
                 let bad_inc = incarnation == 0 && incarnation_at != 0;
                 if bad_flags || bad_q || bad_inc {
-                    self.counters.anomalies += 1;
+                    self.record_anomaly("receive");
                     return;
                 }
                 let d = Dvc {
@@ -3310,9 +3398,15 @@ impl Replica {
             if let Some(i) = self.log.index_starting(record.q) {
                 let e = self.log.get(i);
                 if e.written < seq && e.intact {
+                    let (first_lsn, last_lsn) = (e.first, e.last);
                     self.log.mark_faulty(i);
                     self.held = self.held.min(record.q - 1);
                     self.counters.found_faulty += 1;
+                    self.push_event(ReplicaEvent::BatchDamaged {
+                        first_lsn,
+                        last_lsn,
+                        reason: "invalid_group_batch",
+                    });
                 }
             }
             if from_crossing {
@@ -3606,7 +3700,7 @@ impl Replica {
         self.stop_acting_in_old_epoch(out);
         self.crossing = None;
         self.adopting = None;
-        self.transfer = None;
+        self.drop_transfer();
         self.verifying_notice = None;
         self.pending_mark = None;
         self.anchored = false;
@@ -3637,7 +3731,7 @@ impl Replica {
         self.stop_acting_in_old_epoch(out);
         self.crossing = None;
         self.adopting = None;
-        self.transfer = None;
+        self.drop_transfer();
         self.verifying_notice = None;
         self.pending_mark = None;
         self.hint_only = false;
@@ -4089,12 +4183,12 @@ impl Replica {
                             first_need = first_need.min(idx);
                             continue;
                         }
-                        self.counters.anomalies += 1;
+                        self.record_anomaly("on_crossing_headers");
                         self.exit_crossing(now, out);
                         return;
                     }
                     if first <= self.commit_mem && !mh.is_incarnation() {
-                        self.counters.anomalies += 1;
+                        self.record_anomaly("on_crossing_headers");
                         self.exit_crossing(now, out);
                         return;
                     }
@@ -4105,7 +4199,7 @@ impl Replica {
                 }
                 if first <= self.log.head() {
                     if first <= self.commit || (first <= self.commit_mem && !mh.is_incarnation()) {
-                        self.counters.anomalies += 1;
+                        self.record_anomaly("on_crossing_headers");
                         self.exit_crossing(now, out);
                         return;
                     }
@@ -4194,7 +4288,7 @@ impl Replica {
             BatchMark::Group => {
                 let Ok((_, _, entry)) = parse_marked_batch_body(&frame) else {
                     self.counters.marked_refused += 1;
-                    self.counters.anomalies += 1;
+                    self.record_anomaly("on_crossing_repair");
                     return;
                 };
                 if first == c.record.q {
@@ -4250,7 +4344,8 @@ impl Replica {
                     {
                         return;
                     }
-                    self.replace_with_mark(i, mh.header, mh.mark, frame, out);
+                    let from_peer = self.crossing.as_ref().map(|c| c.source.0);
+                    self.replace_with_mark(i, mh.header, mh.mark, frame, from_peer, out);
                 } else if !e.intact {
                     self.arrived.insert(first, frame);
                     break;
@@ -4265,7 +4360,7 @@ impl Replica {
                 if first != self.log.head() + 1
                     || self.log.hash_at(first - 1) != Some(mh.header.parent)
                 {
-                    self.counters.anomalies += 1;
+                    self.record_anomaly("crossing_progress");
                     self.exit_crossing(now, out);
                     return;
                 }
@@ -4351,7 +4446,7 @@ impl Replica {
                 .as_ref()
                 .is_some_and(|c| c.record.q < self.commit.max(self.commit_mem))
             {
-                self.counters.anomalies += 1;
+                self.record_anomaly("crossing_progress");
                 self.exit_crossing(now, out);
                 return;
             }
@@ -4414,7 +4509,7 @@ impl Replica {
             }
             return;
         }
-        self.transfer = Some(Transfer {
+        let prev = self.transfer.replace(Transfer {
             source,
             need,
             id: None,
@@ -4426,13 +4521,18 @@ impl Replica {
             wait_until: now,
             notice: Some((rec, raw)),
             local_repair: false,
+            pending_write: None,
+            pending_install: None,
+            skipped_held: false,
+            hint_start: None,
         });
+        self.emit_cancel_for_dropped_transfer(prev);
     }
 
     fn retire_to(&mut self, record: GroupRecord, record_bytes: Bytes, out: &mut Vec<Output>) {
         let was_stay_primary = self.adopting.as_ref().is_some_and(|a| a.stay_primary);
         self.stop_acting_in_old_epoch(out);
-        self.transfer = None;
+        self.drop_transfer();
         self.crossing = None;
         self.verifying_notice = None;
         self.probe = None;
@@ -4557,7 +4657,7 @@ impl Replica {
             return;
         }
         if commit_at < self.commit.max(self.commit_mem) {
-            self.counters.anomalies += 1;
+            self.record_anomaly("begin_adoption");
             return;
         }
         let has_above = self.log.head() > commit_at
@@ -4574,7 +4674,7 @@ impl Replica {
             && install_lsn.is_none()
             && !has_above;
         self.crossing = None;
-        self.transfer = None;
+        self.drop_transfer();
         self.verifying_notice = None;
         // Keep `Output::Proposed` active across the adopting superblock write
         // while staying primary so blob uploads cannot fall back to the old
@@ -4856,7 +4956,7 @@ impl Replica {
                 self.status = Status::Normal;
                 self.left_normal_at = None;
                 self.accept_loss = false;
-                self.transfer = None;
+                self.drop_transfer();
                 self.snapshot_needed = false;
                 self.snapshot_needed_at = Lsn::ZERO;
                 self.checking = None;
@@ -4933,8 +5033,16 @@ impl Replica {
     }
 
     fn can_serve_disk(&self, from: u16, is_member: bool) -> bool {
+        self.can_serve_disk_inner(from, is_member, true)
+    }
+
+    fn can_serve_snap_read(&self, from: u16, is_member: bool) -> bool {
+        self.can_serve_disk_inner(from, is_member, !self.streaming_snapshots)
+    }
+
+    fn can_serve_disk_inner(&self, from: u16, is_member: bool, needs_log_room: bool) -> bool {
         let cap = self.cfg.fetch_window * self.members.len();
-        if self.disk_stalled || self.serving >= cap || !self.room() {
+        if self.disk_stalled || self.serving >= cap || (needs_log_room && !self.room()) {
             return false;
         }
         if is_member {
@@ -4948,6 +5056,191 @@ impl Replica {
             return false;
         }
         self.non_member_serving.len() < MAX_NON_MEMBER_SERVING
+    }
+
+    /// Enables or disables non-FIFO streaming snapshot mode.
+    ///
+    /// When enabled, snapshot read, write, and install operations bypass the
+    /// log [`DiskOp`] queue and are collected via [`Replica::take_snap_ops`],
+    /// with completions reported through [`Replica::snap_done`].
+    pub fn set_streaming_snapshots(&mut self, enabled: bool) {
+        self.streaming_snapshots = enabled;
+    }
+
+    /// Seeds a one-shot `(lsn, next_offset)` hint from durable receiver staging
+    /// metadata so the first streaming snapshot request skips already-staged
+    /// bytes. Passing `lsn == 0` or `next_offset == 0` clears any hint.
+    pub fn set_resumed_transfer_hint(&mut self, lsn: u64, next_offset: u64) {
+        self.resumed_transfer_hint = (lsn > 0 && next_offset > 0).then_some((lsn, next_offset));
+    }
+
+    /// Drains pending non-FIFO streaming snapshot operations into `out`.
+    pub fn take_snap_ops(&mut self, out: &mut Vec<SnapOp>) {
+        out.append(&mut self.snap_ops);
+    }
+
+    fn alloc_snap_req_id(&mut self) -> u64 {
+        let id = self.next_snap_req_id;
+        self.next_snap_req_id = self.next_snap_req_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn emit_cancel_for_dropped_transfer(&mut self, prev: Option<Transfer>) {
+        if let Some(t) = prev
+            && self.streaming_snapshots
+            && (t.id.is_some() || t.pending_write.is_some() || t.installing)
+        {
+            self.snap_ops.push(SnapOp::CancelReceive);
+        }
+    }
+
+    fn drop_transfer(&mut self) {
+        let prev = self.transfer.take();
+        self.emit_cancel_for_dropped_transfer(prev);
+    }
+
+    /// Reports completion of a non-FIFO [`SnapOp`] emitted by
+    /// [`Replica::take_snap_ops`].
+    pub fn snap_done(&mut self, now: Nanos, done: SnapDone, out: &mut Vec<Output>) {
+        self.last_now = self.last_now.max(now);
+        if self.status == Status::Stopped {
+            return;
+        }
+        self.check_noted_base();
+        match done {
+            SnapDone::Read {
+                req_id,
+                total,
+                bytes,
+            } => {
+                let Some(read) = self.snap_reads.remove(&req_id) else {
+                    self.record_anomaly("snap_done");
+                    return;
+                };
+                self.chunk_read(
+                    read.to,
+                    read.lsn,
+                    read.offset,
+                    read.non_member,
+                    total,
+                    bytes,
+                    out,
+                );
+            }
+            SnapDone::Written {
+                req_id,
+                id,
+                outcome,
+            } => {
+                let matches = self
+                    .transfer
+                    .as_ref()
+                    .and_then(|t| (t.id == Some(id)).then_some(t.pending_write).flatten())
+                    .filter(|&(pending_id, _)| pending_id == req_id);
+                let Some((_, expected_end)) = matches else {
+                    return;
+                };
+                match outcome {
+                    SnapWriteOutcome::NeedOffset {
+                        next_offset,
+                        skipped_bytes,
+                    } => {
+                        if let Some(t) = self.transfer.as_mut() {
+                            t.pending_write = None;
+                            t.skipped_held |= skipped_bytes > 0;
+                            t.idle = 0;
+                            if next_offset > expected_end {
+                                t.written = next_offset;
+                                t.ahead.retain(|&off, _| off >= next_offset);
+                                t.asked = None;
+                            } else if next_offset < expected_end {
+                                t.written = next_offset;
+                                t.ahead.clear();
+                                t.asked = None;
+                            } else {
+                                t.written = next_offset;
+                            }
+                        }
+                    }
+                    SnapWriteOutcome::ReadyToInstall => {
+                        let install_req_id = self.alloc_snap_req_id();
+                        if let Some(t) = self.transfer.as_mut() {
+                            t.pending_write = None;
+                            t.written = id.total;
+                            t.ahead.clear();
+                            t.asked = None;
+                            t.idle = 0;
+                            t.installing = true;
+                            t.pending_install = Some(install_req_id);
+                            self.snap_ops.push(SnapOp::Install {
+                                req_id: install_req_id,
+                                id,
+                            });
+                        }
+                    }
+                    SnapWriteOutcome::Refused => {
+                        // Keep staging metadata on disk for retry on transient room/full refusal.
+                        let local_repair = self.transfer.as_ref().is_some_and(|t| t.local_repair);
+                        self.counters.transfers_restarted += 1;
+                        self.transfer = None;
+                        if local_repair {
+                            self.note_snap_repair_retry(now);
+                        }
+                    }
+                    SnapWriteOutcome::Failed => {
+                        self.stop(out);
+                        return;
+                    }
+                }
+            }
+            SnapDone::Installed {
+                req_id,
+                id,
+                outcome,
+            } => {
+                let matches = self
+                    .transfer
+                    .as_ref()
+                    .is_some_and(|t| t.id == Some(id) && t.pending_install == Some(req_id));
+                if !matches {
+                    return;
+                }
+                match outcome {
+                    SnapInstallOutcome::Done => {
+                        self.resumed_transfer_hint = None;
+                        self.installed(now, id, out);
+                    }
+                    SnapInstallOutcome::Rewind { next_offset } => {
+                        if let Some(t) = self.transfer.as_mut() {
+                            t.pending_install = None;
+                            t.installing = false;
+                            t.written = next_offset;
+                            t.ahead.clear();
+                            t.asked = None;
+                            t.idle = 0;
+                        }
+                    }
+                    SnapInstallOutcome::Refused => {
+                        // Keep staging metadata on disk for retry on transient room/full refusal.
+                        let local_repair = self.transfer.as_ref().is_some_and(|t| t.local_repair);
+                        self.counters.transfers_restarted += 1;
+                        self.transfer = None;
+                        if local_repair {
+                            self.note_snap_repair_retry(now);
+                        }
+                    }
+                    SnapInstallOutcome::Failed => {
+                        self.stop(out);
+                        return;
+                    }
+                }
+            }
+        }
+        if !self.disk_stalled && self.sb_deferred && self.room() {
+            self.sb_deferred = false;
+            self.write_superblock(out);
+        }
+        self.progress(now, out);
     }
 
     fn account_non_member_read(&mut self, from: u16, is_member: bool) {
@@ -4976,7 +5269,7 @@ impl Replica {
         }
         self.check_noted_base();
         let Some((seq, op)) = self.ops.pop_front() else {
-            self.counters.anomalies += 1;
+            self.record_anomaly("disk_done");
             return;
         };
         self.done_seq = seq;
@@ -4997,7 +5290,7 @@ impl Replica {
             Pending::Remove => {
                 self.writes -= 1;
                 if done != DiskDone::Done {
-                    self.counters.anomalies += 1;
+                    self.record_anomaly("disk_done");
                 }
             }
             Pending::Overwrite {
@@ -5006,18 +5299,35 @@ impl Replica {
                 inc_body,
                 frame,
                 view,
+                from_peer,
             } => {
                 self.writes -= 1;
                 // Only the store's word that the batch there is another
                 // one cuts anything.
                 match done {
-                    DiskDone::Done => {
-                        self.written_over(now, header, mark, inc_body, frame, view, true, out)
-                    }
-                    DiskDone::Refused => {
-                        self.written_over(now, header, mark, inc_body, frame, view, false, out)
-                    }
-                    _ => self.counters.anomalies += 1,
+                    DiskDone::Done => self.written_over(
+                        now,
+                        header,
+                        mark,
+                        inc_body,
+                        frame,
+                        view,
+                        Some(from_peer),
+                        true,
+                        out,
+                    ),
+                    DiskDone::Refused => self.written_over(
+                        now,
+                        header,
+                        mark,
+                        inc_body,
+                        frame,
+                        view,
+                        Some(from_peer),
+                        false,
+                        out,
+                    ),
+                    _ => self.record_anomaly("overwrite_unexpected_disk_done"),
                 }
             }
             Pending::OverwritePast {
@@ -5025,16 +5335,31 @@ impl Replica {
                 mark,
                 frame,
                 view,
+                from_peer,
             } => {
                 self.writes -= 1;
                 match done {
-                    DiskDone::Done => {
-                        self.written_over_past(now, header, mark, frame, view, true, out)
-                    }
-                    DiskDone::Refused => {
-                        self.written_over_past(now, header, mark, frame, view, false, out)
-                    }
-                    _ => self.counters.anomalies += 1,
+                    DiskDone::Done => self.written_over_past(
+                        now,
+                        header,
+                        mark,
+                        frame,
+                        view,
+                        Some(from_peer),
+                        true,
+                        out,
+                    ),
+                    DiskDone::Refused => self.written_over_past(
+                        now,
+                        header,
+                        mark,
+                        frame,
+                        view,
+                        Some(from_peer),
+                        false,
+                        out,
+                    ),
+                    _ => self.record_anomaly("overwrite_past_unexpected_disk_done"),
                 }
             }
             Pending::ReadBoundaryTime { first, hash, view } => {
@@ -5144,7 +5469,7 @@ impl Replica {
                     // The store has no room for it.
                     let local_repair = t.local_repair;
                     self.counters.transfers_restarted += 1;
-                    self.transfer = None;
+                    self.drop_transfer();
                     if local_repair {
                         self.note_snap_repair_retry(now);
                     }
@@ -5158,7 +5483,7 @@ impl Replica {
                         // The store found it damaged: it is asked for again.
                         let local_repair = self.transfer.as_ref().is_some_and(|t| t.local_repair);
                         self.counters.transfers_restarted += 1;
-                        self.transfer = None;
+                        self.drop_transfer();
                         if local_repair {
                             self.note_snap_repair_retry(now);
                         }
@@ -5398,7 +5723,7 @@ impl Replica {
             && t.need < required
         {
             if t.id.is_some_and(|id| id.lsn < required) {
-                self.transfer = None;
+                self.drop_transfer();
             } else {
                 t.need = required;
             }
@@ -5957,7 +6282,7 @@ impl Replica {
         }
         let head = self.log.head();
         let Some(parent) = self.log.hash_at(head) else {
-            self.counters.anomalies += 1;
+            self.record_anomaly("submit_with_promise");
             return Err(Refusal::new(
                 RefusalCode::Internal,
                 "the log's head has no chain hash",
@@ -6173,8 +6498,13 @@ impl Replica {
             return false;
         }
         self.leadership_transfer = None;
+        let old_view = self.view;
         if self.raise(now, out) {
             self.counters.step_downs += 1;
+            self.push_event(ReplicaEvent::PrimarySteppedDown {
+                view: old_view,
+                reason: "give_up_leadership",
+            });
             return true;
         }
         false
@@ -6506,7 +6836,7 @@ impl Replica {
             ));
         };
         let Some(parent) = self.log.hash_at(head) else {
-            self.counters.anomalies += 1;
+            self.record_anomaly("submit_change");
             return Err(Refusal::new(
                 RefusalCode::Internal,
                 "the log's head has no chain hash",
@@ -7377,8 +7707,13 @@ impl Replica {
             self.asking = None;
             if self.has_peers() {
                 if self.status == Status::Normal && self.is_primary() {
+                    let old_view = self.view;
                     if self.raise(now, out) {
                         self.counters.step_downs += 1;
+                        self.push_event(ReplicaEvent::PrimarySteppedDown {
+                            view: old_view,
+                            reason: "disk_stalled",
+                        });
                     }
                 } else if self.status == Status::Crossing
                     && let Some(ad) = self.adopting.as_mut()
@@ -7648,6 +7983,48 @@ impl Replica {
         &self.counters
     }
 
+    /// Enables or disables recording cold-path [`ReplicaEvent`] items.
+    ///
+    /// Disabled by default so callers without an event sink incur zero
+    /// allocations.
+    #[inline]
+    pub fn set_record_events(&mut self, enabled: bool) {
+        self.record_events = enabled;
+        if !enabled {
+            self.events.clear();
+        }
+    }
+
+    /// Returns `true` if at least one recorded [`ReplicaEvent`] is waiting to
+    /// be drained via [`Replica::take_events`].
+    #[inline]
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    /// Drains all recorded [`ReplicaEvent`] items into `out` in order.
+    #[inline]
+    pub fn take_events(&mut self, out: &mut Vec<ReplicaEvent>) {
+        if !self.events.is_empty() {
+            out.append(&mut self.events);
+        }
+    }
+
+    #[inline]
+    fn push_event(&mut self, event: ReplicaEvent) {
+        if self.record_events {
+            self.events.push(event);
+        }
+    }
+
+    #[inline]
+    fn record_anomaly(&mut self, site: &'static str) {
+        self.counters.anomalies += 1;
+        if self.record_events {
+            self.events.push(ReplicaEvent::ProtocolAnomaly { site });
+        }
+    }
+
     /// The ordered member list currently in force.
     pub fn member_list(&self) -> &Members {
         &self.members
@@ -7911,7 +8288,7 @@ impl Replica {
     }
 
     fn halt_damaged(&mut self, why: &'static str, out: &mut Vec<Output>) {
-        self.counters.anomalies += 1;
+        self.record_anomaly("halt_damaged");
         self.wait_reason = Some(why);
         self.stop(out);
     }
@@ -8224,9 +8601,15 @@ impl Replica {
             if let Some(i) = self.log.index_starting(first) {
                 let e = self.log.get(i);
                 if e.written < seq && e.intact {
+                    let (first_lsn, last_lsn) = (e.first, e.last);
                     self.log.mark_faulty(i);
                     self.held = self.held.min(first.saturating_sub(1));
                     self.counters.found_faulty += 1;
+                    self.push_event(ReplicaEvent::BatchDamaged {
+                        first_lsn,
+                        last_lsn,
+                        reason: "boundary_batch_corrupt",
+                    });
                 }
             }
             if let Some(w) = self.install.as_mut().and_then(|i| i.waiver.as_mut()) {
@@ -8236,7 +8619,7 @@ impl Replica {
         };
         let Some(ts) = Self::last_record_timestamp(&frame) else {
             // Keep `reading_time = true` so the view waits instead of spinning reads.
-            self.counters.anomalies += 1;
+            self.record_anomaly("read_boundary_time_done");
             self.wait_reason = Some("boundary batch has no valid record timestamp");
             return;
         };
@@ -8259,7 +8642,7 @@ impl Replica {
     #[must_use]
     fn cut_after_for_incarnation(&mut self, after: u64, out: &mut Vec<Output>) -> bool {
         if after < self.commit {
-            self.counters.anomalies += 1;
+            self.record_anomaly("cut_after_for_incarnation");
             return false;
         }
         let saved = (
@@ -8287,7 +8670,7 @@ impl Replica {
     #[must_use]
     fn truncate_for_incarnation(&mut self, after: u64, out: &mut Vec<Output>) -> bool {
         if after < self.commit || (!self.anchored && after < self.recorded_commit()) {
-            self.counters.anomalies += 1;
+            self.record_anomaly("truncate_for_incarnation");
             return false;
         }
         let saved = (
@@ -8570,7 +8953,7 @@ impl Replica {
         }
         let (Some(hash), Some(base_hash)) = (self.log.hash_at(self.commit), self.log.base_hash())
         else {
-            self.counters.anomalies += 1;
+            self.record_anomaly("write_superblock");
             return false;
         };
         if self.disk_stalled || !self.room() {
@@ -8669,6 +9052,7 @@ impl Replica {
         h: BatchHeader,
         mark: BatchMark,
         frame: Bytes,
+        from_peer: Option<u16>,
         out: &mut Vec<Output>,
     ) {
         let first = h.first.0;
@@ -8693,6 +9077,12 @@ impl Replica {
             self.log.learn_base(h.parent);
         }
         self.counters.repaired += 1;
+        self.push_event(ReplicaEvent::BatchRepaired {
+            first_lsn: first,
+            last_lsn: h.last().0,
+            view: h.view,
+            from_peer,
+        });
         self.note_learner_mark(first, mark.is_group(), &frame);
         self.remember(first, hash, frame);
     }
@@ -8729,7 +9119,7 @@ impl Replica {
             }
         } else {
             rec.check = CommitCheck::Failed;
-            self.counters.anomalies += 1;
+            self.record_anomaly("check_recorded");
         }
     }
 
@@ -8761,7 +9151,7 @@ impl Replica {
         };
         if !matches {
             rec.check = CommitCheck::Failed;
-            self.counters.anomalies += 1;
+            self.record_anomaly("check_header_against_recorded");
             return false;
         }
         true
@@ -8779,7 +9169,7 @@ impl Replica {
         }
         if base == rec.commit && base_hash != rec.commit_hash {
             rec.check = CommitCheck::Failed;
-            self.counters.anomalies += 1;
+            self.record_anomaly("advance_recorded");
             return;
         }
         rec.commit = base;
@@ -8855,11 +9245,11 @@ impl Replica {
             return false;
         }
         if after < self.commit {
-            self.counters.anomalies += 1;
+            self.record_anomaly("cut_after");
             return false;
         }
         if after < self.commit_mem {
-            self.counters.anomalies += 1;
+            self.record_anomaly("cut_after");
             debug_assert!(
                 after >= self.commit_mem,
                 "cut after {after} falls below memory commit point {}",
@@ -8927,11 +9317,11 @@ impl Replica {
     #[must_use]
     fn truncate(&mut self, after: u64, out: &mut Vec<Output>) -> bool {
         if after < self.commit || (!self.anchored && after < self.recorded_commit()) {
-            self.counters.anomalies += 1;
+            self.record_anomaly("truncate");
             return false;
         }
         if after < self.commit_mem {
-            self.counters.anomalies += 1;
+            self.record_anomaly("truncate");
             debug_assert!(
                 after >= self.commit_mem,
                 "truncation after {after} cuts below memory commit point {}",
@@ -10041,7 +10431,7 @@ impl Replica {
             return;
         };
         if h.view > view {
-            self.counters.anomalies += 1;
+            self.record_anomaly("on_prepare");
             return;
         }
         if !self.follow(now, from, view, out) {
@@ -10052,7 +10442,7 @@ impl Replica {
             BatchMark::Group => {
                 if self.validate_marked_frame(&h, &frame).is_err() {
                     self.counters.marked_refused += 1;
-                    self.counters.anomalies += 1;
+                    self.record_anomaly("on_prepare");
                     return;
                 }
             }
@@ -10069,7 +10459,7 @@ impl Replica {
             || usize::from(want) < self.members.quorum()
             || usize::from(want) > self.members.len()
         {
-            self.counters.anomalies += 1;
+            self.record_anomaly("on_prepare");
             0
         } else if self.memory_acks_active() {
             want
@@ -10137,7 +10527,7 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         if incarnation == 0 && incarnation_at != 0 {
-            self.counters.anomalies += 1;
+            self.record_anomaly("on_start_view");
             return;
         }
         if !self.follow(now, from, view, out) {
@@ -10222,7 +10612,7 @@ impl Replica {
             return;
         }
         if s.matched < self.commit_mem {
-            self.counters.anomalies += 1;
+            self.record_anomaly("declare");
             return;
         }
         // The superblock that takes the view as the log view says where the
@@ -10245,7 +10635,7 @@ impl Replica {
             return;
         }
         if m < self.commit_mem {
-            self.counters.anomalies += 1;
+            self.record_anomaly("declare");
             return;
         }
         if self.log.head() > m {
@@ -10905,7 +11295,7 @@ impl Replica {
             best = greatest(&whole);
         }
         if waiver_cause.is_some() && best.1.incarnation == u32::MAX {
-            self.counters.anomalies += 1;
+            self.record_anomaly("choose");
             self.wait_reason = Some("incarnation number has reached its maximum");
             return;
         }
@@ -10915,7 +11305,7 @@ impl Replica {
         }
         let commit = got.iter().map(|(_, d)| d.commit).max().unwrap_or(0);
         if commit > best.1.head {
-            self.counters.anomalies += 1;
+            self.record_anomaly("choose");
         }
         let waiver = waiver_cause.map(|cause| IncarnationWaiver {
             cause,
@@ -10967,12 +11357,12 @@ impl Replica {
                 return;
             }
         } else if self.log.head() != inst.head {
-            self.counters.anomalies += 1;
+            self.record_anomaly("finish_install");
             return;
         }
         let has_waiver = inst.waiver.is_some();
         if inst.head < self.commit || (!has_waiver && inst.head < self.commit_mem) {
-            self.counters.anomalies += 1;
+            self.record_anomaly("finish_install");
             return;
         }
         if self.log.head() > inst.head {
@@ -11003,7 +11393,7 @@ impl Replica {
                 return;
             }
             let Some(boundary_hash) = self.log.hash_at(inst.head) else {
-                self.counters.anomalies += 1;
+                self.record_anomaly("finish_install");
                 return;
             };
             if boundary_hash != inst.head_hash {
@@ -11029,7 +11419,7 @@ impl Replica {
                     ts
                 } else {
                     if !w.reading_time {
-                        self.counters.anomalies += 1;
+                        self.record_anomaly("finish_install");
                         self.wait_reason = Some("missing snapshot time at incarnation boundary");
                         if let Some(wm) = self.install.as_mut().and_then(|i| i.waiver.as_mut()) {
                             wm.reading_time = true;
@@ -11039,7 +11429,7 @@ impl Replica {
                 }
             } else {
                 let Some(idx) = self.log.index_holding(inst.head) else {
-                    self.counters.anomalies += 1;
+                    self.record_anomaly("finish_install");
                     return;
                 };
                 let e = self.log.get(idx);
@@ -11055,7 +11445,7 @@ impl Replica {
                 {
                     let Some(ts) = Self::last_record_timestamp(frame) else {
                         if !w.reading_time {
-                            self.counters.anomalies += 1;
+                            self.record_anomaly("finish_install");
                             self.wait_reason = Some("boundary batch has no valid record timestamp");
                             if let Some(wm) = self.install.as_mut().and_then(|i| i.waiver.as_mut())
                             {
@@ -11096,11 +11486,11 @@ impl Replica {
                 return;
             }
             let Some(next_inc) = cur_inc.checked_add(1) else {
-                self.counters.anomalies += 1;
+                self.record_anomaly("finish_install");
                 return;
             };
             let Some(inc_first) = inst.head.checked_add(1) else {
-                self.counters.anomalies += 1;
+                self.record_anomaly("finish_install");
                 return;
             };
             let decided_at = self.wall_ms;
@@ -11121,16 +11511,16 @@ impl Replica {
             )
             .is_err()
             {
-                self.counters.anomalies += 1;
+                self.record_anomaly("finish_install");
                 return;
             }
             let frame = Bytes::from(buf);
             let Ok((h, mark)) = decode_replica_batch_header_mark(&frame) else {
-                self.counters.anomalies += 1;
+                self.record_anomaly("finish_install");
                 return;
             };
             if !mark.is_incarnation() {
-                self.counters.anomalies += 1;
+                self.record_anomaly("finish_install");
                 return;
             }
             if commit > self.commit {
@@ -11231,7 +11621,7 @@ impl Replica {
         self.counters.recoveries += 1;
         self.pending_mark = None;
         if self.pair_recovery.is_some() {
-            self.transfer = None;
+            self.drop_transfer();
         }
         if self.member_role == MemberRole::Member && self.members.len() == 1 {
             // A single member has no peer to recover from and must stay idle.
@@ -11370,7 +11760,7 @@ impl Replica {
             return;
         };
         if incarnation == 0 && incarnation_at != 0 {
-            self.counters.anomalies += 1;
+            self.record_anomaly("on_recovery_response");
             return;
         }
         let is_v2 = !self.v1_peers.contains(&from);
@@ -11452,7 +11842,7 @@ impl Replica {
         {
             if !rec.low_view_noted {
                 rec.low_view_noted = true;
-                self.counters.anomalies += 1;
+                self.record_anomaly("on_recovery_response");
             }
             return;
         }
@@ -11510,7 +11900,7 @@ impl Replica {
             || (self.record.epoch > 0 && (head < self.record.q || commit < self.record.q))
             || (head == self.log.base() && self.log.base_hash().is_some_and(|bh| bh != head_hash))
         {
-            self.counters.anomalies += 1;
+            self.record_anomaly("on_pair_recovery_response");
             return;
         }
         if let Some(rec) = self.recorded.as_mut()
@@ -11518,7 +11908,7 @@ impl Replica {
         {
             if !rec.low_view_noted {
                 rec.low_view_noted = true;
-                self.counters.anomalies += 1;
+                self.record_anomaly("on_pair_recovery_response");
             }
             return;
         }
@@ -11654,7 +12044,7 @@ impl Replica {
             return;
         }
         if pr.head < self.commit.max(self.commit_mem) {
-            self.counters.anomalies += 1;
+            self.record_anomaly("finish_pair_recovery");
             return;
         }
         if self.log.head() > pr.head {
@@ -11687,7 +12077,7 @@ impl Replica {
                 self.commit
             };
         if self.log.hash_at(next_commit).is_none() || self.log.base_hash().is_none() {
-            self.counters.anomalies += 1;
+            self.record_anomaly("finish_pair_recovery");
             return;
         }
         if next_commit > self.commit {
@@ -11908,7 +12298,7 @@ impl Replica {
             }
             let head = self.log.head();
             if first != head + 1 || self.log.hash_at(head) != Some(h.parent) {
-                self.counters.anomalies += 1;
+                self.record_anomaly("append_arrived");
                 return;
             }
             if !self.anchored {
@@ -11995,7 +12385,7 @@ impl Replica {
         let last = h.last().0;
         if mark.is_control() && h.count != 1 {
             self.counters.marked_refused += 1;
-            self.counters.anomalies += 1;
+            self.record_anomaly("take_header");
             return false;
         }
         // In epoch K > 0, the batch covering `record.q` MUST be the exact marked
@@ -12009,7 +12399,7 @@ impl Replica {
                 || hash != self.record.hash)
         {
             self.counters.marked_refused += 1;
-            self.counters.anomalies += 1;
+            self.record_anomaly("take_header");
             return false;
         }
         let Some((want_empty, matched, source)) = self
@@ -12035,12 +12425,12 @@ impl Replica {
         });
         if !mark.is_incarnation() && (open_in_log || open_in_want) {
             self.counters.marked_refused += 1;
-            self.counters.anomalies += 1;
+            self.record_anomaly("take_header");
             return false;
         }
         if want_empty && first <= self.log.head() {
             let Some(i) = self.log.index_starting(first) else {
-                self.counters.anomalies += 1;
+                self.record_anomaly("take_header");
                 return false;
             };
             let e = self.log.get(i);
@@ -12078,7 +12468,7 @@ impl Replica {
                     return true;
                 }
                 // A committed batch that differs from the source's.
-                self.counters.anomalies += 1;
+                self.record_anomaly("take_header");
                 return false;
             }
             if first > self.commit && self.may_be(i, &h) {
@@ -12091,7 +12481,7 @@ impl Replica {
             let allow_inc_cut =
                 mark.is_incarnation() || self.install.as_ref().is_some_and(|i| i.waiver.is_some());
             if matched < self.commit_mem && !allow_inc_cut {
-                self.counters.anomalies += 1;
+                self.record_anomaly("take_header");
                 return false;
             }
             let cut_ok = if allow_inc_cut {
@@ -12302,6 +12692,7 @@ impl Replica {
         inc_body: Option<IncarnationBody>,
         frame: Bytes,
         view: u64,
+        from_peer: Option<u16>,
         done: bool,
         out: &mut Vec<Output>,
     ) {
@@ -12317,7 +12708,7 @@ impl Replica {
                 let allow_inc_cut = mark.is_incarnation()
                     || self.install.as_ref().is_some_and(|i| i.waiver.is_some());
                 if first.saturating_sub(1) < self.commit_mem && !allow_inc_cut {
-                    self.counters.anomalies += 1;
+                    self.record_anomaly("written_over");
                     return;
                 }
                 if allow_inc_cut {
@@ -12354,6 +12745,12 @@ impl Replica {
         self.learner_named_marks.remove(&h.first.0);
         let _ = self.note_frame_fences(first, &frame);
         self.counters.repaired += 1;
+        self.push_event(ReplicaEvent::BatchRepaired {
+            first_lsn: first,
+            last_lsn: last,
+            view: h.view,
+            from_peer,
+        });
         if self.sync.as_ref().is_some_and(|s| s.exact) {
             self.wait_on(now);
         }
@@ -12371,6 +12768,7 @@ impl Replica {
         mark: BatchMark,
         frame: Bytes,
         view: u64,
+        from_peer: Option<u16>,
         done: bool,
         out: &mut Vec<Output>,
     ) {
@@ -12406,6 +12804,12 @@ impl Replica {
             self.note_learner_mark(first, mark.is_group(), &frame);
             self.remember(first, hash, frame);
             self.counters.repaired += 1;
+            self.push_event(ReplicaEvent::BatchRepaired {
+                first_lsn: first,
+                last_lsn: last,
+                view: h.view,
+                from_peer,
+            });
         } else if view == self.view && self.check_header_against_recorded(&mh) {
             if mark.is_incarnation() && !self.verify_and_record_incarnation(&h, &frame, out) {
                 return;
@@ -12446,7 +12850,7 @@ impl Replica {
         };
         if first == shown + 1 {
             if h.parent != shown_hash {
-                self.counters.anomalies += 1;
+                self.record_anomaly("offer");
                 return;
             }
             if !self.take_header(now, mh, out) {
@@ -12906,7 +13310,7 @@ impl Replica {
             BatchMark::Group => {
                 if self.validate_marked_frame(&h, &frame).is_err() {
                     self.counters.marked_refused += 1;
-                    self.counters.anomalies += 1;
+                    self.record_anomaly("on_repair");
                     return;
                 }
                 None
@@ -12958,7 +13362,7 @@ impl Replica {
                 if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
                     self.fetch.remove(&first);
                     if first.saturating_sub(1) < self.commit_mem {
-                        self.counters.anomalies += 1;
+                        self.record_anomaly("on_repair");
                         return;
                     }
                     let _ = self.cut_after(first - 1, out);
@@ -12973,7 +13377,7 @@ impl Replica {
                 {
                     return;
                 }
-                self.replace_with_mark(i, h, mark, frame, out);
+                self.replace_with_mark(i, h, mark, frame, Some(from), out);
                 self.drain_repairs(out);
             }
             Kind::Overwrite { view } => {
@@ -13022,6 +13426,7 @@ impl Replica {
                             mark,
                             frame,
                             view,
+                            from_peer: from,
                         },
                         out,
                     );
@@ -13059,6 +13464,7 @@ impl Replica {
                         inc_body,
                         frame,
                         view,
+                        from_peer: from,
                     },
                     out,
                 );
@@ -13097,7 +13503,7 @@ impl Replica {
             if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
                 self.repairs.remove(&first);
                 if first.saturating_sub(1) < self.commit_mem {
-                    self.counters.anomalies += 1;
+                    self.record_anomaly("drain_repairs");
                     continue;
                 }
                 let _ = self.cut_after(first - 1, out);
@@ -13112,7 +13518,7 @@ impl Replica {
                 {
                     return;
                 }
-                self.replace_with_mark(i, mh.header, mh.mark, frame, out);
+                self.replace_with_mark(i, mh.header, mh.mark, frame, None, out);
             }
         }
     }
@@ -13541,7 +13947,7 @@ impl Replica {
             self.repairs.remove(&first);
             self.counters.splits += 1;
         } else if e.hash.is_some_and(|x| x != hash) {
-            self.counters.anomalies += 1;
+            self.record_anomaly("cut_at");
             return;
         }
         self.log.learn(i, hash, None);
@@ -13582,7 +13988,7 @@ impl Replica {
                 self.log.learn(i, hash, Some(h));
                 self.log.set_mark(i, mark);
             } else {
-                self.counters.anomalies += 1;
+                self.record_anomaly("take_run_headers");
                 return;
             }
         }
@@ -13645,9 +14051,15 @@ impl Replica {
                         && (!mh.is_incarnation() || parse_incarnation_batch_body(b).is_ok())
                 });
                 if !good {
+                    let (first_lsn, last_lsn) = (e.first, e.last);
                     self.log.mark_faulty(i);
                     self.held = self.held.min(first - 1);
                     self.counters.found_faulty += 1;
+                    self.push_event(ReplicaEvent::BatchDamaged {
+                        first_lsn,
+                        last_lsn,
+                        reason: "readback_mismatch",
+                    });
                 }
             }
         }
@@ -13738,7 +14150,7 @@ impl Replica {
                 return;
             }
         }
-        self.transfer = Some(Transfer {
+        let prev = self.transfer.replace(Transfer {
             source,
             need,
             id: None,
@@ -13750,7 +14162,12 @@ impl Replica {
             wait_until: now,
             notice: None,
             local_repair: false,
+            pending_write: None,
+            pending_install: None,
+            skipped_held: false,
+            hint_start: None,
         });
+        self.emit_cancel_for_dropped_transfer(prev);
     }
 
     /// Rotates to the next voting peer after a failed local snapshot repair
@@ -13811,6 +14228,10 @@ impl Replica {
             wait_until: now,
             notice: None,
             local_repair: true,
+            pending_write: None,
+            pending_install: None,
+            skipped_held: false,
+            hint_start: None,
         });
     }
 
@@ -13834,6 +14255,9 @@ impl Replica {
             .is_some_and(|(id, local_repair)| {
                 (!local_repair || id.base > base) && self.would_refuse(id.base)
             });
+        let streaming = self.streaming_snapshots;
+        let resumed_hint = self.resumed_transfer_hint;
+        let mut consumed_hint = false;
         let Some(t) = self.transfer.as_mut() else {
             return;
         };
@@ -13864,7 +14288,7 @@ impl Replica {
             || (t.local_repair && (!self.snapshot_needed || local_need == 0))
         {
             // Released or installed since: no longer needed.
-            self.transfer = None;
+            self.drop_transfer();
             return;
         }
         if let (Some(limit), Some(id)) = (limit, t.id)
@@ -13874,7 +14298,7 @@ impl Replica {
             // no snapshot past its commit point (D377).
             let local_repair = t.local_repair;
             self.counters.transfers_restarted += 1;
-            self.transfer = None;
+            self.drop_transfer();
             if local_repair {
                 self.note_snap_repair_retry(now);
             }
@@ -13886,14 +14310,24 @@ impl Replica {
             // refused once installed (DX15136).
             let local_repair = t.local_repair;
             self.counters.transfers_restarted += 1;
-            self.transfer = None;
+            self.drop_transfer();
             if local_repair {
                 self.note_snap_repair_retry(now);
             }
             return;
         }
         let mut writes = Vec::new();
-        if room {
+        let mut stream_write: Option<(SnapId, u64, Bytes)> = None;
+        if streaming {
+            if t.pending_write.is_none()
+                && let Some(id) = t.id
+                && let Some(bytes) = t.ahead.remove(&t.written)
+            {
+                let offset = t.written;
+                t.idle = 0;
+                stream_write = Some((id, offset, bytes));
+            }
+        } else if room {
             while let Some(bytes) = t.ahead.remove(&t.written) {
                 let offset = t.written;
                 t.written += bytes.len() as u64;
@@ -13901,29 +14335,67 @@ impl Replica {
                 writes.push(DiskOp::SnapWrite { offset, bytes });
             }
         }
-        let install = t.id.filter(|id| t.written == id.total && id.total > 0);
+        let install = if streaming {
+            None
+        } else {
+            t.id.filter(|id| t.written == id.total && id.total > 0)
+        };
         if install.is_some() {
             t.installing = true;
         }
         let mut ask = None;
-        if install.is_none() {
+        let write_busy = streaming && (t.pending_write.is_some() || stream_write.is_some());
+        if install.is_none() && !write_busy {
             if let Some((_, at)) = t.asked
                 && now >= at + timeout
             {
                 t.asked = None;
                 t.idle += 1;
             }
+            let ask_window = if streaming && self.member_role != MemberRole::Member {
+                1
+            } else {
+                window
+            };
             let window_done = t
                 .asked
-                .is_some_and(|(from, _)| t.written >= from + window * chunk);
+                .is_some_and(|(from, _)| t.written >= from + ask_window * chunk);
             if (t.asked.is_none() || window_done) && now >= t.wait_until && t.idle < TRANSFER_TRIES
             {
-                let snap_lsn = t.id.map_or(0, |id| id.lsn);
-                t.asked = Some((t.written, now));
-                ask = Some((t.source, snap_lsn, t.written));
+                let (snap_lsn, ask_off) = if let Some(id) = t.id {
+                    (id.lsn, t.written)
+                } else if streaming
+                    && let Some((hint_lsn, hint_off)) = resumed_hint
+                    && hint_lsn >= base.max(t.need)
+                    && limit.is_none_or(|c| hint_lsn <= c)
+                {
+                    consumed_hint = true;
+                    t.hint_start = Some((hint_lsn, hint_off));
+                    (hint_lsn, hint_off)
+                } else {
+                    (0, t.written)
+                };
+                t.asked = Some((ask_off, now));
+                ask = Some((t.source, snap_lsn, ask_off));
             }
         }
-        let give_up = install.is_none() && ask.is_none() && t.idle >= TRANSFER_TRIES;
+        let give_up = install.is_none() && !write_busy && ask.is_none() && t.idle >= TRANSFER_TRIES;
+        if consumed_hint {
+            self.resumed_transfer_hint = None;
+        }
+        if let Some((id, offset, bytes)) = stream_write {
+            let expected_end = offset.saturating_add(bytes.len() as u64);
+            let req_id = self.alloc_snap_req_id();
+            if let Some(t) = self.transfer.as_mut() {
+                t.pending_write = Some((req_id, expected_end));
+            }
+            self.snap_ops.push(SnapOp::Write {
+                req_id,
+                id,
+                offset,
+                bytes,
+            });
+        }
         for op in writes {
             self.issue(op, Pending::SnapWrite, out);
         }
@@ -13938,8 +14410,8 @@ impl Replica {
             self.send(to, Body::SnapRequest { snap_lsn, offset }, out);
         }
         if give_up {
-            // Its sender stopped answering: whatever needs the snapshot
-            // asks again, of the peer it then follows.
+            // Its sender stopped answering: leave staging state on disk so the
+            // next peer can resume from already-verified bytes and runs.
             let local_repair = self.transfer.as_ref().is_some_and(|t| t.local_repair);
             self.counters.transfers_restarted += 1;
             self.transfer = None;
@@ -13985,12 +14457,21 @@ impl Replica {
             // peer once for its newest snapshot.
             if let Some(cur) = t.id {
                 if id.lsn == 0 || cur.lsn == id.lsn {
+                    let exempt_wait = self.streaming_snapshots && t.skipped_held;
                     self.counters.transfers_restarted += 1;
                     t.id = None;
                     t.written = 0;
                     t.ahead.clear();
                     t.asked = None;
-                    t.wait_until = now + self.cfg.request_timeout;
+                    t.pending_write = None;
+                    t.pending_install = None;
+                    t.skipped_held = false;
+                    t.hint_start = None;
+                    t.wait_until = if exempt_wait {
+                        now
+                    } else {
+                        now + self.cfg.request_timeout
+                    };
                 }
             } else {
                 let members = t
@@ -14012,6 +14493,9 @@ impl Replica {
                 t.written = 0;
                 t.ahead.clear();
                 t.asked = None;
+                t.pending_write = None;
+                t.pending_install = None;
+                t.hint_start = None;
                 t.wait_until = now + self.cfg.request_timeout;
             }
             return;
@@ -14040,14 +14524,23 @@ impl Replica {
                     // past it (DX15136).
                     let local_repair = t.local_repair;
                     self.counters.transfers_restarted += 1;
-                    self.transfer = None;
+                    self.drop_transfer();
                     if local_repair {
                         self.note_snap_repair_retry(now);
                     }
                     return;
                 }
                 t.id = Some(id);
-                t.written = 0;
+                if let Some((hint_lsn, hint_off)) = t.hint_start.take()
+                    && hint_lsn == id.lsn
+                    && hint_off < id.total
+                    && offset >= hint_off
+                {
+                    t.written = hint_off;
+                    t.skipped_held = hint_off > 0;
+                } else {
+                    t.written = 0;
+                }
                 t.ahead.clear();
             }
             Some(cur) if cur != id => return,
@@ -14135,24 +14628,45 @@ impl Replica {
         }
         let chunk = self.cfg.snapshot_chunk as u64;
         for k in 0..self.cfg.snapshot_window as u64 {
-            if !self.can_serve_disk(from, disk_member) {
+            if !self.can_serve_snap_read(from, disk_member) {
                 break;
             }
             self.serving += 1;
             self.account_non_member_read(from, disk_member);
             let at = offset + k * chunk;
-            let op = DiskOp::SnapRead {
-                lsn,
-                offset: at,
-                len: self.cfg.snapshot_chunk,
-            };
-            let pending = Pending::SnapRead {
-                to: from,
-                lsn,
-                offset: at,
-                non_member: !disk_member,
-            };
-            self.issue(op, pending, out);
+            if self.streaming_snapshots {
+                let req_id = self.alloc_snap_req_id();
+                self.snap_reads.insert(
+                    req_id,
+                    PendingSnapRead {
+                        to: from,
+                        lsn,
+                        offset: at,
+                        non_member: !disk_member,
+                    },
+                );
+                self.snap_ops.push(SnapOp::Read {
+                    req_id,
+                    to: from,
+                    lsn,
+                    offset: at,
+                    len: self.cfg.snapshot_chunk,
+                    non_member: !disk_member,
+                });
+            } else {
+                let op = DiskOp::SnapRead {
+                    lsn,
+                    offset: at,
+                    len: self.cfg.snapshot_chunk,
+                };
+                let pending = Pending::SnapRead {
+                    to: from,
+                    lsn,
+                    offset: at,
+                    non_member: !disk_member,
+                };
+                self.issue(op, pending, out);
+            }
         }
     }
 
@@ -14291,7 +14805,7 @@ impl Replica {
             return;
         }
         if self.member_role == MemberRole::Retired || self.adopting.is_some() {
-            self.transfer = None;
+            self.drop_transfer();
             return;
         }
         let (notice, local_repair) = match self.transfer.take() {
@@ -14347,7 +14861,7 @@ impl Replica {
             // A committed batch (or memory-committed batch in the same
             // incarnation) after the base whose chain does not reach it: the
             // logs differ at a committed position.
-            self.counters.anomalies += 1;
+            self.record_anomaly("installed");
             return;
         }
         if !follows && self.commit_mem > id.base && allow_cross_inc {
@@ -14536,7 +15050,7 @@ impl Replica {
         if ((!follows && head > id.base) || can_r4)
             && (self.commit > id.base || (self.commit_mem > id.base && !allow_cross_inc))
         {
-            self.counters.anomalies += 1;
+            self.record_anomaly("install_cross_epoch");
             return;
         }
         if !follows && self.commit_mem > id.base && allow_cross_inc {
@@ -15247,8 +15761,14 @@ impl Replica {
     }
 
     fn mark_open_entry_faulty(&mut self, idx: usize, first: u64) {
+        let last_lsn = self.log.get(idx).last;
         if self.log.mark_faulty(idx) {
             self.counters.found_faulty += 1;
+            self.push_event(ReplicaEvent::BatchDamaged {
+                first_lsn: first,
+                last_lsn,
+                reason: "open_entry_faulty",
+            });
         }
         self.held = self.held.min(first.saturating_sub(1));
         self.cache.remove(&first);
@@ -16952,5 +17472,257 @@ mod tests {
         assert_eq!(p.without_primary_since(), None);
         b.member_role = MemberRole::Retired;
         assert_eq!(b.without_primary_since(), None);
+    }
+
+    #[test]
+    fn streaming_snapshots_skip_rewind_and_install_bypass_disk_fifo() {
+        let mut cfg = Config::new(CLUSTER, 0, 1, 3, 42);
+        cfg.snapshot_chunk = 16;
+        cfg.snapshot_window = 2;
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 0,
+                voted_view: 0,
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("replica starts");
+        r.set_streaming_snapshots(true);
+        r.ops.clear();
+        out.clear();
+        let mut snaps = Vec::new();
+
+        r.want_snapshot(10, 0, 50);
+        r.transfer_progress(10, &mut out);
+        assert!(
+            r.ops.is_empty(),
+            "streaming mode must not touch log DiskOp FIFO"
+        );
+        let id = SnapId {
+            lsn: 60,
+            total: 128,
+            base: 50,
+            base_hash: 0xabc,
+        };
+        let chunk0 = Bytes::from_static(&[1u8; 16]);
+        let chunk1 = Bytes::from_static(&[2u8; 16]);
+        r.on_install_snap(11, 0, id, 0, crc32c(&chunk0), chunk0.clone());
+        r.on_install_snap(11, 0, id, 16, crc32c(&chunk1), chunk1);
+        r.transfer_progress(12, &mut out);
+        r.take_snap_ops(&mut snaps);
+        assert_eq!(snaps.len(), 1);
+        let write_req = match &snaps[0] {
+            SnapOp::Write {
+                req_id,
+                id: got,
+                offset: 0,
+                bytes,
+            } => {
+                assert_eq!(*got, id);
+                assert_eq!(*bytes, chunk0);
+                *req_id
+            }
+            other => panic!("expected SnapOp::Write, got {other:?}"),
+        };
+        assert!(r.ops.is_empty());
+
+        // Jump forward over already-held runs (16..96): stale chunk at 16 must be dropped.
+        snaps.clear();
+        out.clear();
+        r.snap_done(
+            13,
+            SnapDone::Written {
+                req_id: write_req,
+                id,
+                outcome: SnapWriteOutcome::NeedOffset {
+                    next_offset: 96,
+                    skipped_bytes: 80,
+                },
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Output::Send {
+                to: 0,
+                message: Message {
+                    body: Body::SnapRequest {
+                        snap_lsn: 60,
+                        offset: 96
+                    },
+                    ..
+                }
+            }
+        )));
+        let t = r.transfer.as_ref().expect("transfer active");
+        assert!(t.skipped_held);
+        assert!(t.ahead.is_empty());
+
+        // Feed chunk at 96 -> ReadyToInstall -> SnapOp::Install.
+        out.clear();
+        let chunk96 = Bytes::from_static(&[3u8; 16]);
+        r.on_install_snap(14, 0, id, 96, crc32c(&chunk96), chunk96);
+        r.transfer_progress(14, &mut out);
+        r.take_snap_ops(&mut snaps);
+        let write_req2 = match &snaps[0] {
+            SnapOp::Write {
+                req_id, offset: 96, ..
+            } => *req_id,
+            other => panic!("expected SnapOp::Write at 96, got {other:?}"),
+        };
+        snaps.clear();
+        out.clear();
+        r.snap_done(
+            15,
+            SnapDone::Written {
+                req_id: write_req2,
+                id,
+                outcome: SnapWriteOutcome::ReadyToInstall,
+            },
+            &mut out,
+        );
+        r.take_snap_ops(&mut snaps);
+        let install_req = match &snaps[0] {
+            SnapOp::Install { req_id, id: got } => {
+                assert_eq!(*got, id);
+                *req_id
+            }
+            other => panic!("expected SnapOp::Install, got {other:?}"),
+        };
+
+        // Install verification failure rewinds to offset 48.
+        snaps.clear();
+        out.clear();
+        r.snap_done(
+            16,
+            SnapDone::Installed {
+                req_id: install_req,
+                id,
+                outcome: SnapInstallOutcome::Rewind { next_offset: 48 },
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Output::Send {
+                to: 0,
+                message: Message {
+                    body: Body::SnapRequest {
+                        snap_lsn: 60,
+                        offset: 48
+                    },
+                    ..
+                }
+            }
+        )));
+        let t = r.transfer.as_ref().expect("transfer still active");
+        assert!(!t.installing);
+        assert_eq!(t.written, 48);
+    }
+
+    #[test]
+    fn streaming_snapshots_refused_keeps_staging_and_step_up_cancels() {
+        let mut cfg = Config::new(CLUSTER, 0, 1, 3, 43);
+        cfg.snapshot_chunk = 16;
+        cfg.snapshot_window = 2;
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 0,
+                voted_view: 0,
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("replica starts");
+        r.set_streaming_snapshots(true);
+        out.clear();
+        let mut snaps = Vec::new();
+        let id = SnapId {
+            lsn: 40,
+            total: 64,
+            base: 32,
+            base_hash: 0x555,
+        };
+        let chunk = Bytes::from_static(&[9u8; 16]);
+
+        // Transient Refused keeps staging metadata (no CancelReceive emitted).
+        r.want_snapshot(10, 0, 32);
+        r.on_install_snap(10, 0, id, 0, crc32c(&chunk), chunk.clone());
+        r.transfer_progress(10, &mut out);
+        r.take_snap_ops(&mut snaps);
+        let req1 = match &snaps[0] {
+            SnapOp::Write { req_id, .. } => *req_id,
+            other => panic!("expected SnapOp::Write, got {other:?}"),
+        };
+        snaps.clear();
+        out.clear();
+        r.snap_done(
+            11,
+            SnapDone::Written {
+                req_id: req1,
+                id,
+                outcome: SnapWriteOutcome::Refused,
+            },
+            &mut out,
+        );
+        r.take_snap_ops(&mut snaps);
+        assert!(snaps.is_empty(), "Refused must not emit CancelReceive");
+        assert!(r.transfer.is_none());
+
+        // Resumed transfer hint jumps initial request offset directly to 32.
+        r.set_resumed_transfer_hint(40, 32);
+        r.want_snapshot(20, 0, 32);
+        r.transfer_progress(20, &mut out);
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Output::Send {
+                to: 0,
+                message: Message {
+                    body: Body::SnapRequest {
+                        snap_lsn: 40,
+                        offset: 32
+                    },
+                    ..
+                }
+            }
+        )));
+        r.on_install_snap(21, 0, id, 32, crc32c(&chunk), chunk);
+        assert_eq!(r.transfer.as_ref().unwrap().written, 32);
+        assert!(r.transfer.as_ref().unwrap().skipped_held);
+
+        // Lost round after skipping held runs is exempt from request_timeout backoff.
+        r.on_install_snap(
+            22,
+            0,
+            SnapId {
+                lsn: 40,
+                total: 0,
+                base: 0,
+                base_hash: 0,
+            },
+            0,
+            0,
+            Bytes::new(),
+        );
+        assert_eq!(r.transfer.as_ref().unwrap().wait_until, 22);
+
+        // Step-up to primary with id.lsn > commit cancels and emits CancelReceive (D377).
+        r.transfer.as_mut().unwrap().id = Some(id);
+        r.status = Status::Normal;
+        r.view = 1; // replica 1 is primary of view 1 in a 3-node group
+        r.commit = 10;
+        r.transfer_progress(23, &mut out);
+        r.take_snap_ops(&mut snaps);
+        assert_eq!(snaps, vec![SnapOp::CancelReceive]);
+        assert!(r.transfer.is_none());
     }
 }

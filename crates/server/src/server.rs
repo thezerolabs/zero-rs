@@ -27,7 +27,10 @@ use zr_http::HttpBinding;
 use zr_io::{Clock, SystemClock};
 #[cfg(feature = "latency-breakdown")]
 use zr_runtime::{AtomicLatencyBreakdown, LatencyBreakdown};
-use zr_runtime::{EdgePort, ResidentClose, ResidentHandle, Runtime};
+use zr_runtime::{
+    EdgePort, EventKind, EventLevel, EventSink, EventSinkHandle, OperationalEvent, ResidentClose,
+    ResidentHandle, Runtime,
+};
 use zr_transport::{ClientAuth, ClientCerts, QuicEndpoint, QuicGroup, ServerCerts, rustls};
 use zr_web::{PlainBinding, Router};
 
@@ -153,6 +156,11 @@ pub(crate) struct Shared {
     pub(crate) resident_health: Arc<[Mutex<Option<String>>]>,
     /// Count of attached connections currently lent by each edge thread.
     pub(crate) edge_lent: Arc<[AtomicUsize]>,
+    /// Local node ID when running in a replication group (`None` standalone).
+    pub(crate) node_id: Option<u64>,
+    /// Optional structured operational event sink (inherited from `Runtime`
+    /// unless overridden on `ServerBuilder` or `ServerConfig`).
+    pub(crate) event_sink: Option<Arc<dyn EventSink>>,
     /// The number of the last change sent to the checks. Held while a
     /// change is put into every edge's inbox, so that changes reach the
     /// edges in one order, the order of their numbers.
@@ -160,6 +168,55 @@ pub(crate) struct Shared {
     /// What a test of this crate has switched on.
     #[cfg(test)]
     pub(crate) faults: Faults,
+}
+
+impl Shared {
+    #[inline]
+    pub(crate) fn emit_event(
+        &self,
+        level: EventLevel,
+        partition: Option<u32>,
+        kind: EventKind<'_>,
+    ) {
+        if let Some(sink) = &self.event_sink {
+            sink.emit(&OperationalEvent::now(level, self.node_id, partition, kind));
+        }
+    }
+
+    fn emit_local_admin<T, E: fmt::Display>(&self, action: &'static str, result: &Result<T, E>) {
+        if self.event_sink.is_none() {
+            return;
+        }
+        match result {
+            Ok(_) => self.emit_event(
+                EventLevel::Info,
+                None,
+                EventKind::AdminAction {
+                    principal: "local_api",
+                    peer: None,
+                    action,
+                    accepted: true,
+                    status: 200,
+                    detail: "ok",
+                },
+            ),
+            Err(err) => {
+                let detail = err.to_string();
+                self.emit_event(
+                    EventLevel::Warn,
+                    None,
+                    EventKind::AdminAction {
+                        principal: "local_api",
+                        peer: None,
+                        action,
+                        accepted: false,
+                        status: 500,
+                        detail: &detail,
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// Faults a test of this crate can switch on in a running server, and what
@@ -779,6 +836,7 @@ pub struct ServerBuilder<'r, A: App> {
     enable_uring_recv: bool,
     uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig,
     ingress_shedder: Option<crate::ingress_shed::EdgeIngressShedder>,
+    event_sink_override: Option<EventSinkHandle>,
 }
 
 impl<'r, A: App> ServerBuilder<'r, A> {
@@ -1064,6 +1122,15 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// edge threads and partition residents.
     pub fn ingress_shedder(mut self, shedder: crate::ingress_shed::EdgeIngressShedder) -> Self {
         self.ingress_shedder = Some(shedder);
+        self
+    }
+
+    /// Overrides the structured operational event sink for this server.
+    ///
+    /// By default, [`Server::builder`] inherits the runtime's event sink; pass
+    /// [`zr_runtime::NoopEventSink`] to suppress server events independently.
+    pub fn event_sink(mut self, sink: impl EventSink) -> Self {
+        self.event_sink_override = Some(EventSinkHandle::new(sink));
         self
     }
 
@@ -1618,6 +1685,18 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             .admin_listeners
             .iter()
             .any(|&at| !config.listeners[at].addr.ip().is_loopback());
+        let event_sink = self
+            .event_sink_override
+            .as_ref()
+            .map(|h| h.as_arc().cloned())
+            .unwrap_or_else(|| {
+                config
+                    .event_sink
+                    .as_arc()
+                    .cloned()
+                    .or_else(|| self.runtime.event_sink().cloned())
+            });
+        let node_id = self.peer.as_ref().map(|p| u64::from(p.me()));
         let admin_local = if has_local_admin {
             admin
                 .as_ref()
@@ -1628,6 +1707,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                         runtime.clone(),
                         config.admin_token.clone(),
                         false,
+                        node_id,
+                        event_sink.clone(),
                     );
                     Arc::new(binding) as Arc<dyn HttpBinding>
                 })
@@ -1639,7 +1720,14 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 .as_ref()
                 .zip(admin_runtime.as_ref())
                 .map(|(admin, runtime)| {
-                    let binding = AdminBinding::new(admin.clone(), runtime.clone(), None, true);
+                    let binding = AdminBinding::new(
+                        admin.clone(),
+                        runtime.clone(),
+                        None,
+                        true,
+                        node_id,
+                        event_sink.clone(),
+                    );
                     Arc::new(binding) as Arc<dyn HttpBinding>
                 })
         } else {
@@ -1719,6 +1807,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             resident_breakdown,
             resident_health,
             edge_lent,
+            node_id,
+            event_sink,
             #[cfg(test)]
             faults: Faults::default(),
             config,
@@ -2169,6 +2259,7 @@ impl Server {
                 zr_io::uring_buf_ring::DEFAULT_BUF_SIZE,
             ),
             ingress_shedder: None,
+            event_sink_override: None,
         }
     }
 
@@ -2350,7 +2441,9 @@ impl Server {
     /// A server started without a certificate has none to reload, and
     /// refuses.
     pub fn reload_tls(&self, tls: TlsSettings) -> Result<bool, ServerError> {
-        self.certificates.reload_tls(tls)
+        let res = self.certificates.reload_tls(tls);
+        self.shared.emit_local_admin("reload_tls", &res);
+        res
     }
 
     /// Gives the links to the group that are made from now on `peer`: the
@@ -2366,7 +2459,9 @@ impl Server {
     /// server given no [`PeerTls`], or one whose [`PeerTls`] the links were
     /// not made with.
     pub fn reload_peer_tls(&self, peer: PeerTls) -> Result<bool, ServerError> {
-        self.certificates.reload_peer(peer)
+        let res = self.certificates.reload_peer(peer);
+        self.shared.emit_local_admin("reload_peer_tls", &res);
+        res
     }
 
     /// Reads again every file the server's certificates were read from,
@@ -2381,7 +2476,9 @@ impl Server {
     /// [`ServerConfig::admin_listeners`], asks for the same, done on the
     /// server's admin thread.
     pub fn reload_tls_files(&self) -> Result<bool, ServerError> {
-        self.certificates.reload_files(None, None, None)
+        let res = self.certificates.reload_files(None, None, None);
+        self.shared.emit_local_admin("reload_tls_files", &res);
+        res
     }
 
     /// Why the last few connections closed by a reload were closed, oldest
@@ -2500,7 +2597,9 @@ impl Server {
     /// unwritten ids in `keys` to pass to [`Server::retire_token_keys`] on
     /// partition 0's primary.
     pub fn rotate_token_keys(&self, keys: impl Any + Send + Sync) -> Result<Applied, ChangeError> {
-        self.tokens.rotate_token_keys(Arc::new(keys))
+        let res = self.tokens.rotate_token_keys(Arc::new(keys));
+        self.shared.emit_local_admin("rotate_token_keys", &res);
+        res
     }
 
     /// Reads the token signing keys again through the loader given to
@@ -2510,9 +2609,12 @@ impl Server {
     /// The operator's path, `POST /admin/rotate-token-keys` on a listener of
     /// [`ServerConfig::admin_listeners`], asks for the same, run on `zr-admin`.
     pub fn reload_token_keys(&self) -> Result<Applied, ServerError> {
-        self.tokens
+        let res = self
+            .tokens
             .reload_token_keys()
-            .map_err(|err| ServerError::Config(err.to_string()))
+            .map_err(|err| ServerError::Config(err.to_string()));
+        self.shared.emit_local_admin("reload_token_keys", &res);
+        res
     }
 
     /// Retires the token key ids in `keys` for good in partition 0's log
@@ -2533,7 +2635,9 @@ impl Server {
     /// the key ids still unwritten in `keys`; otherwise as
     /// [`Server::change_checks`].
     pub fn retire_token_keys(&self, keys: &[u32]) -> Result<Applied, ChangeError> {
-        self.tokens.retire_token_keys(keys)
+        let res = self.tokens.retire_token_keys(keys);
+        self.shared.emit_local_admin("retire_token_keys", &res);
+        res
     }
 
     /// Revokes the token with the id `id` on every edge: the token checks
@@ -2563,7 +2667,9 @@ impl Server {
     /// all of them. [`ChangeError::NotWritten`] when partition 0 refused
     /// the record for another reason, such as `NotLeader` on a backup.
     pub fn revoke_token(&self, id: [u8; 16], until: Timestamp) -> Result<Applied, ChangeError> {
-        self.tokens.revoke_token(id, until)
+        let res = self.tokens.revoke_token(id, until);
+        self.shared.emit_local_admin("revoke_token", &res);
+        res
     }
 
     /// Takes the token with the id `id` again on every edge, which ends
@@ -2582,7 +2688,9 @@ impl Server {
     /// [`ChangeError::NotWritten`] when partition 0 refused the record;
     /// otherwise as [`Server::change_checks`].
     pub fn unrevoke_token(&self, id: [u8; 16]) -> Result<Applied, ChangeError> {
-        self.tokens.unrevoke_token(id)
+        let res = self.tokens.unrevoke_token(id);
+        self.shared.emit_local_admin("unrevoke_token", &res);
+        res
     }
 
     /// Stops taking connections, tells every open connection to drain at once
@@ -2622,7 +2730,18 @@ impl Server {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if health.dead.is_none() {
-                    health.dead = Some("the edge's thread panicked as it ended".to_string());
+                    let reason = "the edge's thread panicked as it ended";
+                    health.dead = Some(reason.to_string());
+                    drop(health);
+                    self.shared.emit_event(
+                        EventLevel::Error,
+                        None,
+                        EventKind::ComponentStopped {
+                            component: "edge",
+                            id: Some(index as u32),
+                            reason,
+                        },
+                    );
                 }
             }
         }

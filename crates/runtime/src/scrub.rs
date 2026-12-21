@@ -2,13 +2,14 @@
 //! of the rate, and what it has done and found, for other threads to read.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use zr_core::{Scrub, ScrubDamage, ScrubStep};
 
 use crate::RuntimeConfig;
+use crate::events::{EventKind, EventLevel, EventSink, OperationalEvent};
 
 /// How much damage a scrub keeps for health to show: the latest found.
 const RECENT_DAMAGE: usize = 16;
@@ -17,9 +18,11 @@ const RECENT_DAMAGE: usize = 16;
 /// whatever the interval: a scrub with nothing to read does not spin.
 const MIN_INTERVAL: Duration = Duration::from_millis(1);
 
+type ScrubEventSink = (Option<u64>, Option<u32>, &'static str, Arc<dyn EventSink>);
+
 /// What a scrub has done and found. Its thread writes it; health and the
 /// partition's counters read it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ScrubCounts {
     /// Passes made.
     pub(crate) passes: AtomicU64,
@@ -29,9 +32,35 @@ pub(crate) struct ScrubCounts {
     pub(crate) damage: AtomicU64,
     /// The latest damage found, oldest first, up to [`RECENT_DAMAGE`].
     found: Mutex<VecDeque<ScrubDamage>>,
+    /// Optional structured event sink metadata (`(node_id, partition, store, sink)`).
+    event_sink: OnceLock<ScrubEventSink>,
+}
+
+impl std::fmt::Debug for ScrubCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScrubCounts")
+            .field("passes", &self.passes)
+            .field("bytes", &self.bytes)
+            .field("damage", &self.damage)
+            .field("found", &self.found)
+            .field("event_sink", &self.event_sink.get().is_some())
+            .finish()
+    }
 }
 
 impl ScrubCounts {
+    /// Binds an operational event sink so detected damage emits
+    /// [`EventKind::StorageDamageDetected`].
+    pub(crate) fn set_event_sink(
+        &self,
+        node_id: Option<u64>,
+        partition: Option<u32>,
+        store: &'static str,
+        sink: Arc<dyn EventSink>,
+    ) {
+        let _ = self.event_sink.set((node_id, partition, store, sink));
+    }
+
     /// The latest damage found, oldest first.
     pub(crate) fn recent(&self) -> Vec<ScrubDamage> {
         self.lock().iter().cloned().collect()
@@ -54,6 +83,10 @@ impl ScrubCounts {
     /// Counts damage found once: by a step, or by the start, in the log's
     /// open.
     pub(crate) fn count_damage(&self, damage: ScrubDamage) {
+        let event_reason = self
+            .event_sink
+            .get()
+            .map(|_| (damage.offset, damage.why.clone()));
         let mut found = self.lock();
         if found.len() == RECENT_DAMAGE {
             found.pop_front();
@@ -61,6 +94,20 @@ impl ScrubCounts {
         found.push_back(damage);
         drop(found);
         self.damage.fetch_add(1, Ordering::Relaxed);
+        if let (Some((node_id, partition, store, sink)), Some((offset, reason))) =
+            (self.event_sink.get(), event_reason.as_ref())
+        {
+            sink.emit(&OperationalEvent::now(
+                EventLevel::Error,
+                *node_id,
+                *partition,
+                EventKind::StorageDamageDetected {
+                    store,
+                    offset: *offset,
+                    reason,
+                },
+            ));
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<ScrubDamage>> {

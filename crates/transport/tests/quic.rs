@@ -1071,3 +1071,602 @@ fn what_a_client_may_have_held_is_charged_to_the_budget_and_refused_past_it() {
         budget.used() == 0
     });
 }
+
+#[test]
+fn connection_and_stream_memory_match_dynamic_model() {
+    let base = QuicConfig::default();
+    assert_eq!(base.connection_memory(), 64 << 10);
+    assert_eq!(base.stream_memory(), 1 << 10);
+
+    let at_512 = QuicConfig {
+        max_bidi_streams: 200,
+        max_uni_streams: 112,
+        ..QuicConfig::default()
+    };
+    assert_eq!(at_512.connection_memory(), 64 << 10);
+
+    let past_512 = QuicConfig {
+        max_bidi_streams: 256,
+        max_uni_streams: 100,
+        ..QuicConfig::default()
+    };
+    assert_eq!(past_512.connection_memory(), (64 << 10) + (612 - 512) * 32);
+}
+
+#[test]
+fn small_exchanges_stay_within_the_local_quantum() {
+    let tls = Tls::new();
+    let config = QuicConfig::default();
+    let (each, stream_mem) = (config.connection_memory(), config.stream_memory());
+    let budget = Budget::new(each + stream_mem + 1024);
+    let mut net = Net::pair(&tls, config.clone(), config);
+    net.ends[SERVER].set_budget(budget.clone(), 0x10b);
+    let (client, server) = establish(&mut net, &tls);
+    assert_eq!(budget.used(), each);
+
+    let up = pattern(8 * 1024, 3);
+    let down = pattern(8 * 1024, 4);
+    exchange(&mut net, client, server, &up, &down);
+    assert_eq!(budget.used(), each);
+    assert_eq!(budget.refused().full, 0);
+}
+
+#[test]
+fn unordered_drain_holds_connection_flow_control_and_charges_dynamic_bytes() {
+    let tls = Tls::new();
+    let config = QuicConfig {
+        stream_receive_window: 24 * 1024,
+        receive_window: 24 * 1024,
+        send_window: 256 * 1024,
+        ..QuicConfig::default()
+    };
+    let (each, stream_mem) = (config.connection_memory(), config.stream_memory());
+    let budget = Budget::new(4 << 20);
+    let mut net = Net::pair(&tls, config.clone(), config);
+    net.ends[SERVER].set_budget(budget.clone(), 0x10b);
+    let (client, server) = establish(&mut net, &tls);
+
+    // Send 1 byte (dropped) followed by as much data as the peer's MAX_DATA
+    // allows while the server never calls `read()`.
+    let stream = net.conn(CLIENT, client).open(StreamKind::Bi).unwrap();
+    assert_eq!(net.conn(CLIENT, client).write(stream, &[0]), Ok(1));
+    net.cut = true;
+    net.flush();
+    net.cut = false;
+
+    let payload = pattern(128 * 1024, 9);
+    let mut sent = 0usize;
+    net.run_for(500 * MS, |net| {
+        if sent < payload.len()
+            && let Ok(n) = net.conn(CLIENT, client).write(stream, &payload[sent..])
+        {
+            sent += n;
+        }
+        net.take(CLIENT);
+        // Server intentionally never reads from `stream`.
+        while let Some(h) = net.ends[SERVER].poll_accept() {
+            net.accepted[SERVER].push(h);
+        }
+        while let Some(h) = net.ends[SERVER].poll_ready() {
+            if let Some(c) = net.ends[SERVER].conn(h) {
+                while c.poll_event().is_some() {}
+            }
+        }
+    });
+    // The client must stay hard-capped at `receive_window` (24 KiB) even
+    // though the server drained unordered into `StreamRecvBuf`.
+    assert!(
+        sent <= 24 * 1024,
+        "client sent {sent} bytes past 24 KiB receive_window without server reading"
+    );
+    assert!(
+        budget.used() > each + stream_mem,
+        "expected dynamic charge above base, got {}",
+        budget.used()
+    );
+
+    // Closing the connection releases every byte back to zero.
+    net.conn(SERVER, server).close(0, b"done");
+    net.run_until("budget released", |net| {
+        net.take(CLIENT);
+        net.take(SERVER);
+        budget.used() == 0
+    });
+}
+
+#[test]
+fn buffered_bytes_release_and_flow_control_advances_once_read() {
+    let tls = Tls::new();
+    let config = QuicConfig {
+        stream_receive_window: 24 * 1024,
+        receive_window: 24 * 1024,
+        send_window: 256 * 1024,
+        ..QuicConfig::default()
+    };
+    let (each, stream_mem) = (config.connection_memory(), config.stream_memory());
+    let budget = Budget::new(4 << 20);
+    let mut net = Net::pair(&tls, config.clone(), config);
+    net.ends[SERVER].set_budget(budget.clone(), 0x10b);
+    let (client, server) = establish(&mut net, &tls);
+
+    // Fill the entire 24 KiB window in order while the server pauses reading.
+    let stream = net.conn(CLIENT, client).open(StreamKind::Bi).unwrap();
+    let up = pattern(64 * 1024, 17);
+    let mut sent = net.conn(CLIENT, client).write(stream, &up).unwrap();
+    assert_eq!(sent, 24 * 1024);
+
+    net.run_for(100 * MS, |net| {
+        if let Ok(n) = net.conn(CLIENT, client).write(stream, &up[sent..]) {
+            sent += n;
+        }
+        net.take(CLIENT);
+        while let Some(h) = net.ends[SERVER].poll_accept() {
+            net.accepted[SERVER].push(h);
+        }
+        while let Some(h) = net.ends[SERVER].poll_ready() {
+            if let Some(c) = net.ends[SERVER].conn(h) {
+                while c.poll_event().is_some() {}
+            }
+        }
+    });
+    assert_eq!(
+        sent,
+        24 * 1024,
+        "MAX_DATA leaked past 24 KiB before app read"
+    );
+    assert!(budget.used() > each + stream_mem);
+
+    // Now drain the stream on the server and let the rest of the 64 KiB arrive.
+    let mut got = Vec::new();
+    let mut finished = false;
+    net.run_until("full 64 KiB transfer after server starts reading", |net| {
+        if sent < up.len() {
+            if let Ok(n) = net.conn(CLIENT, client).write(stream, &up[sent..]) {
+                sent += n;
+            }
+            if sent == up.len() && !finished {
+                net.conn(CLIENT, client).finish(stream).unwrap();
+                finished = true;
+            }
+        }
+        let (chunk, _) = read_available(net.conn(SERVER, server), stream);
+        got.extend_from_slice(&chunk);
+        net.take(CLIENT);
+        net.take(SERVER);
+        got.len() == up.len()
+    });
+    assert!(got == up);
+    assert_eq!(budget.used(), each);
+}
+
+#[test]
+fn adjacent_out_of_order_pieces_coalesce_and_excess_gaps_refuse_stream() {
+    let tls = Tls::new();
+    let config = QuicConfig {
+        stream_receive_window: 256 * 1024,
+        receive_window: 256 * 1024,
+        send_window: 256 * 1024,
+        ..QuicConfig::default()
+    };
+    let (each, stream_mem) = (config.connection_memory(), config.stream_memory());
+    let budget = Budget::new(4 << 20);
+    let mut net = Net::pair(&tls, config.clone(), config);
+    net.ends[SERVER].set_budget(budget.clone(), 0x10b);
+    let (client, server) = establish(&mut net, &tls);
+
+    // Stream 1: 1,500 adjacent 1-byte pieces behind a missing byte 0 coalesce
+    // into one segment well inside the 16 KiB local quantum.
+    let coalesced = net.conn(CLIENT, client).open(StreamKind::Bi).unwrap();
+    assert_eq!(net.conn(CLIENT, client).write(coalesced, &[0]), Ok(1));
+    net.cut = true;
+    net.flush();
+    net.cut = false;
+    for b in 1..=1500u16 {
+        assert_eq!(net.conn(CLIENT, client).write(coalesced, &[b as u8]), Ok(1));
+        net.flush();
+        net.now += net.latency;
+        net.deliver();
+        net.take(SERVER);
+    }
+    assert_eq!(budget.used(), each + stream_mem);
+
+    // Stream 2: 1,025 non-adjacent stride-2 gaps exceed MAX_STREAM_GAPS
+    // (1,024) and cleanly refuse the offending stream while the connection
+    // remains usable. Use a raw quinn-proto client with an uncapped congestion
+    // window so 1,030 odd-offset 1-byte packets can be sent without waiting on
+    // ACKs (mirroring quic_memory.rs).
+    struct Open;
+    impl quinn_proto::congestion::Controller for Open {
+        fn on_congestion_event(
+            &mut self,
+            _: std::time::Instant,
+            _: std::time::Instant,
+            _: bool,
+            _: u64,
+        ) {
+        }
+        fn on_mtu_update(&mut self, _: u16) {}
+        fn window(&self) -> u64 {
+            1 << 40
+        }
+        fn clone_box(&self) -> Box<dyn quinn_proto::congestion::Controller> {
+            Box::new(Open)
+        }
+        fn initial_window(&self) -> u64 {
+            1 << 40
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+    impl quinn_proto::congestion::ControllerFactory for Open {
+        fn build(
+            self: std::sync::Arc<Self>,
+            _: std::time::Instant,
+            _: u16,
+        ) -> Box<dyn quinn_proto::congestion::Controller> {
+            Box::new(Open)
+        }
+    }
+    let mut raw_ep = quinn_proto::Endpoint::new(
+        std::sync::Arc::new(quinn_proto::EndpointConfig::default()),
+        None,
+        false,
+        None,
+    );
+    let crypto = quinn_proto::crypto::rustls::QuicClientConfig::try_from(tls.new_client()).unwrap();
+    let mut client_cfg = quinn_proto::ClientConfig::new(std::sync::Arc::new(crypto));
+    let mut transport = quinn_proto::TransportConfig::default();
+    transport.congestion_controller_factory(std::sync::Arc::new(Open));
+    transport.send_window(4 << 20);
+    transport.initial_rtt(std::time::Duration::from_millis(1));
+    client_cfg.transport_config(std::sync::Arc::new(transport));
+    let raw_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 45_000);
+    let server_addr = net.addrs[SERVER];
+    let server_ip = server_addr.ip();
+    let start_instant = std::time::Instant::now();
+    let (raw_ch, mut raw_conn) = raw_ep
+        .connect(start_instant, client_cfg, server_addr, "localhost")
+        .unwrap();
+    let mut raw_server = None;
+    let mut tx_buf = Vec::new();
+    let mut resp_buf = Vec::new();
+    let mut raw_connected = false;
+    for step in 0..20u64 {
+        let inst = start_instant + std::time::Duration::from_millis(step);
+        let now = net.now + step * MS;
+        while let Some(tx) = raw_conn.poll_transmit(inst, 1, &mut tx_buf) {
+            let data = tx_buf[..tx.size].to_vec();
+            tx_buf.clear();
+            net.ends[SERVER].handle_datagram(now, raw_addr, Some(server_ip), None, &data);
+        }
+        while let Some(h) = net.ends[SERVER].poll_accept() {
+            raw_server = Some(h);
+        }
+        while let Some(tx) = net.ends[SERVER].poll_transmit(now, &mut tx_buf) {
+            let data = tx_buf[tx_buf.len() - tx.len..].to_vec();
+            tx_buf.clear();
+            resp_buf.clear();
+            if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ev)) = raw_ep.handle(
+                inst,
+                server_addr,
+                None,
+                None,
+                bytes::BytesMut::from(&data[..]),
+                &mut resp_buf,
+            ) {
+                raw_conn.handle_event(ev);
+            }
+            while let Some(ev) = raw_conn.poll_endpoint_events() {
+                if let Some(ev) = raw_ep.handle_event(raw_ch, ev) {
+                    raw_conn.handle_event(ev);
+                }
+            }
+        }
+        while let Some(ev) = raw_conn.poll() {
+            if matches!(ev, quinn_proto::Event::Connected) {
+                raw_connected = true;
+            }
+        }
+        net.take(SERVER);
+        if raw_connected
+            && let Some(h) = raw_server
+            && net.ends[SERVER].conn(h).is_some_and(|c| c.is_established())
+        {
+            net.now = now;
+            break;
+        }
+    }
+    assert!(raw_connected);
+    let raw_server = raw_server.unwrap();
+    assert!(net.ends[SERVER].conn(raw_server).unwrap().is_established());
+    let gapped = raw_conn.streams().open(quinn_proto::Dir::Bi).unwrap();
+    let mut inst = start_instant + std::time::Duration::from_millis(50);
+    let gapped_id = zr_gateway::StreamId(u64::from(gapped));
+    let mut saw_reset = false;
+    let mut sent_gaps = 0usize;
+    for _ in 0..1_030 {
+        inst += std::time::Duration::from_millis(1);
+        if raw_conn.send_stream(gapped).write(&[0]).is_err() {
+            break;
+        }
+        while raw_conn.poll_transmit(inst, 1, &mut tx_buf).is_some() {
+            tx_buf.clear();
+        }
+        if raw_conn.send_stream(gapped).write(&[1]).is_err() {
+            break;
+        }
+        while let Some(tx) = raw_conn.poll_transmit(inst, 1, &mut tx_buf) {
+            let data = tx_buf[..tx.size].to_vec();
+            tx_buf.clear();
+            sent_gaps += 1;
+            net.ends[SERVER].handle_datagram(net.now, raw_addr, Some(server_ip), None, &data);
+        }
+        for (h, ev) in net.take(SERVER) {
+            if h == raw_server
+                && ev
+                    == (ConnEvent::Reset {
+                        stream: gapped_id,
+                        code: 0x10b,
+                    })
+            {
+                saw_reset = true;
+            }
+        }
+        while net.ends[SERVER]
+            .poll_transmit(net.now, &mut tx_buf)
+            .is_some()
+        {
+            tx_buf.clear();
+        }
+    }
+    assert!(
+        saw_reset,
+        "expected Reset(0x10b) after > 1,024 gaps (sent_gaps={sent_gaps})"
+    );
+    assert_eq!(
+        net.conn(SERVER, raw_server).read(gapped_id, &mut [0; 8]),
+        Err(StreamError::Unknown)
+    );
+
+    // Original connection stays healthy for a subsequent stream.
+    exchange(&mut net, client, server, b"still", b"alive");
+}
+
+#[test]
+fn excess_crypto_frames_are_charged_and_refused_past_budget() {
+    let tls = Tls::new();
+    let config = QuicConfig::default();
+    let each = config.connection_memory();
+    // Room for the connection plus a handful of excess CRYPTO frames, far less
+    // than 2,000 frames (which would charge ~560 KiB).
+    let budget = Budget::new(each + 64 * 1024);
+    let mut server = QuicEndpoint::new(config, Some(tls.server.clone()), [7; 32]).unwrap();
+    let to: SocketAddr = "10.0.0.2:4433".parse().unwrap();
+    let from: SocketAddr = "10.0.0.1:40000".parse().unwrap();
+    server.set_local_addr(to);
+    server.set_budget(budget.clone(), 0x10b);
+
+    let dcid = 0x0102_0304_0506_0708_u64.to_be_bytes();
+    let scid = 0x1112_1314_1516_1718_u64.to_be_bytes();
+    let suite =
+        zero_rs_transport::rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .and_then(|s| s.quic_suite())
+            .unwrap();
+    let keys = suite
+        .keys(
+            &dcid,
+            zero_rs_transport::rustls::Side::Client,
+            zero_rs_transport::rustls::quic::Version::V1,
+        )
+        .local;
+    let initial = |pn: u64, frames: &[u8], pad_to: usize| {
+        let mut out = Vec::with_capacity(1472);
+        let len = 4 + frames.len() + 16;
+        out.push(0xc3);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.push(8);
+        out.extend_from_slice(&dcid);
+        out.push(8);
+        out.extend_from_slice(&scid);
+        out.push(0);
+        out.extend_from_slice(&(0x4000 | len as u16).to_be_bytes());
+        let at = out.len();
+        out.extend_from_slice(&(pn as u32).to_be_bytes());
+        let payload = out.len();
+        out.extend_from_slice(frames);
+        let (head, body) = out.split_at_mut(payload);
+        let tag = keys.packet.encrypt_in_place(pn, head, body).unwrap();
+        out.extend_from_slice(tag.as_ref());
+        let sample = out[at + 4..at + 20].to_vec();
+        let (head, number) = out.split_at_mut(at);
+        keys.header
+            .encrypt_in_place(&sample, &mut head[0], &mut number[..4])
+            .unwrap();
+        if out.len() < pad_to {
+            out.resize(pad_to, 0);
+        }
+        out
+    };
+
+    let now = 5 * SEC;
+    server.handle_datagram(now, from, Some(to.ip()), None, &initial(0, &[0x01], 1200));
+    assert_eq!(server.connections(), 1);
+    assert_eq!(budget.used(), each);
+
+    let mut grew = false;
+    let mut refused = false;
+    for offset in 1..=600u16 {
+        let at = 0x4000 | offset;
+        let [hi, lo] = at.to_be_bytes();
+        let pkt = initial(u64::from(offset), &[0x06, hi, lo, 0x01, 0x16], 1200);
+        server.handle_datagram(now, from, Some(to.ip()), None, &pkt);
+        if budget.used() > each {
+            grew = true;
+        }
+        if budget.refused().full > 0 {
+            refused = true;
+            break;
+        }
+    }
+    assert!(grew, "excess CRYPTO frames never grew dynamic charge");
+    assert!(refused, "excess CRYPTO frames never tripped budget refusal");
+    assert!(budget.used() <= each + 64 * 1024);
+}
+
+#[test]
+fn outbound_send_unacked_is_charged_and_released_on_finish_or_reset() {
+    let tls = Tls::new();
+    let config = QuicConfig {
+        receive_window: 256 * 1024,
+        stream_receive_window: 256 * 1024,
+        send_window: 256 * 1024,
+        ..QuicConfig::default()
+    };
+    let (each, stream_mem) = (config.connection_memory(), config.stream_memory());
+    // Room for connection + 1 stream + 16 KiB quantum + 32 KiB extra outbound.
+    let budget = Budget::new(each + stream_mem + 32 * 1024);
+    let mut net = Net::pair(&tls, config.clone(), config);
+    net.ends[SERVER].set_budget(budget.clone(), 0x10b);
+    let (client, server) = establish(&mut net, &tls);
+
+    let stream = net.conn(CLIENT, client).open(StreamKind::Bi).unwrap();
+    assert_eq!(net.conn(CLIENT, client).write(stream, b"go"), Ok(2));
+    net.run_until("server sees and reads stream", |net| {
+        let mut saw = false;
+        net.pump(SERVER, |_, conn, event| {
+            if matches!(event, ConnEvent::Opened { .. } | ConnEvent::Readable { .. }) {
+                let _ = read_available(conn, stream);
+                saw = true;
+            }
+        });
+        saw
+    });
+    assert_eq!(budget.used(), each + stream_mem);
+
+    // Cut the wire so the server's write remains unacknowledged.
+    net.cut = true;
+    let payload = vec![b'z'; 96 * 1024];
+    let first = net.conn(SERVER, server).write(stream, &payload).unwrap();
+    assert_eq!(first, 48 * 1024);
+    assert_eq!(budget.used(), each + stream_mem + 32 * 1024);
+    // Additional write with budget full returns Ok(0) and marks waiting.
+    assert_eq!(net.conn(SERVER, server).write(stream, b"more"), Ok(0));
+    assert!(budget.refused().full >= 1);
+
+    // Resetting the send half frees send_unacked and shrinks dynamic charge.
+    net.conn(SERVER, server).reset(stream, 1);
+    assert_eq!(budget.used(), each + stream_mem);
+    // Stop receiving on stream 1 so its stream charge returns too.
+    net.conn(SERVER, server).stop(stream, 0);
+    assert_eq!(budget.used(), each);
+
+    // Restoring the wire and finishing releases cleanly back to zero on close.
+    net.cut = false;
+    let second = net.conn(CLIENT, client).open(StreamKind::Bi).unwrap();
+    assert_eq!(net.conn(CLIENT, client).write(second, b"ok"), Ok(2));
+    net.conn(CLIENT, client).finish(second).unwrap();
+    let mut at_server = Sink::default();
+    net.run_until("second stream opened", |net| {
+        net.pump(SERVER, |_, conn, event| at_server.on_event(conn, event));
+        at_server.ended.contains(&second.0)
+    });
+    let reply = vec![b'r'; 40 * 1024];
+    assert_eq!(
+        net.conn(SERVER, server).write(second, &reply),
+        Ok(reply.len())
+    );
+    net.conn(SERVER, server).finish(second).unwrap();
+    assert!(budget.used() > each);
+    let mut at_client = Sink::default();
+    net.run_until("server sees Finished ACK", |net| {
+        net.pump(CLIENT, |_, conn, event| at_client.on_event(conn, event));
+        net.take(SERVER);
+        at_client.ended.contains(&second.0) && budget.used() == each
+    });
+}
+
+#[test]
+fn five_thousand_single_stream_clients_fit_in_384_mib_budget() {
+    let tls = Tls::new();
+    let cfg = QuicConfig {
+        receive_window: 256 * 1024,
+        send_window: 256 * 1024,
+        max_bidi_streams: 32,
+        max_uni_streams: 8,
+        retry_above: None,
+        ..QuicConfig::default()
+    };
+    let budget = Budget::with_reserve(1 << 30, 256 << 20).share(384 << 20);
+    let mut server = QuicEndpoint::new(cfg.clone(), Some(tls.server.clone()), [1; 32]).unwrap();
+    let server_addr: SocketAddr = "10.0.0.2:4433".parse().unwrap();
+    server.set_local_addr(server_addr);
+    server.set_budget(budget.clone(), 0x10b);
+    let mut client = QuicEndpoint::new(cfg.clone(), None, [2; 32]).unwrap();
+
+    const CLIENTS: usize = 5_000;
+    let mut now = 5 * SEC;
+    let mut buf = Vec::new();
+    for i in 0..CLIENTS {
+        let from = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(10, 1, (i >> 8) as u8, i as u8)),
+            40_000,
+        );
+        let ch = client
+            .connect(now, tls.client.clone(), server_addr, "localhost")
+            .unwrap();
+        for _ in 0..8 {
+            while let Some(tx) = client.poll_transmit(now, &mut buf) {
+                let data = buf[buf.len() - tx.len..].to_vec();
+                buf.clear();
+                server.handle_datagram(now, from, Some(server_addr.ip()), tx.ecn, &data);
+            }
+            while server.poll_accept().is_some() {}
+            while let Some(tx) = server.poll_transmit(now, &mut buf) {
+                let data = buf[buf.len() - tx.len..].to_vec();
+                buf.clear();
+                client.handle_datagram(now, server_addr, None, tx.ecn, &data);
+            }
+            while let Some(h) = client.poll_ready() {
+                if let Some(c) = client.conn(h) {
+                    while c.poll_event().is_some() {}
+                }
+            }
+            while let Some(h) = server.poll_ready() {
+                if let Some(s) = server.conn(h) {
+                    while s.poll_event().is_some() {}
+                }
+            }
+            now += 1_000;
+        }
+        if let Some(c) = client.conn(ch) {
+            for _ in 0..3 {
+                let s = c.open(StreamKind::Uni).unwrap();
+                let _ = c.write(s, &[0x00]);
+            }
+            let b = c.open(StreamKind::Bi).unwrap();
+            let _ = c.write(b, &[0x01]);
+        }
+        while let Some(tx) = client.poll_transmit(now, &mut buf) {
+            let data = buf[buf.len() - tx.len..].to_vec();
+            buf.clear();
+            server.handle_datagram(now, from, Some(server_addr.ip()), tx.ecn, &data);
+        }
+        while let Some(h) = server.poll_ready() {
+            if let Some(s) = server.conn(h) {
+                while s.poll_event().is_some() {}
+            }
+        }
+        client.remove(ch);
+        while client.poll_transmit(now, &mut buf).is_some() {
+            buf.clear();
+        }
+    }
+    assert_eq!(server.connections(), CLIENTS);
+    assert_eq!(budget.refused().full, 0);
+    assert_eq!(
+        budget.used(),
+        CLIENTS * (cfg.connection_memory() + 4 * cfg.stream_memory())
+    );
+}

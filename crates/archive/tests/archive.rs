@@ -9,20 +9,20 @@ use std::sync::Arc;
 use sha2::{Digest as _, Sha256};
 use zero_rs_archive::{
     Archive, ArchiveConfig, ArchiveError, ArchiveHealth, ArchiveQuota, CutPolicy, DamageKind,
-    Digest, FLAG_LOCAL, FLAG_VERIFIED_REMOTE, GENESIS_DIGEST, GapSpan, HeadComparison,
-    MANIFEST_FILE, MANIFEST_GAP_LEN, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_PAGE_TMP,
-    MANIFEST_SEGMENT_LEN, MANIFEST_TMP, MANIFEST_TRAILER_LEN, MANIFEST_V2_HEADER_LEN,
-    MANIFEST_VERSION_V2, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS, Manifest, MemSecondCopy,
-    RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SEGMENT_MAGIC, SEGMENT_OVERHEAD_LEN,
-    SEGMENT_TRAILER_LEN, SEGMENT_TRAILER_MAGIC, STREAM_READ_BUF_LEN, SealedPrefix, SecondCopy,
-    SecondCopyKey, SegmentHeader, SegmentMeta, compare_heads, decode_manifest,
-    decode_manifest_page, encode_manifest, encode_record_header, encode_segment_header,
-    encode_segment_trailer, hex_digest, manifest_page_file_name, part_file_name, segment_file_name,
-    verify_segment_bytes,
+    Digest, DirSecondCopy, FLAG_LOCAL, FLAG_VERIFIED_REMOTE, GENESIS_DIGEST, GapSpan,
+    HeadComparison, MANIFEST_FILE, MANIFEST_GAP_LEN, MANIFEST_HEADER_LEN, MANIFEST_MAGIC,
+    MANIFEST_PAGE_TMP, MANIFEST_SEGMENT_LEN, MANIFEST_TMP, MANIFEST_TRAILER_LEN,
+    MANIFEST_V2_HEADER_LEN, MANIFEST_VERSION_V2, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS,
+    Manifest, MemSecondCopy, RECORD_HEADER_LEN, RebuildConfig, SEGMENT_HEADER_LEN, SEGMENT_MAGIC,
+    SEGMENT_OVERHEAD_LEN, SEGMENT_TRAILER_LEN, SEGMENT_TRAILER_MAGIC, STREAM_READ_BUF_LEN,
+    SealedPrefix, SecondCopy, SecondCopyKey, SegmentHeader, SegmentMeta, compare_heads,
+    decode_manifest, decode_manifest_page, encode_manifest, encode_record_header,
+    encode_segment_header, encode_segment_trailer, hex_digest, manifest_page_file_name,
+    part_file_name, segment_file_name, verify_segment_bytes,
 };
 use zr_core::record::{RecordView, RecordWriter};
-use zr_core::{IdemKey, Lsn, Position, Timestamp};
-use zr_io::{Dir, Faults, SimClock, SimDisk};
+use zr_core::{IdemKey, Lsn, PartitionId, Position, Timestamp};
+use zr_io::{Dir, Faults, ReadOnlyDir, SimClock, SimDisk};
 
 fn encode_app_record(ts: Timestamp, seq: u64, body_len: usize) -> Vec<u8> {
     let mut out = Vec::new();
@@ -140,6 +140,18 @@ impl SecondCopy for ForgingSecondCopy {
 
     fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {
         self.inner.exists(key)
+    }
+
+    fn list(&self, partition: PartitionId) -> Result<Vec<SecondCopyKey>, ArchiveError> {
+        self.inner.list(partition)
+    }
+
+    fn put_manifest(&self, partition: PartitionId, bytes: &[u8]) -> Result<(), ArchiveError> {
+        self.inner.put_manifest(partition, bytes)
+    }
+
+    fn get_manifest(&self, partition: PartitionId) -> Result<Option<Vec<u8>>, ArchiveError> {
+        self.inner.get_manifest(partition)
     }
 }
 
@@ -761,7 +773,7 @@ fn second_copy_upload_forged_readback_refused_and_safe_eviction() {
     // Tampered remote object caught by verify_archive.
     let mut bad_remote_bytes = remote.get(&key).expect("get");
     bad_remote_bytes[SEGMENT_HEADER_LEN + RECORD_HEADER_LEN] ^= 0x80;
-    remote.put(&key, &bad_remote_bytes).expect("overwrite");
+    assert!(remote.tamper(&key, &bad_remote_bytes));
     let bad_rep = archive.verify_archive(Some(&remote));
     assert!(!bad_rep.is_ok());
     assert_eq!(bad_rep.damage.len(), 1);
@@ -2370,4 +2382,287 @@ fn two_tier_paged_manifest_rolls_over_pages_survives_mid_coalesce_leftovers_and_
     assert_eq!(restored.len(), (total - 1_500 + 1) as usize);
     assert_eq!(restored[0].position.lsn, Lsn(1_500));
     assert_eq!(restored.last().unwrap().position.lsn, Lsn(total));
+}
+
+#[test]
+fn second_copy_worm_listing_manifest_upload_and_key_parsing() {
+    let disk = SimDisk::new(302, SimClock::new(0));
+    let src_dir = disk.dir("src");
+    let sc_dir = disk.dir("sc");
+    let cfg = ArchiveConfig::new(
+        3,
+        7,
+        CutPolicy {
+            max_segment_bytes: 200,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+
+    let mut arch = Archive::open(Arc::clone(&src_dir), cfg).expect("open");
+    for i in 1..=3u64 {
+        arch.append(Lsn(i), Timestamp(i * 10), &[i as u8; 48])
+            .expect("append");
+    }
+
+    let mem = MemSecondCopy::new();
+    let dir_sc = DirSecondCopy::new(Arc::clone(&sc_dir));
+
+    let k1 = arch.copy_and_verify(Lsn(1), &mem).expect("copy 1 mem");
+    let k2 = arch.copy_and_verify(Lsn(2), &mem).expect("copy 2 mem");
+    let k3 = arch.copy_and_verify(Lsn(3), &mem).expect("copy 3 mem");
+    assert_eq!(
+        mem.len(),
+        3,
+        "manifest must not count in MemSecondCopy::len"
+    );
+    assert_eq!(mem.list(3).expect("list mem"), vec![k1, k2, k3]);
+    assert!(mem.list(9).expect("list empty partition").is_empty());
+
+    // Strict key parsing round-trip and rejections.
+    assert_eq!(
+        SecondCopyKey::parse_object_name(&k1.object_name()),
+        Some(k1)
+    );
+    assert!(SecondCopyKey::parse_object_name("p000003/manifest.zrm").is_none());
+    assert!(SecondCopyKey::parse_object_name("p0000003/seg-00000000000000000001-00.zra").is_none());
+    let upper = k1.object_name().replace("a", "A");
+    if upper != k1.object_name() {
+        assert!(SecondCopyKey::parse_object_name(&upper).is_none());
+    }
+
+    // Remote-normalized manifest marks verified_remote entries as local = false.
+    let remote_m_bytes = mem
+        .get_manifest(3)
+        .expect("get_manifest")
+        .expect("manifest uploaded");
+    let remote_m = decode_manifest(&remote_m_bytes).expect("decode remote manifest");
+    assert_eq!(remote_m.segments.len(), 3);
+    assert!(
+        remote_m
+            .segments
+            .iter()
+            .all(|s| !s.local && s.verified_remote)
+    );
+
+    // WORM enforcement on MemSecondCopy: identical re-put ok, differing bytes fail.
+    let seg1_bytes = mem.get(&k1).expect("get seg1");
+    mem.put(&k1, &seg1_bytes).expect("idempotent re-put");
+    let mut bad = seg1_bytes.clone();
+    bad[SEGMENT_HEADER_LEN] ^= 0x01;
+    assert!(matches!(
+        mem.put(&k1, &bad),
+        Err(ArchiveError::SecondCopy(_))
+    ));
+    assert_eq!(mem.get(&k1).expect("unchanged"), seg1_bytes);
+
+    // Same WORM and manifest behavior on DirSecondCopy.
+    for (k, bytes) in [
+        (k1, mem.get(&k1).unwrap()),
+        (k2, mem.get(&k2).unwrap()),
+        (k3, mem.get(&k3).unwrap()),
+    ] {
+        dir_sc.put(&k, &bytes).expect("dir put");
+        dir_sc.put(&k, &bytes).expect("dir idempotent re-put");
+        let mut altered = bytes.clone();
+        altered[SEGMENT_HEADER_LEN] ^= 0x02;
+        assert!(matches!(
+            dir_sc.put(&k, &altered),
+            Err(ArchiveError::SecondCopy(_))
+        ));
+    }
+    assert_eq!(dir_sc.list(3).expect("dir list"), vec![k1, k2, k3]);
+    assert!(dir_sc.list(4).expect("dir list missing").is_empty());
+
+    // Monotonic put_manifest refuses regressing from 3 segments back to 1 segment.
+    let mut stale_arch_dir = disk.dir("stale");
+    let mut stale = Archive::open(Arc::clone(&stale_arch_dir), cfg).expect("open stale");
+    stale
+        .append(Lsn(1), Timestamp(10), &[1u8; 48])
+        .expect("append stale");
+    stale.copy_and_verify(Lsn(1), &dir_sc).expect("copy stale");
+    let stale_bytes = encode_manifest(stale.manifest()).expect("encode stale");
+    dir_sc
+        .put_manifest(3, &remote_m_bytes)
+        .expect("publish full manifest");
+    dir_sc
+        .put_manifest(3, &stale_bytes)
+        .expect("ignore stale manifest");
+    let kept = decode_manifest(&dir_sc.get_manifest(3).expect("get kept").expect("present"))
+        .expect("decode kept");
+    assert_eq!(kept.total_segment_count(), 3);
+
+    // ReadOnlyDir wrapper allows listing and reading without creating subdirs.
+    let ro = DirSecondCopy::new(ReadOnlyDir::wrap(Arc::clone(&sc_dir)));
+    assert_eq!(ro.list(3).expect("ro list"), vec![k1, k2, k3]);
+    assert!(ro.list(99).expect("ro list missing").is_empty());
+    assert!(ro.put(&k1, &bad).is_err());
+    stale_arch_dir = disk.dir("unused");
+    let _ = stale_arch_dir;
+}
+
+#[test]
+fn rebuild_from_second_copy_handles_manifest_stale_manifest_no_manifest_paging_and_gaps() {
+    let disk = SimDisk::new(303, SimClock::new(0));
+    let src_dir = disk.dir("src");
+    let cfg = ArchiveConfig::new(
+        2,
+        19,
+        CutPolicy {
+            max_segment_bytes: 200,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut src = Archive::open(Arc::clone(&src_dir), cfg).expect("open src");
+    let sc_dir = disk.dir("sc");
+    let remote = DirSecondCopy::new(Arc::clone(&sc_dir));
+    let total = 70u64;
+    let mut keys = Vec::new();
+    for i in 1..=total {
+        src.append(Lsn(i), Timestamp(i * 10), &[i as u8; 48])
+            .expect("append");
+        keys.push(src.copy_and_verify(Lsn(i), &remote).expect("copy"));
+    }
+    let expected_head = src.head();
+    let expected_records: Vec<_> = (1..=total)
+        .map(|i| (Lsn(i), Timestamp(i * 10), vec![i as u8; 48]))
+        .collect();
+    // Evict oldest segments locally too, verifying remote manifest stays whole.
+    for i in 1..=65u64 {
+        src.evict_local(Lsn(i)).expect("evict");
+    }
+    drop(src);
+
+    // 1. Metadata-only rebuild with manifest.zrm (>64 segments -> spills mpage-*.zrm).
+    let rebuilt_meta_dir = disk.dir("rebuilt-meta");
+    let rep = Archive::rebuild_from_second_copy(
+        Arc::clone(&rebuilt_meta_dir),
+        RebuildConfig {
+            partition: 2,
+            hydrate_segments: false,
+            allow_gaps: false,
+            max_entries_per_manifest_page: 20,
+        },
+        &remote,
+    )
+    .expect("rebuild with manifest");
+    assert!(rep.used_remote_manifest);
+    assert_eq!(rep.segments_verified, total as usize);
+    assert_eq!(rep.segments_hydrated, 0);
+    assert_eq!(rep.pages_written, 4); // 69 spilled into [20, 20, 20, 9] + 1 inline
+    assert_eq!(rep.trailing_segments_recovered, 0);
+    assert_eq!(rep.head, expected_head);
+    let reopened = Archive::open(Arc::clone(&rebuilt_meta_dir), cfg).expect("open rebuilt meta");
+    assert!(reopened.verify_archive(Some(&remote)).is_ok());
+    let restored: Vec<_> = reopened
+        .restore_records(Lsn(1), Some(&remote))
+        .expect("restore meta")
+        .into_iter()
+        .map(|r| (r.position.lsn, r.timestamp, r.payload))
+        .collect();
+    assert_eq!(restored, expected_records);
+
+    // Refuse non-empty target directory.
+    assert!(matches!(
+        Archive::rebuild_from_second_copy(
+            Arc::clone(&rebuilt_meta_dir),
+            RebuildConfig::new(2),
+            &remote,
+        ),
+        Err(ArchiveError::Config(_))
+    ));
+
+    // 2. Rebuild with stale manifest (behind trailing segments) recovers tail.
+    let stale_mem = MemSecondCopy::new();
+    for k in &keys {
+        stale_mem.put(k, &remote.get(k).unwrap()).expect("copy");
+    }
+    let stale_dir = disk.dir("stale-src");
+    let mut stale_arch = Archive::open(Arc::clone(&stale_dir), cfg).expect("open stale");
+    for i in 1..=5u64 {
+        stale_arch
+            .append(Lsn(i), Timestamp(i * 10), &[i as u8; 48])
+            .expect("append stale");
+    }
+    let stale_bytes = encode_manifest(stale_arch.manifest()).expect("encode stale");
+    stale_mem
+        .put_manifest(2, &stale_bytes)
+        .expect("put stale manifest");
+
+    let rebuilt_stale_dir = disk.dir("rebuilt-stale");
+    let stale_rep = Archive::rebuild_from_second_copy(
+        Arc::clone(&rebuilt_stale_dir),
+        RebuildConfig::new(2),
+        &stale_mem,
+    )
+    .expect("rebuild from stale manifest");
+    assert!(stale_rep.used_remote_manifest);
+    assert_eq!(stale_rep.trailing_segments_recovered, (total - 5) as usize);
+    assert_eq!(stale_rep.head, expected_head);
+
+    // 3. Rebuild without any manifest.zrm, hydrating all segments locally.
+    assert!(stale_mem.remove_manifest(2));
+    let rebuilt_nom_dir = disk.dir("rebuilt-nom");
+    let nom_rep = Archive::rebuild_from_second_copy(
+        Arc::clone(&rebuilt_nom_dir),
+        RebuildConfig {
+            partition: 2,
+            hydrate_segments: true,
+            allow_gaps: false,
+            max_entries_per_manifest_page: 32,
+        },
+        &stale_mem,
+    )
+    .expect("rebuild without manifest");
+    assert!(!nom_rep.used_remote_manifest);
+    assert_eq!(nom_rep.cut_policy, CutPolicy::default());
+    assert_eq!(nom_rep.segments_hydrated, total as usize);
+    assert_eq!(nom_rep.pages_written, 3); // 69 spilled into [32, 32, 5] + 1 inline
+    assert_eq!(nom_rep.head, expected_head);
+    let reopened_nom = Archive::open(
+        Arc::clone(&rebuilt_nom_dir),
+        ArchiveConfig::new(2, 19, CutPolicy::default(), 64 * 1024 * 1024),
+    )
+    .expect("open hydrated no-manifest");
+    assert!(reopened_nom.verify_archive(None::<&MemSecondCopy>).is_ok());
+
+    // 4. Missing middle segment fails closed when allow_gaps == false and
+    //    synthesizes a GapSpan when allow_gaps == true.
+    assert!(stale_mem.remove(&keys[10]));
+    let fail_gap_dir = disk.dir("fail-gap");
+    assert!(matches!(
+        Archive::rebuild_from_second_copy(
+            Arc::clone(&fail_gap_dir),
+            RebuildConfig {
+                partition: 2,
+                hydrate_segments: true,
+                allow_gaps: false,
+                max_entries_per_manifest_page: 32,
+            },
+            &stale_mem,
+        ),
+        Err(ArchiveError::Corrupt(_))
+    ));
+    assert!(
+        fail_gap_dir.list().expect("list").is_empty(),
+        "failed rebuild must clean up staged hydrated files"
+    );
+
+    let ok_gap_dir = disk.dir("ok-gap");
+    let gap_rep = Archive::rebuild_from_second_copy(
+        Arc::clone(&ok_gap_dir),
+        RebuildConfig {
+            partition: 2,
+            hydrate_segments: false,
+            allow_gaps: true,
+            max_entries_per_manifest_page: 32,
+        },
+        &stale_mem,
+    )
+    .expect("rebuild allow gaps");
+    assert_eq!(gap_rep.gaps.len(), 1);
+    assert_eq!(gap_rep.gaps[0].first_lsn, Lsn(11));
+    assert_eq!(gap_rep.gaps[0].last_lsn, Lsn(11));
+    assert!(!gap_rep.head.is_whole);
 }

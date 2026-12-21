@@ -3010,9 +3010,18 @@ fn seeded_vsr_fence_and_namespace_migration_under_network_and_disk_faults() {
                         let src_state = src.fence().namespace_state(ns);
                         let dst_state = dst.fence().namespace_state(ns);
                         let src_has_data = src_state != NamespaceLifecycleState::Dropped
+                            && !src.is_importing(ns)
                             && src.get_data(ns, scope, b"acct").unwrap().is_some();
-                        let dst_has_data = dst_state != NamespaceLifecycleState::Dropped
-                            && dst.get_data(ns, scope, b"acct").unwrap().is_some();
+                        let dst_has_data = if dst.is_importing(ns) {
+                            assert!(
+                                dst.get_data(ns, scope, b"acct").is_err(),
+                                "seed {seed} ns {idx}: importing tenant must remain unreadable after crash!"
+                            );
+                            false
+                        } else {
+                            dst_state != NamespaceLifecycleState::Dropped
+                                && dst.get_data(ns, scope, b"acct").unwrap().is_some()
+                        };
                         assert!(
                             src_has_data || dst_has_data,
                             "seed {seed} ns {idx}: namespace data lost from both partitions after crash!"
@@ -3049,6 +3058,7 @@ fn seeded_vsr_fence_and_namespace_migration_under_network_and_disk_faults() {
                 src.fence().namespace_state(ns),
                 NamespaceLifecycleState::Dropped
             );
+            assert!(!dst.is_importing(ns));
             assert_eq!(
                 dst.fence().namespace_state(ns),
                 NamespaceLifecycleState::Active

@@ -31,6 +31,39 @@ authenticating check (`TokenAuth` of `zero-rs-auth`, or a check of your own
 in `Slot::Authenticate`), and keep `/metrics` and `/admin/*` on listeners of
 their own.
 
+### Structured operational logging
+
+`crates/runtime/src/events.rs` (D810, #269, re-exported from `zero-rs-runtime`
+and `zero-rs-server`) provides opt-in, zero-hot-path-overhead structured
+operational event logging:
+
+- **API and encoding:** `EventSink`, `NoopEventSink`, `EventSinkHandle` (a
+  single `Option` check when disabled, so zero formatting, allocation, or I/O
+  occurs), and `LogEventSink` (queue depth `DEFAULT_LOG_QUEUE_CAPACITY = 1_024`
+  over `zr_base::mpsc`, drained by an unpinned `zr-log` background thread so
+  slow `stderr` pipes or disks never block partition or edge threads). Emits
+  borrowed `OperationalEvent<'a>` records across 27 `EventKind<'a>` variants in
+  either `LogFormat::Text` (`key=value`) or `LogFormat::Json` (JSON lines),
+  prefixed by RFC 3339 UTC microsecond timestamps
+  (`format_rfc3339_utc_micros`).
+- **Rate limiting and D440 redaction:** network-triggerable refusals
+  (`PeerLinkRefused`, `ClientTlsRefused`, and unauthorized `AdminAction`
+  events) are capped by a lock-free per-second limiter
+  (`REFUSAL_RATE_LIMIT_PER_SEC = 64`), carrying `suppressed=N` onto the next
+  emitted line in a later window and onto the shutdown summary. Events omit
+  secrets and raw capability digests (`REDACTED = "[REDACTED]"`,
+  `redact_secret`, `redact_bearer_principal`, `redact_blob_kind`,
+  `BlobSummary`), and `LogEventSink` additionally redacts `Bearer ...` and
+  secret-bearing `key=value` fragments before encoding.
+- **Replica events:** `Replica::set_record_events` / `Replica::take_events`
+  record opt-in `ReplicaEvent` items (`BatchDamaged`, `BatchRepaired`,
+  `PrimarySteppedDown`, `DistrustedLogAtOpen`, `ProtocolAnomaly`) without
+  altering `zr_cluster::Output`.
+- **Wiring:** attach a sink with `Runtime::builder(app).event_sink(sink)` (inherited
+  automatically by `Server::builder(&runtime)` unless overridden via
+  `ServerBuilder::event_sink`), or pass `--log stderr` / `--log-file <PATH>` and
+  `--log-format text|json` to `zr-ledger`.
+
 ---
 
 ## Health entries
@@ -793,7 +826,7 @@ commands require default feature `dir` and reject HTTP/TLS options (exit `2`).
 | `restore` | `<BACKUP> <DST>` | Verifies manifest/SHA-256, restores fresh directory, reseals replica superblocks with `recovering = true`. |
 | `drop-prepared-above-gap` | `<DIR>`, `--partition <N>` (when `<DIR>` is a node root with `partitions`) | Removes all-zero prepared WAL segments left strictly above a gap by an earlier 0.2.0 build. |
 | `view` | `status \| check \| backup \| restore \| put-run \| rebuild <DIR> ...` | Offline inspection, checksum/chain-hash verification (`--clear-mark`), hard-linked backup, repair paths `(a)`/`(b)`/`(b')`/`(c)`/`(d)`, and rebuild of stopped `DiskViewStore` directories. |
-| `archive` | `verify \| head \| compare \| restore ...` | Strictly read-only inspection, `manifest.zrm` + `mpage-*.zrm` SHA-256 chain verification, head comparison, and verified record-stream restore of partition archive directories. |
+| `archive` | `verify \| head \| compare \| restore \| rebuild ...` | Strictly read-only inspection, `manifest.zrm` + `mpage-*.zrm` SHA-256 chain verification, head comparison, verified record-stream restore (each supporting read-only `--second-copy <PATH>` on `verify` and `restore`), and `rebuild --second-copy <PATH> --dir <PATH> --partition <N> [--hydrate] [--allow-gaps]` to reconstruct a local archive directory from a `SecondCopy` alone. |
 | `members` | `--addr <admin> [<partition>]` | Calls `GET /admin/members/<partition>` (or lists all partitions from `GET /admin/node`) to show epochs, members, pending changes, and learners. |
 | `add` | `<partition> <node> --at <new-admin> [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]` | Joins a learner on `<node>` and commits an `add` membership change via `/admin/members/join` and `/admin/members/change`. |
 | `remove` | `<partition> <node> [--stint <u64>] [--at <learner-admin>] [--hold <dur>] [--no-wait] [--yes]` | Removes a voting member (or drops a learner) from `<partition>`; requires `--yes` when fault tolerance drops. |
@@ -987,8 +1020,12 @@ marks `local = true` creates archive damage.
    `GET /admin/placement`), transfer leadership to an eligible peer
    (`POST /admin/members/{p}/transfer` or `zr-ctl rebalance`) to restore write
    availability immediately while expanding or repairing the affected node, and
-   run `zr-ctl archive verify <ARCHIVE_DIR>` before returning a stopped node to
-   service.
+   run `zr-ctl archive verify --dir <ARCHIVE_DIR> [--second-copy <PATH>]` before
+   returning a stopped node to service (or `zr-ctl archive rebuild
+   --second-copy <PATH> --dir <NEW_DIR> --partition <N> [--hydrate]` to
+   reconstruct a missing local archive directory from a second copy, and
+   `zr-ctl archive restore --dir <ARCHIVE_DIR> [--second-copy <PATH>] --from
+   <LSN> --out <FILE>` to stream evicted remote-only segments).
 
 ### Stalled storage device
 
@@ -1139,9 +1176,10 @@ on the same partition. A panicking follower enters exponential back-off
    - `stalled:`: either `poll_from_log` hit a non-transient log reader error or
      pending gap/segment repairs remained unhealed after trying all reachable
      peers and any configured `SecondCopy`. Verify peer connectivity and
-     `SecondCopy` availability, or run `zr-ctl archive verify --dir <DIR>` (which
-     verifies `manifest.zrm`, all sealed `mpage-*.zrm` pages, and local `.zra`
-     segments read-only; periodic 7-day scrubs likewise verify local segments and
+     `SecondCopy` availability, or run `zr-ctl archive verify --dir <DIR> [--second-copy <PATH>]` (which
+     verifies `manifest.zrm`, all sealed `mpage-*.zrm` pages, local `.zra`
+     segments, and — with `--second-copy` — evicted remote-only segments
+     read-only; periodic 7-day scrubs likewise verify local segments and
      `mpage-*.zrm` pages by default unless `ArchiveFollowerConfig::with_scrub_remote(true)`
      is enabled); the entry clears automatically once polling or peer/second-copy
      repair advances.

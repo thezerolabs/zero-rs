@@ -864,12 +864,7 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
         let vdir = ReadOnlyDir::open(&path)?;
         let (vr, mapped_part) = if is_disk_view_dir(&path)? {
             let vr = verify_disk_view_dir(&*vdir)?;
-            let mapped = mapped_part.or_else(|| {
-                read_highest_dview_manifest(&*vdir)
-                    .ok()
-                    .flatten()
-                    .map(|(_, m)| m.identity.partition)
-            });
+            let mapped = mapped_part.or_else(|| read_disk_view_partition(&*vdir));
             (vr, mapped)
         } else {
             (verify_view(&*vdir)?, mapped_part)
@@ -4110,14 +4105,90 @@ fn dir_has_jseg(dir: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+fn parse_state_run_tmp_name(name: &str) -> Option<zr_state::FileId> {
+    let digits = name.strip_suffix(".tmp")?;
+    if digits.len() != 16
+        || !digits
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    zr_state::FileId::from_u64(u64::from_str_radix(digits, 16).ok()?).ok()
+}
+
+fn is_state_checkpoint_tmp_name(name: &str) -> bool {
+    name.strip_suffix(".tmp").is_some_and(|base| {
+        zr_state::checkpoint::parse_intent_file_name(base).is_some()
+            || zr_state::checkpoint::parse_seal_file_name(base).is_some()
+    })
+}
+
+fn is_state_disk_view_file(name: &str) -> bool {
+    zr_state::checkpoint::parse_intent_file_name(name).is_some()
+        || zr_state::checkpoint::parse_seal_file_name(name).is_some()
+        || is_state_checkpoint_tmp_name(name)
+        || parse_state_run_tmp_name(name).is_some()
+        || name.ends_with(".damage")
+}
+
+/// Returns `true` when `entry_path` sits directly inside a partition's
+/// `p*/state/` directory (and not inside `views/p*/state/`).
+fn is_partition_state_dir(entry_path: &Path) -> bool {
+    let Some(parent) = entry_path.parent() else {
+        return false;
+    };
+    if parent.file_name().and_then(|n| n.to_str()) != Some("state") {
+        return false;
+    }
+    let Some(grandparent) = parent.parent() else {
+        return false;
+    };
+    let Some(gp_name) = grandparent.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if parse_partition_dir_name(gp_name).is_none() {
+        return false;
+    }
+    grandparent
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        != Some("views")
+}
+
+fn has_disk_view_manifest_marker(names: &[String]) -> bool {
+    names.iter().any(|n| {
+        zr_store::dview::manifest::parse_manifest_name(n).is_some()
+            || zr_store::dview::manifest::is_zero_manifest_name(n)
+            || (n.starts_with("MANIFEST-") && n.ends_with(".unsynced"))
+    })
+}
+
+fn has_state_disk_view_marker(names: &[String]) -> bool {
+    names
+        .iter()
+        .any(|n| is_state_disk_view_file(n) || zr_state::FileId::parse_file_name(n).is_some())
+}
+
+fn is_state_disk_view_dir(dir: &dyn Dir) -> io::Result<bool> {
+    let names = dir.list()?;
+    Ok(!has_disk_view_manifest_marker(&names) && has_state_disk_view_marker(&names))
+}
+
 fn is_disk_view_entry(name: &str, is_file: bool, is_dir: bool, path: &Path) -> io::Result<bool> {
     if is_file {
         if zr_store::dview::manifest::parse_manifest_name(name).is_some()
             || zr_store::dview::manifest::is_zero_manifest_name(name)
             || (name.starts_with("MANIFEST-") && name.ends_with(".unsynced"))
-            || name.ends_with(".run")
+            || zr_store::dview::run::parse_run_name(name).is_some()
             || zr_store::dview::run::parse_run_tmp_name(name).is_some()
             || matches!(name, "DAMAGE" | "DAMAGE.tmp" | "MARKS_CLEARED" | "BACKUPS")
+        {
+            return Ok(true);
+        }
+        if !is_partition_state_dir(path)
+            && (name.ends_with(".run") || is_state_disk_view_file(name))
         {
             return Ok(true);
         }
@@ -4144,6 +4215,102 @@ fn is_disk_view_dir(dir: &Path) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Decoded subset of `StateBack`'s `ZRVSMETA` v1 metadata inside `Intent::small`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StateViewMeta {
+    partition: u32,
+    journal_secret: u64,
+    epoch: u64,
+    seq: u64,
+    unit_bytes: u32,
+}
+
+impl StateViewMeta {
+    const MAGIC: &'static [u8; 8] = b"ZRVSMETA";
+    const VERSION: u32 = 1;
+    const FIXED: usize = 8 + 4 + 8 + 8 + 8 + 16 + 4 + 4 + 4;
+
+    fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < Self::FIXED + 8 || &raw[..8] != Self::MAGIC {
+            return None;
+        }
+        let body_len = raw.len() - 4;
+        let stored_crc = u32::from_le_bytes(raw[body_len..].try_into().ok()?);
+        if zr_base::crc32c(&raw[..body_len]) != stored_crc {
+            return None;
+        }
+        let body = &raw[..body_len];
+        let version = u32::from_le_bytes(body[8..12].try_into().ok()?);
+        if version != Self::VERSION {
+            return None;
+        }
+        let partition_u64 = u64::from_le_bytes(body[12..20].try_into().ok()?);
+        let partition = u32::try_from(partition_u64).ok()?;
+        let journal_secret = u64::from_le_bytes(body[28..36].try_into().ok()?);
+        let epoch = u64::from_le_bytes(body[36..44].try_into().ok()?);
+        let seq = u64::from_le_bytes(body[44..52].try_into().ok()?);
+        let unit_bytes = u32::from_le_bytes(body[52..56].try_into().ok()?);
+        if unit_bytes == 0 || body[57..60] != [0, 0, 0] {
+            return None;
+        }
+        let mut pos = 60;
+        let name_len = u32::from_le_bytes(body[pos..pos + 4].try_into().ok()?) as usize;
+        pos += 4;
+        let name_end = pos.checked_add(name_len)?;
+        if name_end + 4 > body.len() {
+            return None;
+        }
+        let _ = std::str::from_utf8(&body[pos..name_end]).ok()?;
+        pos = name_end;
+        let ver_len = u32::from_le_bytes(body[pos..pos + 4].try_into().ok()?) as usize;
+        pos += 4;
+        let ver_end = pos.checked_add(ver_len)?;
+        if ver_end != body.len() {
+            return None;
+        }
+        let _ = std::str::from_utf8(&body[pos..ver_end]).ok()?;
+        Some(Self {
+            partition,
+            journal_secret,
+            epoch,
+            seq,
+            unit_bytes,
+        })
+    }
+}
+
+fn read_highest_state_view_meta(dir: &dyn Dir) -> io::Result<Option<StateViewMeta>> {
+    use zr_state::checkpoint::{parse_seal_file_name, read_intent};
+    use zr_state::run::Reads;
+
+    let Some(highest) = dir
+        .list()?
+        .iter()
+        .filter_map(|n| parse_seal_file_name(n))
+        .max()
+    else {
+        return Ok(None);
+    };
+    match read_intent(dir, highest, Reads::ThroughCache) {
+        Ok(intent) => Ok(StateViewMeta::decode(&intent.small)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn read_disk_view_partition(dir: &dyn Dir) -> Option<u32> {
+    if is_state_disk_view_dir(dir).ok()? {
+        read_highest_state_view_meta(dir)
+            .ok()
+            .flatten()
+            .map(|m| m.partition)
+    } else {
+        read_highest_dview_manifest(dir)
+            .ok()
+            .flatten()
+            .map(|(_, m)| m.identity.partition)
+    }
 }
 
 fn read_dview_manifest(
@@ -4199,7 +4366,791 @@ fn read_highest_dview_manifest(
     Ok(Some((generation, manifest)))
 }
 
+fn parse_jseg_seq(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(".jseg")?;
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq: u64 = digits.parse().ok()?;
+    (seq > 0).then_some(seq)
+}
+
+fn read_file_exact_at(file: &dyn zr_io::File, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    let mut done = 0usize;
+    while done < out.len() {
+        let n = file.read_at(offset + done as u64, &mut out[done..])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected end of file",
+            ));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+fn validate_dview_journal_record(record: &[u8]) -> Option<Lsn> {
+    const RECORD_FIXED: usize = 16;
+    if record.len() < RECORD_FIXED {
+        return None;
+    }
+    let checkpoint = u64::from_le_bytes(record[0..8].try_into().ok()?);
+    let puts = u32::from_le_bytes(record[8..12].try_into().ok()?);
+    let deletes = u32::from_le_bytes(record[12..16].try_into().ok()?);
+    let mut rest = &record[RECORD_FIXED..];
+    for _ in 0..puts {
+        if rest.len() < 8 {
+            return None;
+        }
+        let key = u32::from_le_bytes(rest[0..4].try_into().ok()?) as usize;
+        let value = u32::from_le_bytes(rest[4..8].try_into().ok()?) as usize;
+        rest = &rest[8..];
+        if rest.len() < key || rest.len() - key < value {
+            return None;
+        }
+        rest = &rest[key + value..];
+    }
+    for _ in 0..deletes {
+        if rest.len() < 4 {
+            return None;
+        }
+        let key = u32::from_le_bytes(rest[0..4].try_into().ok()?) as usize;
+        rest = &rest[4..];
+        if rest.len() < key {
+            return None;
+        }
+        rest = &rest[key..];
+    }
+    rest.is_empty().then_some(Lsn(checkpoint))
+}
+
+struct StateJournalWalk {
+    epoch: u64,
+    after: u64,
+    kept: Option<zr_wal::BatchHeader>,
+    hash: u64,
+    suspect: Option<(u64, u64)>,
+}
+
+impl StateJournalWalk {
+    fn pos(&self) -> Option<u64> {
+        self.kept.map(|h| h.first.0)
+    }
+
+    fn top(&self) -> u64 {
+        self.pos().unwrap_or(0).max(self.after)
+    }
+
+    fn doubt(&mut self, file: u64, unit: u32) {
+        if self.suspect.is_none() {
+            self.suspect = Some((file, u64::from(unit)));
+        }
+    }
+
+    fn broken(&mut self, file: u64, unit: u32) -> (u64, u64) {
+        self.suspect.take().unwrap_or((file, u64::from(unit)))
+    }
+
+    fn item(
+        &mut self,
+        file: u64,
+        item: &zr_wal::segments::Item,
+        whole: bool,
+    ) -> Result<bool, (u64, u64)> {
+        use zr_wal::segments::ItemKind;
+
+        match &item.kind {
+            ItemKind::Zero => Ok(false),
+            ItemKind::Other => {
+                self.doubt(file, item.at);
+                Ok(false)
+            }
+            ItemKind::Mark(mark) => {
+                let past = mark.through > self.top();
+                let other = self.kept.is_some_and(|kept| {
+                    mark.through == kept.first.0
+                        && mark.through > self.after
+                        && mark.hash != self.hash
+                });
+                if past || other {
+                    return Err(self.broken(file, item.at));
+                }
+                Ok(false)
+            }
+            ItemKind::Frame { header, .. } => self.frame(file, item.at, header, whole),
+        }
+    }
+
+    fn frame(
+        &mut self,
+        file: u64,
+        unit: u32,
+        header: &zr_wal::BatchHeader,
+        whole: bool,
+    ) -> Result<bool, (u64, u64)> {
+        let seq = header.first.0;
+        if header.view != self.epoch || header.count != 1 {
+            return Err(self.broken(file, unit));
+        }
+        if !whole {
+            if seq > self.top().saturating_add(1) {
+                return Err(self.broken(file, unit));
+            }
+            self.doubt(file, unit);
+            return Ok(false);
+        }
+        let pos = self.pos();
+        let next = pos.is_some_and(|p| p.checked_add(1) == Some(seq));
+        let keep = if next && header.parent == self.hash {
+            true
+        } else if self.kept.as_ref() == Some(header) {
+            false
+        } else if seq <= self.after {
+            pos.is_none_or(|p| seq > p)
+        } else if seq.checked_sub(1) == Some(self.after)
+            && ((pos.is_none_or(|p| p < self.after) && (self.after > 0 || header.parent == 0))
+                || (pos == Some(self.after) && header.parent == 0))
+        {
+            true
+        } else {
+            return Err(self.broken(file, unit));
+        };
+        if keep {
+            self.kept = Some(*header);
+            self.hash = header.hash();
+            self.suspect = None;
+        }
+        Ok(keep)
+    }
+}
+
+struct StateJournalCheck {
+    segments_read: u64,
+    records_read: u64,
+    bytes_read: u64,
+    last_checkpoint: Lsn,
+    finding: Option<StoreFinding>,
+}
+
+fn verify_state_journal_read_only(
+    vdir: &dyn Dir,
+    meta: StateViewMeta,
+    base_checkpoint: Lsn,
+) -> io::Result<StateJournalCheck> {
+    use zr_store::segments::Shape;
+    use zr_wal::LogSecret;
+    use zr_wal::batch::BATCH_HEADER;
+    use zr_wal::segments::{
+        ItemKind, Layout, MIN_SEGMENT_UNITS, ReplicaSegment, check_replica_frame, scan_segment,
+    };
+
+    const MAX_SEGMENT_BYTES: u64 = 1 << 40;
+
+    let mut out = StateJournalCheck {
+        segments_read: 0,
+        records_read: 0,
+        bytes_read: 0,
+        last_checkpoint: base_checkpoint,
+        finding: None,
+    };
+    let Some(jdir) = vdir.open_subdir("journal")? else {
+        if meta.seq > 0 {
+            out.finding = Some(StoreFinding {
+                file: "journal".to_string(),
+                offset: 0,
+                detail: "journal directory is missing while checkpoint covers journal records"
+                    .to_string(),
+            });
+        }
+        return Ok(out);
+    };
+    let mut numbers: Vec<u64> = jdir
+        .list()?
+        .iter()
+        .filter_map(|n| parse_jseg_seq(n))
+        .collect();
+    numbers.sort_unstable();
+    if numbers.is_empty() {
+        if meta.seq > 0 {
+            out.finding = Some(StoreFinding {
+                file: "journal".to_string(),
+                offset: 0,
+                detail: "journal has no segments while checkpoint covers journal records"
+                    .to_string(),
+            });
+        }
+        return Ok(out);
+    }
+    let Some(layout) = Layout::new(
+        Shape::unit_for(meta.unit_bytes as usize),
+        LogSecret::new(meta.journal_secret),
+    ) else {
+        out.finding = Some(StoreFinding {
+            file: "journal".to_string(),
+            offset: 0,
+            detail: format!("invalid journal unit size {}", meta.unit_bytes),
+        });
+        return Ok(out);
+    };
+    let unit = layout.unit();
+    let unit_u64 = unit as u64;
+    let mut inferred_seg_bytes: Option<u64> = None;
+    let mut walk = StateJournalWalk {
+        epoch: meta.epoch,
+        after: meta.seq,
+        kept: None,
+        hash: 0,
+        suspect: None,
+    };
+    let mut head = vec![0u8; unit];
+    let mut frame = Vec::new();
+    let mut holding = 0u64;
+
+    for seq in numbers {
+        let name = format!("{seq:020}.jseg");
+        let label = format!("journal/{name}");
+        let file = jdir.open(&name)?;
+        let len = file.len()?;
+        if len > MAX_SEGMENT_BYTES {
+            out.finding = Some(StoreFinding {
+                file: label,
+                offset: 0,
+                detail: "journal segment exceeds maximum allowed size".to_string(),
+            });
+            return Ok(out);
+        }
+        let mut nonzero_bad_head = false;
+        if len >= unit_u64 {
+            read_file_exact_at(&*file, 0, &mut head)?;
+            out.bytes_read = out.bytes_read.saturating_add(unit_u64);
+            if ReplicaSegment::foreign(&head, layout) {
+                out.finding = Some(StoreFinding {
+                    file: label,
+                    offset: 0,
+                    detail: "journal segment header does not match view secret or unit size"
+                        .to_string(),
+                });
+                return Ok(out);
+            }
+            if let Some(hdr) = ReplicaSegment::decode(&head, layout) {
+                let valid_size = hdr.size.is_multiple_of(unit_u64)
+                    && hdr.size >= u64::from(MIN_SEGMENT_UNITS).saturating_mul(unit_u64)
+                    && hdr.size <= MAX_SEGMENT_BYTES
+                    && u32::try_from(hdr.size / unit_u64).is_ok();
+                if hdr.seq != seq {
+                    out.finding = Some(StoreFinding {
+                        file: label,
+                        offset: 0,
+                        detail: "journal segment header sequence does not match file name"
+                            .to_string(),
+                    });
+                    return Ok(out);
+                }
+                if !valid_size {
+                    out.finding = Some(StoreFinding {
+                        file: label,
+                        offset: 0,
+                        detail: "journal segment header declares an invalid segment size"
+                            .to_string(),
+                    });
+                    return Ok(out);
+                }
+                if let Some(expected) = inferred_seg_bytes {
+                    if hdr.size != expected {
+                        out.finding = Some(StoreFinding {
+                            file: label,
+                            offset: 0,
+                            detail: "journal segment size disagrees with other segments"
+                                .to_string(),
+                        });
+                        return Ok(out);
+                    }
+                } else {
+                    inferred_seg_bytes = Some(hdr.size);
+                }
+                if hdr.cluster_id != meta.epoch {
+                    out.finding = Some(StoreFinding {
+                        file: label,
+                        offset: 0,
+                        detail: "journal segment epoch does not match view epoch".to_string(),
+                    });
+                    return Ok(out);
+                }
+                if len != hdr.size {
+                    out.finding = Some(StoreFinding {
+                        file: label,
+                        offset: 0,
+                        detail: "journal segment file length does not match its header".to_string(),
+                    });
+                    return Ok(out);
+                }
+            } else if head.iter().any(|&b| b != 0) {
+                nonzero_bad_head = true;
+            }
+        } else if len > 0 {
+            let short = len as usize;
+            read_file_exact_at(&*file, 0, &mut head[..short])?;
+            out.bytes_read = out.bytes_read.saturating_add(len);
+            if head[..short].iter().any(|&b| b != 0) {
+                out.finding = Some(StoreFinding {
+                    file: label,
+                    offset: 0,
+                    detail: "truncated journal segment header contains nonzero bytes".to_string(),
+                });
+                return Ok(out);
+            }
+        }
+
+        let scan_units = inferred_seg_bytes
+            .and_then(|b| u32::try_from(b / unit_u64).ok())
+            .unwrap_or_else(|| len.div_ceil(unit_u64).min(u64::from(u32::MAX)) as u32);
+        let mut scan_bytes = 0u64;
+        let scanned = scan_segment(layout, scan_units, seq, len, u64::MAX, |offset, buf| {
+            read_file_exact_at(&*file, offset, buf)?;
+            scan_bytes = scan_bytes.saturating_add(buf.len() as u64);
+            io::Result::Ok(())
+        })?;
+        out.bytes_read = out.bytes_read.saturating_add(scan_bytes);
+
+        if scanned.header.is_none() {
+            let mut has_other = false;
+            let mut top: Option<u64> = None;
+            for item in &scanned.items {
+                match &item.kind {
+                    ItemKind::Zero => {}
+                    ItemKind::Other => has_other = true,
+                    ItemKind::Mark(mark) => top = top.max(Some(mark.through)),
+                    ItemKind::Frame { header, .. } => top = top.max(Some(header.first.0)),
+                }
+            }
+            let bad = nonzero_bad_head
+                || match top {
+                    None => has_other,
+                    Some(t) => t > meta.seq,
+                };
+            if bad {
+                out.finding = Some(StoreFinding {
+                    file: label,
+                    offset: 0,
+                    detail: "journal segment header is missing or corrupt".to_string(),
+                });
+                return Ok(out);
+            }
+            out.segments_read = out.segments_read.saturating_add(1);
+            continue;
+        }
+
+        let mut seg_holds = false;
+        for item in &scanned.items {
+            let mut whole = true;
+            if let ItemKind::Frame { header, .. } = &item.kind {
+                let Some(frame_len) = (item.units as usize).checked_mul(unit) else {
+                    out.finding = Some(StoreFinding {
+                        file: label,
+                        offset: u64::from(item.at) * unit_u64,
+                        detail: "journal frame length overflows memory".to_string(),
+                    });
+                    return Ok(out);
+                };
+                frame.resize(frame_len, 0);
+                let at = u64::from(item.at) * unit_u64;
+                read_file_exact_at(&*file, at, &mut frame)?;
+                out.bytes_read = out.bytes_read.saturating_add(frame_len as u64);
+                whole = check_replica_frame(&frame, layout).as_ref() == Some(header);
+            }
+            let kept = match walk.item(seq, item, whole) {
+                Ok(k) => k,
+                Err((bad_seq, bad_unit)) => {
+                    out.finding = Some(StoreFinding {
+                        file: format!("journal/{bad_seq:020}.jseg"),
+                        offset: bad_unit * unit_u64,
+                        detail: "journal record or mark failed verification".to_string(),
+                    });
+                    return Ok(out);
+                }
+            };
+            if let ItemKind::Frame { header, .. } = &item.kind
+                && kept
+                && header.first.0 > meta.seq
+            {
+                let parsed = usize::try_from(header.body_len)
+                    .ok()
+                    .and_then(|n| BATCH_HEADER.checked_add(n))
+                    .and_then(|end| frame.get(BATCH_HEADER + 4..end))
+                    .and_then(validate_dview_journal_record);
+                match parsed {
+                    Some(at) if at >= out.last_checkpoint => {
+                        out.last_checkpoint = at;
+                        out.records_read = out.records_read.saturating_add(1);
+                    }
+                    _ => {
+                        out.finding = Some(StoreFinding {
+                            file: label,
+                            offset: u64::from(item.at) * unit_u64,
+                            detail: "journal record payload is corrupt or checkpoint regressed"
+                                .to_string(),
+                        });
+                        return Ok(out);
+                    }
+                }
+            }
+            if !matches!(item.kind, ItemKind::Zero) {
+                seg_holds = true;
+            }
+        }
+        if seg_holds {
+            holding = holding.saturating_add(1);
+        }
+        out.segments_read = out.segments_read.saturating_add(1);
+    }
+
+    if holding == 0 && meta.seq > 0 {
+        out.finding = Some(StoreFinding {
+            file: "journal".to_string(),
+            offset: 0,
+            detail: "journal holds no records while checkpoint covers journal records".to_string(),
+        });
+    } else if let Some((bad_seq, bad_unit)) = walk.suspect {
+        out.finding = Some(StoreFinding {
+            file: format!("journal/{bad_seq:020}.jseg"),
+            offset: bad_unit * unit_u64,
+            detail: "journal tail contains a corrupt or torn record".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn verify_state_disk_view_dir(vdir: &dyn Dir) -> io::Result<ViewReport> {
+    use zr_state::checkpoint::{
+        intent_file_name, parse_intent_file_name, parse_seal_file_name, read_intent, read_seal,
+        seal_file_name,
+    };
+    use zr_state::run::Reads;
+    use zr_state::scrub::{read_damage_marks, verify_run};
+    use zr_state::{FileId, Settings};
+
+    let mut vr = ViewReport::default();
+    if vdir.exists("DAMAGE")? || vdir.exists("DAMAGE.tmp")? {
+        vr.findings.push(StoreFinding {
+            file: "DAMAGE".to_string(),
+            offset: 0,
+            detail: "DAMAGE mark is present".to_string(),
+        });
+    }
+
+    let mut names = vdir.list()?;
+    names.sort();
+
+    let mut seal_bounds = Vec::new();
+    let mut intent_bounds = BTreeSet::new();
+    let mut on_disk_runs = BTreeSet::new();
+    let mut saw_damage = false;
+
+    for name in &names {
+        if matches!(
+            name.as_str(),
+            "DAMAGE" | "DAMAGE.tmp" | "MARKS_CLEARED" | "BACKUPS"
+        ) {
+            continue;
+        }
+        if name == "journal" || zr_store::dview::parse_backup_dir_name(name).is_some() {
+            if vdir.open_subdir(name)?.is_some() {
+                continue;
+            }
+            vr.findings.push(StoreFinding {
+                file: name.clone(),
+                offset: 0,
+                detail: "unexpected non-directory entry in state-backed view directory".to_string(),
+            });
+        } else if is_state_checkpoint_tmp_name(name) || parse_state_run_tmp_name(name).is_some() {
+            vr.findings.push(StoreFinding {
+                file: name.clone(),
+                offset: 0,
+                detail: "leftover temporary state-backed view file".to_string(),
+            });
+        } else if name.ends_with(".damage") {
+            saw_damage = true;
+        } else if let Some(b) = parse_seal_file_name(name) {
+            seal_bounds.push(b);
+        } else if let Some(b) = parse_intent_file_name(name) {
+            intent_bounds.insert(b);
+        } else if let Some(id) = FileId::parse_file_name(name) {
+            on_disk_runs.insert(id);
+        } else {
+            vr.findings.push(StoreFinding {
+                file: name.clone(),
+                offset: 0,
+                detail: "unexpected entry in state-backed view directory".to_string(),
+            });
+        }
+    }
+
+    if saw_damage {
+        match read_damage_marks(vdir) {
+            Ok(marks) => {
+                for m in marks {
+                    vr.findings.push(StoreFinding {
+                        file: m.file_name(),
+                        offset: 0,
+                        detail: format!(
+                            "standing damage mark for run {} block {} ({:?})",
+                            m.file, m.block, m.check
+                        ),
+                    });
+                }
+            }
+            Err(e) => {
+                vr.findings.push(StoreFinding {
+                    file: "DAMAGE".to_string(),
+                    offset: 0,
+                    detail: format!("corrupt damage mark in state-backed view directory: {e}"),
+                });
+            }
+        }
+    }
+
+    let mut decoded_intents = BTreeMap::new();
+    let mut prev_intent_settings: Option<Settings> = None;
+    for &b in &intent_bounds {
+        let iname = intent_file_name(b);
+        if let Ok(len) = vdir.open(&iname).and_then(|f| f.len()) {
+            vr.bytes_checked = vr.bytes_checked.saturating_add(len);
+        }
+        match read_intent(vdir, b, Reads::ThroughCache) {
+            Ok(intent) => {
+                if let Err(e) = zr_state::rule::check_version(intent.settings.rule_version) {
+                    vr.findings.push(StoreFinding {
+                        file: iname.clone(),
+                        offset: 0,
+                        detail: format!("unsupported merge rule version: {e}"),
+                    });
+                }
+                if let Err(e) = intent.settings.validate() {
+                    vr.findings.push(StoreFinding {
+                        file: iname.clone(),
+                        offset: 0,
+                        detail: format!("invalid checkpoint intent settings: {e}"),
+                    });
+                }
+                if let Some(ref prev) = prev_intent_settings
+                    && let Err(e) = prev.compare_allowing_added_tables(&intent.settings)
+                {
+                    vr.findings.push(StoreFinding {
+                        file: iname.clone(),
+                        offset: 0,
+                        detail: format!("checkpoint intent settings differ from view: {e}"),
+                    });
+                }
+                prev_intent_settings = Some(intent.settings.clone());
+                match StateViewMeta::decode(&intent.small) {
+                    Some(meta) => {
+                        decoded_intents.insert(b, (intent, meta));
+                    }
+                    None => {
+                        vr.findings.push(StoreFinding {
+                            file: iname,
+                            offset: 0,
+                            detail: "checkpoint intent is missing valid ZRVSMETA view metadata"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                vr.findings.push(StoreFinding {
+                    file: iname,
+                    offset: 0,
+                    detail: format!("corrupt checkpoint intent: {e}"),
+                });
+            }
+        }
+    }
+
+    seal_bounds.sort_unstable();
+    let Some(&highest_boundary) = seal_bounds.last() else {
+        vr.findings.push(StoreFinding {
+            file: "cp.seal".to_string(),
+            offset: 0,
+            detail: "state-backed view directory has no checkpoint seal".to_string(),
+        });
+        return Ok(vr);
+    };
+    vr.generation = Some(highest_boundary);
+
+    let mut verified_runs: BTreeMap<(FileId, u64, [u8; 32]), ()> = BTreeMap::new();
+    let mut checked_run_ids = BTreeSet::new();
+    let mut prev_seal_settings: Option<Settings> = None;
+    let mut highest_pair: Option<(Lsn, StateViewMeta)> = None;
+
+    for b in seal_bounds {
+        let sname = seal_file_name(b);
+        if let Ok(len) = vdir.open(&sname).and_then(|f| f.len()) {
+            vr.bytes_checked = vr.bytes_checked.saturating_add(len);
+        }
+        let (seal, _) = match read_seal(vdir, b, Reads::ThroughCache) {
+            Ok(pair) => pair,
+            Err(e) => {
+                vr.findings.push(StoreFinding {
+                    file: sname,
+                    offset: 0,
+                    detail: format!("corrupt checkpoint seal: {e}"),
+                });
+                continue;
+            }
+        };
+        if let Err(e) = zr_state::rule::check_version(seal.settings.rule_version) {
+            vr.findings.push(StoreFinding {
+                file: sname.clone(),
+                offset: 0,
+                detail: format!("unsupported merge rule version: {e}"),
+            });
+        }
+        if let Err(e) = seal.settings.validate() {
+            vr.findings.push(StoreFinding {
+                file: sname.clone(),
+                offset: 0,
+                detail: format!("invalid checkpoint seal settings: {e}"),
+            });
+        }
+        if let Some(ref prev) = prev_seal_settings
+            && let Err(e) = prev.compare_allowing_added_tables(&seal.settings)
+        {
+            vr.findings.push(StoreFinding {
+                file: sname.clone(),
+                offset: 0,
+                detail: format!("checkpoint seal settings differ from view: {e}"),
+            });
+        }
+        prev_seal_settings = Some(seal.settings.clone());
+
+        match decoded_intents.get(&b) {
+            None => {
+                vr.findings.push(StoreFinding {
+                    file: intent_file_name(b),
+                    offset: 0,
+                    detail: format!(
+                        "missing or unreadable companion intent for seal at boundary {b}"
+                    ),
+                });
+            }
+            Some((intent, meta)) => {
+                if intent.boundary != seal.boundary || intent.position != seal.position {
+                    vr.findings.push(StoreFinding {
+                        file: sname.clone(),
+                        offset: 0,
+                        detail: "companion intent boundary or position does not match seal"
+                            .to_string(),
+                    });
+                }
+                if let Err(e) = intent.settings.compare(&seal.settings) {
+                    vr.findings.push(StoreFinding {
+                        file: sname.clone(),
+                        offset: 0,
+                        detail: format!("companion intent settings do not match seal: {e}"),
+                    });
+                }
+                if b == highest_boundary {
+                    highest_pair = Some((Lsn(seal.position), *meta));
+                }
+            }
+        }
+
+        for sf in &seal.files {
+            checked_run_ids.insert(sf.id);
+            let key = (sf.id, sf.len, sf.footer_hash);
+            if verified_runs.contains_key(&key) {
+                continue;
+            }
+            let rname = sf.id.file_name();
+            match vdir.open(&rname).and_then(|f| f.len()) {
+                Err(e) => {
+                    vr.findings.push(StoreFinding {
+                        file: rname,
+                        offset: 0,
+                        detail: format!("missing or unreadable sealed run file: {e}"),
+                    });
+                }
+                Ok(len) if len != sf.len => {
+                    vr.findings.push(StoreFinding {
+                        file: rname,
+                        offset: 0,
+                        detail: format!(
+                            "sealed run file length {len} differs from seal's {}",
+                            sf.len
+                        ),
+                    });
+                }
+                Ok(_) => {
+                    let (marks, bytes_read) = verify_run(
+                        vdir,
+                        sf.id,
+                        seal.settings.block_size as usize,
+                        seal.settings.parity,
+                        Some(&sf.footer_hash),
+                        Reads::ThroughCache,
+                    );
+                    vr.bases_checked = vr.bases_checked.saturating_add(1);
+                    vr.bytes_checked = vr.bytes_checked.saturating_add(bytes_read);
+                    for m in marks {
+                        vr.findings.push(StoreFinding {
+                            file: rname.clone(),
+                            offset: 0,
+                            detail: format!("damaged run block {} ({:?})", m.block, m.check),
+                        });
+                    }
+                }
+            }
+            verified_runs.insert(key, ());
+        }
+    }
+
+    let ref_settings = prev_seal_settings.or(prev_intent_settings);
+    for id in on_disk_runs {
+        if checked_run_ids.contains(&id) {
+            continue;
+        }
+        let rname = id.file_name();
+        if let Some(ref settings) = ref_settings {
+            let (marks, bytes_read) = verify_run(
+                vdir,
+                id,
+                settings.block_size as usize,
+                settings.parity,
+                None,
+                Reads::ThroughCache,
+            );
+            vr.bases_checked = vr.bases_checked.saturating_add(1);
+            vr.bytes_checked = vr.bytes_checked.saturating_add(bytes_read);
+            for m in marks {
+                vr.findings.push(StoreFinding {
+                    file: rname.clone(),
+                    offset: 0,
+                    detail: format!("damaged unsealed run block {} ({:?})", m.block, m.check),
+                });
+            }
+        }
+    }
+
+    if let Some((seal_cp, meta)) = highest_pair {
+        let jc = verify_state_journal_read_only(vdir, meta, seal_cp)?;
+        vr.journals_checked = jc.segments_read;
+        vr.records_checked = jc.records_read;
+        vr.bytes_checked = vr.bytes_checked.saturating_add(jc.bytes_read);
+        if let Some(f) = jc.finding {
+            vr.findings.push(f);
+        }
+        if vr.findings.is_empty() {
+            vr.checkpoint = Some(jc.last_checkpoint);
+        }
+    }
+    Ok(vr)
+}
+
 fn verify_disk_view_dir(vdir: &dyn Dir) -> io::Result<ViewReport> {
+    if is_state_disk_view_dir(vdir)? {
+        return verify_state_disk_view_dir(vdir);
+    }
     let mut vr = ViewReport::default();
     match DiskViewStore::check_dir_read_only(vdir) {
         Ok(cr) => {
@@ -4340,6 +5291,212 @@ fn collect_and_hash_dview_files(
     Ok(out)
 }
 
+fn backup_state_disk_view_dir(
+    vsrc: &Path,
+    rel_prefix: &str,
+    ro: &dyn Dir,
+    dst: &mut TargetDir,
+    live: bool,
+    buf: &mut [u8],
+    files: &mut Vec<ManifestFile>,
+) -> io::Result<Lsn> {
+    use zr_state::checkpoint::{
+        CheckpointError, intent_file_name, parse_seal_file_name, read_intent, read_seal,
+        seal_file_name,
+    };
+    use zr_state::run::Reads;
+
+    if !live {
+        let vr = verify_state_disk_view_dir(ro)?;
+        if !vr.is_clean() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{rel_prefix}/{} is damaged: {}",
+                    vr.findings[0].file, vr.findings[0].detail
+                ),
+            ));
+        }
+    }
+    let max_attempts = if live { 5 } else { 1 };
+    for attempt in 0..max_attempts {
+        let names = ro.list()?;
+        if names
+            .iter()
+            .any(|n| n == "DAMAGE" || n == "DAMAGE.tmp" || n.ends_with(".damage"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: damage mark is present"),
+            ));
+        }
+        if !live
+            && names
+                .iter()
+                .any(|n| is_state_checkpoint_tmp_name(n) || parse_state_run_tmp_name(n).is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: state-backed view directory has leftover temporary file"),
+            ));
+        }
+        let mut seal_bounds: Vec<u64> = names
+            .iter()
+            .filter_map(|n| parse_seal_file_name(n))
+            .collect();
+        seal_bounds.sort_unstable();
+        let Some(&boundary) = seal_bounds.last() else {
+            if live && attempt + 1 < max_attempts {
+                std::thread::yield_now();
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: state-backed disk view has no valid checkpoint seal"),
+            ));
+        };
+        let (seal, _) = match read_seal(ro, boundary, Reads::ThroughCache) {
+            Ok(pair) => pair,
+            Err(CheckpointError::Io(e)) if live && e.kind() == io::ErrorKind::NotFound => {
+                if attempt + 1 < max_attempts {
+                    std::thread::yield_now();
+                    continue;
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{rel_prefix}/{}: {e}", seal_file_name(boundary)),
+                ));
+            }
+        };
+        let intent = match read_intent(ro, boundary, Reads::ThroughCache) {
+            Ok(int) => int,
+            Err(CheckpointError::Io(e)) if live && e.kind() == io::ErrorKind::NotFound => {
+                if attempt + 1 < max_attempts {
+                    std::thread::yield_now();
+                    continue;
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{rel_prefix}/{}: {e}", intent_file_name(boundary)),
+                ));
+            }
+        };
+        if zr_state::rule::check_version(seal.settings.rule_version).is_err()
+            || zr_state::rule::check_version(intent.settings.rule_version).is_err()
+            || seal.settings.validate().is_err()
+            || intent.settings.validate().is_err()
+            || intent.boundary != seal.boundary
+            || intent.position != seal.position
+            || intent.settings.compare(&seal.settings).is_err()
+            || StateViewMeta::decode(&intent.small).is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{rel_prefix}: checkpoint seal and intent at boundary {boundary} are invalid or mismatched"
+                ),
+            ));
+        }
+
+        let mut to_copy: Vec<String> = Vec::with_capacity(2 + seal.files.len() + 1);
+        to_copy.push(intent_file_name(boundary));
+        to_copy.push(seal_file_name(boundary));
+        for sf in &seal.files {
+            to_copy.push(sf.id.file_name());
+        }
+        if names.iter().any(|n| n == "MARKS_CLEARED") {
+            to_copy.push("MARKS_CLEARED".to_string());
+        }
+        let mut journal_files: Vec<String> = Vec::new();
+        let jsrc = vsrc.join("journal");
+        match fs::symlink_metadata(&jsrc) {
+            Ok(m) if m.file_type().is_dir() => {
+                for entry in fs::read_dir(&jsrc)? {
+                    let entry = entry?;
+                    let Ok(name) = entry.file_name().into_string() else {
+                        continue;
+                    };
+                    if entry.file_type()?.is_file() && is_jseg_name(&name) {
+                        journal_files.push(name);
+                    }
+                }
+                journal_files.sort();
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{rel_prefix}/journal is not a directory"),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        let mut copied_entries: Vec<ManifestFile> =
+            Vec::with_capacity(to_copy.len() + journal_files.len());
+        let mut vanished = false;
+        for name in &to_copy {
+            let rel = format!("{rel_prefix}/{name}");
+            match copy_file_hashed(vsrc, name, dst, &rel, buf) {
+                Ok(entry) => copied_entries.push(entry),
+                Err(e) if live && e.kind() == io::ErrorKind::NotFound => {
+                    vanished = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !vanished && !journal_files.is_empty() {
+            dst.ensure_subdir(&format!("{rel_prefix}/journal"))?;
+            for name in &journal_files {
+                let src_rel = format!("journal/{name}");
+                let dst_rel = format!("{rel_prefix}/journal/{name}");
+                match copy_file_hashed(vsrc, &src_rel, dst, &dst_rel, buf) {
+                    Ok(entry) => copied_entries.push(entry),
+                    Err(e) if live && e.kind() == io::ErrorKind::NotFound => {
+                        vanished = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if vanished {
+            for entry in &copied_entries {
+                let _ = fs::remove_file(join_rel(&dst.root, &entry.path));
+            }
+            if attempt + 1 < max_attempts {
+                std::thread::yield_now();
+            }
+            continue;
+        }
+
+        let dst_view_path = join_rel(&dst.root, rel_prefix);
+        let dst_ro = ReadOnlyDir::open(&dst_view_path)?;
+        let dst_vr = verify_state_disk_view_dir(&*dst_ro)?;
+        if !dst_vr.is_clean() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{rel_prefix}/{} in backup copy is damaged: {}",
+                    dst_vr.findings[0].file, dst_vr.findings[0].detail
+                ),
+            ));
+        }
+        files.extend(copied_entries);
+        return Ok(dst_vr.checkpoint.unwrap_or(Lsn(seal.position)));
+    }
+    Err(io::Error::other(format!(
+        "{rel_prefix}: state-backed disk view checkpoint changed repeatedly during backup; retry"
+    )))
+}
+
 fn backup_disk_view_dir(
     vsrc: &Path,
     rel_prefix: &str,
@@ -4349,6 +5506,9 @@ fn backup_disk_view_dir(
     files: &mut Vec<ManifestFile>,
 ) -> io::Result<Lsn> {
     let ro = ReadOnlyDir::open(vsrc)?;
+    if is_state_disk_view_dir(&*ro)? {
+        return backup_state_disk_view_dir(vsrc, rel_prefix, &*ro, dst, live, buf, files);
+    }
     if !live {
         let cr = DiskViewStore::check_dir_read_only(&*ro).map_err(|e| {
             io::Error::new(
@@ -4760,4 +5920,455 @@ fn push_json_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zr_core::{ViewBatch, ViewStore};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "zero-rs-dir-tools-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn small_state_view_config(partition: u32, projection: &str) -> DiskViewConfig {
+        DiskViewConfig {
+            table_bytes: 128 * 1024,
+            journal_segment_bytes: 64 * 16 * 1024,
+            max_batch_bytes: 256 * 1024,
+            block_bytes: 16 * 1024,
+            run_bytes: 64 * 1024,
+            partition,
+            projection: projection.to_string(),
+            cache_bytes: 0,
+            open_files: 0,
+            ..DiskViewConfig::default()
+        }
+    }
+
+    type StateViewFixture = (Lsn, Vec<(Vec<u8>, Vec<u8>)>);
+
+    fn build_state_view_dir(view_path: &Path) -> StateViewFixture {
+        fs::create_dir_all(view_path).unwrap();
+        let vdir = StdDir::open(view_path, StdOptions::default()).unwrap();
+        let mut view =
+            DiskViewStore::open_state(vdir, small_state_view_config(0, "shelf")).unwrap();
+        let mut expected = Vec::new();
+        let mut puts = Vec::with_capacity(22);
+        for i in 0..22u64 {
+            let k = format!("k/{i:03}").into_bytes();
+            let v = vec![b'a' + (i % 26) as u8; 6_500];
+            puts.push((k.clone(), v.clone()));
+            expected.push((k, v));
+        }
+        view.commit(
+            &ViewBatch {
+                puts,
+                deletes: Vec::new(),
+            },
+            Lsn(22),
+        )
+        .unwrap();
+        let k22 = b"k/022".to_vec();
+        let v22 = vec![b'w'; 80];
+        view.commit(
+            &ViewBatch {
+                puts: vec![(k22.clone(), v22.clone())],
+                deletes: Vec::new(),
+            },
+            Lsn(23),
+        )
+        .unwrap();
+        expected.push((k22, v22));
+        for _ in 0..64 {
+            if view.stats().level_runs.iter().sum::<u64>() >= 1 {
+                break;
+            }
+            if view.step().unwrap() == 0 {
+                break;
+            }
+        }
+        assert!(
+            view.stats().level_runs.iter().sum::<u64>() >= 1,
+            "expected at least one flushed state-backed run"
+        );
+        let k23 = b"k/023".to_vec();
+        let v23 = vec![b'x'; 80];
+        let cp = Lsn(24);
+        view.commit(
+            &ViewBatch {
+                puts: vec![(k23.clone(), v23.clone())],
+                deletes: Vec::new(),
+            },
+            cp,
+        )
+        .unwrap();
+        expected.push((k23, v23));
+        drop(view);
+        (cp, expected)
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let ft = entry.file_type().unwrap();
+                if ft.is_dir() {
+                    walk(base, &path, out);
+                } else if ft.is_file() {
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    fn copy_tree(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&from, &to);
+            } else {
+                fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
+    fn first_matching(dir: &Path, suffix: &str) -> PathBuf {
+        let mut matches: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(suffix))
+            })
+            .collect();
+        matches.sort();
+        matches.into_iter().next().unwrap()
+    }
+
+    fn flip_byte(path: &Path, offset: u64) {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let mut b = [0u8; 1];
+        file.read_exact(&mut b).unwrap();
+        b[0] ^= 0xff;
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&b).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn state_back_is_disk_view_entry_distinguishes_views_from_partition_state() {
+        let tmp = TempDir::new("state-detect");
+        let state_dir = tmp.path().join("p0000/state");
+        let view_dir = tmp.path().join("views/p0000");
+        let named_state_view = tmp.path().join("views/p0001/state");
+        let ext_view = tmp.path().join("ext-view");
+        for d in [&state_dir, &view_dir, &named_state_view, &ext_view] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let valid_id = zr_state::FileId::new(1, 0, 1).unwrap();
+        let run_name = valid_id.file_name();
+        let stem = run_name.strip_suffix(".run").unwrap();
+        let tmp_name = format!("{stem}.tmp");
+        let dmg_name = format!("{stem}-00000000.damage");
+        let sample_names = [
+            "cp-0000000000000001.intent",
+            "cp-0000000000000001.seal",
+            "cp-0000000000000001.intent.tmp",
+            "cp-0000000000000001.seal.tmp",
+            run_name.as_str(),
+            tmp_name.as_str(),
+            dmg_name.as_str(),
+        ];
+        for name in sample_names {
+            assert!(
+                !is_disk_view_entry(name, true, false, &state_dir.join(name)).unwrap(),
+                "{name} in p0000/state must not be treated as a disk view"
+            );
+            assert!(
+                is_disk_view_entry(name, true, false, &view_dir.join(name)).unwrap(),
+                "{name} in views/p0000 must be treated as a disk view"
+            );
+            assert!(
+                is_disk_view_entry(name, true, false, &named_state_view.join(name)).unwrap(),
+                "{name} in views/p0001/state must be treated as a disk view"
+            );
+            assert!(
+                is_disk_view_entry(name, true, false, &ext_view.join(name)).unwrap(),
+                "{name} in explicit view dir must be treated as a disk view"
+            );
+            fs::write(state_dir.join(name), b"x").unwrap();
+            fs::write(view_dir.join(name), b"x").unwrap();
+        }
+        assert!(!is_disk_view_dir(&state_dir).unwrap());
+        assert!(is_disk_view_dir(&view_dir).unwrap());
+
+        assert!(
+            is_disk_view_entry(
+                "MANIFEST-00000000000000000001",
+                true,
+                false,
+                &state_dir.join("MANIFEST-00000000000000000001"),
+            )
+            .unwrap()
+        );
+        assert!(is_disk_view_entry("DAMAGE", true, false, &state_dir.join("DAMAGE")).unwrap());
+    }
+
+    #[test]
+    fn state_back_verify_is_read_only_and_detects_corruption() {
+        let tmp = TempDir::new("state-verify");
+        let view_path = tmp.path().join("views/p0000");
+        let (cp, _) = build_state_view_dir(&view_path);
+        assert!(is_disk_view_dir(&view_path).unwrap());
+
+        let before = snapshot_tree(&view_path);
+        let ro = ReadOnlyDir::open(&view_path).unwrap();
+        assert_eq!(read_disk_view_partition(&*ro), Some(0));
+        let vr = verify_disk_view_dir(&*ro).unwrap();
+        assert!(vr.is_clean(), "unexpected findings: {:?}", vr.findings);
+        assert_eq!(vr.checkpoint, Some(cp));
+        assert!(vr.generation.is_some());
+        assert!(vr.bases_checked >= 1);
+        assert!(vr.journals_checked >= 1);
+        assert!(vr.records_checked >= 1);
+        assert!(vr.bytes_checked > 0);
+        assert_eq!(
+            snapshot_tree(&view_path),
+            before,
+            "verify_disk_view_dir mutated state-backed view directory"
+        );
+
+        let corrupt_run = tmp.path().join("corrupt-run");
+        copy_tree(&view_path, &corrupt_run);
+        flip_byte(&first_matching(&corrupt_run, ".run"), 16);
+        let snap = snapshot_tree(&corrupt_run);
+        let vr = verify_disk_view_dir(&*ReadOnlyDir::open(&corrupt_run).unwrap()).unwrap();
+        assert!(!vr.is_clean());
+        assert_eq!(vr.checkpoint, None);
+        assert_eq!(snapshot_tree(&corrupt_run), snap);
+
+        let corrupt_seal = tmp.path().join("corrupt-seal");
+        copy_tree(&view_path, &corrupt_seal);
+        flip_byte(&first_matching(&corrupt_seal, ".seal"), 16);
+        let snap = snapshot_tree(&corrupt_seal);
+        let vr = verify_disk_view_dir(&*ReadOnlyDir::open(&corrupt_seal).unwrap()).unwrap();
+        assert!(!vr.is_clean());
+        assert_eq!(snapshot_tree(&corrupt_seal), snap);
+
+        let corrupt_intent = tmp.path().join("corrupt-intent");
+        copy_tree(&view_path, &corrupt_intent);
+        flip_byte(&first_matching(&corrupt_intent, ".intent"), 16);
+        let snap = snapshot_tree(&corrupt_intent);
+        let vr = verify_disk_view_dir(&*ReadOnlyDir::open(&corrupt_intent).unwrap()).unwrap();
+        assert!(!vr.is_clean());
+        assert_eq!(snapshot_tree(&corrupt_intent), snap);
+
+        let corrupt_jseg = tmp.path().join("corrupt-jseg");
+        copy_tree(&view_path, &corrupt_jseg);
+        flip_byte(&first_matching(&corrupt_jseg.join("journal"), ".jseg"), 16);
+        let snap = snapshot_tree(&corrupt_jseg);
+        let vr = verify_disk_view_dir(&*ReadOnlyDir::open(&corrupt_jseg).unwrap()).unwrap();
+        assert!(!vr.is_clean());
+        assert_eq!(snapshot_tree(&corrupt_jseg), snap);
+
+        let marked_state = tmp.path().join("marked-state");
+        copy_tree(&view_path, &marked_state);
+        fs::write(
+            marked_state.join("0000000000001000-00000000.damage"),
+            b"bad",
+        )
+        .unwrap();
+        let snap = snapshot_tree(&marked_state);
+        let vr = verify_disk_view_dir(&*ReadOnlyDir::open(&marked_state).unwrap()).unwrap();
+        assert!(!vr.is_clean());
+        assert_eq!(snapshot_tree(&marked_state), snap);
+
+        let marked_front = tmp.path().join("marked-front");
+        copy_tree(&view_path, &marked_front);
+        fs::write(marked_front.join("DAMAGE"), b"bad").unwrap();
+        let snap = snapshot_tree(&marked_front);
+        let vr = verify_disk_view_dir(&*ReadOnlyDir::open(&marked_front).unwrap()).unwrap();
+        assert!(!vr.is_clean());
+        assert_eq!(snapshot_tree(&marked_front), snap);
+    }
+
+    #[test]
+    fn state_back_backup_copies_files_and_reopens_cleanly() {
+        let tmp = TempDir::new("state-backup");
+        let view_path = tmp.path().join("views/p0000");
+        let (cp, expected) = build_state_view_dir(&view_path);
+        let src_before = snapshot_tree(&view_path);
+
+        let dst_root = tmp.path().join("bak");
+        let mut target = TargetDir::prepare(&dst_root).unwrap();
+        let mut buf = vec![0u8; COPY_BUF];
+        let mut files = Vec::new();
+        let got_cp = backup_view_dir(
+            &view_path,
+            "views/p0000",
+            &mut target,
+            false,
+            &mut buf,
+            &mut files,
+        )
+        .unwrap();
+        assert_eq!(got_cp, cp);
+        assert_eq!(snapshot_tree(&view_path), src_before);
+        assert!(files.iter().any(|f| f.path.ends_with(".intent")));
+        assert!(files.iter().any(|f| f.path.ends_with(".seal")));
+        assert!(files.iter().any(|f| f.path.ends_with(".run")));
+        assert!(
+            files
+                .iter()
+                .any(|f| f.path.starts_with("views/p0000/journal/") && f.path.ends_with(".jseg"))
+        );
+        assert!(!files.iter().any(|f| f.path.contains("MANIFEST-")));
+
+        let bak_view = dst_root.join("views/p0000");
+        let reopened = DiskViewStore::open_state(
+            StdDir::open(&bak_view, StdOptions::default()).unwrap(),
+            small_state_view_config(0, "shelf"),
+        )
+        .unwrap();
+        assert_eq!(reopened.checkpoint(), cp);
+        let reader = reopened.reader().unwrap();
+        for (k, v) in expected {
+            assert_eq!(reader.get(&k).unwrap().as_deref(), Some(v.as_slice()));
+        }
+
+        let bad_run = tmp.path().join("bad-run");
+        copy_tree(&view_path, &bad_run);
+        flip_byte(&first_matching(&bad_run, ".run"), 16);
+        let mut target_bad = TargetDir::prepare(&tmp.path().join("bak-bad")).unwrap();
+        let mut bad_files = Vec::new();
+        assert!(
+            backup_view_dir(
+                &bad_run,
+                "views/p0000",
+                &mut target_bad,
+                false,
+                &mut buf,
+                &mut bad_files,
+            )
+            .is_err()
+        );
+
+        let bad_mark = tmp.path().join("bad-mark");
+        copy_tree(&view_path, &bad_mark);
+        fs::write(bad_mark.join("0000000000001000-00000000.damage"), b"bad").unwrap();
+        let mut target_mark = TargetDir::prepare(&tmp.path().join("bak-mark")).unwrap();
+        let mut mark_files = Vec::new();
+        assert!(
+            backup_view_dir(
+                &bad_mark,
+                "views/p0000",
+                &mut target_mark,
+                false,
+                &mut buf,
+                &mut mark_files,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn state_back_rejects_non_zrvsmeta_intent_in_views_dir() {
+        use zr_state::checkpoint::{write_intent, write_seal};
+        use zr_state::listing::{Intent, Seal};
+        use zr_state::run::Reads;
+        use zr_state::{Settings, TableSettings};
+
+        let tmp = TempDir::new("state-non-meta");
+        let view_dir = tmp.path().join("views/p0000");
+        fs::create_dir_all(&view_dir).unwrap();
+        let dir = StdDir::open(&view_dir, StdOptions::default()).unwrap();
+        let settings = Settings {
+            tables: vec![TableSettings::records(0)],
+            ..Settings::default()
+        };
+        let intent = Intent {
+            settings: settings.clone(),
+            boundary: 1,
+            position: 5,
+            places: Vec::new(),
+            merges: Vec::new(),
+            files: Vec::new(),
+            pieces: Vec::new(),
+            small: b"kernel-state-not-view-meta".to_vec(),
+        };
+        let seal = Seal {
+            settings,
+            boundary: 1,
+            position: 5,
+            files: Vec::new(),
+        };
+        write_intent(&*dir, &intent, Reads::ThroughCache).unwrap();
+        write_seal(&*dir, &seal, Reads::ThroughCache).unwrap();
+
+        assert!(is_disk_view_dir(&view_dir).unwrap());
+        let ro = ReadOnlyDir::open(&view_dir).unwrap();
+        assert_eq!(read_disk_view_partition(&*ro), None);
+        let vr = verify_disk_view_dir(&*ro).unwrap();
+        assert!(!vr.is_clean());
+        assert!(vr.findings.iter().any(|f| f.detail.contains("ZRVSMETA")));
+
+        let mut target = TargetDir::prepare(&tmp.path().join("bak")).unwrap();
+        let mut buf = vec![0u8; COPY_BUF];
+        let mut files = Vec::new();
+        assert!(
+            backup_view_dir(
+                &view_dir,
+                "views/p0000",
+                &mut target,
+                false,
+                &mut buf,
+                &mut files,
+            )
+            .is_err()
+        );
+    }
 }

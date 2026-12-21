@@ -429,3 +429,228 @@ fn the_blobs_of_every_record_before_damage_in_the_log_are_pinned_and_none_past_i
     assert_eq!(pins.pinned(), before.0);
     check(&store);
 }
+
+#[test]
+fn follower_step_with_100_distinct_placement_keys_does_one_pin_log_write_and_sync() {
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zr_blob::{BlobConfig, FileBlobStore, verify_blobs};
+    use zr_io::{Dir, DirLock, File, IoBuf, Pending, SimClock, SimDisk};
+
+    #[derive(Default)]
+    struct PinWriteCounts {
+        writes: AtomicU64,
+        syncs: AtomicU64,
+        creates: AtomicU64,
+        renames: AtomicU64,
+        dir_syncs: AtomicU64,
+    }
+
+    impl PinWriteCounts {
+        fn reset(&self) {
+            self.writes.store(0, Ordering::Release);
+            self.syncs.store(0, Ordering::Release);
+            self.creates.store(0, Ordering::Release);
+            self.renames.store(0, Ordering::Release);
+            self.dir_syncs.store(0, Ordering::Release);
+        }
+    }
+
+    struct RecordingFile {
+        inner: Box<dyn File>,
+        track: bool,
+        counts: Arc<PinWriteCounts>,
+    }
+
+    impl File for RecordingFile {
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            if self.track {
+                self.counts.writes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.write_at(offset, data)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            if self.track {
+                self.counts.syncs.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.sync()
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+            self.inner.begin_write_sync(offset, buf)
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+            self.inner.poll_write_sync()
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    struct RecordingDir {
+        inner: Arc<dyn Dir>,
+        counts: Arc<PinWriteCounts>,
+    }
+
+    impl Dir for RecordingDir {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(Box::new(RecordingFile {
+                inner: self.inner.open(name)?,
+                track: name.starts_with("pins-"),
+                counts: Arc::clone(&self.counts),
+            }))
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            let track = name.starts_with("pins-");
+            if track {
+                self.counts.creates.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(Box::new(RecordingFile {
+                inner: self.inner.create(name)?,
+                track,
+                counts: Arc::clone(&self.counts),
+            }))
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            if from.starts_with("pins-") || to.starts_with("pins-") {
+                self.counts.renames.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.rename(from, to)
+        }
+
+        fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+            self.inner.link_into(name, subdir, to)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.counts.dir_syncs.fetch_add(1, Ordering::Relaxed);
+            self.inner.sync()
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            self.inner.subdir(name)
+        }
+
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            self.inner.open_subdir(name)
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+
+        fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+            self.inner.lock(name)
+        }
+
+        fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    let disk = SimDisk::new(42, SimClock::new(0));
+    let counts = Arc::new(PinWriteCounts::default());
+    let rec_dir: Arc<dyn Dir> = Arc::new(RecordingDir {
+        inner: disk.dir("blobs"),
+        counts: Arc::clone(&counts),
+    });
+    let mut store = FileBlobStore::open(rec_dir, BlobConfig::default()).unwrap();
+    let shared: SharedBlobStore = Arc::new(Mutex::new(
+        Box::new(store.handle().unwrap()) as Box<dyn BlobStore>
+    ));
+
+    let log = MemLog::new();
+    let mut e = open(&log);
+
+    // Step 1 initializes pins-0000000000.log atomically via .log.tmp.
+    let warmup_blob = {
+        let id = store.begin().unwrap();
+        store.write(id, b"warmup").unwrap();
+        store.finish_staged(id, Timestamp(10_000)).unwrap()
+    };
+    deliver(&mut e, 1, b"warmup-key", warmup_blob);
+
+    let pins = Arc::new(BlobPins::new(1));
+    let mut follower = BlobPinFollower::new(
+        Arc::new(Inbox),
+        0,
+        shared,
+        log.reopen().reader().unwrap(),
+        pins.clone(),
+        log.reopen().first(),
+    )
+    .unwrap();
+    follower.set_limits(1024, 4096, 4096);
+    assert!(follower.step().unwrap());
+    assert_eq!(counts.creates.load(Ordering::Acquire), 1);
+    assert_eq!(counts.renames.load(Ordering::Acquire), 1);
+
+    // Stage and commit 100 deliveries under 100 distinct placement keys.
+    for i in 0..100usize {
+        let body = format!("payload-{i:03}");
+        let key = format!("user-{i:03}");
+        let id = store.begin().unwrap();
+        store.write(id, body.as_bytes()).unwrap();
+        let blob = store.finish_staged(id, Timestamp(10_000)).unwrap();
+        deliver(&mut e, (i + 2) as u64, key.as_bytes(), blob);
+    }
+
+    counts.reset();
+    assert!(follower.step().unwrap());
+    assert_eq!(follower.pinned_to(), Lsn(101));
+    assert_eq!(pins.pinned(), 101);
+    assert_eq!(
+        counts.writes.load(Ordering::Acquire),
+        1,
+        "100 distinct placement keys in one follower step must issue 1 pin-log write"
+    );
+    assert_eq!(
+        counts.syncs.load(Ordering::Acquire),
+        1,
+        "100 distinct placement keys in one follower step must issue 1 pin-log sync"
+    );
+    assert_eq!(counts.creates.load(Ordering::Acquire), 0);
+    assert_eq!(counts.renames.load(Ordering::Acquire), 0);
+    assert_eq!(counts.dir_syncs.load(Ordering::Acquire), 0);
+
+    let snap_before = store.pin_entries_snapshot(0).unwrap();
+    drop(follower);
+    drop(store);
+
+    assert!(verify_blobs(&*disk.dir("blobs"), false).unwrap().is_clean());
+    let reopened = FileBlobStore::open(disk.dir("blobs"), BlobConfig::default()).unwrap();
+    assert_eq!(reopened.pin_entries_snapshot(0).unwrap(), snap_before);
+}

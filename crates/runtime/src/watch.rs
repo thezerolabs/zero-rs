@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use zr_base::CachePadded;
 use zr_core::App;
 
+use crate::events::{EventKind, EventLevel};
 use crate::held::{Lease, Thread};
 use crate::shared::Shared;
 
@@ -230,14 +231,37 @@ fn run<A: App>(shared: &Shared<A>) {
         .as_ref()
         .map(|wm| wm.poll_interval.max(MIN_TICK));
     let mut next_wm_poll = wm_interval.map(|iv| Instant::now() + iv);
+    let mut last_wm_level = shared
+        .storage_watermark
+        .as_ref()
+        .map(|wm| wm.monitor.level());
     let group_ctrl = shared.parts.first().and_then(|p| p.group_control.get());
     let gossip_tick = group_ctrl
         .map(|ctrl| Duration::from_nanos(ctrl.gossip_tick_ns()).clamp(MIN_TICK, stall_tick));
     while !shared.workers_stop.load(Ordering::SeqCst) {
         let now = Instant::now();
-        for (part, marked) in shared.parts.iter().zip(&mut marked) {
-            if part.stall.look(now, stall_after, marked) && part.group.get().is_some() {
-                part.wake();
+        for (idx, (part, marked)) in shared.parts.iter().zip(&mut marked).enumerate() {
+            if part.stall.look(now, stall_after, marked) {
+                if shared.event_sink.is_some() {
+                    let stalled = *marked != 0;
+                    let waited_ms = if stalled {
+                        since(*marked, now).as_millis() as u64
+                    } else {
+                        0
+                    };
+                    shared.emit_event(
+                        if stalled {
+                            EventLevel::Warn
+                        } else {
+                            EventLevel::Info
+                        },
+                        Some(idx as u32),
+                        EventKind::PartitionStall { stalled, waited_ms },
+                    );
+                }
+                if part.group.get().is_some() {
+                    part.wake();
+                }
             }
         }
         let mut sleep_for = stall_tick;
@@ -250,6 +274,30 @@ fn run<A: App>(shared: &Shared<A>) {
         {
             if now >= due {
                 let _ = wm.monitor.poll_source();
+                if shared.event_sink.is_some() {
+                    let cur_level = wm.monitor.level();
+                    if let Some(prev_level) = last_wm_level
+                        && cur_level != prev_level
+                    {
+                        let stats = wm.monitor.stats();
+                        shared.emit_event(
+                            if cur_level == zr_wal::StorageWatermarkLevel::Normal {
+                                EventLevel::Info
+                            } else {
+                                EventLevel::Warn
+                            },
+                            None,
+                            EventKind::StorageWatermarkChanged {
+                                old_level: wm_level_name(prev_level),
+                                new_level: wm_level_name(cur_level),
+                                usage_pct: stats.usage_pct,
+                                used_bytes: stats.used_bytes,
+                                total_bytes: stats.total_bytes,
+                            },
+                        );
+                    }
+                    last_wm_level = Some(cur_level);
+                }
                 let next = Instant::now() + iv;
                 next_wm_poll = Some(next);
                 sleep_for = sleep_for.min(iv);
@@ -266,6 +314,14 @@ fn run<A: App>(shared: &Shared<A>) {
             .any(|p| p.stall.is_busy() || p.left.load(Ordering::Relaxed))
     {
         ctrl.flush_hints_on_shutdown(shared.clock.now());
+    }
+}
+
+const fn wm_level_name(level: zr_wal::StorageWatermarkLevel) -> &'static str {
+    match level {
+        zr_wal::StorageWatermarkLevel::Normal => "normal",
+        zr_wal::StorageWatermarkLevel::Warn => "warn",
+        zr_wal::StorageWatermarkLevel::Shed => "shed",
     }
 }
 

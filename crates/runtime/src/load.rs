@@ -62,6 +62,7 @@ use zr_state::{
 };
 
 use crate::config::RuntimeConfig;
+use crate::events::{EventKind, EventLevel};
 use crate::held::{Lease, Thread as HeldThread};
 use crate::partition::panic_text;
 use crate::shared::Shared;
@@ -373,6 +374,10 @@ impl SharedDeviceState {
             };
             let _ = pool.set_threads(target);
         }
+    }
+
+    pub(crate) fn merge_pool(&self) -> Option<Arc<MergePool>> {
+        lock(&self.merge_pool).as_ref().map(|m| Arc::clone(&m.pool))
     }
 
     pub(crate) fn merge_pool_stats(&self) -> Option<DeviceStats> {
@@ -1473,7 +1478,7 @@ impl<A: App> PartitionTables<A> {
         }
     }
 
-    fn retire(&mut self, version: Arc<dyn StateVersion>) {
+    pub(crate) fn retire(&mut self, version: Arc<dyn StateVersion>) {
         if let Err(version) = self.retired.push(version) {
             self.held_retired.push(version);
         }
@@ -1968,6 +1973,13 @@ impl<A: App> FollowerTables<A> {
         }
         let note = self.check(core, replica.newest(), now);
         (progress, note)
+    }
+
+    /// Slots a freshly installed or copied disk version immediately, falling
+    /// back to `unslotted_disk` if a loader currently holds the slot.
+    pub(crate) fn slot_or_note_disk(&mut self, version: Arc<DiskVersion>) {
+        self.unslotted_disk = Some(version);
+        let _ = self.try_slot_disk();
     }
 
     /// Stages a newly sealed disk checkpoint snapshot for [`Readers::publish_checkpoint`].
@@ -2661,12 +2673,19 @@ fn run_inner<A: App>(
                     // The loads it held never come back: their requests
                     // are refused once `load_wait_ms` has passed.
                     part.broken = true;
+                    let reason = format!("panicked: {}", panic_text(&*payload));
                     let mut errors = lock(&shared.follower_errors);
-                    errors.push((
-                        part.partition,
-                        LOADER.to_string(),
-                        format!("panicked: {}", panic_text(&*payload)),
-                    ));
+                    errors.push((part.partition, LOADER.to_string(), reason.clone()));
+                    drop(errors);
+                    shared.emit_event(
+                        EventLevel::Error,
+                        Some(part.partition),
+                        EventKind::ComponentStopped {
+                            component: "loader",
+                            id: Some(part.partition),
+                            reason: &reason,
+                        },
+                    );
                 }
             }
         }
@@ -2835,7 +2854,7 @@ pub(crate) fn link_standby<A: App>(
     Ok(link_parts(residency, head, partition, cfg, 0, false))
 }
 
-/// Links a single-node disk-backed partition's engine, standby, grouped loader,
+/// Links a disk-backed partition's engine, standby, grouped loader,
 /// and [`ViewPool`]-registered readers.
 #[allow(
     clippy::too_many_arguments,
@@ -2854,6 +2873,82 @@ pub(crate) fn link_disk<A: App>(
     initial_health: DiskStoreHealth,
     sealing: Option<zr_state::DiskStoreSealing>,
     cfg: &TablesConfig,
+) -> (Link<A>, Arc<ExportAwareDir>, Arc<DiskVersion>) {
+    link_disk_inner(
+        residency,
+        head,
+        checkpoint,
+        partition,
+        state_dir,
+        view_pool,
+        export_bytes,
+        cache_tracker,
+        device,
+        initial_health,
+        sealing,
+        cfg,
+        1,
+        true,
+    )
+}
+
+/// Links a group replica's disk-backed standby tables before any primary engine
+/// has been promoted (`engine_gen = 0`, `copies = false`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wires shared cache tracker, view pool, export-aware dir, and initial checkpoint"
+)]
+pub(crate) fn link_disk_standby<A: App>(
+    residency: Arc<Residency>,
+    head: &DiskVersion,
+    checkpoint: Option<&DiskVersion>,
+    partition: PartitionId,
+    state_dir: Arc<dyn Dir>,
+    view_pool: Arc<ViewPool>,
+    export_bytes: u64,
+    cache_tracker: Arc<SharedCacheTracker>,
+    device: Arc<SharedDeviceState>,
+    initial_health: DiskStoreHealth,
+    sealing: Option<zr_state::DiskStoreSealing>,
+    cfg: &TablesConfig,
+) -> (Link<A>, Arc<ExportAwareDir>, Arc<DiskVersion>) {
+    link_disk_inner(
+        residency,
+        head,
+        checkpoint,
+        partition,
+        state_dir,
+        view_pool,
+        export_bytes,
+        cache_tracker,
+        device,
+        initial_health,
+        sealing,
+        cfg,
+        0,
+        false,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wires shared cache tracker, view pool, export-aware dir, and initial checkpoint"
+)]
+fn link_disk_inner<A: App>(
+    residency: Arc<Residency>,
+    head: &DiskVersion,
+    checkpoint: Option<&DiskVersion>,
+    partition: PartitionId,
+    state_dir: Arc<dyn Dir>,
+    view_pool: Arc<ViewPool>,
+    export_bytes: u64,
+    cache_tracker: Arc<SharedCacheTracker>,
+    device: Arc<SharedDeviceState>,
+    initial_health: DiskStoreHealth,
+    sealing: Option<zr_state::DiskStoreSealing>,
+    cfg: &TablesConfig,
+    engine_gen: u64,
+    copies: bool,
 ) -> (Link<A>, Arc<ExportAwareDir>, Arc<DiskVersion>) {
     let readers = Readers::new(cfg.readers.clone(), cfg.clock.clone());
     let view_dir =
@@ -2888,8 +2983,8 @@ pub(crate) fn link_disk<A: App>(
         Some(disk_link),
         partition,
         cfg,
-        1,
-        true,
+        engine_gen,
+        copies,
     );
     if published_fresh {
         link.follower.last_fresh_disk = Some(head_ver.clone());

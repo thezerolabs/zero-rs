@@ -1,17 +1,20 @@
 //! Offline `zr-ctl archive` operator commands: `verify`, `head`, `compare`,
-//! and `restore`.
+//! `restore`, and `rebuild`.
 //!
-//! All source archive reads go strictly through [`zr_io::ReadOnlyDir`] and
-//! [`zr_archive`] decoders/verifiers so inspecting, comparing, or restoring an
-//! archive never creates files, modifies `manifest.zrm`, or removes leftover
-//! `*.part`, `manifest.tmp`, or orphan `seg-*.zra` files.
+//! All source archive and `--second-copy` reads go strictly through
+//! [`zr_io::ReadOnlyDir`] / [`zr_archive::DirSecondCopy::open_read_only`] and
+//! [`zr_archive`] decoders/verifiers so inspecting, comparing, restoring, or
+//! rebuilding never creates files in source directories, modifies
+//! `manifest.zrm`, or removes leftover `*.part`, `manifest.tmp`, or orphan
+//! `seg-*.zra` files.
 //!
 //! Exit codes match `zr-ctl` conventions:
 //! - `0`: clean / healthy / command succeeded (`compare`: `equal`, `ahead`, or `behind`).
 //! - `1`: damaged, missing, corrupt manifest/segment, orphan `.zra`, unfilled
 //!   gaps (unless `--allow-gaps`), identity/policy mismatch, `compare`
-//!   `diverged`, or `restore` refusal (gap, damage, remote-only segment, or
-//!   existing output without `--force`).
+//!   `diverged`, `restore` refusal (gap, damage, remote-only segment without
+//!   `--second-copy`, or existing output without `--force`), or `rebuild`
+//!   refusal (non-empty target, gaps without `--allow-gaps`, or corruption).
 //! - `2`: invalid command line.
 //! - `3`: filesystem I/O error opening directories or writing/syncing output.
 
@@ -24,15 +27,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zr_archive::{
-    ArchiveError, ArchiveHead, DamageKind, DamageSpan, GENESIS_DIGEST, HeadComparison,
-    MANIFEST_FILE, MANIFEST_PAGE_TMP, MANIFEST_TMP, MAX_MANIFEST_BYTES, Manifest, PART_EXT,
-    RECORD_HEADER_LEN, SEGMENT_EXT, SEGMENT_PREFIX, STREAM_READ_BUF_LEN, SegmentMeta,
-    VerifiedSegment, compare_heads, decode_manifest, encode_record_header, hex_digest,
-    parse_manifest_page_file_name, read_dir_manifest_page, read_segment_records_from_file,
-    segment_file_name, verify_dir_manifest_pages, verify_segment_file,
+    Archive, ArchiveError, ArchiveHead, DamageKind, DamageSpan, DirSecondCopy, GENESIS_DIGEST,
+    HeadComparison, MANIFEST_FILE, MANIFEST_PAGE_MAX_SEGMENTS, MANIFEST_PAGE_TMP, MANIFEST_TMP,
+    MAX_MANIFEST_BYTES, Manifest, PART_EXT, RECORD_HEADER_LEN, RebuildConfig, SEGMENT_EXT,
+    SEGMENT_PREFIX, STREAM_READ_BUF_LEN, SecondCopy, SecondCopyKey, SegmentMeta, VerifiedSegment,
+    compare_heads, decode_manifest, encode_record_header, hex_digest,
+    parse_manifest_page_file_name, read_dir_manifest_page, read_segment_records_from_bytes,
+    read_segment_records_from_file, segment_file_name, verify_dir_manifest_pages,
+    verify_segment_bytes, verify_segment_file,
 };
 use zr_core::{Lsn, PartitionId};
-use zr_io::{Dir, File, ReadOnlyDir};
+use zr_io::{Dir, File, ReadOnlyDir, StdDir, StdOptions};
 
 /// Clean / healthy / succeeded.
 pub(crate) const EXIT_OK: i32 = 0;
@@ -44,28 +49,32 @@ pub(crate) const EXIT_USAGE: i32 = 2;
 pub(crate) const EXIT_IO: i32 = 3;
 
 const ARCHIVE_USAGE: &str = "\
-usage: zr-ctl [--json] archive verify --dir <PATH>
+usage: zr-ctl [--json] archive verify --dir <PATH> [--second-copy <PATH>]
               [--partition <N>] [--incarnation <N>]
               [--max-segment-bytes <N>] [--max-segment-age-ms <N>]
               [--allow-gaps] [--json]
        zr-ctl [--json] archive head --dir <PATH> [--json]
        zr-ctl [--json] archive compare --a <DIR_A> --b <DIR_B> [--json]
-       zr-ctl [--json] archive restore --dir <PATH> --from <LSN> [--to <LSN>]
-              --out <FILE> [--force] [--json]";
+       zr-ctl [--json] archive restore --dir <PATH> [--second-copy <PATH>]
+              --from <LSN> [--to <LSN>] --out <FILE> [--force] [--json]
+       zr-ctl [--json] archive rebuild --second-copy <PATH> --dir <PATH>
+              --partition <N> [--hydrate] [--allow-gaps] [--json]";
 
 const ARCHIVE_HELP: &str = "\
-zr-ctl archive: inspect, verify, compare, and restore a partition archive directory.
+zr-ctl archive: inspect, verify, compare, restore, and rebuild a partition archive directory.
 
-All reads open the archive directory strictly read-only and never mutate
-manifest.zrm or delete leftover *.part, manifest.tmp, or orphan seg-*.zra files.
+All source archive and --second-copy reads open directories strictly read-only and never
+mutate manifest.zrm or delete leftover *.part, manifest.tmp, or orphan seg-*.zra files.
 
 commands:
-  verify   stream-verify every local closed segment SHA-256 and chain link,
-           checking for gaps and orphan seg-*.zra files
+  verify   stream-verify every local (and with --second-copy, evicted remote) closed
+           segment SHA-256 and chain link, checking for gaps and orphan files
   head     print the manifest chain head, wholeness, log_floor, and local_bytes
   compare  compare chain heads of two partition archive directories
   restore  stream verified records in [from, to] to a length-prefixed LE binary
            file (u64 lsn, u64 timestamp_ns, u32 payload_len, payload)
+  rebuild  rebuild manifest.zrm (plus mpage-*.zrm and optionally .zra files with
+           --hydrate) into an empty --dir from --second-copy alone
 
 exit status:
   0  ok / clean (compare: equal, ahead, or behind)
@@ -82,10 +91,12 @@ enum Command {
     Head { dir: PathBuf, json: bool },
     Compare { a: PathBuf, b: PathBuf, json: bool },
     Restore(RestoreArgs),
+    Rebuild(RebuildArgs),
 }
 
 struct VerifyArgs {
     dir: PathBuf,
+    second_copy: Option<PathBuf>,
     partition: Option<PartitionId>,
     incarnation: Option<u64>,
     max_segment_bytes: Option<u64>,
@@ -96,10 +107,20 @@ struct VerifyArgs {
 
 struct RestoreArgs {
     dir: PathBuf,
+    second_copy: Option<PathBuf>,
     from: Lsn,
     to: Option<Lsn>,
     out: PathBuf,
     force: bool,
+    json: bool,
+}
+
+struct RebuildArgs {
+    second_copy: PathBuf,
+    dir: PathBuf,
+    partition: PartitionId,
+    hydrate: bool,
+    allow_gaps: bool,
     json: bool,
 }
 
@@ -180,6 +201,7 @@ pub(crate) fn run(
         Ok(Command::Head { dir, json }) => run_head(&dir, json, out, err),
         Ok(Command::Compare { a, b, json }) => run_compare(&a, &b, json, out, err),
         Ok(Command::Restore(cfg)) => run_restore(&cfg, out, err),
+        Ok(Command::Rebuild(cfg)) => run_rebuild(&cfg, out, err),
         Err(msg) => {
             let _ = writeln!(err, "error: {msg}\n{ARCHIVE_USAGE}");
             EXIT_USAGE
@@ -200,12 +222,14 @@ fn parse_args(args: &[OsString], pre_json: bool) -> Result<Command, String> {
         "head" => parse_head(&args[1..], pre_json),
         "compare" => parse_compare(&args[1..], pre_json),
         "restore" => parse_restore(&args[1..], pre_json),
+        "rebuild" => parse_rebuild(&args[1..], pre_json),
         other => Err(format!("unknown archive subcommand '{other}'")),
     }
 }
 
 fn parse_verify(args: &[OsString], pre_json: bool) -> Result<Command, String> {
     let mut dir: Option<PathBuf> = None;
+    let mut second_copy: Option<PathBuf> = None;
     let mut partition: Option<PartitionId> = None;
     let mut incarnation: Option<u64> = None;
     let mut max_segment_bytes: Option<u64> = None;
@@ -229,6 +253,10 @@ fn parse_verify(args: &[OsString], pre_json: bool) -> Result<Command, String> {
             Some("--dir") => {
                 let val = take_value("--dir", inline_val, args, &mut i)?;
                 set_once(&mut dir, PathBuf::from(val), "--dir")?;
+            }
+            Some("--second-copy") => {
+                let val = take_value("--second-copy", inline_val, args, &mut i)?;
+                set_once(&mut second_copy, PathBuf::from(val), "--second-copy")?;
             }
             Some("--partition") => {
                 let val = take_utf8_value("--partition", inline_val, args, &mut i)?;
@@ -269,6 +297,7 @@ fn parse_verify(args: &[OsString], pre_json: bool) -> Result<Command, String> {
     let dir = dir.ok_or_else(|| "missing required --dir <PATH>".to_string())?;
     Ok(Command::Verify(VerifyArgs {
         dir,
+        second_copy,
         partition,
         incarnation,
         max_segment_bytes,
@@ -348,6 +377,7 @@ fn parse_compare(args: &[OsString], pre_json: bool) -> Result<Command, String> {
 
 fn parse_restore(args: &[OsString], pre_json: bool) -> Result<Command, String> {
     let mut dir: Option<PathBuf> = None;
+    let mut second_copy: Option<PathBuf> = None;
     let mut from: Option<u64> = None;
     let mut to: Option<u64> = None;
     let mut out: Option<PathBuf> = None;
@@ -370,6 +400,10 @@ fn parse_restore(args: &[OsString], pre_json: bool) -> Result<Command, String> {
             Some("--dir") => {
                 let val = take_value("--dir", inline_val, args, &mut i)?;
                 set_once(&mut dir, PathBuf::from(val), "--dir")?;
+            }
+            Some("--second-copy") => {
+                let val = take_value("--second-copy", inline_val, args, &mut i)?;
+                set_once(&mut second_copy, PathBuf::from(val), "--second-copy")?;
             }
             Some("--from") => {
                 let val = take_utf8_value("--from", inline_val, args, &mut i)?;
@@ -417,10 +451,74 @@ fn parse_restore(args: &[OsString], pre_json: bool) -> Result<Command, String> {
 
     Ok(Command::Restore(RestoreArgs {
         dir,
+        second_copy,
         from: start,
         to: to_lsn,
         out,
         force,
+        json,
+    }))
+}
+
+fn parse_rebuild(args: &[OsString], pre_json: bool) -> Result<Command, String> {
+    let mut second_copy: Option<PathBuf> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut partition: Option<PartitionId> = None;
+    let mut hydrate = false;
+    let mut allow_gaps = false;
+    let mut json = pre_json;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("--json") => {
+                reject_inline("--json", inline_val)?;
+                json = true;
+            }
+            Some("--hydrate") => {
+                reject_inline("--hydrate", inline_val)?;
+                hydrate = true;
+            }
+            Some("--allow-gaps") => {
+                reject_inline("--allow-gaps", inline_val)?;
+                allow_gaps = true;
+            }
+            Some("--second-copy") => {
+                let val = take_value("--second-copy", inline_val, args, &mut i)?;
+                set_once(&mut second_copy, PathBuf::from(val), "--second-copy")?;
+            }
+            Some("--dir") => {
+                let val = take_value("--dir", inline_val, args, &mut i)?;
+                set_once(&mut dir, PathBuf::from(val), "--dir")?;
+            }
+            Some("--partition") => {
+                let val = take_utf8_value("--partition", inline_val, args, &mut i)?;
+                let parsed = parse_strict_u32(val, "--partition")?;
+                set_once(&mut partition, parsed, "--partition")?;
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected argument '{}' for 'archive rebuild'",
+                    args[i].to_string_lossy()
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let second_copy =
+        second_copy.ok_or_else(|| "missing required --second-copy <PATH>".to_string())?;
+    let dir = dir.ok_or_else(|| "missing required --dir <PATH>".to_string())?;
+    let partition = partition.ok_or_else(|| "missing required --partition <N>".to_string())?;
+
+    Ok(Command::Rebuild(RebuildArgs {
+        second_copy,
+        dir,
+        partition,
+        hydrate,
+        allow_gaps,
         json,
     }))
 }
@@ -630,6 +728,21 @@ fn classify_load_archive_err(err: ArchiveError) -> LoadError {
 }
 
 fn run_verify(cfg: &VerifyArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let second_copy = match &cfg.second_copy {
+        Some(sc_path) => match DirSecondCopy::open_read_only(sc_path) {
+            Ok(sc) => Some(sc),
+            Err(sc_err) => {
+                let _ = writeln!(
+                    err,
+                    "error: cannot open second copy directory {}: {sc_err}",
+                    sc_path.display()
+                );
+                return EXIT_IO;
+            }
+        },
+        None => None,
+    };
+
     let (handle, manifest) = match open_and_load_manifest(&cfg.dir) {
         Ok(loaded) => loaded,
         Err(load_err) => {
@@ -720,6 +833,7 @@ fn run_verify(cfg: &VerifyArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
             }
             verify_cli_segment_meta(
                 handle.dir.as_ref(),
+                second_copy.as_ref(),
                 &manifest,
                 meta,
                 &mut prev_seg,
@@ -734,6 +848,7 @@ fn run_verify(cfg: &VerifyArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
     for &meta in &manifest.segments {
         verify_cli_segment_meta(
             handle.dir.as_ref(),
+            second_copy.as_ref(),
             &manifest,
             meta,
             &mut prev_seg,
@@ -803,6 +918,7 @@ fn run_verify(cfg: &VerifyArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
 #[allow(clippy::too_many_arguments)]
 fn verify_cli_segment_meta(
     dir: &dyn Dir,
+    second_copy: Option<&DirSecondCopy>,
     manifest: &Manifest,
     meta: SegmentMeta,
     prev_seg: &mut Option<SegmentMeta>,
@@ -875,7 +991,60 @@ fn verify_cli_segment_meta(
             }
         }
     } else if meta.verified_remote {
-        *remote_only_unchecked += 1;
+        if let Some(sc) = second_copy {
+            let key = SecondCopyKey {
+                partition: manifest.partition,
+                first_lsn: meta.first_lsn,
+                digest: meta.digest,
+            };
+            match sc.get(&key) {
+                Ok(bytes) => {
+                    match verify_segment_bytes(
+                        &bytes,
+                        Some(manifest.partition),
+                        Some(manifest.incarnation),
+                    ) {
+                        Ok(verified) => {
+                            if let Some(span) =
+                                check_verified_against_meta(&meta, prev_seg.as_ref(), &verified)
+                            {
+                                damage.push(DamageSpan {
+                                    kind: DamageKind::RemoteMismatch,
+                                    ..span
+                                });
+                            } else {
+                                *segments_checked += 1;
+                                *bytes_checked = bytes_checked.saturating_add(meta.byte_len);
+                            }
+                        }
+                        Err(verify_err) => {
+                            damage.push(DamageSpan {
+                                first_lsn: meta.first_lsn,
+                                last_lsn: meta.last_lsn,
+                                kind: DamageKind::RemoteMismatch,
+                                detail: format!(
+                                    "remote segment {} failed verification: {verify_err}",
+                                    key.object_name()
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(get_err) => {
+                    damage.push(DamageSpan {
+                        first_lsn: meta.first_lsn,
+                        last_lsn: meta.last_lsn,
+                        kind: DamageKind::MissingRemote,
+                        detail: format!(
+                            "failed reading remote segment {}: {get_err}",
+                            key.object_name()
+                        ),
+                    });
+                }
+            }
+        } else {
+            *remote_only_unchecked += 1;
+        }
     } else {
         damage.push(DamageSpan {
             first_lsn: meta.first_lsn,
@@ -1227,6 +1396,21 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
         }
     }
 
+    let second_copy = match &cfg.second_copy {
+        Some(sc_path) => match DirSecondCopy::open_read_only(sc_path) {
+            Ok(sc) => Some(sc),
+            Err(sc_err) => {
+                let _ = writeln!(
+                    err,
+                    "error: cannot open second copy directory {}: {sc_err}",
+                    sc_path.display()
+                );
+                return EXIT_IO;
+            }
+        },
+        None => None,
+    };
+
     let (handle, manifest) = match open_and_load_manifest(&cfg.dir) {
         Ok(loaded) => loaded,
         Err(load_err) => {
@@ -1282,9 +1466,9 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
                 ),
             ));
         }
-        if !meta.local {
+        if !meta.local && !(meta.verified_remote && second_copy.is_some()) {
             let reason = if meta.verified_remote {
-                "evicted to second copy (unavailable offline)"
+                "evicted to second copy (unavailable offline; pass --second-copy)"
             } else {
                 "neither local nor verified in second copy"
             };
@@ -1359,81 +1543,157 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
     let mut last_written: Option<Lsn> = None;
 
     for meta in selected {
-        let name = segment_file_name(meta.first_lsn);
-        let file = match handle.dir.open(&name) {
-            Ok(file) => file,
-            Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
-                let _ = writeln!(err, "error: local segment file {name} is missing");
-                return EXIT_UNWELL;
+        let mut emit_record = |record: zr_archive::ArchivedRecord| -> Result<(), ArchiveError> {
+            if let Some(end) = cfg.to
+                && record.position.lsn > end
+            {
+                return Ok(());
             }
-            Err(open_err) => {
-                let _ = writeln!(err, "error: cannot open segment file {name}: {open_err}");
-                return EXIT_IO;
+            let payload_len_u32 = u32::try_from(record.payload.len())
+                .map_err(|_| ArchiveError::Corrupt("restored record payload exceeds u32".into()))?;
+            let rec_hdr =
+                encode_record_header(record.position.lsn, record.timestamp, payload_len_u32);
+            writer.write_all(&rec_hdr).map_err(ArchiveError::from_io)?;
+            writer
+                .write_all(&record.payload)
+                .map_err(ArchiveError::from_io)?;
+            records_written = records_written.saturating_add(1);
+            bytes_written = bytes_written
+                .saturating_add((RECORD_HEADER_LEN as u64) + u64::from(payload_len_u32));
+            if first_written.is_none() {
+                first_written = Some(record.position.lsn);
             }
+            last_written = Some(record.position.lsn);
+            Ok(())
         };
 
-        // Pre-verify full segment SHA-256 and match against the manifest entry
-        // so a self-consistent substitute file cannot slip through.
-        let verified = match verify_segment_file(
-            file.as_ref(),
-            Some(manifest.partition),
-            Some(manifest.incarnation),
-        ) {
-            Ok(verified) => verified,
-            Err(verify_err) => {
-                let code = match verify_err {
+        if meta.local {
+            let name = segment_file_name(meta.first_lsn);
+            let file = match handle.dir.open(&name) {
+                Ok(file) => file,
+                Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
+                    let _ = writeln!(err, "error: local segment file {name} is missing");
+                    return EXIT_UNWELL;
+                }
+                Err(open_err) => {
+                    let _ = writeln!(err, "error: cannot open segment file {name}: {open_err}");
+                    return EXIT_IO;
+                }
+            };
+
+            // Pre-verify full segment SHA-256 and match against the manifest entry
+            // so a self-consistent substitute file cannot slip through.
+            let verified = match verify_segment_file(
+                file.as_ref(),
+                Some(manifest.partition),
+                Some(manifest.incarnation),
+            ) {
+                Ok(verified) => verified,
+                Err(verify_err) => {
+                    let code = match verify_err {
+                        ArchiveError::Io(_) | ArchiveError::StorageFull(_) => EXIT_IO,
+                        _ => EXIT_UNWELL,
+                    };
+                    let _ = writeln!(err, "error: segment {name}: {verify_err}");
+                    return code;
+                }
+            };
+            if verified.trailer.digest != meta.digest || !meta.matches_verified(&verified) {
+                let _ = writeln!(
+                    err,
+                    "error: segment {name} digest or metadata does not match manifest"
+                );
+                return EXIT_UNWELL;
+            }
+
+            if let Err(stream_err) = read_segment_records_from_file(
+                file.as_ref(),
+                cfg.from,
+                Some(manifest.partition),
+                Some(manifest.incarnation),
+                &mut emit_record,
+            ) {
+                let code = match stream_err {
                     ArchiveError::Io(_) | ArchiveError::StorageFull(_) => EXIT_IO,
                     _ => EXIT_UNWELL,
                 };
-                let _ = writeln!(err, "error: segment {name}: {verify_err}");
+                let _ = writeln!(err, "error: restore failed at segment {name}: {stream_err}");
                 return code;
             }
-        };
-        if verified.trailer.digest != meta.digest || !meta.matches_verified(&verified) {
-            let _ = writeln!(
-                err,
-                "error: segment {name} digest or metadata does not match manifest"
-            );
-            return EXIT_UNWELL;
-        }
-
-        let stream_res = read_segment_records_from_file(
-            file.as_ref(),
-            cfg.from,
-            Some(manifest.partition),
-            Some(manifest.incarnation),
-            |record| {
-                if let Some(end) = cfg.to
-                    && record.position.lsn > end
-                {
-                    return Ok(());
-                }
-                let payload_len_u32 = u32::try_from(record.payload.len()).map_err(|_| {
-                    ArchiveError::Corrupt("restored record payload exceeds u32".into())
-                })?;
-                let rec_hdr =
-                    encode_record_header(record.position.lsn, record.timestamp, payload_len_u32);
-                writer.write_all(&rec_hdr).map_err(ArchiveError::from_io)?;
-                writer
-                    .write_all(&record.payload)
-                    .map_err(ArchiveError::from_io)?;
-                records_written = records_written.saturating_add(1);
-                bytes_written = bytes_written
-                    .saturating_add((RECORD_HEADER_LEN as u64) + u64::from(payload_len_u32));
-                if first_written.is_none() {
-                    first_written = Some(record.position.lsn);
-                }
-                last_written = Some(record.position.lsn);
-                Ok(())
-            },
-        );
-        if let Err(stream_err) = stream_res {
-            let code = match stream_err {
-                ArchiveError::Io(_) | ArchiveError::StorageFull(_) => EXIT_IO,
-                _ => EXIT_UNWELL,
+        } else {
+            let Some(sc) = second_copy.as_ref() else {
+                let _ = writeln!(
+                    err,
+                    "error: segment {}..={} is evicted to second copy (pass --second-copy)",
+                    meta.first_lsn, meta.last_lsn
+                );
+                return EXIT_UNWELL;
             };
-            let _ = writeln!(err, "error: restore failed at segment {name}: {stream_err}");
-            return code;
+            let key = SecondCopyKey {
+                partition: manifest.partition,
+                first_lsn: meta.first_lsn,
+                digest: meta.digest,
+            };
+            let bytes = match sc.get(&key) {
+                Ok(bytes) => bytes,
+                Err(get_err) => {
+                    let code = match get_err {
+                        ArchiveError::Io(_) | ArchiveError::StorageFull(_) => EXIT_IO,
+                        _ => EXIT_UNWELL,
+                    };
+                    let _ = writeln!(
+                        err,
+                        "error: failed fetching remote segment {}: {get_err}",
+                        key.object_name()
+                    );
+                    return code;
+                }
+            };
+            let verified = match verify_segment_bytes(
+                &bytes,
+                Some(manifest.partition),
+                Some(manifest.incarnation),
+            ) {
+                Ok(verified) => verified,
+                Err(verify_err) => {
+                    let code = match verify_err {
+                        ArchiveError::Io(_) | ArchiveError::StorageFull(_) => EXIT_IO,
+                        _ => EXIT_UNWELL,
+                    };
+                    let _ = writeln!(
+                        err,
+                        "error: remote segment {}: {verify_err}",
+                        key.object_name()
+                    );
+                    return code;
+                }
+            };
+            if verified.trailer.digest != meta.digest || !meta.matches_verified(&verified) {
+                let _ = writeln!(
+                    err,
+                    "error: remote segment {} digest or metadata does not match manifest",
+                    key.object_name()
+                );
+                return EXIT_UNWELL;
+            }
+            if let Err(stream_err) = read_segment_records_from_bytes(
+                &bytes,
+                cfg.from,
+                Some(manifest.partition),
+                Some(manifest.incarnation),
+                &mut emit_record,
+            ) {
+                let code = match stream_err {
+                    ArchiveError::Io(_) | ArchiveError::StorageFull(_) => EXIT_IO,
+                    _ => EXIT_UNWELL,
+                };
+                let _ = writeln!(
+                    err,
+                    "error: restore failed at remote segment {}: {stream_err}",
+                    key.object_name()
+                );
+                return code;
+            }
         }
     }
 
@@ -1513,6 +1773,132 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
         );
     }
 
+    EXIT_OK
+}
+
+fn run_rebuild(cfg: &RebuildArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let sc = match DirSecondCopy::open_read_only(&cfg.second_copy) {
+        Ok(sc) => sc,
+        Err(sc_err) => {
+            let _ = writeln!(
+                err,
+                "error: cannot open second copy directory {}: {sc_err}",
+                cfg.second_copy.display()
+            );
+            return EXIT_IO;
+        }
+    };
+
+    let mut created_dir = false;
+    match fs::symlink_metadata(&cfg.dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                let _ = writeln!(
+                    err,
+                    "error: rebuild target {} is not a directory",
+                    cfg.dir.display()
+                );
+                return EXIT_UNWELL;
+            }
+        }
+        Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
+            if let Err(mk_err) = fs::create_dir_all(&cfg.dir) {
+                let _ = writeln!(
+                    err,
+                    "error: cannot create rebuild target directory {}: {mk_err}",
+                    cfg.dir.display()
+                );
+                return EXIT_IO;
+            }
+            created_dir = true;
+        }
+        Err(meta_err) => {
+            let _ = writeln!(
+                err,
+                "error: cannot inspect rebuild target directory {}: {meta_err}",
+                cfg.dir.display()
+            );
+            return EXIT_IO;
+        }
+    }
+
+    let dir = match StdDir::open(&cfg.dir, StdOptions::default()) {
+        Ok(dir) => dir,
+        Err(open_err) => {
+            if created_dir {
+                let _ = fs::remove_dir(&cfg.dir);
+            }
+            let _ = writeln!(
+                err,
+                "error: cannot open rebuild target directory {}: {open_err}",
+                cfg.dir.display()
+            );
+            return EXIT_IO;
+        }
+    };
+
+    let rebuild_cfg = RebuildConfig {
+        partition: cfg.partition,
+        hydrate_segments: cfg.hydrate,
+        allow_gaps: cfg.allow_gaps,
+        max_entries_per_manifest_page: MANIFEST_PAGE_MAX_SEGMENTS,
+    };
+    let report = match Archive::rebuild_from_second_copy(dir, rebuild_cfg, &sc) {
+        Ok(report) => report,
+        Err(rebuild_err) => {
+            if created_dir {
+                let _ = fs::remove_dir(&cfg.dir);
+            }
+            let load_err = classify_load_archive_err(rebuild_err);
+            let _ = writeln!(err, "error: {}", load_err.message());
+            return load_err.exit_code();
+        }
+    };
+
+    if cfg.json {
+        let mut line = String::from("{\"command\":\"archive rebuild\",\"ok\":true,");
+        let _ = write!(
+            line,
+            "\"used_remote_manifest\":{},\"hydrated\":{},\"allow_gaps\":{},\
+             \"segments_verified\":{},\"bytes_verified\":{},\
+             \"segments_hydrated\":{},\"local_bytes_hydrated\":{},\
+             \"pages\":{},\"trailing_recovered\":{},\"head\":",
+            report.used_remote_manifest,
+            cfg.hydrate,
+            cfg.allow_gaps,
+            report.segments_verified,
+            report.bytes_verified,
+            report.segments_hydrated,
+            report.local_bytes_hydrated,
+            report.pages_written,
+            report.trailing_segments_recovered,
+        );
+        push_head_json(&mut line, &report.head);
+        line.push('}');
+        let _ = writeln!(out, "{line}");
+    } else {
+        let _ = writeln!(
+            out,
+            "status=ok partition={} incarnation={} last_lsn={} digest={} whole={} \
+             used_remote_manifest={} segments_verified={} bytes_verified={} \
+             hydrated={} segments_hydrated={} local_bytes_hydrated={} \
+             pages={} trailing_recovered={} gaps={}",
+            report.head.partition,
+            report.head.incarnation,
+            report.head.last_lsn.0,
+            hex_digest(&report.head.digest),
+            report.head.is_whole,
+            report.used_remote_manifest,
+            report.segments_verified,
+            report.bytes_verified,
+            cfg.hydrate,
+            report.segments_hydrated,
+            report.local_bytes_hydrated,
+            report.pages_written,
+            report.trailing_segments_recovered,
+            report.gaps.len(),
+        );
+    }
     EXIT_OK
 }
 
@@ -1786,6 +2172,68 @@ mod tests {
             None
         );
         assert_eq!(parse_segment_file_name("manifest.zrm"), None);
+    }
+
+    #[test]
+    fn parse_rebuild_and_second_copy_flags() {
+        let cmd = parse_args(
+            &os(&[
+                "rebuild",
+                "--second-copy=/sc",
+                "--dir",
+                "/rebuilt",
+                "--partition=4",
+                "--hydrate",
+                "--allow-gaps",
+            ]),
+            true,
+        )
+        .unwrap();
+        match cmd {
+            Command::Rebuild(r) => {
+                assert_eq!(r.second_copy, PathBuf::from("/sc"));
+                assert_eq!(r.dir, PathBuf::from("/rebuilt"));
+                assert_eq!(r.partition, 4);
+                assert!(r.hydrate);
+                assert!(r.allow_gaps);
+                assert!(r.json);
+            }
+            _ => panic!("expected rebuild command"),
+        }
+        assert!(
+            parse_args(
+                &os(&["rebuild", "--second-copy", "/sc", "--dir", "/rebuilt"]),
+                false
+            )
+            .is_err()
+        );
+        let verify_cmd = parse_args(
+            &os(&["verify", "--dir", "/a", "--second-copy", "/sc"]),
+            false,
+        )
+        .unwrap();
+        match verify_cmd {
+            Command::Verify(v) => assert_eq!(v.second_copy, Some(PathBuf::from("/sc"))),
+            _ => panic!("expected verify command"),
+        }
+        let restore_cmd = parse_args(
+            &os(&[
+                "restore",
+                "--dir",
+                "/a",
+                "--second-copy=/sc",
+                "--from",
+                "1",
+                "--out",
+                "out.bin",
+            ]),
+            false,
+        )
+        .unwrap();
+        match restore_cmd {
+            Command::Restore(r) => assert_eq!(r.second_copy, Some(PathBuf::from("/sc"))),
+            _ => panic!("expected restore command"),
+        }
     }
 
     #[test]

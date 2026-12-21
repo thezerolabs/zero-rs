@@ -24,10 +24,11 @@ use quinn_proto::{
     ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig,
     Event, TransportConfig,
 };
-use zero_rs_server::{Protocol, Server, TlsSettings};
+use zero_rs_server::{Protocol, Server, ServerConfig, TlsSettings};
+use zr_gateway::Budget;
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
-use zr_transport::insecure_client_config;
+use zr_transport::{QuicEndpoint, insecure_client_config, server_config};
 
 /// Set in the client's process: the server's address, how many
 /// connections it opens and what it sends on each.
@@ -228,6 +229,39 @@ impl Raw {
         }
         behind
     }
+
+    /// Opens up to `streams` streams and on each sends `pieces` non-adjacent
+    /// 1-byte frames (dropping every even byte so adjacent coalescing cannot
+    /// collapse the gap entries). Returns how many out-of-order bytes were
+    /// sent.
+    fn stride_two_gaps(&mut self, dir: Dir, streams: usize, pieces: usize) -> usize {
+        let mut behind = 0;
+        for _ in 0..streams {
+            let Some(id) = self.conn.streams().open(dir) else {
+                break;
+            };
+            let mut sent = 0;
+            for _ in 0..pieces {
+                self.send(true);
+                if self.conn.send_stream(id).write(&[0]).is_err() {
+                    break;
+                }
+                self.send(false);
+                match self.conn.send_stream(id).write(&[1]) {
+                    Ok(1) => {
+                        sent += 1;
+                        self.send(true);
+                    }
+                    _ => break,
+                }
+            }
+            behind += sent;
+            if sent == 0 {
+                break;
+            }
+        }
+        behind
+    }
 }
 
 /// A client whose packets are written by hand, since the protocol
@@ -416,6 +450,9 @@ fn client(spec: &str) {
             // A byte to a datagram, on up to `rest[0]` streams, `rest[1]`
             // bytes on each.
             "pieces" => raw.gaps(Dir::Bi, rest[0], rest[1], 1),
+            // Non-adjacent 1-byte frames (stride 2), on up to `rest[0]`
+            // streams, `rest[1]` gaps on each.
+            "gaps" => raw.stride_two_gaps(Dir::Bi, rest[0], rest[1]),
             other => panic!("{other}"),
         };
         conns.push(raw);
@@ -494,19 +531,18 @@ const BUDGET: usize = 16 << 20;
 /// each connection beside what QUIC holds, and the allocator's own.
 const SLACK: usize = 8 << 20;
 
-/// Starts a server with the default settings but a budget of [`BUDGET`],
-/// has `count` clients do as `shape` says, and checks that the process
-/// grew by no more than the budget and [`SLACK`] while they held what
-/// they sent.
-fn held_within_the_budget(count: usize, shape: &str) {
+/// Starts a server with the default settings, a budget of [`BUDGET`], and a
+/// QUIC cap of `quic_cap`, has `count` clients do as `shape` says, and checks
+/// that the process grew by no more than the budget and [`SLACK`] while they
+/// held what they sent.
+fn held_within_the_budget_in(count: usize, shape: &str, quic_cap: usize) {
     let runtime = Runtime::builder(Ledger).memory().start().unwrap();
     let server = Server::builder(&runtime)
         .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
         .listen(Protocol::Http3, "127.0.0.1:0".parse().unwrap())
         .configure(|c| {
             c.memory_budget = BUDGET;
-            // All that input may take, so that more clients are taken in.
-            c.quic_memory = Some(BUDGET);
+            c.quic_memory = Some(quic_cap);
         })
         .start()
         .unwrap();
@@ -550,6 +586,10 @@ fn held_within_the_budget(count: usize, shape: &str) {
     runtime.shutdown();
 }
 
+fn held_within_the_budget(count: usize, shape: &str) {
+    held_within_the_budget_in(count, shape, BUDGET);
+}
+
 #[test]
 fn connections_that_fill_their_windows_behind_a_gap_stay_within_the_budget() {
     held_within_the_budget(48, "fill");
@@ -557,17 +597,134 @@ fn connections_that_fill_their_windows_behind_a_gap_stay_within_the_budget() {
 
 #[test]
 fn streams_that_hold_data_in_small_pieces_behind_a_gap_stay_within_the_budget() {
-    held_within_the_budget(1, "pieces 128 1500");
+    // Non-adjacent stride-2 gaps cannot be coalesced, so gap metadata
+    // charging drives refusal within the budget.
+    held_within_the_budget(4, "gaps 128 1024");
 }
 
 #[test]
 fn handshake_data_in_small_packets_that_share_datagrams_stays_within_the_budget() {
-    held_within_the_budget(16, "handshake 2000");
+    // Cap QUIC at 8 MiB so 16 clients (below `retry_above = 16`) sending
+    // 2,000 gapped CRYPTO frames exceed the cap and trigger refusal.
+    held_within_the_budget_in(16, "handshake 2000", 8 << 20);
 }
 
 #[test]
 fn handshake_data_of_the_last_draft_version_in_small_packets_that_share_datagrams_stays_within_the_budget()
  {
     // QUIC draft 34, which the protocol library still speaks.
-    held_within_the_budget(16, &format!("handshake 2000 {}", 0xff00_0022_u32));
+    held_within_the_budget_in(16, &format!("handshake 2000 {}", 0xff00_0022_u32), 8 << 20);
+}
+
+#[test]
+fn dynamic_buffered_bytes_trip_quic_memory_refusal() {
+    // With 64 KiB connection + 1 KiB stream base charges, 12 idle clients
+    // fit far below 2 MiB; filling their 256 KiB receive windows behind a gap
+    // trips dynamic charging refusal.
+    held_within_the_budget_in(12, "fill", 2 << 20);
+}
+
+#[test]
+fn five_thousand_idle_and_single_stream_clients_fit_in_default_quic_memory() {
+    use zr_gateway::{Connection as _, StreamKind};
+
+    let defaults = ServerConfig::default();
+    let quic_part = defaults.quic_part();
+    assert_eq!(quic_part, 384 << 20);
+    let quic_cfg = zr_transport::QuicConfig {
+        retry_above: None,
+        ..defaults.quic
+    };
+    assert_eq!(quic_cfg.connection_memory(), 64 << 10);
+    assert_eq!(quic_cfg.stream_memory(), 1 << 10);
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let chain = vec![cert.cert.der().clone()];
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+    let server_tls = server_config(chain, key, &[b"h3"], false).unwrap();
+    let client_tls = insecure_client_config(&[b"h3"]);
+
+    let budget = Budget::with_reserve(defaults.memory_budget, defaults.reserve()).share(quic_part);
+    let mut server = QuicEndpoint::new(quic_cfg.clone(), Some(server_tls), [1; 32]).unwrap();
+    server.set_budget(budget.clone(), 0x10b);
+    let server_addr: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+    server.set_local_addr(server_addr);
+    let mut client = QuicEndpoint::new(quic_cfg.clone(), None, [2; 32]).unwrap();
+
+    const CLIENTS: usize = 5_000;
+    let mut now = 1_000_000_000u64;
+    let mut buf = Vec::new();
+    for i in 0..CLIENTS {
+        let from: SocketAddr =
+            SocketAddr::from(([10, 0, (i >> 8) as u8, (i & 0xff) as u8], 40_000));
+        let ch = client
+            .connect(now, client_tls.clone(), server_addr, "localhost")
+            .unwrap();
+        let mut s_handles = Vec::new();
+        for _ in 0..8 {
+            while let Some(tx) = client.poll_transmit(now, &mut buf) {
+                let data = buf[buf.len() - tx.len..].to_vec();
+                buf.clear();
+                let chunk = tx.segment_size.unwrap_or(data.len()).max(1);
+                for dgram in data.chunks(chunk) {
+                    server.handle_datagram(now, from, Some(server_addr.ip()), tx.ecn, dgram);
+                }
+            }
+            while let Some(h) = server.poll_accept() {
+                s_handles.push(h);
+            }
+            while let Some(tx) = server.poll_transmit(now, &mut buf) {
+                let data = buf[buf.len() - tx.len..].to_vec();
+                buf.clear();
+                let chunk = tx.segment_size.unwrap_or(data.len()).max(1);
+                for dgram in data.chunks(chunk) {
+                    client.handle_datagram(now, server_addr, None, tx.ecn, dgram);
+                }
+            }
+            while let Some(h) = client.poll_ready() {
+                if let Some(c) = client.conn(h) {
+                    while c.poll_event().is_some() {}
+                }
+            }
+            while let Some(h) = server.poll_ready() {
+                if let Some(s) = server.conn(h) {
+                    while s.poll_event().is_some() {}
+                }
+            }
+            now += 1_000;
+        }
+        // Open 3 uni (HTTP/3 control/QPACK) + 1 bi stream per client.
+        if let Some(c) = client.conn(ch) {
+            for _ in 0..3 {
+                let s = c.open(StreamKind::Uni).unwrap();
+                let _ = c.write(s, &[0x00]);
+            }
+            let b = c.open(StreamKind::Bi).unwrap();
+            let _ = c.write(b, &[0x01]);
+        }
+        while let Some(tx) = client.poll_transmit(now, &mut buf) {
+            let data = buf[buf.len() - tx.len..].to_vec();
+            buf.clear();
+            let chunk = tx.segment_size.unwrap_or(data.len()).max(1);
+            for dgram in data.chunks(chunk) {
+                server.handle_datagram(now, from, Some(server_addr.ip()), tx.ecn, dgram);
+            }
+        }
+        while let Some(h) = server.poll_ready() {
+            if let Some(s) = server.conn(h) {
+                while s.poll_event().is_some() {}
+            }
+        }
+        client.remove(ch);
+        while client.poll_transmit(now, &mut buf).is_some() {
+            buf.clear();
+        }
+        let _ = s_handles;
+    }
+    assert_eq!(server.connections(), CLIENTS);
+    assert_eq!(budget.refused().full, 0);
+    assert_eq!(
+        budget.used(),
+        CLIENTS * (quic_cfg.connection_memory() + 4 * quic_cfg.stream_memory())
+    );
 }

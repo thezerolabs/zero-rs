@@ -48,12 +48,13 @@ use zr_io::Dir;
 use zr_state::format::{FileId, Settings};
 use zr_state::idem_store::{IdemHit, TtlIdemConfig, TtlIdempotencyStore};
 use zr_state::ns_migration::{
-    DropNamespaceReport, DroppedNamespaces, NamespaceExportConfig, NamespaceImportReport,
-    NamespaceMigrationError, NamespaceSnapshot, NamespaceSnapshotHeader, SealedReclaimReport,
-    WalDeltaEntry, WalDeltaOp, decode_ns_index_key, drop_namespace, encode_ns_data_key,
-    encode_ns_data_tombstone_key, encode_ns_index_key, export_namespace_snapshot,
-    import_namespace_snapshot, ns_index_prefix, reclaim_dropped_sealed_runs,
-    seal_namespace_key_scopes,
+    DropNamespaceReport, DroppedNamespaces, NamespaceExportConfig, NamespaceImportOptions,
+    NamespaceImportReport, NamespaceMigrationError, NamespaceSnapshot, NamespaceSnapshotChunk,
+    NamespaceSnapshotHeader, SealedReclaimReport, WalDeltaEntry, WalDeltaOp, decode_ns_index_key,
+    drop_namespace, encode_ns_data_key, encode_ns_data_tombstone_key, encode_ns_index_key,
+    export_namespace_snapshot, import_namespace_snapshot, import_namespace_snapshot_stream,
+    ns_index_prefix, reclaim_dropped_sealed_runs, seal_namespace_key_scopes,
+    verify_namespace_snapshot,
 };
 use zr_state::prefix_index::PrefixKey;
 use zr_state::sealed_block::{
@@ -69,6 +70,7 @@ const META_NS_STATE_PREFIX: &[u8] = b"__zr_ns_meta__:ns_state:";
 const META_FORMAT_VERSION: u8 = 1;
 const META_NS_TAG_FROZEN: u8 = 1;
 const META_NS_TAG_DROPPED: u8 = 2;
+const META_NS_TAG_IMPORTING: u8 = 3;
 
 fn encode_ro_fence_meta(ro: &ReadOnlyFence) -> [u8; 10] {
     let mut out = [0u8; 10];
@@ -115,7 +117,7 @@ fn decode_ns_state_meta(bytes: &[u8]) -> Option<(u8, u64, Option<String>)> {
         return None;
     }
     let tag = bytes[1];
-    if tag != META_NS_TAG_FROZEN && tag != META_NS_TAG_DROPPED {
+    if tag != META_NS_TAG_FROZEN && tag != META_NS_TAG_DROPPED && tag != META_NS_TAG_IMPORTING {
         return None;
     }
     let lsn = u64::from_be_bytes(bytes[2..10].try_into().ok()?);
@@ -139,6 +141,7 @@ fn recover_persisted_fences<S: StateStore>(
     initial_epoch: u64,
     fence: &mut ClusterWriteFence,
     dropped: &mut DroppedNamespaces,
+    importing: &mut BTreeSet<NamespaceId>,
 ) {
     let version = store.version();
     let mut ro_buf = Vec::new();
@@ -179,6 +182,10 @@ fn recover_persisted_fences<S: StateStore>(
                 META_NS_TAG_DROPPED => {
                     fence.namespaces_mut().mark_dropped_with_hint(ns, lsn, hint);
                     dropped.mark_dropped(ns, lsn);
+                }
+                META_NS_TAG_IMPORTING => {
+                    let _ = fence.namespaces_mut().freeze_namespace(ns, lsn, hint);
+                    importing.insert(ns);
                 }
                 _ => {}
             }
@@ -449,6 +456,7 @@ pub struct NamespacePartition<S: StateStore> {
     timers: DiskTimerWheel,
     idem: TtlIdempotencyStore,
     dropped: DroppedNamespaces,
+    importing: BTreeSet<NamespaceId>,
     hlc: HlcClock,
     max_clock_drift_us: u64,
     logical_lsn: u64,
@@ -469,21 +477,35 @@ impl<S: StateStore> NamespacePartition<S> {
         let mut idem = TtlIdempotencyStore::new(config.idem);
         let mut fence = ClusterWriteFence::with_epoch(config.initial_epoch);
         let mut dropped = DroppedNamespaces::new();
+        let mut importing = BTreeSet::new();
         recover_persisted_fences(
             &store,
             config.data_table,
             config.initial_epoch,
             &mut fence,
             &mut dropped,
+            &mut importing,
         );
+        let mut timers = DiskTimerWheel::new(config.timer_wheel);
         if initial_lsn > 0 {
             let _ = idem.recover(&store, 0);
+            if timers.refresh_importing_namespaces(&store).is_ok() {
+                for &ns in timers.importing_namespaces() {
+                    importing.insert(ns);
+                    if fence.namespaces().is_active(ns) {
+                        let _ = fence
+                            .namespaces_mut()
+                            .freeze_namespace(ns, initial_lsn, None);
+                    }
+                }
+            }
         }
         Self {
             fence,
-            timers: DiskTimerWheel::new(config.timer_wheel),
+            timers,
             idem,
             dropped,
+            importing,
             hlc: HlcClock::new(config.hlc_node_id),
             max_clock_drift_us: DEFAULT_DELTA_MAX_CLOCK_DRIFT_US,
             logical_lsn: initial_lsn,
@@ -1125,13 +1147,14 @@ impl<S: StateStore> NamespacePartition<S> {
         }
 
         let namespaces = self.fence.namespaces();
+        let importing = &self.importing;
         let mut fired_records: Vec<(NamespaceId, u64)> = Vec::new();
         let report = self.timers.drain_due_filtered(
             &mut self.store,
             now_ms,
             clock_us_fn,
             budget,
-            |ns| namespaces.can_fire_timer(ns),
+            |ns| !importing.contains(&ns) && namespaces.can_fire_timer(ns),
             |rec| {
                 fired_records.push((rec.namespace_id, rec.timer_id));
                 on_fire(rec);
@@ -1157,6 +1180,21 @@ impl<S: StateStore> NamespacePartition<S> {
         Ok(report)
     }
 
+    /// Returns `true` when `namespace_id` currently has an incomplete import
+    /// and must remain invisible to reads, exports, and timer commits.
+    #[inline]
+    pub fn is_importing(&self, namespace_id: NamespaceId) -> bool {
+        self.importing.contains(&namespace_id)
+    }
+
+    fn check_visible_read(&self, namespace_id: NamespaceId) -> Result<(), PartitionMigrationError> {
+        if self.importing.contains(&namespace_id) {
+            return Err(MovedOrFrozen::new(namespace_id, 0, None).into());
+        }
+        self.fence.check_read(namespace_id)?;
+        Ok(())
+    }
+
     /// Reads `(namespace_id, key_scope, key)` from `data_table`.
     ///
     /// Reads remain allowed even when the cluster-wide read-only fence is active
@@ -1167,7 +1205,7 @@ impl<S: StateStore> NamespacePartition<S> {
         key_scope: KeyScopeId,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, PartitionMigrationError> {
-        self.fence.check_read(namespace_id)?;
+        self.check_visible_read(namespace_id)?;
         let full_key = encode_ns_data_key(namespace_id, key_scope, key);
         let mut out = Vec::new();
         let found = self
@@ -1190,7 +1228,7 @@ impl<S: StateStore> NamespacePartition<S> {
         namespace_id: NamespaceId,
         subprefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, PartitionMigrationError> {
-        self.fence.check_read(namespace_id)?;
+        self.check_visible_read(namespace_id)?;
         let lo = encode_ns_index_key(namespace_id, subprefix);
         let mut hi_buf = Vec::new();
         let hi_bound = if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
@@ -1221,17 +1259,20 @@ impl<S: StateStore> NamespacePartition<S> {
         key_32: [u8; 32],
         now_ms: u64,
     ) -> Result<Option<IdemHit>, PartitionMigrationError> {
-        self.fence.check_read(namespace_id)?;
+        self.check_visible_read(namespace_id)?;
         Ok(self.idem.peek(&self.store, namespace_id, key_32, now_ms)?)
     }
 
     /// Lists live durable timers belonging to `namespace_id` (allowed even while
-    /// fenced read-only).
+    /// fenced read-only). Returns an empty list while an import is in progress.
     pub fn list_timers(
         &self,
         namespace_id: NamespaceId,
         limit: usize,
     ) -> Result<Vec<TimerRecord>, PartitionMigrationError> {
+        if self.importing.contains(&namespace_id) {
+            return Ok(Vec::new());
+        }
         self.fence.check_read(namespace_id)?;
         Ok(self
             .timers
@@ -1281,6 +1322,11 @@ impl<S: StateStore> NamespacePartition<S> {
         now_ms: u64,
         sealer: Option<&dyn BlockSealer>,
     ) -> Result<NamespaceSnapshot, PartitionMigrationError> {
+        if self.importing.contains(&namespace_id) {
+            return Err(PartitionMigrationError::Migration(
+                NamespaceMigrationError::ImportInProgress { namespace_id },
+            ));
+        }
         self.fence.check_read(namespace_id)?;
         // The scope of a run is read from its file; only its name says which
         // scope the file is to hold. A run of another scope under the name
@@ -1352,7 +1398,87 @@ impl<S: StateStore> NamespacePartition<S> {
             }));
         }
 
-        let report = import_namespace_snapshot(
+        // Pre-validate snapshot integrity and timer ownership before persisting
+        // `META_NS_TAG_IMPORTING` so invalid inputs leave `store.position()` untouched.
+        verify_namespace_snapshot(namespace_id, &snapshot.header, &snapshot.chunks)?;
+        for chunk in &snapshot.chunks[..snapshot.chunks.len() - 1] {
+            if let NamespaceSnapshotChunk::DurableTimer { record } = chunk
+                && let Some((_, owner)) = self.timers.lookup_owner(&self.store, record.timer_id)?
+                && owner != namespace_id
+            {
+                return Err(NamespaceMigrationError::NamespaceMismatch {
+                    expected: namespace_id,
+                    found: owner,
+                }
+                .into());
+            }
+        }
+        for entry in wal_delta {
+            if entry.namespace_id != namespace_id {
+                return Err(NamespaceMigrationError::NamespaceMismatch {
+                    expected: namespace_id,
+                    found: entry.namespace_id,
+                }
+                .into());
+            }
+            match &entry.op {
+                WalDeltaOp::ScheduleTimer(rec) => {
+                    if rec.namespace_id != namespace_id {
+                        return Err(NamespaceMigrationError::NamespaceMismatch {
+                            expected: namespace_id,
+                            found: rec.namespace_id,
+                        }
+                        .into());
+                    }
+                    if entry.lsn > snapshot.header.cutover_lsn
+                        && let Some((_, owner)) =
+                            self.timers.lookup_owner(&self.store, rec.timer_id)?
+                        && owner != namespace_id
+                    {
+                        return Err(NamespaceMigrationError::NamespaceMismatch {
+                            expected: namespace_id,
+                            found: owner,
+                        }
+                        .into());
+                    }
+                    let mut scratch_timer = Vec::new();
+                    rec.encode_into(&mut scratch_timer)?;
+                }
+                WalDeltaOp::PutIndex { key, .. } | WalDeltaOp::DeleteIndex { key, .. } => {
+                    match decode_ns_index_key(key) {
+                        Some((kns, _)) if kns == namespace_id => {}
+                        Some((kns, _)) => {
+                            return Err(NamespaceMigrationError::NamespaceMismatch {
+                                expected: namespace_id,
+                                found: kns,
+                            }
+                            .into());
+                        }
+                        None => return Err(NamespaceMigrationError::InvalidIndexKey.into()),
+                    }
+                }
+                WalDeltaOp::PutData { .. }
+                | WalDeltaOp::DeleteData { .. }
+                | WalDeltaOp::CancelTimer { .. } => {}
+            }
+        }
+
+        let prev_state = self.fence.namespace_state(namespace_id);
+        let mark_lsn = self.alloc_lsn();
+        self.persist_ns_state_at(
+            mark_lsn,
+            namespace_id,
+            Some((META_NS_TAG_IMPORTING, mark_lsn, None)),
+        )?;
+        self.importing.insert(namespace_id);
+        if self.fence.namespaces().is_active(namespace_id) {
+            let _ = self
+                .fence
+                .namespaces_mut()
+                .freeze_namespace(namespace_id, mark_lsn, None);
+        }
+
+        let report = match import_namespace_snapshot(
             namespace_id,
             &snapshot.header,
             &snapshot.chunks,
@@ -1361,17 +1487,187 @@ impl<S: StateStore> NamespacePartition<S> {
             &mut self.timers,
             &mut self.idem,
             now_ms,
-        )?;
+        ) {
+            Ok(rep) => rep,
+            Err(err) => {
+                // Clear `META_NS_TAG_IMPORTING` only when `zr-state` cleanly rolled
+                // back and cleared its own importing marker.
+                if matches!(
+                    self.timers
+                        .is_namespace_importing(&self.store, namespace_id),
+                    Ok(false)
+                ) {
+                    let restore_entry = match &prev_state {
+                        NamespaceLifecycleState::Active => None,
+                        NamespaceLifecycleState::Frozen {
+                            freeze_lsn,
+                            target_hint,
+                        } => Some((META_NS_TAG_FROZEN, *freeze_lsn, target_hint.as_deref())),
+                        NamespaceLifecycleState::Dropped => {
+                            Some((META_NS_TAG_DROPPED, mark_lsn, None))
+                        }
+                    };
+                    let restore_lsn = self.alloc_lsn();
+                    if self
+                        .persist_ns_state_at(restore_lsn, namespace_id, restore_entry)
+                        .is_ok()
+                    {
+                        self.importing.remove(&namespace_id);
+                        match prev_state {
+                            NamespaceLifecycleState::Active => {
+                                self.fence.namespaces_mut().reactivate(namespace_id);
+                            }
+                            NamespaceLifecycleState::Frozen {
+                                freeze_lsn,
+                                target_hint,
+                            } => {
+                                self.fence.namespaces_mut().reactivate(namespace_id);
+                                let _ = self.fence.namespaces_mut().freeze_namespace(
+                                    namespace_id,
+                                    freeze_lsn,
+                                    target_hint,
+                                );
+                            }
+                            NamespaceLifecycleState::Dropped => {
+                                self.fence.namespaces_mut().mark_dropped_with_hint(
+                                    namespace_id,
+                                    mark_lsn,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                return Err(err.into());
+            }
+        };
         self.logical_lsn = self
             .logical_lsn
             .max(self.store.position().0)
             .max(report.highest_lsn);
-        if !self.fence.namespaces().is_active(namespace_id)
-            || self.has_persisted_ns_state(namespace_id)?
-        {
-            let clear_lsn = self.alloc_lsn();
-            self.persist_ns_state_at(clear_lsn, namespace_id, None)?;
+        let clear_lsn = self.alloc_lsn();
+        self.persist_ns_state_at(clear_lsn, namespace_id, None)?;
+        self.importing.remove(&namespace_id);
+        self.fence.namespaces_mut().reactivate(namespace_id);
+        self.dropped.unmark(namespace_id);
+        let _ = self.hlc.observe_unbounded(now_us, stamp);
+        Ok(report)
+    }
+
+    /// Streaming bounded-batch variant of [`Self::import_namespace`] that keeps
+    /// `namespace_id` fenced and invisible behind `META_NS_TAG_IMPORTING` until
+    /// the stream trailer verifies and delta replay finishes.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit namespace, header, chunk iterator, delta, timestamp, and import options"
+    )]
+    pub fn import_namespace_stream<I>(
+        &mut self,
+        namespace_id: NamespaceId,
+        header: &NamespaceSnapshotHeader,
+        chunks: I,
+        wal_delta: &[WalDeltaEntry],
+        now_ms: u64,
+        options: NamespaceImportOptions,
+    ) -> Result<NamespaceImportReport, PartitionMigrationError>
+    where
+        I: IntoIterator<Item = Result<NamespaceSnapshotChunk, NamespaceMigrationError>>,
+    {
+        self.fence.read_only_mut().check_namespace_mutation()?;
+        let now_us = now_ms.saturating_mul(1_000);
+        let stamp = header.hlc_ts;
+        if stamp.physical_us > now_us.saturating_add(self.max_clock_drift_us) {
+            return Err(PartitionMigrationError::ClockDrift(HlcDriftError {
+                remote_us: stamp.physical_us,
+                local_us: now_us,
+                max_drift_us: self.max_clock_drift_us,
+            }));
         }
+
+        let prev_state = self.fence.namespace_state(namespace_id);
+        let mark_lsn = self.alloc_lsn();
+        self.persist_ns_state_at(
+            mark_lsn,
+            namespace_id,
+            Some((META_NS_TAG_IMPORTING, mark_lsn, None)),
+        )?;
+        self.importing.insert(namespace_id);
+        if self.fence.namespaces().is_active(namespace_id) {
+            let _ = self
+                .fence
+                .namespaces_mut()
+                .freeze_namespace(namespace_id, mark_lsn, None);
+        }
+
+        let report = match import_namespace_snapshot_stream(
+            namespace_id,
+            header,
+            chunks,
+            wal_delta,
+            &mut self.store,
+            &mut self.timers,
+            &mut self.idem,
+            now_ms,
+            options,
+        ) {
+            Ok(rep) => rep,
+            Err(err) => {
+                if matches!(
+                    self.timers
+                        .is_namespace_importing(&self.store, namespace_id),
+                    Ok(false)
+                ) {
+                    let restore_entry = match &prev_state {
+                        NamespaceLifecycleState::Active => None,
+                        NamespaceLifecycleState::Frozen {
+                            freeze_lsn,
+                            target_hint,
+                        } => Some((META_NS_TAG_FROZEN, *freeze_lsn, target_hint.as_deref())),
+                        NamespaceLifecycleState::Dropped => {
+                            Some((META_NS_TAG_DROPPED, mark_lsn, None))
+                        }
+                    };
+                    let restore_lsn = self.alloc_lsn();
+                    if self
+                        .persist_ns_state_at(restore_lsn, namespace_id, restore_entry)
+                        .is_ok()
+                    {
+                        self.importing.remove(&namespace_id);
+                        match prev_state {
+                            NamespaceLifecycleState::Active => {
+                                self.fence.namespaces_mut().reactivate(namespace_id);
+                            }
+                            NamespaceLifecycleState::Frozen {
+                                freeze_lsn,
+                                target_hint,
+                            } => {
+                                self.fence.namespaces_mut().reactivate(namespace_id);
+                                let _ = self.fence.namespaces_mut().freeze_namespace(
+                                    namespace_id,
+                                    freeze_lsn,
+                                    target_hint,
+                                );
+                            }
+                            NamespaceLifecycleState::Dropped => {
+                                self.fence.namespaces_mut().mark_dropped_with_hint(
+                                    namespace_id,
+                                    mark_lsn,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                return Err(err.into());
+            }
+        };
+        self.logical_lsn = self
+            .logical_lsn
+            .max(self.store.position().0)
+            .max(report.highest_lsn);
+        let clear_lsn = self.alloc_lsn();
+        self.persist_ns_state_at(clear_lsn, namespace_id, None)?;
+        self.importing.remove(&namespace_id);
         self.fence.namespaces_mut().reactivate(namespace_id);
         self.dropped.unmark(namespace_id);
         let _ = self.hlc.observe_unbounded(now_us, stamp);
@@ -1418,6 +1714,7 @@ impl<S: StateStore> NamespacePartition<S> {
             &mut self.idem,
         )?;
         self.logical_lsn = self.logical_lsn.max(self.store.position().0);
+        self.importing.remove(&namespace_id);
         self.wal_tail.retain(|e| e.namespace_id != namespace_id);
         self.exported_snapshots
             .retain(|&(ns, _, _)| ns != namespace_id);
@@ -1490,7 +1787,7 @@ impl<S: StateStore> NamespacePartition<S> {
 
     /// Counts secondary index entries belonging to `namespace_id`.
     pub fn index_count(&self, namespace_id: NamespaceId) -> Result<usize, PartitionMigrationError> {
-        self.fence.check_read(namespace_id)?;
+        self.check_visible_read(namespace_id)?;
         let lo = ns_index_prefix(namespace_id);
         let mut hi_buf = Vec::new();
         let hi_bound = if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
@@ -1545,14 +1842,6 @@ impl<S: StateStore> NamespacePartition<S> {
             }
         }
         self.store.commit_durable()
-    }
-
-    fn has_persisted_ns_state(&self, namespace_id: NamespaceId) -> Result<bool, StoreError> {
-        let key = encode_ns_state_key(namespace_id);
-        let mut scratch = Vec::new();
-        self.store
-            .version()
-            .get(self.config.data_table, &key, &mut scratch)
     }
 
     fn alloc_lsn(&mut self) -> u64 {

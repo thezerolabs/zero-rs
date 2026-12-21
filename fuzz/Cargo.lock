@@ -994,6 +994,7 @@ dependencies = [
  "zero-rs-cluster",
  "zero-rs-core",
  "zero-rs-io",
+ "zero-rs-state",
  "zero-rs-wal",
 ]
 

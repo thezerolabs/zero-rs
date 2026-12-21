@@ -888,3 +888,4 @@ macro_rules! dview_front_over {
 
 dview_front_over!(mem_back, zero_rs_store::dview::MemBackDisk);
 dview_front_over!(run_back, zero_rs_store::dview::RunsUnderTest);
+dview_front_over!(state_back, zero_rs_store::dview::StateRunsUnderTest);

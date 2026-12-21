@@ -499,18 +499,22 @@ fn http3_clients_that_open_every_stream_they_may_leave_room_for_input_on_the_oth
         .blobs(zr_blob::MemBlobStore::new())
         .start()
         .unwrap();
-    // The settings are the defaults: the listeners are all that is added.
+    // The settings are the defaults except for an explicit small QUIC cap so
+    // fewer than 64 clients holding every stream fill it.
+    const QUIC_PART: usize = 4 * 1024 * 1024;
     let server = Server::builder(&runtime)
         .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
         .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
         .listen(Protocol::Http3, "127.0.0.1:0".parse().unwrap())
+        .configure(|c| {
+            c.quic_memory = Some(QUIC_PART);
+        })
         .start()
         .unwrap();
     let addr = server.addr(Protocol::Http).unwrap();
     let quic = server.addr(Protocol::Http3).unwrap();
     let defaults = ServerConfig::default();
-    // Half of what input may take.
-    let part = (defaults.memory_budget - defaults.reserve()) / 2;
+    let part = QUIC_PART;
 
     // HTTP/3 clients open every stream they may until one is refused for
     // want of room.

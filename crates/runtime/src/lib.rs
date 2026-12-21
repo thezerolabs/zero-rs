@@ -165,6 +165,7 @@ pub mod drr;
 mod edge;
 mod erasure;
 mod error;
+pub mod events;
 pub mod fleet;
 mod follow;
 pub mod gossip;
@@ -230,6 +231,12 @@ pub use delta_sync::DeltaSyncBridge;
 pub use drr::{DrrStats, PartitionDrr, namespace_for_tenant};
 pub use edge::{EdgeEvent, EdgePort, EdgeRelease, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
+pub use events::{
+    BlobSummary, DEFAULT_LOG_QUEUE_CAPACITY, EventKind, EventLevel, EventSink, EventSinkHandle,
+    LogEventSink, LogFormat, NoopEventSink, OperationalEvent, REDACTED, REFUSAL_RATE_LIMIT_PER_SEC,
+    current_timestamp_ns, format_rfc3339_utc_micros, redact_bearer_principal, redact_blob_kind,
+    redact_secret,
+};
 pub use fleet::{FleetBlock, FleetError, FleetHintStats, FleetMember, FleetOpen, FleetRepair};
 pub use gossip::{
     GossipConfig, GossipDropReason, GossipHandleOutcome, GossipOutbound, GossipStats,
@@ -338,6 +345,8 @@ pub use zr_io::DirLock;
 pub use zr_io::thread::CoreSet;
 /// The settings of a partition's readers, as [`RuntimeConfig::readers`] takes them.
 pub use zr_state::ReaderSettings;
+/// Shared node-wide cache and merge-pacer handle for `StateBack` views.
+pub use zr_store::StateViewResources;
 pub use zr_wal::CausalEnvelope;
 pub use zr_wal::{
     ArchiveHookError, ArchiveReplayError, ArchiveReplaySpec, ArchiveStreamError, ArchivedRecord,

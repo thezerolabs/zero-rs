@@ -18,7 +18,7 @@ the log-release pin on `log_floor`, peer protocol segment fetch/reply tags
 7-day scrub integration, `GET /metrics` archive quota gauges
 (`zr_archive_local_bytes`, `zr_archive_local_max_bytes`,
 `zr_archive_overloaded`), and `zr-ctl archive` (`head`, `verify`, `compare`,
-`restore`) are all built and live (see [OPERATIONS.md](OPERATIONS.md)).
+`restore`, `rebuild`) are all built and live (see [OPERATIONS.md](OPERATIONS.md)).
 
 ## 1. Numbers
 
@@ -295,7 +295,14 @@ p{partition:06}/seg-{first_lsn:020}-{digest_hex}.zra
 ```
 
 Because every replica writes byte-identical segments with identical digests,
-any member may upload a segment idempotently.
+any member may upload a segment idempotently. Both `MemSecondCopy` and
+`DirSecondCopy` (over `zr_io::Dir`) enforce WORM immutability on segment
+objects: re-putting byte-identical content succeeds idempotently, while
+attempting to overwrite an existing key with different bytes returns
+`Err(ArchiveError::SecondCopy(_))`. `DirSecondCopy` publishes segments into
+`p{partition:06}/seg-{first_lsn:020}-{digest_hex}.zra` via temporary staging,
+`sync`, and race-safe `Dir::link_into`, and supports `SecondCopy::list`
+(sorted by `(first_lsn, object_name)`).
 
 A closed segment may leave local disk **only** after every step below succeeds:
 
@@ -304,15 +311,39 @@ A closed segment may leave local disk **only** after every step below succeeds:
 2. Upload the segment to `SecondCopy`.
 3. **Read the segment back whole** from `SecondCopy` and verify its byte length
    and full segment SHA-256 match the manifest entry.
-4. Durably record `FLAG_VERIFIED_REMOTE` (`verified_remote = true`) in
-   `manifest.zrm` (`manifest.tmp` + sync + rename + dir sync).
-5. To evict locally (`evict_local`), **first** durably persist `manifest.zrm`
+4. Upload a remote-normalized `manifest.zrm` snapshot (with
+   `sealed.local_bytes = 0` and `local = false, verified_remote = true` for
+   all remote-verified inline entries) via `SecondCopy::put_manifest`.
+   Backends store `p{partition:06}/manifest.zrm` monotonically so a lagging
+   replica never regresses a newer remote head.
+5. Durably record `FLAG_VERIFIED_REMOTE` (`verified_remote = true`) in
+   local `manifest.zrm` (`manifest.tmp` + sync + rename + dir sync).
+6. To evict locally (`evict_local`), **first** durably persist `manifest.zrm`
    with `FLAG_LOCAL` cleared (`local = false`, `verified_remote = true`), **then**
    remove the local `.zra` file and sync the directory.
 
 Ordering manifest update before file deletion guarantees that a crash at any
 point leaves the segment in at least one verified location (either both remote
 and local, or remote with an unreferenced local file).
+
+### 6.1 Rebuilding from the second copy alone
+
+`Archive::rebuild_from_second_copy` (and `zr-ctl archive rebuild`) restores a
+partition archive directory strictly from a `SecondCopy` backend into an empty
+target directory:
+
+- Combines any uploaded `manifest.zrm` (`get_manifest`) with the full sorted
+  object listing (`list`) so trailing segments past a stale manifest — or an
+  entire partition with no remote manifest — are recovered.
+- Fetches and cryptographically verifies every segment (`first_lsn`, `digest`,
+  `incarnation`, `prev_digest` SHA-256 chain, non-overlap, and agreement with
+  any uploaded manifest entries).
+- Synthesizes `GapSpan`s for missing LSN ranges and fails closed unless
+  `allow_gaps` is enabled.
+- Writes two-tier `mpage-*.zrm` pages and `manifest.zrm` (and optionally
+  hydrates local `.zra` files when `hydrate_segments` / `--hydrate` is set) so
+  `Archive::open`, `zr-ctl archive verify --second-copy`, and
+  `zr-ctl archive restore --second-copy` succeed immediately.
 
 **Definition of whole (`is_whole`):** an archive is whole if and only if
 `manifest.gaps` is empty and every closed segment across both sealed
@@ -412,6 +443,11 @@ and local, or remote with an unreferenced local file).
     `(Position, Timestamp, payload)` records from any `from_lsn` across closed
     segments (local or verified second copy), refusing to cross gaps or
     damaged segments.
+  - **CLI (`zr-ctl archive`):** `verify` and `restore` accept read-only
+    `--second-copy <PATH>` (via `DirSecondCopy::open_read_only`) to verify or
+    stream evicted remote-only segments, and `rebuild --second-copy <PATH>
+    --dir <PATH> --partition <N> [--hydrate] [--allow-gaps] [--json]` rebuilds
+    a missing local archive directory from the second copy alone.
 
 ## 10. `docs/GUARANTEES.md` touchpoints
 

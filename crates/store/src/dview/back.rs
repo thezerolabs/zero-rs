@@ -394,6 +394,12 @@ pub(crate) trait Back: Send {
         None
     }
 
+    /// Backend-specific maximum user key length in bytes, if stricter than
+    /// `DiskViewConfig::max_key_bytes`.
+    fn max_key_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Atomically replaces the entire durable contents of the back with
     /// `entries` at `(upto, mark)` in one manifest generation when supported.
     fn replace_all(

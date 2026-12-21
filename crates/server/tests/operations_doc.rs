@@ -1032,13 +1032,21 @@ fn the_documented_charge_for_quic_memory_follows_the_defaults() {
         "the figures are for each GiB"
     );
     for figure in [
-        format!("`{},{:03} KiB`", (each >> 10) / 1000, (each >> 10) % 1000),
+        format!("`{} KiB`", each >> 10),
         format!("`{} KiB`", stream >> 10),
         format!("`{} MiB`", part >> 20),
-        format!("`{:.1} MiB`", client as f64 / f64::from(1 << 20)),
-        format!("about `{}`", part / client),
-        format!("about `{:.1} MiB`", most as f64 / f64::from(1 << 20)),
-        format!("`{}` for each GiB", part.div_ceil(most)),
+        format!("`{} KiB` base", client >> 10),
+        format!(
+            "`{},{:03}` clients per GiB",
+            (part / client) / 1000,
+            (part / client) % 1000
+        ),
+        format!(
+            "`{} KiB` base (`{},{:03}`",
+            most >> 10,
+            (part / most) / 1000,
+            (part / most) % 1000
+        ),
         format!("`{} KiB` each", quic.receive_window >> 10),
         format!("`{}`, `{}`", quic.max_bidi_streams, quic.max_uni_streams),
         format!("`{}` handshakes", quic.retry_above.unwrap_or(0)),
@@ -1052,11 +1060,12 @@ fn the_documented_charge_for_quic_memory_follows_the_defaults() {
             "docs/SIZING.md does not give what QUIC is charged: {figure} is missing"
         );
     }
-    assert_eq!(each, 1600 << 10, "the documented M_conn is 1,600 KiB");
+    assert_eq!(each, 64 << 10, "the documented M_conn is 64 KiB");
+    assert_eq!(stream, 1 << 10, "the documented M_stream is 1 KiB");
     let config = read_workspace(root, "crates/server/src/config.rs");
     for phrase in [
-        "[`QuicConfig::connection_memory`], 1,600 KiB with the defaults",
-        "[`QuicConfig::stream_memory`], 480 KiB",
+        "[`QuicConfig::connection_memory`], 64 KiB with the defaults",
+        "[`QuicConfig::stream_memory`], 1 KiB",
     ] {
         assert!(
             config.contains(phrase),

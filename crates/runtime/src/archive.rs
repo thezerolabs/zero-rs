@@ -2040,6 +2040,18 @@ impl SecondCopy for NoSecondCopy {
     fn exists(&self, _key: &SecondCopyKey) -> Result<bool, ArchiveError> {
         match *self {}
     }
+
+    fn list(&self, _partition: PartitionId) -> Result<Vec<SecondCopyKey>, ArchiveError> {
+        match *self {}
+    }
+
+    fn put_manifest(&self, _partition: PartitionId, _bytes: &[u8]) -> Result<(), ArchiveError> {
+        match *self {}
+    }
+
+    fn get_manifest(&self, _partition: PartitionId) -> Result<Option<Vec<u8>>, ArchiveError> {
+        match *self {}
+    }
 }
 
 fn duration_to_u64_ns(d: Duration) -> u64 {

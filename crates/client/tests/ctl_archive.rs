@@ -12,11 +12,11 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zr_archive::{
-    Archive, ArchiveConfig, CutPolicy, GENESIS_DIGEST, MANIFEST_FILE, MANIFEST_PAGE_MAX_SEGMENTS,
-    MANIFEST_PAGE_TMP, MANIFEST_TMP, Manifest, ManifestPage, MemSecondCopy, RECORD_HEADER_LEN,
-    SEGMENT_HEADER_LEN, SEGMENT_TRAILER_LEN, SealedPrefix, SegmentMeta,
-    compute_manifest_page_chain_digest, encode_manifest, encode_manifest_page, hex_digest,
-    manifest_page_file_name, part_file_name, segment_file_name,
+    Archive, ArchiveConfig, CutPolicy, DirSecondCopy, GENESIS_DIGEST, MANIFEST_FILE,
+    MANIFEST_PAGE_MAX_SEGMENTS, MANIFEST_PAGE_TMP, MANIFEST_TMP, Manifest, ManifestPage,
+    MemSecondCopy, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SEGMENT_TRAILER_LEN, SealedPrefix,
+    SecondCopyKey, SegmentMeta, compute_manifest_page_chain_digest, encode_manifest,
+    encode_manifest_page, hex_digest, manifest_page_file_name, part_file_name, segment_file_name,
 };
 use zr_core::record::{RecordView, RecordWriter};
 use zr_core::{IdemKey, Lsn, Timestamp};
@@ -1213,4 +1213,186 @@ fn ctl_archive_head_verify_compare_and_restore_over_one_million_paged_segments()
     let bad_page = run_ctl(&["archive", "verify", "--dir", s(&dir_a)]);
     assert_eq!(bad_page.status.code(), Some(1));
     assert!(mpage_tmp_path.is_file());
+}
+
+#[test]
+fn end_to_end_evict_delete_all_local_rebuild_verify_and_restore_via_second_copy() {
+    let tmp = TempDir::new("sc-rebuild-e2e");
+    let sc_path = tmp.sub("second-copy");
+    let sc = DirSecondCopy::open_local(&sc_path).expect("open DirSecondCopy");
+
+    // 70 single-record segments exercises two-tier mpage-*.zrm paging (>64 segments).
+    let cfg = ArchiveConfig::new(
+        5,
+        17,
+        CutPolicy {
+            max_segment_bytes: 200,
+            max_segment_age_ns: 0,
+        },
+        4096,
+    );
+    let total = 70u64;
+    let mut expected = Vec::new();
+    let replica_dirs = [tmp.sub("r0"), tmp.sub("r1"), tmp.sub("r2")];
+    for (idx, rdir) in replica_dirs.iter().enumerate() {
+        let mut arch = open_std_archive(rdir, cfg);
+        for i in 1..=total {
+            let ts = Timestamp(10_000 + i * 10);
+            let payload = vec![i as u8; 48];
+            arch.append(Lsn(i), ts, &payload).expect("append");
+            arch.copy_and_verify(Lsn(i), &sc).expect("copy_and_verify");
+            if idx == 0 {
+                expected.push((Lsn(i), ts, payload));
+            }
+        }
+        // Evict oldest 66 segments from every member so only tail 4 remain local.
+        for i in 1..=66u64 {
+            arch.evict_local(Lsn(i)).expect("evict_local");
+        }
+        drop(arch);
+    }
+
+    // Confirm every local archive directory is gone before rebuilding.
+    for rdir in &replica_dirs {
+        fs::remove_dir_all(rdir).expect("delete local archive dir");
+        assert!(!rdir.exists());
+    }
+
+    // 1. Rebuild WITH manifest.zrm present (metadata-only, read-only second copy).
+    let rebuilt_with_manifest = tmp.path.join("rebuilt-with-manifest");
+    let sc_snap_before = snapshot_tree(&sc_path.join(SecondCopyKey::partition_dir_name(5)));
+    let reb = run_ctl(&[
+        "archive",
+        "rebuild",
+        "--second-copy",
+        s(&sc_path),
+        "--dir",
+        s(&rebuilt_with_manifest),
+        "--partition",
+        "5",
+        "--json",
+    ]);
+    assert_eq!(reb.status.code(), Some(0), "stderr: {}", text(&reb.stderr));
+    let rtxt = text(&reb.stdout);
+    assert_json_line(&rtxt);
+    assert!(rtxt.contains("\"command\":\"archive rebuild\""), "{rtxt}");
+    assert!(rtxt.contains("\"used_remote_manifest\":true"), "{rtxt}");
+    assert!(rtxt.contains("\"segments_verified\":70"), "{rtxt}");
+    assert!(rtxt.contains("\"pages\":1"), "{rtxt}");
+    assert!(rtxt.contains("\"whole\":true"), "{rtxt}");
+
+    // Verify with --second-copy checks all 70 segments end to end.
+    let ver = run_ctl(&[
+        "archive",
+        "verify",
+        "--dir",
+        s(&rebuilt_with_manifest),
+        "--second-copy",
+        s(&sc_path),
+        "--json",
+    ]);
+    assert_eq!(ver.status.code(), Some(0), "stderr: {}", text(&ver.stderr));
+    let vtxt = text(&ver.stdout);
+    assert!(vtxt.contains("\"ok\":true"), "{vtxt}");
+    assert!(vtxt.contains("\"segments_checked\":70"), "{vtxt}");
+    assert!(vtxt.contains("\"remote_only_unchecked\":0"), "{vtxt}");
+
+    // Restore without --second-copy fails because segments are remote-only.
+    let out_offline = tmp.path.join("offline.bin");
+    assert_eq!(
+        run_ctl(&[
+            "archive",
+            "restore",
+            "--dir",
+            s(&rebuilt_with_manifest),
+            "--from",
+            "1",
+            "--out",
+            s(&out_offline),
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+
+    // Restore from LSN 1 with --second-copy recovers 100% of records verbatim.
+    let out_remote = tmp.path.join("restored-remote.bin");
+    let res = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&rebuilt_with_manifest),
+        "--second-copy",
+        s(&sc_path),
+        "--from",
+        "1",
+        "--out",
+        s(&out_remote),
+        "--json",
+    ]);
+    assert_eq!(res.status.code(), Some(0), "stderr: {}", text(&res.stderr));
+    assert!(text(&res.stdout).contains("\"records\":70"));
+    assert_eq!(
+        decode_restored_stream(&fs::read(&out_remote).expect("read restored")),
+        expected
+    );
+    // Second copy was never mutated by rebuild, verify, or restore.
+    assert_eq!(
+        snapshot_tree(&sc_path.join(SecondCopyKey::partition_dir_name(5))),
+        sc_snap_before
+    );
+
+    // 2. Delete manifest.zrm from second copy, rebuild with --hydrate from segments alone,
+    //    and restore offline without --second-copy.
+    fs::remove_file(
+        sc_path
+            .join(SecondCopyKey::partition_dir_name(5))
+            .join(MANIFEST_FILE),
+    )
+    .expect("remove remote manifest.zrm");
+    let rebuilt_hydrated = tmp.path.join("rebuilt-hydrated");
+    let reb2 = run_ctl(&[
+        "archive",
+        "rebuild",
+        "--second-copy",
+        s(&sc_path),
+        "--dir",
+        s(&rebuilt_hydrated),
+        "--partition",
+        "5",
+        "--hydrate",
+        "--json",
+    ]);
+    assert_eq!(
+        reb2.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&reb2.stderr)
+    );
+    let r2txt = text(&reb2.stdout);
+    assert!(r2txt.contains("\"used_remote_manifest\":false"), "{r2txt}");
+    assert!(r2txt.contains("\"hydrated\":true"), "{r2txt}");
+    assert!(r2txt.contains("\"segments_hydrated\":70"), "{r2txt}");
+
+    let out_hydrated = tmp.path.join("restored-hydrated.bin");
+    let res2 = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&rebuilt_hydrated),
+        "--from",
+        "1",
+        "--out",
+        s(&out_hydrated),
+    ]);
+    assert_eq!(
+        res2.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&res2.stderr)
+    );
+    assert_eq!(
+        decode_restored_stream(&fs::read(&out_hydrated).expect("read hydrated")),
+        expected
+    );
 }

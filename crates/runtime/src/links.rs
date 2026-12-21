@@ -136,6 +136,8 @@ use bytes::Bytes;
 use zr_cluster::{PEER_WIRE_CAPS_LEN, PeerWireCaps, Versions};
 use zr_core::{PartitionRule, PlacementKeyError, RoutingSeed};
 
+use crate::events::{EventKind, EventLevel, EventSink, OperationalEvent};
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use crate::rdma::control::{ControlFrame, Decoded, KIND_RDMA};
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -292,6 +294,12 @@ pub trait PeerLinks: Send + Sync + 'static {
     /// inside that bound. Does nothing by default.
     fn bound_failure_detection(&self, within: Duration) {
         let _ = within;
+    }
+
+    /// Attaches an optional structured operational event sink and local node ID
+    /// before [`start`](Self::start). Does nothing by default.
+    fn set_event_sink(&self, node_id: u64, sink: Arc<dyn EventSink>) {
+        let _ = (node_id, sink);
     }
 
     /// Writes into `into[i]`, for each replica `i` it has room for, the
@@ -2304,6 +2312,17 @@ impl WriteSlot {
         if lost > 0 {
             state.dropped.fetch_add(lost, Ordering::Relaxed);
         }
+        if let Some(conn) = &dead {
+            let addr = conn.addr.parse::<SocketAddr>().ok();
+            state.emit_event(
+                EventLevel::Warn,
+                EventKind::PeerLinkDropped {
+                    addr,
+                    peer: 0,
+                    reason: "writer_corrupted",
+                },
+            );
+        }
         dead
     }
 }
@@ -3265,9 +3284,18 @@ struct State {
     /// RDMA poller so no `PeerHandles` survive teardown.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     in_flight_spawns: AtomicUsize,
+    /// Optional structured operational event sink metadata (`(node_id, sink)`).
+    event_sink: OnceLock<(u64, Arc<dyn EventSink>)>,
 }
 
 impl State {
+    #[inline]
+    fn emit_event(&self, level: EventLevel, kind: EventKind<'_>) {
+        if let Some((node_id, sink)) = self.event_sink.get() {
+            sink.emit(&OperationalEvent::now(level, Some(*node_id), None, kind));
+        }
+    }
+
     fn has_record(&self, node: u16) -> bool {
         read_lock(&self.peers)
             .entries
@@ -3407,6 +3435,18 @@ impl State {
             kept.pop_front();
         }
         kept.push_back(refusal);
+        drop(kept);
+        if self.event_sink.get().is_some() {
+            let reason = why.to_string();
+            self.emit_event(
+                EventLevel::Warn,
+                EventKind::PeerLinkRefused {
+                    addr: Some(SocketAddr::new(address, 0)),
+                    peer: peer.map(u64::from),
+                    reason: &reason,
+                },
+            );
+        }
     }
 }
 
@@ -4754,6 +4794,10 @@ impl PeerLinks for TcpLinks {
         let _ = within;
     }
 
+    fn set_event_sink(&self, node_id: u64, sink: Arc<dyn EventSink>) {
+        let _ = self.state.event_sink.set((node_id, sink));
+    }
+
     fn versions(&self, into: &mut [u16]) {
         let fast_len = into.len().min(FAST_VERSIONS);
         for (at, version) in into[..fast_len].iter_mut().enumerate() {
@@ -5070,8 +5114,31 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
                     state.abandoned.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                _ => {
+                Err(e) => {
                     state.refused.fetch_add(1, Ordering::Relaxed);
+                    if state.event_sink.get().is_some() {
+                        let reason = format!("tls_accept_failed: {e}");
+                        state.emit_event(
+                            EventLevel::Warn,
+                            EventKind::PeerLinkRefused {
+                                addr: Some(SocketAddr::new(slot.from, 0)),
+                                peer: None,
+                                reason: &reason,
+                            },
+                        );
+                    }
+                    return;
+                }
+                Ok((_, peer)) => {
+                    state.refused.fetch_add(1, Ordering::Relaxed);
+                    state.emit_event(
+                        EventLevel::Warn,
+                        EventKind::PeerLinkRefused {
+                            addr: Some(SocketAddr::new(slot.from, 0)),
+                            peer: Some(u64::from(peer)),
+                            reason: "unexpected_peer_node",
+                        },
+                    );
                     return;
                 }
             }
@@ -5163,6 +5230,18 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
         }
         None => None,
     };
+    let inbound_peer = conn.peer;
+    let inbound_tls = conn.tls;
+    let inbound_from = slot.from;
+    state.emit_event(
+        EventLevel::Info,
+        EventKind::PeerLinkEstablished {
+            addr: Some(SocketAddr::new(inbound_from, 0)),
+            peer: u64::from(inbound_peer),
+            inbound: true,
+            tls: inbound_tls,
+        },
+    );
     read(
         state,
         &mut *stream,
@@ -5172,6 +5251,16 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
         inbound,
         node,
     );
+    if !state.stop.load(Ordering::Relaxed) {
+        state.emit_event(
+            EventLevel::Warn,
+            EventKind::PeerLinkDropped {
+                addr: Some(SocketAddr::new(inbound_from, 0)),
+                peer: u64::from(inbound_peer),
+                reason: "inbound_closed",
+            },
+        );
+    }
 }
 
 /// Why a read fell short of filling its buffer.
@@ -6555,8 +6644,19 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
                             && !maybe_keep_alive(active, keep_alive, &is_stopping, link_spin)
                         {
                             let dead = slot.conn.take();
+                            let dead_addr = dead
+                                .as_ref()
+                                .and_then(|c| c.addr.parse::<SocketAddr>().ok());
                             drop(slot);
                             drop(dead);
+                            state.emit_event(
+                                EventLevel::Warn,
+                                EventKind::PeerLinkDropped {
+                                    addr: dead_addr,
+                                    peer: u64::from(to),
+                                    reason: "keepalive_failed",
+                                },
+                            );
                             notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, None);
                             retry_at = Instant::now() + backoff;
                         }
@@ -7022,7 +7122,25 @@ fn open(
     let stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
     let mut stream: Box<dyn LinkStream> = match node.security.as_deref() {
         None => Box::new(tcp),
-        Some(security) => security.dial(to, tcp, &|| stopping() || Instant::now() >= deadline)?,
+        Some(security) => {
+            match security.dial(to, tcp, &|| stopping() || Instant::now() >= deadline) {
+                Ok(s) => s,
+                Err(e) => {
+                    if !stopping() && state.event_sink.get().is_some() {
+                        let reason = format!("tls_dial_failed: {e}");
+                        state.emit_event(
+                            EventLevel::Warn,
+                            EventKind::PeerLinkRefused {
+                                addr: Some(addr),
+                                peer: Some(u64::from(to)),
+                                reason: &reason,
+                            },
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
     };
     let refused = |why: LinkRefusal| {
         state.refuse(Some(to), address(addr), true, why);
@@ -7062,6 +7180,15 @@ fn open(
     if let Some(sock) = &socket {
         sock.set_nonblocking(true)?;
     }
+    state.emit_event(
+        EventLevel::Info,
+        EventKind::PeerLinkEstablished {
+            addr: Some(addr),
+            peer: u64::from(to),
+            inbound: false,
+            tls: node.security.is_some(),
+        },
+    );
     Ok(Dialed {
         stream,
         socket,

@@ -242,6 +242,131 @@ pub struct Boot {
     pub repairs: bool,
 }
 
+/// Identifies a peer snapshot advertised or streamed during catch-up.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SnapId {
+    /// Log position where the snapshot was taken.
+    pub lsn: u64,
+    /// Total byte length of the snapshot stream.
+    pub total: u64,
+    /// Batch boundary position at or before `lsn` where log replay rebases.
+    pub base: u64,
+    /// Chain hash at `base`.
+    pub base_hash: u64,
+}
+
+/// Non-FIFO streaming snapshot operation emitted when
+/// [`crate::Replica::set_streaming_snapshots`] is enabled.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapOp {
+    /// Read up to `len` bytes at `offset` from the sealed snapshot at `lsn`.
+    Read {
+        /// Identifier matching the subsequent [`SnapDone::Read`].
+        req_id: u64,
+        /// Peer that requested the chunk.
+        to: u16,
+        /// Snapshot position requested.
+        lsn: u64,
+        /// Byte offset inside the snapshot stream.
+        offset: u64,
+        /// Maximum number of bytes to read.
+        len: usize,
+        /// Whether `to` is not currently a voting member.
+        non_member: bool,
+    },
+    /// Stage one received chunk at `offset` into the incoming snapshot store.
+    Write {
+        /// Identifier matching the subsequent [`SnapDone::Written`].
+        req_id: u64,
+        /// Snapshot identity carried by the incoming stream.
+        id: SnapId,
+        /// Byte offset of `bytes` inside the snapshot stream.
+        offset: u64,
+        /// Chunk payload.
+        bytes: Bytes,
+    },
+    /// Verify and atomically install the staged snapshot identified by `id`.
+    Install {
+        /// Identifier matching the subsequent [`SnapDone::Installed`].
+        req_id: u64,
+        /// Snapshot identity to install.
+        id: SnapId,
+    },
+    /// Cancel any active incoming snapshot receive and discard its staging metadata.
+    CancelReceive,
+}
+
+/// Outcome of staging one chunk via [`SnapOp::Write`].
+#[non_exhaustive]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SnapWriteOutcome {
+    /// Request the next chunk starting at `next_offset`, which may jump forward
+    /// over already-held runs or rewind after a verification failure.
+    NeedOffset {
+        /// Next stream byte offset required.
+        next_offset: u64,
+        /// Bytes skipped in this step because matching verified runs were already held.
+        skipped_bytes: u64,
+    },
+    /// All bytes and files of the snapshot are staged and verified for install.
+    ReadyToInstall,
+    /// Transient refusal (such as disk room or storage full); staging state is kept.
+    Refused,
+    /// Fatal non-retryable storage failure.
+    Failed,
+}
+
+/// Outcome of installing a staged snapshot via [`SnapOp::Install`].
+#[non_exhaustive]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SnapInstallOutcome {
+    /// Snapshot was durably installed and local state reloaded at `id.lsn`.
+    Done,
+    /// Verification failed on a single file; re-fetch starting at `next_offset`.
+    Rewind {
+        /// Stream byte offset to re-request.
+        next_offset: u64,
+    },
+    /// Transient refusal (such as disk room or storage full).
+    Refused,
+    /// Fatal non-retryable storage failure.
+    Failed,
+}
+
+/// Completion report for a [`SnapOp`] submitted to [`crate::Replica::snap_done`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapDone {
+    /// Completion of [`SnapOp::Read`].
+    Read {
+        /// Matching request identifier.
+        req_id: u64,
+        /// Total stream byte length, or `0` if unavailable.
+        total: u64,
+        /// Bytes read (empty if past EOF or unavailable).
+        bytes: Bytes,
+    },
+    /// Completion of [`SnapOp::Write`].
+    Written {
+        /// Matching request identifier.
+        req_id: u64,
+        /// Snapshot identity that was written.
+        id: SnapId,
+        /// Outcome of staging the chunk.
+        outcome: SnapWriteOutcome,
+    },
+    /// Completion of [`SnapOp::Install`].
+    Installed {
+        /// Matching request identifier.
+        req_id: u64,
+        /// Snapshot identity that was installed.
+        id: SnapId,
+        /// Outcome of installing the snapshot.
+        outcome: SnapInstallOutcome,
+    },
+}
+
 /// Why a replica could not start from what its store found.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BootError(pub &'static str);

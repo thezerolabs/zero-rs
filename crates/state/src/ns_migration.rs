@@ -14,14 +14,14 @@
 //! * **Idempotency records:** `idem:<namespace_id: 16 BE><key_32: 32 bytes>` plus
 //!   hot RAM ring entries owned by [`TtlIdempotencyStore`]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::ops::Bound;
 
 use sha2::{Digest, Sha256};
 use zr_base::{HlcTimestamp, KeyScopeId, NamespaceId};
-use zr_core::{KeyRange, Lsn, StateStore, StoreError, TableId};
+use zr_core::{KeyRange, Lsn, StateStore, StateVersion, StoreError, TableId};
 use zr_io::Dir;
 
 use crate::block::Op;
@@ -29,18 +29,53 @@ use crate::disk::encode_key;
 use crate::erase;
 use crate::format::{FileId, FormatError, Settings, table_of};
 use crate::idem_store::{
-    IDEM_KEY_PREFIX, IdemRecord, TtlIdempotencyStore, decode_idem_exp_key, decode_idem_key,
+    IDEM_EXP_KEY_LEN, IDEM_KEY_LEN, IDEM_KEY_PREFIX, IdemRecord, TtlIdempotencyStore,
+    decode_idem_exp_key, decode_idem_key, decode_value, decode_value_expiry, encode_idem_key,
 };
-use crate::prefix_index::{IDX_KEY_PREFIX, PrefixKey, PrefixMemTable};
-use crate::run::{Blocks, BuiltRun, Run, RunBuilder, RunError, RunSpec};
+use crate::prefix_index::{IDX_KEY_PREFIX, PrefixKey, PrefixMemTable, PrefixScan, PrefixScratch};
+use crate::run::{Blocks, BuiltRun, OwnedEntry, Run, RunBuilder, RunError, RunSpec};
 use crate::sealed_block::{
-    BlockScope, BlockSealer, SealedCompactionOptions, SealedCompactionOutcome, SealedRun,
-    SealedRunError, SealedRunImage, ValueCompaction, compact_sealed_runs_with,
+    BlockScope, BlockSealer, SealedCompactionOptions, SealedCompactionOutcome, SealedCursor,
+    SealedRun, SealedRunError, SealedRunImage, ValueCompaction, compact_sealed_runs_with,
 };
 use crate::timer_wheel::{
-    DiskTimerWheel, TIMER_ID_INDEX_LEN, TIMER_KEY_LEN, TimerRecord, decode_timer_key,
-    decode_timer_namespace, encode_timer_id_key, encode_timer_key,
+    DiskTimerWheel, TIMER_ID_INDEX_LEN, TIMER_KEY_END, TIMER_KEY_LEN, TIMER_KEY_PREFIX,
+    TimerRecord, decode_timer_key, decode_timer_namespace, encode_timer_id_key, encode_timer_key,
 };
+pub use crate::timer_wheel::{
+    NS_IMPORT_MARKER_END, NS_IMPORT_MARKER_LEN, NS_IMPORT_MARKER_PREFIX,
+    decode_ns_import_marker_key, encode_ns_import_marker_key,
+};
+
+/// Default entry count per page during streaming snapshot export.
+const DEFAULT_EXPORT_PAGE_ENTRIES: usize = 256;
+
+/// Default buffered byte budget per streaming page during snapshot export (256 KiB).
+pub const DEFAULT_EXPORT_PAGE_BYTES: usize = 256 * 1024;
+
+/// Default maximum key+value payload bytes staged per bounded import batch (512 KiB).
+pub const DEFAULT_IMPORT_BATCH_BYTES: usize = 512 * 1024;
+
+/// Default maximum logical entries staged per bounded import batch.
+pub const DEFAULT_IMPORT_BATCH_ENTRIES: usize = 1_024;
+
+/// Fixed header length of an encoded idempotency value (`version + expiry + lsn + reply_len`).
+const IDEM_VALUE_HEADER_LEN: usize = 21;
+
+/// Fixed header length of an encoded durable timer value (`version + ns + klen + plen`).
+const TIMER_VALUE_HEADER_LEN: usize = 25;
+
+/// Returns `true` when `namespace_id` has a durable import-in-progress marker
+/// stored in `table`.
+pub fn is_namespace_importing<S: StateStore>(
+    store: &S,
+    table: TableId,
+    namespace_id: NamespaceId,
+) -> Result<bool, StoreError> {
+    let key = encode_ns_import_marker_key(namespace_id);
+    let mut buf = Vec::new();
+    store.version().get(table, &key, &mut buf)
+}
 
 /// Canonical key prefix for namespace-scoped data records (`ns:`).
 pub const NS_DATA_PREFIX: &[u8] = b"ns:";
@@ -288,6 +323,7 @@ pub struct NamespaceSnapshot {
 /// Errors produced during per-namespace snapshot export, verification, import,
 /// or compaction space reclamation.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum NamespaceMigrationError {
     /// Underlying `zr-state` store failure.
     Store(StoreError),
@@ -335,6 +371,12 @@ pub enum NamespaceMigrationError {
     InvalidIndexKey,
     /// A WAL delta entry violated structural validation rules.
     InvalidDelta(&'static str),
+    /// Operation refused because a bounded-batch import for `namespace_id` is
+    /// currently in progress and has not yet committed its verified trailer.
+    ImportInProgress {
+        /// Namespace whose import has not completed.
+        namespace_id: NamespaceId,
+    },
 }
 
 impl fmt::Display for NamespaceMigrationError {
@@ -380,6 +422,9 @@ impl fmt::Display for NamespaceMigrationError {
             NamespaceMigrationError::InvalidDelta(why) => {
                 write!(f, "invalid migration WAL delta: {why}")
             }
+            NamespaceMigrationError::ImportInProgress { namespace_id } => {
+                write!(f, "namespace {namespace_id} has an import in progress")
+            }
         }
     }
 }
@@ -416,13 +461,7 @@ impl From<io::Error> for NamespaceMigrationError {
     }
 }
 
-/// Computes the deterministic SHA-256 integrity digest over `header` and all
-/// non-trailer `body_chunks`.
-pub fn compute_snapshot_digest(
-    header: &NamespaceSnapshotHeader,
-    body_chunks: &[NamespaceSnapshotChunk],
-) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+fn hash_snapshot_header(hasher: &mut Sha256, header: &NamespaceSnapshotHeader) {
     hasher.update(SNAPSHOT_DIGEST_DOMAIN);
     hasher.update(header.namespace_id.to_be_bytes());
     hasher.update(header.cutover_lsn.to_le_bytes());
@@ -435,64 +474,76 @@ pub fn compute_snapshot_digest(
     hasher.update(header.timer_count.to_le_bytes());
     hasher.update(header.idem_count.to_le_bytes());
     hasher.update(header.index_count.to_le_bytes());
+}
 
-    for chunk in body_chunks {
-        match chunk {
-            NamespaceSnapshotChunk::KeyScopeData {
-                namespace_id,
-                key_scope,
-                table,
-                op,
-                key,
-                value,
-            } => {
-                hasher.update([1u8]);
-                hasher.update(namespace_id.to_be_bytes());
-                hasher.update(key_scope.to_be_bytes());
-                hasher.update(table.0.to_be_bytes());
-                hasher.update([*op as u8]);
-                hasher.update((key.len() as u64).to_le_bytes());
-                hasher.update(key);
-                hasher.update((value.len() as u64).to_le_bytes());
-                hasher.update(value);
-            }
-            NamespaceSnapshotChunk::SecondaryIndexEntry {
-                namespace_id,
-                table,
-                key,
-                value,
-            } => {
-                hasher.update([2u8]);
-                hasher.update(namespace_id.to_be_bytes());
-                hasher.update(table.0.to_be_bytes());
-                hasher.update((key.len() as u64).to_le_bytes());
-                hasher.update(key);
-                hasher.update((value.len() as u64).to_le_bytes());
-                hasher.update(value);
-            }
-            NamespaceSnapshotChunk::DurableTimer { record } => {
-                hasher.update([3u8]);
-                hasher.update(record.namespace_id.to_be_bytes());
-                hasher.update(record.fire_at_ms.to_be_bytes());
-                hasher.update(record.timer_id.to_be_bytes());
-                hasher.update((record.routing_key.len() as u64).to_le_bytes());
-                hasher.update(&record.routing_key);
-                hasher.update((record.payload.len() as u64).to_le_bytes());
-                hasher.update(&record.payload);
-            }
-            NamespaceSnapshotChunk::IdempotencyEntry { record } => {
-                hasher.update([4u8]);
-                hasher.update(record.namespace_id.to_be_bytes());
-                hasher.update(record.key_32);
-                hasher.update(record.lsn.0.to_le_bytes());
-                hasher.update(record.expires_at_ms.to_le_bytes());
-                hasher.update((record.reply.len() as u64).to_le_bytes());
-                hasher.update(&record.reply);
-            }
-            NamespaceSnapshotChunk::Trailer { .. } => {}
+fn hash_snapshot_chunk(hasher: &mut Sha256, chunk: &NamespaceSnapshotChunk) {
+    match chunk {
+        NamespaceSnapshotChunk::KeyScopeData {
+            namespace_id,
+            key_scope,
+            table,
+            op,
+            key,
+            value,
+        } => {
+            hasher.update([1u8]);
+            hasher.update(namespace_id.to_be_bytes());
+            hasher.update(key_scope.to_be_bytes());
+            hasher.update(table.0.to_be_bytes());
+            hasher.update([*op as u8]);
+            hasher.update((key.len() as u64).to_le_bytes());
+            hasher.update(key);
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(value);
         }
+        NamespaceSnapshotChunk::SecondaryIndexEntry {
+            namespace_id,
+            table,
+            key,
+            value,
+        } => {
+            hasher.update([2u8]);
+            hasher.update(namespace_id.to_be_bytes());
+            hasher.update(table.0.to_be_bytes());
+            hasher.update((key.len() as u64).to_le_bytes());
+            hasher.update(key);
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(value);
+        }
+        NamespaceSnapshotChunk::DurableTimer { record } => {
+            hasher.update([3u8]);
+            hasher.update(record.namespace_id.to_be_bytes());
+            hasher.update(record.fire_at_ms.to_be_bytes());
+            hasher.update(record.timer_id.to_be_bytes());
+            hasher.update((record.routing_key.len() as u64).to_le_bytes());
+            hasher.update(&record.routing_key);
+            hasher.update((record.payload.len() as u64).to_le_bytes());
+            hasher.update(&record.payload);
+        }
+        NamespaceSnapshotChunk::IdempotencyEntry { record } => {
+            hasher.update([4u8]);
+            hasher.update(record.namespace_id.to_be_bytes());
+            hasher.update(record.key_32);
+            hasher.update(record.lsn.0.to_le_bytes());
+            hasher.update(record.expires_at_ms.to_le_bytes());
+            hasher.update((record.reply.len() as u64).to_le_bytes());
+            hasher.update(&record.reply);
+        }
+        NamespaceSnapshotChunk::Trailer { .. } => {}
     }
+}
 
+/// Computes the deterministic SHA-256 integrity digest over `header` and all
+/// non-trailer `body_chunks`.
+pub fn compute_snapshot_digest(
+    header: &NamespaceSnapshotHeader,
+    body_chunks: &[NamespaceSnapshotChunk],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hash_snapshot_header(&mut hasher, header);
+    for chunk in body_chunks {
+        hash_snapshot_chunk(&mut hasher, chunk);
+    }
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
@@ -646,11 +697,1439 @@ pub struct NamespaceExportConfig<'a> {
     pub hlc_ts: HlcTimestamp,
 }
 
+fn exclusive_upper_bound_opt(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut hi = Vec::new();
+    if PrefixKey::exclusive_upper_bound(prefix, &mut hi) {
+        Some(hi)
+    } else {
+        None
+    }
+}
+
+/// Bounded-memory streaming cursor over a pinned [`StateVersion`] range.
+struct PagedVersionCursor<'a> {
+    version: &'a dyn StateVersion,
+    table: TableId,
+    lo: Vec<u8>,
+    hi: Option<Vec<u8>>,
+    last_key: Option<Vec<u8>>,
+    buf: VecDeque<(Vec<u8>, Vec<u8>)>,
+    exhausted: bool,
+    page_entries: usize,
+    page_byte_budget: usize,
+    store_values: bool,
+}
+
+type KvSlicePair<'a> = (&'a [u8], &'a [u8]);
+type KvPair = (Vec<u8>, Vec<u8>);
+type CoveringRanges = Vec<KvPair>;
+type ScopeCoveringGroups = Vec<Vec<CoveringRanges>>;
+
+impl<'a> PagedVersionCursor<'a> {
+    fn new(
+        version: &'a dyn StateVersion,
+        table: TableId,
+        lo: Vec<u8>,
+        hi: Option<Vec<u8>>,
+        page_byte_budget: usize,
+        store_values: bool,
+    ) -> Self {
+        let budget = page_byte_budget.max(1);
+        let page_entries = if store_values {
+            (budget / 1024).clamp(1, DEFAULT_EXPORT_PAGE_ENTRIES)
+        } else {
+            DEFAULT_EXPORT_PAGE_ENTRIES
+        };
+        Self {
+            version,
+            table,
+            lo,
+            hi,
+            last_key: None,
+            buf: VecDeque::new(),
+            exhausted: false,
+            page_entries,
+            page_byte_budget: budget,
+            store_values,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), StoreError> {
+        if self.exhausted {
+            return Ok(());
+        }
+        let prev_last_key = self.last_key.clone();
+        let lo_bound = match prev_last_key.as_deref() {
+            Some(last) => Bound::Excluded(last),
+            None => Bound::Included(self.lo.as_slice()),
+        };
+        let hi_bound = match self.hi.as_deref() {
+            Some(hi) => Bound::Excluded(hi),
+            None => Bound::Unbounded,
+        };
+        let mut buf_bytes = 0usize;
+        let mut truncated = false;
+        let mut visited = 0usize;
+        let store_values = self.store_values;
+        let page_byte_budget = self.page_byte_budget;
+        let last_key = &mut self.last_key;
+        let buf = &mut self.buf;
+        let done = self.version.range(
+            self.table,
+            KeyRange::new(lo_bound, hi_bound),
+            self.page_entries,
+            &mut |k, v| {
+                if truncated {
+                    return;
+                }
+                let entry_bytes = if store_values {
+                    k.len().saturating_add(v.len())
+                } else {
+                    k.len()
+                };
+                if !buf.is_empty() && buf_bytes.saturating_add(entry_bytes) > page_byte_budget {
+                    truncated = true;
+                    return;
+                }
+                visited += 1;
+                buf_bytes = buf_bytes.saturating_add(entry_bytes);
+                *last_key = Some(k.to_vec());
+                let val = if store_values { v.to_vec() } else { Vec::new() };
+                buf.push_back((k.to_vec(), val));
+            },
+        )?;
+        if (done && !truncated) || visited == 0 {
+            self.exhausted = true;
+        }
+        Ok(())
+    }
+
+    fn peek(&mut self) -> Result<Option<KvSlicePair<'_>>, StoreError> {
+        if self.buf.is_empty() && !self.exhausted {
+            self.refill()?;
+        }
+        Ok(self.buf.front().map(|(k, v)| (k.as_slice(), v.as_slice())))
+    }
+
+    fn pop(&mut self) -> Result<Option<KvPair>, StoreError> {
+        if self.buf.is_empty() && !self.exhausted {
+            self.refill()?;
+        }
+        Ok(self.buf.pop_front())
+    }
+}
+
+/// Streaming cursor over `idem:<ns>` emitting either expiry-only metadata (Pass 1)
+/// or full [`IdemRecord`]s (Pass 2) within `page_byte_budget`.
+struct PagedIdemCursor<'a> {
+    version: &'a dyn StateVersion,
+    table: TableId,
+    namespace_id: NamespaceId,
+    lo: [u8; IDEM_KEY_LEN],
+    hi: [u8; IDEM_KEY_LEN],
+    cursor: [u8; IDEM_KEY_LEN],
+    has_cursor: bool,
+    buf_meta: VecDeque<([u8; 32], u64)>,
+    buf_full: VecDeque<IdemRecord>,
+    exhausted: bool,
+    page_entries: usize,
+    page_byte_budget: usize,
+    emit_values: bool,
+}
+
+impl<'a> PagedIdemCursor<'a> {
+    fn new(
+        version: &'a dyn StateVersion,
+        table: TableId,
+        namespace_id: NamespaceId,
+        page_byte_budget: usize,
+        emit_values: bool,
+    ) -> Self {
+        let budget = page_byte_budget.max(1);
+        let page_entries = if emit_values {
+            (budget / 1024).clamp(1, DEFAULT_EXPORT_PAGE_ENTRIES)
+        } else {
+            DEFAULT_EXPORT_PAGE_ENTRIES
+        };
+        Self {
+            version,
+            table,
+            namespace_id,
+            lo: encode_idem_key(namespace_id, &[0u8; 32]),
+            hi: encode_idem_key(namespace_id, &[0xFFu8; 32]),
+            cursor: [0u8; IDEM_KEY_LEN],
+            has_cursor: false,
+            buf_meta: VecDeque::new(),
+            buf_full: VecDeque::new(),
+            exhausted: false,
+            page_entries,
+            page_byte_budget: budget,
+            emit_values,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), StoreError> {
+        if self.exhausted {
+            return Ok(());
+        }
+        let prev_cursor = self.cursor;
+        let lo_bound = if self.has_cursor {
+            Bound::Excluded(prev_cursor.as_slice())
+        } else {
+            Bound::Included(self.lo.as_slice())
+        };
+        let mut buf_bytes = 0usize;
+        let mut truncated = false;
+        let mut visited = 0usize;
+        let mut decode_err: Option<StoreError> = None;
+        let namespace_id = self.namespace_id;
+        let emit_values = self.emit_values;
+        let page_byte_budget = self.page_byte_budget;
+        let done = self.version.range(
+            self.table,
+            KeyRange::new(lo_bound, Bound::Included(self.hi.as_slice())),
+            self.page_entries,
+            &mut |k, v| {
+                if truncated || decode_err.is_some() {
+                    return;
+                }
+                let Some((ns, key_32)) = decode_idem_key(k) else {
+                    visited += 1;
+                    return;
+                };
+                if ns != namespace_id {
+                    visited += 1;
+                    return;
+                }
+                let entry_bytes = if emit_values {
+                    k.len().saturating_add(v.len())
+                } else {
+                    IDEM_KEY_LEN
+                };
+                let has_any = if emit_values {
+                    !self.buf_full.is_empty()
+                } else {
+                    !self.buf_meta.is_empty()
+                };
+                if has_any && buf_bytes.saturating_add(entry_bytes) > page_byte_budget {
+                    truncated = true;
+                    return;
+                }
+                visited += 1;
+                self.cursor.copy_from_slice(k);
+                self.has_cursor = true;
+                buf_bytes = buf_bytes.saturating_add(entry_bytes);
+                if emit_values {
+                    match decode_value(v) {
+                        Ok((expires_at_ms, lsn, reply)) => {
+                            self.buf_full.push_back(IdemRecord {
+                                namespace_id,
+                                key_32,
+                                lsn,
+                                expires_at_ms,
+                                reply,
+                            });
+                        }
+                        Err(err) => decode_err = Some(err),
+                    }
+                } else {
+                    match decode_value_expiry(v) {
+                        Some(expires_at_ms) => self.buf_meta.push_back((key_32, expires_at_ms)),
+                        None => {
+                            decode_err = Some(StoreError::Corrupt(
+                                "truncated or unsupported idempotency spillover value".into(),
+                            ));
+                        }
+                    }
+                }
+            },
+        )?;
+        if let Some(err) = decode_err {
+            return Err(err);
+        }
+        if (done && !truncated) || visited == 0 {
+            self.exhausted = true;
+        }
+        Ok(())
+    }
+
+    fn peek_key(&mut self) -> Result<Option<[u8; 32]>, StoreError> {
+        let empty = if self.emit_values {
+            self.buf_full.is_empty()
+        } else {
+            self.buf_meta.is_empty()
+        };
+        if empty && !self.exhausted {
+            self.refill()?;
+        }
+        if self.emit_values {
+            Ok(self.buf_full.front().map(|r| r.key_32))
+        } else {
+            Ok(self.buf_meta.front().map(|&(k, _)| k))
+        }
+    }
+
+    fn pop_meta(&mut self) -> Result<Option<([u8; 32], u64)>, StoreError> {
+        if self.buf_meta.is_empty() && !self.exhausted {
+            self.refill()?;
+        }
+        Ok(self.buf_meta.pop_front())
+    }
+
+    fn pop_full(&mut self) -> Result<Option<IdemRecord>, StoreError> {
+        if self.buf_full.is_empty() && !self.exhausted {
+            self.refill()?;
+        }
+        Ok(self.buf_full.pop_front())
+    }
+}
+
+/// Streaming cursor over `timer:` in `wheel.config().table` using a fixed
+/// 22-byte cursor and checking [`decode_timer_namespace`] before decoding payloads.
+struct PagedTimerCursor<'a> {
+    version: &'a dyn StateVersion,
+    table: TableId,
+    namespace_id: NamespaceId,
+    cursor: [u8; TIMER_KEY_LEN],
+    has_cursor: bool,
+    fallback_cursor: Option<Vec<u8>>,
+    buf: VecDeque<TimerRecord>,
+    exhausted: bool,
+    page_entries: usize,
+    page_byte_budget: usize,
+}
+
+impl<'a> PagedTimerCursor<'a> {
+    fn new(
+        version: &'a dyn StateVersion,
+        table: TableId,
+        namespace_id: NamespaceId,
+        page_byte_budget: usize,
+    ) -> Self {
+        let budget = page_byte_budget.max(1);
+        let page_entries = (budget / 1024).clamp(1, DEFAULT_EXPORT_PAGE_ENTRIES);
+        Self {
+            version,
+            table,
+            namespace_id,
+            cursor: [0u8; TIMER_KEY_LEN],
+            has_cursor: false,
+            fallback_cursor: None,
+            buf: VecDeque::new(),
+            exhausted: false,
+            page_entries,
+            page_byte_budget: budget,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), StoreError> {
+        if self.exhausted {
+            return Ok(());
+        }
+        let prev_cursor = self.cursor;
+        let prev_fb = self.fallback_cursor.clone();
+        let lo_bound = if let Some(ref fb) = prev_fb {
+            Bound::Excluded(fb.as_slice())
+        } else if self.has_cursor {
+            Bound::Excluded(prev_cursor.as_slice())
+        } else {
+            Bound::Included(TIMER_KEY_PREFIX)
+        };
+        let mut buf_bytes = 0usize;
+        let mut truncated = false;
+        let mut visited = 0usize;
+        let mut decode_err: Option<StoreError> = None;
+        let namespace_id = self.namespace_id;
+        let page_byte_budget = self.page_byte_budget;
+        let done = self.version.range(
+            self.table,
+            KeyRange::new(lo_bound, Bound::Excluded(TIMER_KEY_END)),
+            self.page_entries,
+            &mut |k, v| {
+                if truncated || decode_err.is_some() {
+                    return;
+                }
+                let is_match = decode_timer_namespace(v) == Some(namespace_id);
+                if is_match {
+                    let entry_bytes = k.len().saturating_add(v.len());
+                    if !self.buf.is_empty()
+                        && buf_bytes.saturating_add(entry_bytes) > page_byte_budget
+                    {
+                        truncated = true;
+                        return;
+                    }
+                    visited += 1;
+                    if k.len() == TIMER_KEY_LEN {
+                        self.cursor.copy_from_slice(k);
+                        self.has_cursor = true;
+                        self.fallback_cursor = None;
+                    } else {
+                        self.fallback_cursor = Some(k.to_vec());
+                    }
+                    let Some((fire_at_ms, timer_id)) = decode_timer_key(k) else {
+                        return;
+                    };
+                    match TimerRecord::decode(fire_at_ms, timer_id, v) {
+                        Ok(rec) => {
+                            buf_bytes = buf_bytes.saturating_add(entry_bytes);
+                            self.buf.push_back(rec);
+                        }
+                        Err(err) => decode_err = Some(err),
+                    }
+                } else {
+                    visited += 1;
+                    if k.len() == TIMER_KEY_LEN {
+                        self.cursor.copy_from_slice(k);
+                        self.has_cursor = true;
+                        self.fallback_cursor = None;
+                    } else {
+                        self.fallback_cursor = Some(k.to_vec());
+                    }
+                }
+            },
+        )?;
+        if let Some(err) = decode_err {
+            return Err(err);
+        }
+        if (done && !truncated) || visited == 0 {
+            self.exhausted = true;
+        }
+        Ok(())
+    }
+
+    fn next_record(&mut self) -> Result<Option<TimerRecord>, StoreError> {
+        if self.buf.is_empty() && !self.exhausted {
+            self.refill()?;
+        }
+        Ok(self.buf.pop_front())
+    }
+}
+
+fn count_timers_for_namespace(
+    version: &dyn StateVersion,
+    table: TableId,
+    namespace_id: NamespaceId,
+) -> Result<u64, StoreError> {
+    let mut cursor = [0u8; TIMER_KEY_LEN];
+    let mut has_cursor = false;
+    let mut fallback_cursor: Option<Vec<u8>> = None;
+    let mut count = 0u64;
+    loop {
+        let prev_cursor = cursor;
+        let prev_fb = fallback_cursor.clone();
+        let lo_bound = if let Some(ref fb) = prev_fb {
+            Bound::Excluded(fb.as_slice())
+        } else if has_cursor {
+            Bound::Excluded(prev_cursor.as_slice())
+        } else {
+            Bound::Included(TIMER_KEY_PREFIX)
+        };
+        let mut visited = 0usize;
+        let done = version.range(
+            table,
+            KeyRange::new(lo_bound, Bound::Excluded(TIMER_KEY_END)),
+            DEFAULT_EXPORT_PAGE_ENTRIES,
+            &mut |k, v| {
+                visited += 1;
+                if k.len() == TIMER_KEY_LEN {
+                    cursor.copy_from_slice(k);
+                    has_cursor = true;
+                    fallback_cursor = None;
+                } else {
+                    fallback_cursor = Some(k.to_vec());
+                }
+                if decode_timer_namespace(v) == Some(namespace_id) && decode_timer_key(k).is_some()
+                {
+                    count += 1;
+                }
+            },
+        )?;
+        if done || visited == 0 {
+            break;
+        }
+    }
+    Ok(count)
+}
+
+struct MergedRunDataEntry {
+    user_key: Vec<u8>,
+    op: Op,
+    value: Vec<u8>,
+}
+
+struct DualRunTableCursor<'r, 'a, S: BlockSealer + ?Sized> {
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+    table: TableId,
+    index_table: Option<TableId>,
+    covering_above: &'r [(Vec<u8>, Vec<u8>)],
+    prefixed: Option<SealedCursor<'r, 'a, S>>,
+    unprefixed: Option<SealedCursor<'r, 'a, S>>,
+    peek_prefixed: Option<MergedRunDataEntry>,
+    peek_unprefixed: Option<MergedRunDataEntry>,
+    emit_values: bool,
+}
+
+impl<'r, 'a, S: BlockSealer + ?Sized> DualRunTableCursor<'r, 'a, S> {
+    fn open(
+        opened: &'r SealedRun<'a, S>,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        table: TableId,
+        index_table: Option<TableId>,
+        covering_above: &'r [(Vec<u8>, Vec<u8>)],
+        emit_values: bool,
+    ) -> Result<Self, NamespaceMigrationError> {
+        let has_table = opened
+            .run()
+            .footer()
+            .tables
+            .binary_search_by_key(&table.0, |t| t.table)
+            .is_ok();
+        let (prefixed, unprefixed) = if has_table {
+            let pref_start = encode_ns_internal_key(table, namespace_id, key_scope, &[]);
+            let unpref_start = table.0.to_be_bytes();
+            (
+                Some(opened.cursor(&pref_start)?),
+                Some(opened.cursor(&unpref_start)?),
+            )
+        } else {
+            (None, None)
+        };
+        let mut this = Self {
+            namespace_id,
+            key_scope,
+            table,
+            index_table,
+            covering_above,
+            prefixed,
+            unprefixed,
+            peek_prefixed: None,
+            peek_unprefixed: None,
+            emit_values,
+        };
+        this.fill_prefixed()?;
+        this.fill_unprefixed()?;
+        Ok(this)
+    }
+
+    fn fill_prefixed(&mut self) -> Result<(), NamespaceMigrationError> {
+        if self.peek_prefixed.is_some() {
+            return Ok(());
+        }
+        let Some(cur) = self.prefixed.as_mut() else {
+            return Ok(());
+        };
+        for item in cur.by_ref() {
+            let entry: OwnedEntry = item?;
+            if table_of(&entry.key) != Some(self.table.0) {
+                self.prefixed = None;
+                return Ok(());
+            }
+            let Some((kns, ksc, inner)) = decode_ns_data_key(&entry.key[2..]) else {
+                self.prefixed = None;
+                return Ok(());
+            };
+            if kns != self.namespace_id || ksc != self.key_scope {
+                self.prefixed = None;
+                return Ok(());
+            }
+            if erase::covers(self.covering_above, &entry.key) {
+                continue;
+            }
+            let user_key = inner.to_vec();
+            let value = if self.emit_values {
+                entry.value
+            } else {
+                Vec::new()
+            };
+            self.peek_prefixed = Some(MergedRunDataEntry {
+                user_key,
+                op: entry.op,
+                value,
+            });
+            return Ok(());
+        }
+        self.prefixed = None;
+        Ok(())
+    }
+
+    fn fill_unprefixed(&mut self) -> Result<(), NamespaceMigrationError> {
+        if self.peek_unprefixed.is_some() {
+            return Ok(());
+        }
+        let Some(cur) = self.unprefixed.as_mut() else {
+            return Ok(());
+        };
+        for item in cur.by_ref() {
+            let entry: OwnedEntry = item?;
+            if table_of(&entry.key) != Some(self.table.0) {
+                self.unprefixed = None;
+                return Ok(());
+            }
+            if erase::covers(self.covering_above, &entry.key) {
+                continue;
+            }
+            let raw_user_key = &entry.key[2..];
+            if self.index_table == Some(self.table)
+                && decode_ns_index_key(raw_user_key)
+                    .is_some_and(|(kns, _)| kns == self.namespace_id)
+            {
+                continue;
+            }
+            if let Some((kns, ksc, _)) = decode_ns_data_key(raw_user_key)
+                && (kns != self.namespace_id || ksc == self.key_scope)
+            {
+                continue;
+            }
+            let user_key = raw_user_key.to_vec();
+            let value = if self.emit_values {
+                entry.value
+            } else {
+                Vec::new()
+            };
+            self.peek_unprefixed = Some(MergedRunDataEntry {
+                user_key,
+                op: entry.op,
+                value,
+            });
+            return Ok(());
+        }
+        self.unprefixed = None;
+        Ok(())
+    }
+
+    fn peek_key(&self) -> Option<&[u8]> {
+        match (self.peek_prefixed.as_ref(), self.peek_unprefixed.as_ref()) {
+            (Some(a), Some(b)) => Some(a.user_key.as_slice().min(b.user_key.as_slice())),
+            (Some(a), None) => Some(a.user_key.as_slice()),
+            (None, Some(b)) => Some(b.user_key.as_slice()),
+            (None, None) => None,
+        }
+    }
+
+    fn pop(&mut self) -> Result<Option<MergedRunDataEntry>, NamespaceMigrationError> {
+        let take_pref = match (self.peek_prefixed.as_ref(), self.peek_unprefixed.as_ref()) {
+            (Some(a), Some(b)) => a.user_key <= b.user_key,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return Ok(None),
+        };
+        if take_pref {
+            let out = self.peek_prefixed.take();
+            self.fill_prefixed()?;
+            Ok(out)
+        } else {
+            let out = self.peek_unprefixed.take();
+            self.fill_unprefixed()?;
+            Ok(out)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_scope_sealed_merged_with_live<'a>(
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+    data_table: Option<TableId>,
+    index_table: Option<TableId>,
+    opened_runs: &[SealedRun<'a, dyn BlockSealer + 'a>],
+    covering_per_run: &[Vec<(Vec<u8>, Vec<u8>)>],
+    live_cur: &mut Option<PagedVersionCursor<'_>>,
+    tomb_cur: &mut Option<PagedVersionCursor<'_>>,
+    emit_values: bool,
+    mut on_entry: impl FnMut(TableId, Op, Vec<u8>, Vec<u8>),
+) -> Result<(), NamespaceMigrationError> {
+    // Collect sorted union of tables present across this scope's sealed runs.
+    let mut table_set: BTreeSet<TableId> = BTreeSet::new();
+    for opened in opened_runs {
+        for tr in &opened.run().footer().tables {
+            table_set.insert(TableId(tr.table));
+        }
+    }
+    let tables: Vec<TableId> = table_set.into_iter().collect();
+    let mut live_drained = false;
+
+    for table in tables {
+        if !live_drained
+            && let Some(dt) = data_table
+            && table > dt
+        {
+            drain_live_scope_entries(
+                namespace_id,
+                key_scope,
+                dt,
+                live_cur,
+                tomb_cur,
+                emit_values,
+                &mut on_entry,
+            )?;
+            live_drained = true;
+        }
+
+        let mut run_cursors: Vec<DualRunTableCursor<'_, 'a, dyn BlockSealer + 'a>> =
+            Vec::with_capacity(opened_runs.len());
+        for (i, opened) in opened_runs.iter().enumerate() {
+            run_cursors.push(DualRunTableCursor::open(
+                opened,
+                namespace_id,
+                key_scope,
+                table,
+                index_table,
+                &covering_per_run[i],
+                emit_values,
+            )?);
+        }
+
+        let is_data_table = data_table == Some(table);
+        loop {
+            let sealed_min_key: Option<Vec<u8>> = run_cursors
+                .iter()
+                .filter_map(|c| c.peek_key())
+                .min()
+                .map(|k| k.to_vec());
+
+            let next_live_key: Option<Vec<u8>> = if is_data_table {
+                peek_live_key_in_scope(live_cur, namespace_id, key_scope)?
+            } else {
+                None
+            };
+
+            let action_key = match (sealed_min_key.as_deref(), next_live_key.as_deref()) {
+                (Some(s), Some(l)) => Some((s.min(l).to_vec(), l <= s, s <= l)),
+                (Some(s), None) => Some((s.to_vec(), false, true)),
+                (None, Some(l)) => Some((l.to_vec(), true, false)),
+                (None, None) => break,
+            };
+            let Some((min_key, has_live, has_sealed)) = action_key else {
+                break;
+            };
+
+            // Advance matching sealed cursors newest-to-oldest, folding `Op::Add` counters.
+            let mut sealed_live: Option<(Op, Vec<u8>)> = None;
+            if has_sealed {
+                for cur in &mut run_cursors {
+                    while cur.peek_key() == Some(min_key.as_slice()) {
+                        let Some(entry) = cur.pop()? else {
+                            break;
+                        };
+                        if !has_live {
+                            match &mut sealed_live {
+                                None => {
+                                    sealed_live = Some((entry.op, entry.value));
+                                }
+                                Some((existing_op, existing_val)) => {
+                                    if *existing_op == Op::Add && emit_values {
+                                        match entry.op {
+                                            Op::Add => {
+                                                add_counter_bytes(existing_val, &entry.value)
+                                            }
+                                            Op::Put => {
+                                                let mut base = entry.value;
+                                                add_counter_bytes(&mut base, existing_val);
+                                                *existing_op = Op::Put;
+                                                *existing_val = base;
+                                            }
+                                            Op::Delete => {
+                                                *existing_op = Op::Put;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if has_live {
+                // Live store `Put` overrides both `ns_del:` tombstones and sealed runs.
+                advance_tomb_through(tomb_cur, namespace_id, key_scope, min_key.as_slice())?;
+                if let Some(live_cur_ref) = live_cur.as_mut()
+                    && let Some((_, val)) = live_cur_ref.pop()?
+                {
+                    on_entry(table, Op::Put, min_key, val);
+                }
+            } else if is_data_table
+                && consume_matching_tomb(tomb_cur, namespace_id, key_scope, min_key.as_slice())?
+            {
+                // Post-seal `ns_del:` tombstone shadows the sealed run entry.
+            } else if let Some((op, val)) = sealed_live
+                && op != Op::Delete
+            {
+                on_entry(table, op, min_key, val);
+            }
+        }
+
+        if is_data_table {
+            live_drained = true;
+        }
+    }
+
+    if !live_drained && let Some(dt) = data_table {
+        drain_live_scope_entries(
+            namespace_id,
+            key_scope,
+            dt,
+            live_cur,
+            tomb_cur,
+            emit_values,
+            &mut on_entry,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn peek_live_key_in_scope(
+    live_cur: &mut Option<PagedVersionCursor<'_>>,
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(cur) = live_cur.as_mut() else {
+        return Ok(None);
+    };
+    while let Some((k, _)) = cur.peek()? {
+        match decode_ns_data_key(k) {
+            Some((kns, ksc, user_key)) if kns == namespace_id && ksc == key_scope => {
+                return Ok(Some(user_key.to_vec()));
+            }
+            Some((kns, ksc, _)) if kns == namespace_id && ksc < key_scope => {
+                let _ = cur.pop()?;
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+fn advance_tomb_through(
+    tomb_cur: &mut Option<PagedVersionCursor<'_>>,
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+    target_user_key: &[u8],
+) -> Result<(), StoreError> {
+    let Some(cur) = tomb_cur.as_mut() else {
+        return Ok(());
+    };
+    while let Some((k, _)) = cur.peek()? {
+        match decode_ns_data_tombstone_key(k) {
+            Some((kns, ksc, user_key)) if kns == namespace_id => {
+                if ksc < key_scope || (ksc == key_scope && user_key <= target_user_key) {
+                    let _ = cur.pop()?;
+                } else {
+                    return Ok(());
+                }
+            }
+            _ => {
+                let _ = cur.pop()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn consume_matching_tomb(
+    tomb_cur: &mut Option<PagedVersionCursor<'_>>,
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+    target_user_key: &[u8],
+) -> Result<bool, StoreError> {
+    let Some(cur) = tomb_cur.as_mut() else {
+        return Ok(false);
+    };
+    while let Some((k, _)) = cur.peek()? {
+        match decode_ns_data_tombstone_key(k) {
+            Some((kns, ksc, user_key)) if kns == namespace_id => {
+                if ksc < key_scope || (ksc == key_scope && user_key < target_user_key) {
+                    let _ = cur.pop()?;
+                    continue;
+                }
+                if ksc == key_scope && user_key == target_user_key {
+                    let _ = cur.pop()?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            _ => {
+                let _ = cur.pop()?;
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn drain_live_scope_entries(
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+    data_table: TableId,
+    live_cur: &mut Option<PagedVersionCursor<'_>>,
+    tomb_cur: &mut Option<PagedVersionCursor<'_>>,
+    emit_values: bool,
+    on_entry: &mut impl FnMut(TableId, Op, Vec<u8>, Vec<u8>),
+) -> Result<(), StoreError> {
+    let Some(cur) = live_cur.as_mut() else {
+        return Ok(());
+    };
+    while let Some((k, _)) = cur.peek()? {
+        match decode_ns_data_key(k) {
+            Some((kns, ksc, _)) if kns == namespace_id && ksc == key_scope => {
+                if let Some((full_k, val)) = cur.pop()?
+                    && let Some((_, _, user_key)) = decode_ns_data_key(&full_k)
+                {
+                    let owned_key = user_key.to_vec();
+                    let out_val = if emit_values { val } else { Vec::new() };
+                    on_entry(data_table, Op::Put, owned_key, out_val);
+                }
+            }
+            Some((kns, ksc, _)) if kns == namespace_id && ksc < key_scope => {
+                let _ = cur.pop()?;
+            }
+            _ => break,
+        }
+    }
+    // Discard any tombstones strictly for `key_scope` since no sealed runs remain at `data_table`.
+    if let Some(tc) = tomb_cur.as_mut() {
+        while let Some((k, _)) = tc.peek()? {
+            match decode_ns_data_tombstone_key(k) {
+                Some((kns, ksc, _)) if kns == namespace_id && ksc <= key_scope => {
+                    let _ = tc.pop()?;
+                }
+                Some((kns, _, _)) if kns == namespace_id => break,
+                _ => {
+                    let _ = tc.pop()?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ScopeIndexStream<'r, 'a, S: BlockSealer + ?Sized> {
+    namespace_id: NamespaceId,
+    index_table: TableId,
+    cursors: Vec<(SealedCursor<'r, 'a, S>, Option<OwnedEntry>)>,
+    covering: &'r [Vec<(Vec<u8>, Vec<u8>)>],
+    peeked: Option<(Vec<u8>, Vec<u8>)>,
+    emit_values: bool,
+}
+
+impl<'r, 'a, S: BlockSealer + ?Sized> ScopeIndexStream<'r, 'a, S> {
+    fn open(
+        namespace_id: NamespaceId,
+        index_table: TableId,
+        opened_runs: &'r [SealedRun<'a, S>],
+        covering: &'r [Vec<(Vec<u8>, Vec<u8>)>],
+        emit_values: bool,
+    ) -> Result<Self, NamespaceMigrationError> {
+        let start = encode_key(index_table, &ns_index_prefix(namespace_id));
+        let mut cursors = Vec::with_capacity(opened_runs.len());
+        for opened in opened_runs {
+            let has_table = opened
+                .run()
+                .footer()
+                .tables
+                .binary_search_by_key(&index_table.0, |t| t.table)
+                .is_ok();
+            if has_table {
+                cursors.push((opened.cursor(&start)?, None));
+            }
+        }
+        let mut this = Self {
+            namespace_id,
+            index_table,
+            cursors,
+            covering,
+            peeked: None,
+            emit_values,
+        };
+        this.refill_all()?;
+        this.advance_to_next_live()?;
+        Ok(this)
+    }
+
+    fn refill_all(&mut self) -> Result<(), NamespaceMigrationError> {
+        for (i, (cur, slot)) in self.cursors.iter_mut().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            for item in cur.by_ref() {
+                let entry = item?;
+                if table_of(&entry.key) != Some(self.index_table.0) {
+                    break;
+                }
+                let Some((kns, _)) = decode_ns_index_key(&entry.key[2..]) else {
+                    break;
+                };
+                if kns != self.namespace_id {
+                    break;
+                }
+                if i < self.covering.len() && erase::covers(&self.covering[i], &entry.key) {
+                    continue;
+                }
+                *slot = Some(entry);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_to_next_live(&mut self) -> Result<(), NamespaceMigrationError> {
+        self.peeked = None;
+        loop {
+            let min_key = self
+                .cursors
+                .iter()
+                .filter_map(|(_, slot)| slot.as_ref().map(|e| &e.key[2..]))
+                .min()
+                .map(|k| k.to_vec());
+            let Some(min_key) = min_key else {
+                return Ok(());
+            };
+            let mut winner: Option<(Op, Vec<u8>)> = None;
+            for (_, slot) in &mut self.cursors {
+                if slot
+                    .as_ref()
+                    .is_some_and(|e| &e.key[2..] == min_key.as_slice())
+                    && let Some(entry) = slot.take()
+                    && winner.is_none()
+                {
+                    let val = if self.emit_values {
+                        entry.value
+                    } else {
+                        Vec::new()
+                    };
+                    winner = Some((entry.op, val));
+                }
+            }
+            self.refill_all()?;
+            if let Some((op, val)) = winner
+                && op != Op::Delete
+            {
+                self.peeked = Some((min_key, val));
+                return Ok(());
+            }
+        }
+    }
+
+    fn peek_key(&self) -> Option<&[u8]> {
+        self.peeked.as_ref().map(|(k, _)| k.as_slice())
+    }
+
+    fn pop(&mut self) -> Result<Option<KvPair>, NamespaceMigrationError> {
+        let out = self.peeked.take();
+        if out.is_some() {
+            self.advance_to_next_live()?;
+        }
+        Ok(out)
+    }
+}
+
+fn index_key_deleted_by_memtables(
+    memtables: &[&PrefixMemTable],
+    table: TableId,
+    raw_idx_key: &[u8],
+    ikey_buf: &mut Vec<u8>,
+) -> bool {
+    if memtables.is_empty() {
+        return false;
+    }
+    ikey_buf.clear();
+    ikey_buf.extend_from_slice(&table.0.to_be_bytes());
+    ikey_buf.extend_from_slice(raw_idx_key);
+    let mut probe: BTreeMap<(TableId, Vec<u8>), Vec<u8>> = BTreeMap::new();
+    for &mem in memtables {
+        if mem.covers_range_delete(ikey_buf) {
+            return true;
+        }
+        probe.clear();
+        probe.insert((table, raw_idx_key.to_vec()), Vec::new());
+        mem.overlay_index_prefix(table, raw_idx_key, &mut probe);
+        if !probe.contains_key(&(table, raw_idx_key.to_vec())) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_namespace_data(
+    namespace_id: NamespaceId,
+    version: &dyn StateVersion,
+    data_table: Option<TableId>,
+    index_table: Option<TableId>,
+    runs_by_scope: &BTreeMap<KeyScopeId, Vec<&SealedRunImage>>,
+    sealer: Option<&dyn BlockSealer>,
+    page_byte_budget: usize,
+    emit_values: bool,
+    mut on_entry: impl FnMut(KeyScopeId, TableId, Op, Vec<u8>, Vec<u8>),
+) -> Result<(), NamespaceMigrationError> {
+    let mut live_cur = data_table.map(|dt| {
+        let lo = ns_data_prefix(namespace_id);
+        let hi = exclusive_upper_bound_opt(&lo);
+        PagedVersionCursor::new(version, dt, lo.to_vec(), hi, page_byte_budget, emit_values)
+    });
+    let mut tomb_cur = if !runs_by_scope.is_empty() {
+        data_table.map(|dt| {
+            let lo = ns_data_tombstone_prefix(namespace_id);
+            let hi = exclusive_upper_bound_opt(&lo);
+            PagedVersionCursor::new(version, dt, lo.to_vec(), hi, page_byte_budget, false)
+        })
+    } else {
+        None
+    };
+
+    let mut run_scopes = runs_by_scope.iter().peekable();
+    loop {
+        let next_run_scope = run_scopes.peek().map(|&(&sc, _)| sc);
+        let next_live_scope = if let Some(cur) = live_cur.as_mut() {
+            loop {
+                match cur.peek()? {
+                    Some((k, _)) => match decode_ns_data_key(k) {
+                        Some((kns, ksc, _)) if kns == namespace_id => break Some(ksc),
+                        _ => {
+                            let _ = cur.pop()?;
+                        }
+                    },
+                    None => break None,
+                }
+            }
+        } else {
+            None
+        };
+
+        let cur_scope = match (next_run_scope, next_live_scope) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+
+        if next_run_scope == Some(cur_scope) {
+            let (_, scope_runs) = run_scopes.next().expect("peeked scope exists");
+            let sealer_ref =
+                sealer.ok_or(NamespaceMigrationError::MissingSealer { namespace_id })?;
+            let mut opened_runs: Vec<SealedRun<'_, dyn BlockSealer + '_>> =
+                Vec::with_capacity(scope_runs.len());
+            let mut covering_per_run: Vec<Vec<(Vec<u8>, Vec<u8>)>> =
+                Vec::with_capacity(scope_runs.len());
+            let mut covering_above: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for &img in scope_runs {
+                let opened = SealedRun::open(img, sealer_ref)?;
+                covering_per_run.push(covering_above.clone());
+                let ranges = opened.run().ranges();
+                if !ranges.is_empty() {
+                    covering_above.extend_from_slice(ranges);
+                    covering_above = erase::coalesce(covering_above);
+                }
+                opened_runs.push(opened);
+            }
+            stream_scope_sealed_merged_with_live(
+                namespace_id,
+                cur_scope,
+                data_table,
+                index_table,
+                &opened_runs,
+                &covering_per_run,
+                &mut live_cur,
+                &mut tomb_cur,
+                emit_values,
+                |table, op, key, val| on_entry(cur_scope, table, op, key, val),
+            )?;
+        } else if let Some(dt) = data_table {
+            drain_live_scope_entries(
+                namespace_id,
+                cur_scope,
+                dt,
+                &mut live_cur,
+                &mut tomb_cur,
+                emit_values,
+                &mut |table, op, key, val| on_entry(cur_scope, table, op, key, val),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_namespace_indexes(
+    namespace_id: NamespaceId,
+    version: &dyn StateVersion,
+    index_table: Option<TableId>,
+    runs_by_scope: &BTreeMap<KeyScopeId, Vec<&SealedRunImage>>,
+    sealer: Option<&dyn BlockSealer>,
+    index_memtables: &[&PrefixMemTable],
+    page_byte_budget: usize,
+    emit_values: bool,
+    mut on_entry: impl FnMut(TableId, Vec<u8>, Vec<u8>),
+) -> Result<(), NamespaceMigrationError> {
+    let Some(table) = index_table else {
+        return Ok(());
+    };
+
+    let idx_lo = ns_index_prefix(namespace_id);
+    let idx_hi = exclusive_upper_bound_opt(&idx_lo);
+    let mut store_cur = PagedVersionCursor::new(
+        version,
+        table,
+        idx_lo.to_vec(),
+        idx_hi,
+        page_byte_budget,
+        emit_values,
+    );
+
+    let mut scan = PrefixScan::new();
+    for &mem in index_memtables {
+        scan.push_memtable(mem);
+    }
+    let mut scratch = PrefixScratch::new();
+    let ns_be = namespace_id.to_be_bytes();
+    let mut mem_cur = if !index_memtables.is_empty() {
+        Some(scan.cursor_index(table, &ns_be, &mut scratch)?)
+    } else {
+        None
+    };
+    let mut mem_peek: Option<(Vec<u8>, Vec<u8>)> = None;
+    if let Some(mc) = mem_cur.as_mut() {
+        while let Some((k, v)) = mc.next_entry()? {
+            if decode_ns_index_key(k).is_some_and(|(kns, _)| kns == namespace_id) {
+                let val = if emit_values { v.to_vec() } else { Vec::new() };
+                mem_peek = Some((k.to_vec(), val));
+                break;
+            }
+        }
+    }
+
+    // Open sealed runs only for scopes that actually carry `index_table`.
+    let mut opened_groups: Vec<Vec<SealedRun<'_, dyn BlockSealer + '_>>> = Vec::new();
+    let mut covering_groups: ScopeCoveringGroups = Vec::new();
+    if !runs_by_scope.is_empty() {
+        let sealer_ref = sealer.ok_or(NamespaceMigrationError::MissingSealer { namespace_id })?;
+        for (_, scope_runs) in runs_by_scope.iter().rev() {
+            let mut opened_scope = Vec::new();
+            let mut covering_scope = Vec::new();
+            let mut covering_above: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut any_has_idx_table = false;
+            for &img in scope_runs {
+                let opened = SealedRun::open(img, sealer_ref)?;
+                let has_tbl = opened
+                    .run()
+                    .footer()
+                    .tables
+                    .binary_search_by_key(&table.0, |t| t.table)
+                    .is_ok();
+                if has_tbl {
+                    any_has_idx_table = true;
+                }
+                covering_scope.push(covering_above.clone());
+                let ranges = opened.run().ranges();
+                if !ranges.is_empty() {
+                    covering_above.extend_from_slice(ranges);
+                    covering_above = erase::coalesce(covering_above);
+                }
+                opened_scope.push(opened);
+            }
+            if any_has_idx_table {
+                opened_groups.push(opened_scope);
+                covering_groups.push(covering_scope);
+            }
+        }
+    }
+
+    let mut sealed_streams: Vec<ScopeIndexStream<'_, '_, dyn BlockSealer + '_>> =
+        Vec::with_capacity(opened_groups.len());
+    for (opened_scope, covering_scope) in opened_groups.iter().zip(covering_groups.iter()) {
+        sealed_streams.push(ScopeIndexStream::open(
+            namespace_id,
+            table,
+            opened_scope,
+            covering_scope,
+            emit_values,
+        )?);
+    }
+
+    let mut ikey_buf = Vec::new();
+    loop {
+        let mem_key = mem_peek.as_ref().map(|(k, _)| k.as_slice());
+        let store_key = loop {
+            match store_cur.peek()? {
+                Some((k, _)) => {
+                    if decode_ns_index_key(k).is_some_and(|(kns, _)| kns == namespace_id) {
+                        break Some(k);
+                    }
+                    let _ = store_cur.pop()?;
+                }
+                None => break None,
+            }
+        };
+        let sealed_key = sealed_streams.iter().filter_map(|s| s.peek_key()).min();
+
+        let min_key = [mem_key, store_key, sealed_key]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|k| k.to_vec());
+        let Some(min_key) = min_key else {
+            break;
+        };
+
+        let mut emitted: Option<Vec<u8>> = None;
+        let from_mem = mem_peek
+            .as_ref()
+            .is_some_and(|(k, _)| k.as_slice() == min_key.as_slice());
+        if from_mem {
+            let (_, val) = mem_peek.take().expect("mem_peek matched min_key");
+            emitted = Some(val);
+            if let Some(mc) = mem_cur.as_mut() {
+                while let Some((k, v)) = mc.next_entry()? {
+                    if decode_ns_index_key(k).is_some_and(|(kns, _)| kns == namespace_id) {
+                        let next_val = if emit_values { v.to_vec() } else { Vec::new() };
+                        mem_peek = Some((k.to_vec(), next_val));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let from_store = store_cur
+            .peek()?
+            .is_some_and(|(k, _)| k == min_key.as_slice());
+        if from_store
+            && let Some((_, val)) = store_cur.pop()?
+            && emitted.is_none()
+        {
+            emitted = Some(val);
+        }
+
+        for stream in &mut sealed_streams {
+            if stream.peek_key() == Some(min_key.as_slice())
+                && let Some((_, val)) = stream.pop()?
+                && emitted.is_none()
+            {
+                emitted = Some(val);
+            }
+        }
+
+        if let Some(val) = emitted {
+            if !from_mem
+                && index_key_deleted_by_memtables(
+                    index_memtables,
+                    table,
+                    min_key.as_slice(),
+                    &mut ikey_buf,
+                )
+            {
+                continue;
+            }
+            on_entry(table, min_key, val);
+        }
+    }
+
+    Ok(())
+}
+
+fn stream_namespace_idems(
+    namespace_id: NamespaceId,
+    version: &dyn StateVersion,
+    idem: &TtlIdempotencyStore,
+    now_ms: u64,
+    page_byte_budget: usize,
+    emit_values: bool,
+    mut on_entry: impl FnMut(Option<IdemRecord>),
+) -> Result<(), NamespaceMigrationError> {
+    let ring_refs = idem.ring_entries_for_namespace_sorted(namespace_id);
+    let mut ring_idx = 0usize;
+    let mut disk_cur = PagedIdemCursor::new(
+        version,
+        idem.config().table,
+        namespace_id,
+        page_byte_budget,
+        emit_values,
+    );
+
+    loop {
+        let rk = ring_refs.get(ring_idx).map(|&(k, _)| k);
+        let dk = disk_cur.peek_key()?;
+        match (rk, dk) {
+            (Some(r), Some(d)) if r < d => {
+                let (_, slot_idx) = ring_refs[ring_idx];
+                ring_idx += 1;
+                if let Some(exp) = idem.ring_entry_expiry_at(slot_idx)
+                    && exp > now_ms
+                {
+                    if emit_values {
+                        if let Some(rec) = idem.ring_entry_at(slot_idx) {
+                            on_entry(Some(rec));
+                        }
+                    } else {
+                        on_entry(None);
+                    }
+                }
+            }
+            (Some(r), Some(d)) if r == d => {
+                // RAM ring shadows spilled copy (including when ring entry is expired).
+                let (_, slot_idx) = ring_refs[ring_idx];
+                ring_idx += 1;
+                if emit_values {
+                    let _ = disk_cur.pop_full()?;
+                } else {
+                    let _ = disk_cur.pop_meta()?;
+                }
+                if let Some(exp) = idem.ring_entry_expiry_at(slot_idx)
+                    && exp > now_ms
+                {
+                    if emit_values {
+                        if let Some(rec) = idem.ring_entry_at(slot_idx) {
+                            on_entry(Some(rec));
+                        }
+                    } else {
+                        on_entry(None);
+                    }
+                }
+            }
+            (Some(_), Some(_)) | (None, Some(_)) => {
+                if emit_values {
+                    if let Some(rec) = disk_cur.pop_full()?
+                        && rec.expires_at_ms > now_ms
+                    {
+                        on_entry(Some(rec));
+                    }
+                } else if let Some((_, exp)) = disk_cur.pop_meta()?
+                    && exp > now_ms
+                {
+                    on_entry(None);
+                }
+            }
+            (Some(_), None) => {
+                let (_, slot_idx) = ring_refs[ring_idx];
+                ring_idx += 1;
+                if let Some(exp) = idem.ring_entry_expiry_at(slot_idx)
+                    && exp > now_ms
+                {
+                    if emit_values {
+                        if let Some(rec) = idem.ring_entry_at(slot_idx) {
+                            on_entry(Some(rec));
+                        }
+                    } else {
+                        on_entry(None);
+                    }
+                }
+            }
+            (None, None) => break,
+        }
+    }
+    Ok(())
+}
+
 /// Exports ALL state belonging strictly to `namespace_id` — every [`KeyScopeId`]
 /// data entry (from both sealed multi-scope runs and the live state store),
-/// secondary `idx:<ns>` index entries, durable timers (via
-/// [`DiskTimerWheel::list_by_namespace`]), and unexpired [`TtlIdempotencyStore`]
-/// records — without touching, decrypting, or leaking any other namespace.
+/// secondary `idx:<ns>` index entries, durable timers, and unexpired
+/// [`TtlIdempotencyStore`] records — without touching, decrypting, or leaking
+/// any other namespace.
+///
+/// Implemented by collecting [`export_namespace_snapshot_stream`] so no large
+/// intermediate `BTreeMap` is held in memory during export.
 pub fn export_namespace_snapshot<S: StateStore>(
     namespace_id: NamespaceId,
     store: &S,
@@ -658,12 +2137,71 @@ pub fn export_namespace_snapshot<S: StateStore>(
     idem: &TtlIdempotencyStore,
     cfg: &NamespaceExportConfig<'_>,
 ) -> Result<NamespaceSnapshot, NamespaceMigrationError> {
-    type ScopeDataKey = (KeyScopeId, TableId, Vec<u8>);
-    type ScopeDataVal = (Op, Vec<u8>);
-    let mut data_map: BTreeMap<ScopeDataKey, ScopeDataVal> = BTreeMap::new();
-    let mut index_map: BTreeMap<(TableId, Vec<u8>), Vec<u8>> = BTreeMap::new();
+    let mut chunks = Vec::new();
+    let header =
+        export_namespace_snapshot_stream(namespace_id, store, wheel, idem, cfg, |chunk| {
+            chunks.push(chunk);
+        })?;
+    Ok(NamespaceSnapshot { header, chunks })
+}
 
-    // 1. Collect live entries from sealed runs belonging strictly to `namespace_id`.
+/// Two-pass bounded-memory streaming export over a single pinned
+/// [`StateVersion`] snapshot.
+///
+/// Pass 1 performs count-only streaming scans without cloning values or timer
+/// payloads to assemble [`NamespaceSnapshotHeader`] (preserving 100% digest
+/// compatibility with [`compute_snapshot_digest`]). Pass 2 streams each
+/// [`NamespaceSnapshotChunk`] lazily in canonical order to `emit` (dropping
+/// each chunk before reading the next) and finishes with
+/// [`NamespaceSnapshotChunk::Trailer`].
+pub fn export_namespace_snapshot_stream<S: StateStore>(
+    namespace_id: NamespaceId,
+    store: &S,
+    wheel: &DiskTimerWheel,
+    idem: &TtlIdempotencyStore,
+    cfg: &NamespaceExportConfig<'_>,
+    emit: impl FnMut(NamespaceSnapshotChunk),
+) -> Result<NamespaceSnapshotHeader, NamespaceMigrationError> {
+    export_namespace_snapshot_stream_with_budget(
+        namespace_id,
+        store,
+        wheel,
+        idem,
+        cfg,
+        DEFAULT_EXPORT_PAGE_BYTES,
+        emit,
+    )
+}
+
+/// Streaming export variant allowing callers to cap the internal page buffer
+/// budget (`max_page_bytes`, minimum 1 byte).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit namespace, stores, config, streaming byte budget, and sink callback"
+)]
+pub fn export_namespace_snapshot_stream_with_budget<S: StateStore>(
+    namespace_id: NamespaceId,
+    store: &S,
+    wheel: &DiskTimerWheel,
+    idem: &TtlIdempotencyStore,
+    cfg: &NamespaceExportConfig<'_>,
+    max_page_bytes: usize,
+    mut emit: impl FnMut(NamespaceSnapshotChunk),
+) -> Result<NamespaceSnapshotHeader, NamespaceMigrationError> {
+    let page_byte_budget = max_page_bytes.max(1);
+    let version = store.version();
+
+    // Refuse to export a namespace whose target import has not yet finished.
+    let marker_key = encode_ns_import_marker_key(namespace_id);
+    let mut marker_buf = Vec::new();
+    if wheel.importing_namespaces().contains(&namespace_id)
+        || version.get(wheel.config().table, &marker_key, &mut marker_buf)?
+    {
+        return Err(NamespaceMigrationError::ImportInProgress { namespace_id });
+    }
+
+    // Group sealed run images strictly for `namespace_id` (foreign runs are
+    // skipped without opening or decrypting).
     let mut runs_by_scope: BTreeMap<KeyScopeId, Vec<&SealedRunImage>> = BTreeMap::new();
     for &run in cfg.sealed_runs {
         if run.scope.namespace_id == namespace_id {
@@ -673,201 +2211,60 @@ pub fn export_namespace_snapshot<S: StateStore>(
                 .push(run);
         }
     }
+    if !runs_by_scope.is_empty() && cfg.sealer.is_none() {
+        return Err(NamespaceMigrationError::MissingSealer { namespace_id });
+    }
 
-    if !runs_by_scope.is_empty() {
-        let Some(sealer) = cfg.sealer else {
-            return Err(NamespaceMigrationError::MissingSealer { namespace_id });
-        };
-        for (key_scope, scope_runs) in runs_by_scope {
-            let mut covering_above: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            let mut seen_data: BTreeSet<(TableId, Vec<u8>)> = BTreeSet::new();
-            let mut seen_index: BTreeSet<(TableId, Vec<u8>)> = BTreeSet::new();
-
-            for run in scope_runs {
-                let opened = SealedRun::open(run, sealer)?;
-                let entries = opened.scan_range(&[], None)?;
-                for entry in entries {
-                    if erase::covers(&covering_above, &entry.key) {
-                        continue;
-                    }
-                    let Some(table_u16) = table_of(&entry.key) else {
-                        continue;
-                    };
-                    let table = TableId(table_u16);
-                    let raw_user_key = &entry.key[2..];
-
-                    if cfg.index_table == Some(table)
-                        && decode_ns_index_key(raw_user_key)
-                            .is_some_and(|(kns, _)| kns == namespace_id)
-                    {
-                        let idx_key = raw_user_key.to_vec();
-                        if seen_index.insert((table, idx_key.clone())) && entry.op != Op::Delete {
-                            index_map.insert((table, idx_key), entry.value);
-                        }
-                        continue;
-                    }
-
-                    let user_key = match decode_ns_data_key(raw_user_key) {
-                        Some((kns, ksc, inner)) if kns == namespace_id && ksc == key_scope => {
-                            inner.to_vec()
-                        }
-                        Some((kns, _, _)) if kns != namespace_id => continue,
-                        _ => raw_user_key.to_vec(),
-                    };
-
-                    let data_k = (key_scope, table, user_key.clone());
-                    if !seen_data.insert((table, user_key)) {
-                        if let Some((existing_op, existing_val)) = data_map.get_mut(&data_k)
-                            && *existing_op == Op::Add
-                        {
-                            match entry.op {
-                                Op::Add => add_counter_bytes(existing_val, &entry.value),
-                                Op::Put => {
-                                    let mut base = entry.value;
-                                    add_counter_bytes(&mut base, existing_val);
-                                    *existing_op = Op::Put;
-                                    *existing_val = base;
-                                }
-                                Op::Delete => {
-                                    *existing_op = Op::Put;
-                                }
-                            }
-                        }
-                    } else if entry.op != Op::Delete {
-                        data_map.insert(data_k, (entry.op, entry.value));
-                    }
-                }
-
-                let run_ranges = opened.run().ranges();
-                if !run_ranges.is_empty() {
-                    covering_above.extend_from_slice(run_ranges);
-                    covering_above = erase::coalesce(covering_above);
-                }
+    // Pass 1: count-only bounded streaming pass over the pinned `version`.
+    let mut key_scopes: Vec<KeyScopeId> = Vec::new();
+    let mut record_count = 0u64;
+    stream_namespace_data(
+        namespace_id,
+        version.as_ref(),
+        cfg.data_table,
+        cfg.index_table,
+        &runs_by_scope,
+        cfg.sealer,
+        page_byte_budget,
+        false,
+        |key_scope, _, _, _, _| {
+            if key_scopes.last() != Some(&key_scope) {
+                key_scopes.push(key_scope);
             }
-        }
-    }
+            record_count += 1;
+        },
+    )?;
 
-    // 2. Overlay post-seal deletion tombstones (`ns_del:`) and live key-scope
-    //    data (`ns:`) stored directly in `store`.
-    let version = store.version();
-    if let Some(data_table) = cfg.data_table {
-        let tomb_lo = ns_data_tombstone_prefix(namespace_id);
-        let mut tomb_hi_buf = Vec::new();
-        let tomb_hi_bound = if PrefixKey::exclusive_upper_bound(&tomb_lo, &mut tomb_hi_buf) {
-            Bound::Excluded(tomb_hi_buf.as_slice())
-        } else {
-            Bound::Unbounded
-        };
-        let _ = version.range(
-            data_table,
-            KeyRange::new(Bound::Included(tomb_lo.as_slice()), tomb_hi_bound),
-            usize::MAX,
-            &mut |k, _| {
-                if let Some((kns, key_scope, user_key)) = decode_ns_data_tombstone_key(k)
-                    && kns == namespace_id
-                {
-                    data_map.remove(&(key_scope, data_table, user_key.to_vec()));
-                }
-            },
-        )?;
+    let mut index_count = 0u64;
+    stream_namespace_indexes(
+        namespace_id,
+        version.as_ref(),
+        cfg.index_table,
+        &runs_by_scope,
+        cfg.sealer,
+        cfg.index_memtables,
+        page_byte_budget,
+        false,
+        |_, _, _| {
+            index_count += 1;
+        },
+    )?;
 
-        let lo = ns_data_prefix(namespace_id);
-        let mut hi_buf = Vec::new();
-        let hi_bound = if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
-            Bound::Excluded(hi_buf.as_slice())
-        } else {
-            Bound::Unbounded
-        };
-        let _ = version.range(
-            data_table,
-            KeyRange::new(Bound::Included(lo.as_slice()), hi_bound),
-            usize::MAX,
-            &mut |k, v| {
-                if let Some((kns, key_scope, user_key)) = decode_ns_data_key(k)
-                    && kns == namespace_id
-                {
-                    data_map.insert(
-                        (key_scope, data_table, user_key.to_vec()),
-                        (Op::Put, v.to_vec()),
-                    );
-                }
-            },
-        )?;
-    }
+    let timer_count =
+        count_timers_for_namespace(version.as_ref(), wheel.config().table, namespace_id)?;
 
-    // 3. Collect secondary index entries (`idx:<ns><suffix>`) from `store` and
-    //    optional `PrefixMemTable` layers (applying memtable tombstones in
-    //    oldest-to-newest order so newer memtable deletions remove older store rows).
-    if let Some(index_table) = cfg.index_table {
-        let idx_lo = ns_index_prefix(namespace_id);
-        let mut idx_hi_buf = Vec::new();
-        let idx_hi_bound = if PrefixKey::exclusive_upper_bound(&idx_lo, &mut idx_hi_buf) {
-            Bound::Excluded(idx_hi_buf.as_slice())
-        } else {
-            Bound::Unbounded
-        };
-        let _ = version.range(
-            index_table,
-            KeyRange::new(Bound::Included(idx_lo.as_slice()), idx_hi_bound),
-            usize::MAX,
-            &mut |k, v| {
-                if decode_ns_index_key(k).is_some_and(|(kns, _)| kns == namespace_id) {
-                    index_map.insert((index_table, k.to_vec()), v.to_vec());
-                }
-            },
-        )?;
-
-        for &mem in cfg.index_memtables.iter().rev() {
-            mem.overlay_index_prefix(index_table, &idx_lo, &mut index_map);
-        }
-    }
-    drop(version);
-
-    // 4. Collect durable timers strictly for `namespace_id`.
-    let timers = wheel.list_by_namespace(store, namespace_id, usize::MAX)?;
-
-    // 5. Collect unexpired idempotency entries strictly for `namespace_id`.
-    let idems = idem.list_by_namespace(store, namespace_id, cfg.now_ms)?;
-
-    // 6. Assemble deterministic sorted chunks, header, and SHA-256 trailer.
-    let mut key_scopes_set: BTreeSet<KeyScopeId> = BTreeSet::new();
-    for &(scope, _, _) in data_map.keys() {
-        key_scopes_set.insert(scope);
-    }
-    let key_scopes: Vec<KeyScopeId> = key_scopes_set.into_iter().collect();
-
-    let record_count = data_map.len() as u64;
-    let index_count = index_map.len() as u64;
-    let timer_count = timers.len() as u64;
-    let idem_count = idems.len() as u64;
-
-    let total_chunks = data_map.len() + index_map.len() + timers.len() + idems.len() + 1;
-    let mut chunks = Vec::with_capacity(total_chunks);
-
-    for ((key_scope, table, key), (op, value)) in data_map {
-        chunks.push(NamespaceSnapshotChunk::KeyScopeData {
-            namespace_id,
-            key_scope,
-            table,
-            op,
-            key,
-            value,
-        });
-    }
-    for ((table, key), value) in index_map {
-        chunks.push(NamespaceSnapshotChunk::SecondaryIndexEntry {
-            namespace_id,
-            table,
-            key,
-            value,
-        });
-    }
-    for record in timers {
-        chunks.push(NamespaceSnapshotChunk::DurableTimer { record });
-    }
-    for record in idems {
-        chunks.push(NamespaceSnapshotChunk::IdempotencyEntry { record });
-    }
+    let mut idem_count = 0u64;
+    stream_namespace_idems(
+        namespace_id,
+        version.as_ref(),
+        idem,
+        cfg.now_ms,
+        page_byte_budget,
+        false,
+        |_| {
+            idem_count += 1;
+        },
+    )?;
 
     let header = NamespaceSnapshotHeader {
         namespace_id,
@@ -879,28 +2276,89 @@ pub fn export_namespace_snapshot<S: StateStore>(
         idem_count,
         index_count,
     };
-    let sha256_or_crc = compute_snapshot_digest(&header, &chunks);
-    chunks.push(NamespaceSnapshotChunk::Trailer { sha256_or_crc });
 
-    Ok(NamespaceSnapshot { header, chunks })
-}
+    // Pass 2: lazy chunk-by-chunk emit over the exact same pinned `version`.
+    let mut hasher = Sha256::new();
+    hash_snapshot_header(&mut hasher, &header);
 
-/// Streaming variant of [`export_namespace_snapshot`] that invokes `emit` for
-/// every chunk in canonical order (ending with [`NamespaceSnapshotChunk::Trailer`])
-/// and returns the finalized [`NamespaceSnapshotHeader`].
-pub fn export_namespace_snapshot_stream<S: StateStore>(
-    namespace_id: NamespaceId,
-    store: &S,
-    wheel: &DiskTimerWheel,
-    idem: &TtlIdempotencyStore,
-    cfg: &NamespaceExportConfig<'_>,
-    mut emit: impl FnMut(NamespaceSnapshotChunk),
-) -> Result<NamespaceSnapshotHeader, NamespaceMigrationError> {
-    let snapshot = export_namespace_snapshot(namespace_id, store, wheel, idem, cfg)?;
-    for chunk in snapshot.chunks {
+    stream_namespace_data(
+        namespace_id,
+        version.as_ref(),
+        cfg.data_table,
+        cfg.index_table,
+        &runs_by_scope,
+        cfg.sealer,
+        page_byte_budget,
+        true,
+        |key_scope, table, op, key, value| {
+            let chunk = NamespaceSnapshotChunk::KeyScopeData {
+                namespace_id,
+                key_scope,
+                table,
+                op,
+                key,
+                value,
+            };
+            hash_snapshot_chunk(&mut hasher, &chunk);
+            emit(chunk);
+        },
+    )?;
+
+    stream_namespace_indexes(
+        namespace_id,
+        version.as_ref(),
+        cfg.index_table,
+        &runs_by_scope,
+        cfg.sealer,
+        cfg.index_memtables,
+        page_byte_budget,
+        true,
+        |table, key, value| {
+            let chunk = NamespaceSnapshotChunk::SecondaryIndexEntry {
+                namespace_id,
+                table,
+                key,
+                value,
+            };
+            hash_snapshot_chunk(&mut hasher, &chunk);
+            emit(chunk);
+        },
+    )?;
+
+    let mut timer_cur = PagedTimerCursor::new(
+        version.as_ref(),
+        wheel.config().table,
+        namespace_id,
+        page_byte_budget,
+    );
+    while let Some(record) = timer_cur.next_record()? {
+        let chunk = NamespaceSnapshotChunk::DurableTimer { record };
+        hash_snapshot_chunk(&mut hasher, &chunk);
         emit(chunk);
     }
-    Ok(snapshot.header)
+
+    stream_namespace_idems(
+        namespace_id,
+        version.as_ref(),
+        idem,
+        cfg.now_ms,
+        page_byte_budget,
+        true,
+        |maybe_rec| {
+            if let Some(record) = maybe_rec {
+                let chunk = NamespaceSnapshotChunk::IdempotencyEntry { record };
+                hash_snapshot_chunk(&mut hasher, &chunk);
+                emit(chunk);
+            }
+        },
+    )?;
+
+    let digest = hasher.finalize();
+    let mut sha256_or_crc = [0u8; 32];
+    sha256_or_crc.copy_from_slice(&digest);
+    emit(NamespaceSnapshotChunk::Trailer { sha256_or_crc });
+
+    Ok(header)
 }
 
 /// Mutation carried by a final cutover WAL delta record replayed after
@@ -997,28 +2455,630 @@ pub struct NamespaceImportReport {
     pub highest_lsn: u64,
 }
 
-/// Validates a per-namespace snapshot and final cutover `wal_delta`, atomically
-/// loads all key scopes, secondary indexes, durable timers, and idempotency
-/// entries into the target store, and replays `wal_delta` idempotently
-/// (skipping any entry already covered by idempotency state or `<= cutover_lsn`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit namespace, snapshot header/chunks, delta, target stores, and timestamp"
-)]
-pub fn import_namespace_snapshot<S: StateStore>(
-    namespace_id: NamespaceId,
-    header: &NamespaceSnapshotHeader,
-    chunks: &[NamespaceSnapshotChunk],
-    wal_delta: &[WalDeltaEntry],
-    target_store: &mut S,
-    target_wheel: &mut DiskTimerWheel,
-    target_idem: &mut TtlIdempotencyStore,
-    now_ms: u64,
-) -> Result<NamespaceImportReport, NamespaceMigrationError> {
-    // 1. Validate the entire snapshot stream BEFORE mutating target state.
-    verify_namespace_snapshot(namespace_id, header, chunks)?;
+/// Batch sizing bounds for streaming and bounded-batch namespace imports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamespaceImportOptions {
+    /// Maximum estimated key+value payload bytes staged before flushing a batch
+    /// to the target store (clamped to `1..=zr_core::limits::RECORD_BYTES`).
+    pub max_batch_bytes: usize,
+    /// Maximum logical entries staged before flushing a batch to the target
+    /// store (clamped to `1..=zr_core::limits::RECORD_ENTRIES / 2`).
+    pub max_batch_entries: usize,
+}
 
-    // 2. Validate every WAL delta entry BEFORE mutating target state.
+impl Default for NamespaceImportOptions {
+    fn default() -> Self {
+        Self {
+            max_batch_bytes: DEFAULT_IMPORT_BATCH_BYTES,
+            max_batch_entries: DEFAULT_IMPORT_BATCH_ENTRIES,
+        }
+    }
+}
+
+struct StagedDataWrite {
+    table: TableId,
+    key_scope: KeyScopeId,
+    op: Op,
+    key: Vec<u8>,
+    value: Vec<u8>,
+}
+
+struct StagedTimerWrite {
+    timer_key: [u8; TIMER_KEY_LEN],
+    timer_id_key: [u8; TIMER_ID_INDEX_LEN],
+    fire_at_be: [u8; 8],
+    encoded: Vec<u8>,
+    stale_key: Option<[u8; TIMER_KEY_LEN]>,
+}
+
+/// Push-based bounded-batch importer that holds an importing tenant invisible
+/// behind a durable [`NS_IMPORT_MARKER_PREFIX`] marker until the final
+/// [`NamespaceSnapshotChunk::Trailer`] SHA-256 digest and counts verify.
+///
+/// Connects directly to [`export_namespace_snapshot_stream`]'s callback on a
+/// single thread with zero intermediate snapshot buffering. After each bounded
+/// batch commit, drains `while target_store.step()? {}` so `DiskStore` flushes
+/// frozen memtables to L0 runs immediately.
+pub struct NamespaceBatchImporter {
+    namespace_id: NamespaceId,
+    header: NamespaceSnapshotHeader,
+    options: NamespaceImportOptions,
+    max_batch_bytes: usize,
+    max_batch_ops: usize,
+    hasher: Sha256,
+    saw_trailer: bool,
+    trailer_digest: Option<[u8; 32]>,
+    records_loaded: u64,
+    indexes_loaded: u64,
+    timers_loaded: u64,
+    idem_chunks_seen: u64,
+    idem_loaded: u64,
+    staged_data: Vec<StagedDataWrite>,
+    staged_indexes: Vec<(TableId, Vec<u8>, Vec<u8>)>,
+    staged_timers: Vec<StagedTimerWrite>,
+    staged_idems: Vec<IdemRecord>,
+    staged_bytes: usize,
+    staged_ops: usize,
+    marker_written: bool,
+    data_tables: BTreeSet<TableId>,
+    index_tables: BTreeSet<TableId>,
+    scratch_timer: Vec<u8>,
+}
+
+impl NamespaceBatchImporter {
+    /// Starts a bounded-batch import for `namespace_id`, durably writing
+    /// [`NS_IMPORT_MARKER_PREFIX`] into `target_wheel.config().table` so the
+    /// tenant stays hidden from timer firing, listing, and export until
+    /// [`Self::finish`] succeeds.
+    pub fn begin<S: StateStore>(
+        namespace_id: NamespaceId,
+        header: NamespaceSnapshotHeader,
+        target_store: &mut S,
+        target_wheel: &mut DiskTimerWheel,
+        options: NamespaceImportOptions,
+    ) -> Result<Self, NamespaceMigrationError> {
+        if header.namespace_id != namespace_id {
+            return Err(NamespaceMigrationError::NamespaceMismatch {
+                expected: namespace_id,
+                found: header.namespace_id,
+            });
+        }
+        let max_batch_bytes = options
+            .max_batch_bytes
+            .clamp(1, zr_core::limits::RECORD_BYTES);
+        let max_batch_ops = options
+            .max_batch_entries
+            .clamp(1, (zr_core::limits::RECORD_ENTRIES / 2).max(1))
+            .saturating_mul(2)
+            .min(zr_core::limits::RECORD_ENTRIES);
+
+        let marker_key = encode_ns_import_marker_key(namespace_id);
+        let next_lsn = Lsn(target_store.position().0.saturating_add(1));
+        let Some(writer) = target_store.record_durable(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "target state store refused namespace import marker write".into(),
+            )
+            .into());
+        };
+        writer.put(target_wheel.config().table, &marker_key, &[1u8]);
+        target_store.commit_durable()?;
+        target_wheel.mark_importing(namespace_id);
+
+        let mut hasher = Sha256::new();
+        hash_snapshot_header(&mut hasher, &header);
+
+        Ok(Self {
+            namespace_id,
+            header,
+            options,
+            max_batch_bytes,
+            max_batch_ops,
+            hasher,
+            saw_trailer: false,
+            trailer_digest: None,
+            records_loaded: 0,
+            indexes_loaded: 0,
+            timers_loaded: 0,
+            idem_chunks_seen: 0,
+            idem_loaded: 0,
+            staged_data: Vec::new(),
+            staged_indexes: Vec::new(),
+            staged_timers: Vec::new(),
+            staged_idems: Vec::new(),
+            staged_bytes: 0,
+            staged_ops: 0,
+            marker_written: true,
+            data_tables: BTreeSet::new(),
+            index_tables: BTreeSet::new(),
+            scratch_timer: Vec::new(),
+        })
+    }
+
+    /// Active batch sizing options.
+    #[inline]
+    pub const fn options(&self) -> NamespaceImportOptions {
+        self.options
+    }
+
+    /// Snapshot header validated at [`Self::begin`].
+    #[inline]
+    pub const fn header(&self) -> &NamespaceSnapshotHeader {
+        &self.header
+    }
+
+    /// Validates, hashes, stages, and (when batch bounds are reached) flushes a
+    /// single [`NamespaceSnapshotChunk`]. On error, rolls back any partial
+    /// writes via bounded purge (leaving the import marker durable if a store
+    /// fault prevents cleanup).
+    pub fn push_chunk<S: StateStore>(
+        &mut self,
+        chunk: NamespaceSnapshotChunk,
+        target_store: &mut S,
+        target_wheel: &mut DiskTimerWheel,
+        target_idem: &mut TtlIdempotencyStore,
+        now_ms: u64,
+    ) -> Result<(), NamespaceMigrationError> {
+        if let Err(err) =
+            self.push_chunk_inner(chunk, target_store, target_wheel, target_idem, now_ms)
+        {
+            let _ = self.rollback_inner(target_store, target_wheel, target_idem);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn push_chunk_inner<S: StateStore>(
+        &mut self,
+        chunk: NamespaceSnapshotChunk,
+        target_store: &mut S,
+        target_wheel: &mut DiskTimerWheel,
+        target_idem: &mut TtlIdempotencyStore,
+        now_ms: u64,
+    ) -> Result<(), NamespaceMigrationError> {
+        if self.saw_trailer {
+            return Err(NamespaceMigrationError::UnexpectedTrailer);
+        }
+        if let NamespaceSnapshotChunk::Trailer { sha256_or_crc } = chunk {
+            self.saw_trailer = true;
+            self.trailer_digest = Some(sha256_or_crc);
+            return Ok(());
+        }
+
+        // Validate chunk membership and compute bounded batch cost before staging.
+        let (est_bytes, est_ops) = match &chunk {
+            NamespaceSnapshotChunk::KeyScopeData {
+                namespace_id,
+                key,
+                value,
+                ..
+            } => {
+                if *namespace_id != self.namespace_id {
+                    return Err(NamespaceMigrationError::NamespaceMismatch {
+                        expected: self.namespace_id,
+                        found: *namespace_id,
+                    });
+                }
+                let bytes = (NS_DATA_HEADER_LEN + NS_DATA_TOMBSTONE_HEADER_LEN)
+                    .saturating_add(key.len().saturating_mul(2))
+                    .saturating_add(value.len());
+                (bytes, 2usize)
+            }
+            NamespaceSnapshotChunk::SecondaryIndexEntry {
+                namespace_id,
+                key,
+                value,
+                ..
+            } => {
+                if *namespace_id != self.namespace_id {
+                    return Err(NamespaceMigrationError::NamespaceMismatch {
+                        expected: self.namespace_id,
+                        found: *namespace_id,
+                    });
+                }
+                match decode_ns_index_key(key) {
+                    Some((kns, _)) if kns == self.namespace_id => {}
+                    Some((kns, _)) => {
+                        return Err(NamespaceMigrationError::NamespaceMismatch {
+                            expected: self.namespace_id,
+                            found: kns,
+                        });
+                    }
+                    None => return Err(NamespaceMigrationError::InvalidIndexKey),
+                }
+                (key.len().saturating_add(value.len()), 1usize)
+            }
+            NamespaceSnapshotChunk::DurableTimer { record } => {
+                if record.namespace_id != self.namespace_id {
+                    return Err(NamespaceMigrationError::NamespaceMismatch {
+                        expected: self.namespace_id,
+                        found: record.namespace_id,
+                    });
+                }
+                let bytes = TIMER_KEY_LEN
+                    .saturating_add(TIMER_ID_INDEX_LEN)
+                    .saturating_add(8)
+                    .saturating_add(TIMER_VALUE_HEADER_LEN)
+                    .saturating_add(record.routing_key.len())
+                    .saturating_add(record.payload.len());
+                (bytes, 3usize)
+            }
+            NamespaceSnapshotChunk::IdempotencyEntry { record } => {
+                if record.namespace_id != self.namespace_id {
+                    return Err(NamespaceMigrationError::NamespaceMismatch {
+                        expected: self.namespace_id,
+                        found: record.namespace_id,
+                    });
+                }
+                let bytes = IDEM_KEY_LEN
+                    .saturating_add(IDEM_EXP_KEY_LEN)
+                    .saturating_add(IDEM_VALUE_HEADER_LEN)
+                    .saturating_add(record.reply.len());
+                (bytes, 4usize)
+            }
+            NamespaceSnapshotChunk::Trailer { .. } => unreachable!(),
+        };
+
+        if self.staged_ops > 0
+            && (self.staged_bytes.saturating_add(est_bytes) > self.max_batch_bytes
+                || self.staged_ops.saturating_add(est_ops) > self.max_batch_ops)
+        {
+            self.flush_batch(target_store, target_wheel, target_idem, now_ms)?;
+        }
+
+        hash_snapshot_chunk(&mut self.hasher, &chunk);
+
+        match chunk {
+            NamespaceSnapshotChunk::KeyScopeData {
+                key_scope,
+                table,
+                op,
+                key,
+                value,
+                ..
+            } => {
+                self.data_tables.insert(table);
+                self.staged_data.push(StagedDataWrite {
+                    table,
+                    key_scope,
+                    op,
+                    key,
+                    value,
+                });
+                self.records_loaded += 1;
+            }
+            NamespaceSnapshotChunk::SecondaryIndexEntry {
+                table, key, value, ..
+            } => {
+                self.index_tables.insert(table);
+                self.staged_indexes.push((table, key, value));
+                self.indexes_loaded += 1;
+            }
+            NamespaceSnapshotChunk::DurableTimer { record } => {
+                let stale_key = if let Some((old_fire_at_ms, owner)) =
+                    target_wheel.lookup_owner(target_store, record.timer_id)?
+                {
+                    if owner != self.namespace_id {
+                        return Err(NamespaceMigrationError::NamespaceMismatch {
+                            expected: self.namespace_id,
+                            found: owner,
+                        });
+                    }
+                    (old_fire_at_ms != record.fire_at_ms)
+                        .then(|| encode_timer_key(old_fire_at_ms, record.timer_id))
+                } else {
+                    None
+                };
+                self.scratch_timer.clear();
+                record.encode_into(&mut self.scratch_timer)?;
+                self.staged_timers.push(StagedTimerWrite {
+                    timer_key: encode_timer_key(record.fire_at_ms, record.timer_id),
+                    timer_id_key: encode_timer_id_key(record.timer_id),
+                    fire_at_be: record.fire_at_ms.to_be_bytes(),
+                    encoded: std::mem::take(&mut self.scratch_timer),
+                    stale_key,
+                });
+                self.timers_loaded += 1;
+            }
+            NamespaceSnapshotChunk::IdempotencyEntry { record } => {
+                self.staged_idems.push(record);
+                self.idem_chunks_seen += 1;
+            }
+            NamespaceSnapshotChunk::Trailer { .. } => unreachable!(),
+        }
+
+        self.staged_bytes = self.staged_bytes.saturating_add(est_bytes);
+        self.staged_ops = self.staged_ops.saturating_add(est_ops);
+
+        if self.staged_bytes >= self.max_batch_bytes || self.staged_ops >= self.max_batch_ops {
+            self.flush_batch(target_store, target_wheel, target_idem, now_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes any staged partial batch, verifies the trailer SHA-256 digest and
+    /// header counts, replays `wal_delta` idempotently, and only then clears the
+    /// durable import-in-progress marker so the tenant becomes visible.
+    ///
+    /// On verification failure or delta validation error, rolls back all
+    /// partial writes via bounded purge before returning the error.
+    pub fn finish<S: StateStore>(
+        mut self,
+        wal_delta: &[WalDeltaEntry],
+        target_store: &mut S,
+        target_wheel: &mut DiskTimerWheel,
+        target_idem: &mut TtlIdempotencyStore,
+        now_ms: u64,
+    ) -> Result<NamespaceImportReport, NamespaceMigrationError> {
+        let verify_res = (|| -> Result<(), NamespaceMigrationError> {
+            let Some(expected_digest) = self.trailer_digest else {
+                return Err(NamespaceMigrationError::MissingTrailer);
+            };
+            if self.records_loaded != self.header.record_count {
+                return Err(NamespaceMigrationError::CountMismatch {
+                    kind: "records",
+                    expected: self.header.record_count,
+                    actual: self.records_loaded,
+                });
+            }
+            if self.indexes_loaded != self.header.index_count {
+                return Err(NamespaceMigrationError::CountMismatch {
+                    kind: "indexes",
+                    expected: self.header.index_count,
+                    actual: self.indexes_loaded,
+                });
+            }
+            if self.timers_loaded != self.header.timer_count {
+                return Err(NamespaceMigrationError::CountMismatch {
+                    kind: "timers",
+                    expected: self.header.timer_count,
+                    actual: self.timers_loaded,
+                });
+            }
+            if self.idem_chunks_seen != self.header.idem_count {
+                return Err(NamespaceMigrationError::CountMismatch {
+                    kind: "idempotency",
+                    expected: self.header.idem_count,
+                    actual: self.idem_chunks_seen,
+                });
+            }
+            let digest = self.hasher.clone().finalize();
+            let mut actual_digest = [0u8; 32];
+            actual_digest.copy_from_slice(&digest);
+            if actual_digest != expected_digest {
+                return Err(NamespaceMigrationError::ChecksumMismatch {
+                    expected: expected_digest,
+                    actual: actual_digest,
+                });
+            }
+            validate_wal_delta(
+                self.namespace_id,
+                self.header.cutover_lsn,
+                wal_delta,
+                target_store,
+                target_wheel,
+            )?;
+            Ok(())
+        })();
+
+        if let Err(err) = verify_res {
+            let _ = self.rollback_inner(target_store, target_wheel, target_idem);
+            return Err(err);
+        }
+
+        if let Err(err) = self.flush_batch(target_store, target_wheel, target_idem, now_ms) {
+            let _ = self.rollback_inner(target_store, target_wheel, target_idem);
+            return Err(err);
+        }
+
+        let (delta_applied, delta_skipped_lsn, delta_skipped_idempotent, highest_lsn) =
+            replay_wal_delta(
+                self.namespace_id,
+                self.header.cutover_lsn,
+                wal_delta,
+                target_store,
+                target_wheel,
+                target_idem,
+                now_ms,
+            )?;
+
+        // Clear the importing marker ONLY after trailer verification and delta
+        // replay succeed so a crash mid-import never exposes partial state.
+        if self.marker_written {
+            let marker_key = encode_ns_import_marker_key(self.namespace_id);
+            let next_lsn = Lsn(target_store.position().0.saturating_add(1));
+            let Some(writer) = target_store.record_durable(next_lsn) else {
+                return Err(StoreError::Invalid(
+                    "target state store refused namespace import marker clear".into(),
+                )
+                .into());
+            };
+            writer.delete(target_wheel.config().table, &marker_key);
+            target_store.commit_durable()?;
+            target_wheel.clear_importing(self.namespace_id);
+            self.marker_written = false;
+        }
+        while target_store.step()? {}
+
+        target_wheel.reset_prefetch();
+        let _ = target_wheel.refill_prefetch(target_store, now_ms)?;
+
+        Ok(NamespaceImportReport {
+            namespace_id: self.namespace_id,
+            cutover_lsn: self.header.cutover_lsn,
+            records_loaded: self.records_loaded,
+            indexes_loaded: self.indexes_loaded,
+            timers_loaded: self.timers_loaded,
+            idem_loaded: self.idem_loaded,
+            delta_applied,
+            delta_skipped_lsn,
+            delta_skipped_idempotent,
+            highest_lsn,
+        })
+    }
+
+    /// Aborts the import and rolls back partial writes via bounded purge,
+    /// clearing the importing marker only after cleanup succeeds.
+    pub fn abort<S: StateStore>(
+        mut self,
+        target_store: &mut S,
+        target_wheel: &mut DiskTimerWheel,
+        target_idem: &mut TtlIdempotencyStore,
+    ) -> Result<(), NamespaceMigrationError> {
+        self.rollback_inner(target_store, target_wheel, target_idem)
+    }
+
+    fn flush_batch<S: StateStore>(
+        &mut self,
+        target_store: &mut S,
+        target_wheel: &mut DiskTimerWheel,
+        target_idem: &mut TtlIdempotencyStore,
+        now_ms: u64,
+    ) -> Result<(), NamespaceMigrationError> {
+        if !self.staged_data.is_empty()
+            || !self.staged_indexes.is_empty()
+            || !self.staged_timers.is_empty()
+        {
+            let timer_table = target_wheel.config().table;
+            let next_lsn = Lsn(target_store.position().0.saturating_add(1));
+            let Some(writer) = target_store.record_durable(next_lsn) else {
+                return Err(StoreError::Invalid(
+                    "target state store refused namespace snapshot import batch".into(),
+                )
+                .into());
+            };
+            for row in &self.staged_data {
+                let full_key = encode_ns_data_key(self.namespace_id, row.key_scope, &row.key);
+                let tomb_key =
+                    encode_ns_data_tombstone_key(self.namespace_id, row.key_scope, &row.key);
+                match row.op {
+                    Op::Put => {
+                        writer.delete(row.table, &tomb_key);
+                        writer.put(row.table, &full_key, &row.value);
+                    }
+                    Op::Delete => {
+                        writer.delete(row.table, &full_key);
+                        writer.put(row.table, &tomb_key, &[]);
+                    }
+                    Op::Add => {
+                        writer.delete(row.table, &tomb_key);
+                        if !row.value.is_empty() && row.value.len().is_multiple_of(16) {
+                            let (chunks, _) = row.value.as_chunks::<16>();
+                            let lanes: Vec<i128> =
+                                chunks.iter().map(|c| i128::from_le_bytes(*c)).collect();
+                            writer.add(row.table, &full_key, &lanes);
+                        } else {
+                            writer.put(row.table, &full_key, &row.value);
+                        }
+                    }
+                }
+            }
+            for (table, key, value) in &self.staged_indexes {
+                writer.put(*table, key, value);
+            }
+            for timer in &self.staged_timers {
+                if let Some(ref stale) = timer.stale_key {
+                    writer.delete(timer_table, stale);
+                }
+                writer.put(timer_table, &timer.timer_key, &timer.encoded);
+                writer.put(timer_table, &timer.timer_id_key, &timer.fire_at_be);
+            }
+            target_store.commit_durable()?;
+        }
+
+        if !self.staged_idems.is_empty() {
+            let loaded = target_idem.import_batch(target_store, &self.staged_idems, now_ms)?;
+            self.idem_loaded += loaded as u64;
+        }
+
+        self.staged_data.clear();
+        self.staged_indexes.clear();
+        self.staged_timers.clear();
+        self.staged_idems.clear();
+        self.staged_bytes = 0;
+        self.staged_ops = 0;
+
+        while target_store.step()? {}
+        Ok(())
+    }
+
+    fn rollback_inner<S: StateStore>(
+        &mut self,
+        target_store: &mut S,
+        target_wheel: &mut DiskTimerWheel,
+        target_idem: &mut TtlIdempotencyStore,
+    ) -> Result<(), NamespaceMigrationError> {
+        self.staged_data.clear();
+        self.staged_indexes.clear();
+        self.staged_timers.clear();
+        self.staged_idems.clear();
+        self.staged_bytes = 0;
+        self.staged_ops = 0;
+
+        // Chunk range deletions to stay strictly inside `RECORD_RANGE_DELETIONS`.
+        let mut range_ops: Vec<(TableId, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut hi_buf = Vec::new();
+        for &dt in &self.data_tables {
+            let lo = ns_data_prefix(self.namespace_id);
+            if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
+                range_ops.push((dt, lo.to_vec(), hi_buf.clone()));
+            }
+            let tomb_lo = ns_data_tombstone_prefix(self.namespace_id);
+            if PrefixKey::exclusive_upper_bound(&tomb_lo, &mut hi_buf) {
+                range_ops.push((dt, tomb_lo.to_vec(), hi_buf.clone()));
+            }
+        }
+        for &it in &self.index_tables {
+            let lo = ns_index_prefix(self.namespace_id);
+            if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
+                range_ops.push((it, lo.to_vec(), hi_buf.clone()));
+            }
+        }
+        let max_ranges = zr_core::limits::RECORD_RANGE_DELETIONS.max(1);
+        for chunk in range_ops.chunks(max_ranges) {
+            let next_lsn = Lsn(target_store.position().0.saturating_add(1));
+            let Some(writer) = target_store.record_durable(next_lsn) else {
+                return Err(StoreError::Invalid(
+                    "target state store refused import rollback range deletion".into(),
+                )
+                .into());
+            };
+            for (tbl, lo, hi) in chunk {
+                writer.delete_range(*tbl, lo, hi);
+            }
+            target_store.commit_durable()?;
+            while target_store.step()? {}
+        }
+
+        let _ = target_wheel.purge_namespace(target_store, self.namespace_id)?;
+        let _ = target_idem.purge_namespace(target_store, self.namespace_id)?;
+
+        // Clear the importing marker only after all partial state is purged.
+        if self.marker_written {
+            let marker_key = encode_ns_import_marker_key(self.namespace_id);
+            let next_lsn = Lsn(target_store.position().0.saturating_add(1));
+            let Some(writer) = target_store.record_durable(next_lsn) else {
+                return Err(StoreError::Invalid(
+                    "target state store refused import marker cleanup on rollback".into(),
+                )
+                .into());
+            };
+            writer.delete(target_wheel.config().table, &marker_key);
+            target_store.commit_durable()?;
+            target_wheel.clear_importing(self.namespace_id);
+            self.marker_written = false;
+            while target_store.step()? {}
+        }
+        Ok(())
+    }
+}
+
+fn validate_wal_delta<S: StateStore>(
+    namespace_id: NamespaceId,
+    cutover_lsn: u64,
+    wal_delta: &[WalDeltaEntry],
+    target_store: &S,
+    target_wheel: &DiskTimerWheel,
+) -> Result<(), NamespaceMigrationError> {
     let mut scratch_timer = Vec::new();
     for entry in wal_delta {
         if entry.namespace_id != namespace_id {
@@ -1035,7 +3095,7 @@ pub fn import_namespace_snapshot<S: StateStore>(
                         found: rec.namespace_id,
                     });
                 }
-                if entry.lsn > header.cutover_lsn
+                if entry.lsn > cutover_lsn
                     && let Some((_, owner)) =
                         target_wheel.lookup_owner(target_store, rec.timer_id)?
                     && owner != namespace_id
@@ -1064,143 +3124,25 @@ pub fn import_namespace_snapshot<S: StateStore>(
             | WalDeltaOp::CancelTimer { .. } => {}
         }
     }
+    Ok(())
+}
 
-    // 3. Pre-validate timer ownership and pre-encode all snapshot durable
-    //    timers so ownership conflicts or encoding failures cannot leave a
-    //    partial load in `target_store`.
-    let body = &chunks[..chunks.len() - 1];
-    type EncodedTimerRow = (
-        [u8; TIMER_KEY_LEN],
-        [u8; TIMER_ID_INDEX_LEN],
-        [u8; 8],
-        Vec<u8>,
-    );
-    let mut encoded_timers: Vec<EncodedTimerRow> = Vec::with_capacity(header.timer_count as usize);
-    let mut stale_timer_keys: Vec<[u8; TIMER_KEY_LEN]> = Vec::new();
-    let mut idem_records: Vec<IdemRecord> = Vec::with_capacity(header.idem_count as usize);
-    for chunk in body {
-        match chunk {
-            NamespaceSnapshotChunk::DurableTimer { record } => {
-                if let Some((old_fire_at_ms, owner)) =
-                    target_wheel.lookup_owner(target_store, record.timer_id)?
-                {
-                    if owner != namespace_id {
-                        return Err(NamespaceMigrationError::NamespaceMismatch {
-                            expected: namespace_id,
-                            found: owner,
-                        });
-                    }
-                    if old_fire_at_ms != record.fire_at_ms {
-                        stale_timer_keys.push(encode_timer_key(old_fire_at_ms, record.timer_id));
-                    }
-                }
-                let mut val = Vec::new();
-                record.encode_into(&mut val)?;
-                encoded_timers.push((
-                    encode_timer_key(record.fire_at_ms, record.timer_id),
-                    encode_timer_id_key(record.timer_id),
-                    record.fire_at_ms.to_be_bytes(),
-                    val,
-                ));
-            }
-            NamespaceSnapshotChunk::IdempotencyEntry { record } => {
-                idem_records.push(record.clone());
-            }
-            _ => {}
-        }
-    }
-
-    // 4. Atomically write all key-scope data, secondary indexes, and durable
-    //    timers into `target_store` under a single published version.
-    let timer_table = target_wheel.config().table;
-    let mut records_loaded = 0u64;
-    let mut indexes_loaded = 0u64;
-    let timers_loaded = encoded_timers.len() as u64;
-
-    if header.record_count > 0 || header.index_count > 0 || !encoded_timers.is_empty() {
-        let next_lsn = Lsn(target_store.position().0.saturating_add(1));
-        let Some(writer) = target_store.record_durable(next_lsn) else {
-            return Err(StoreError::Invalid(
-                "target state store refused namespace snapshot import record".into(),
-            )
-            .into());
-        };
-
-        for chunk in body {
-            match chunk {
-                NamespaceSnapshotChunk::KeyScopeData {
-                    key_scope,
-                    table,
-                    op,
-                    key,
-                    value,
-                    ..
-                } => {
-                    let full_key = encode_ns_data_key(namespace_id, *key_scope, key);
-                    let tomb_key = encode_ns_data_tombstone_key(namespace_id, *key_scope, key);
-                    match *op {
-                        Op::Put => {
-                            writer.delete(*table, &tomb_key);
-                            writer.put(*table, &full_key, value);
-                        }
-                        Op::Delete => {
-                            writer.delete(*table, &full_key);
-                            writer.put(*table, &tomb_key, &[]);
-                        }
-                        Op::Add => {
-                            writer.delete(*table, &tomb_key);
-                            if !value.is_empty() && value.len().is_multiple_of(16) {
-                                let (chunks, _) = value.as_chunks::<16>();
-                                let lanes: Vec<i128> =
-                                    chunks.iter().map(|c| i128::from_le_bytes(*c)).collect();
-                                writer.add(*table, &full_key, &lanes);
-                            } else {
-                                writer.put(*table, &full_key, value);
-                            }
-                        }
-                    }
-                    records_loaded += 1;
-                }
-                NamespaceSnapshotChunk::SecondaryIndexEntry {
-                    table, key, value, ..
-                } => {
-                    writer.put(*table, key, value);
-                    indexes_loaded += 1;
-                }
-                _ => {}
-            }
-        }
-
-        for stale_key in &stale_timer_keys {
-            writer.delete(timer_table, stale_key);
-        }
-        for (t_key, id_key, fire_ms_bytes, val) in &encoded_timers {
-            writer.put(timer_table, t_key, val);
-            writer.put(timer_table, id_key, fire_ms_bytes);
-        }
-        target_store.commit_durable()?;
-    }
-
-    // Refresh the target timer wheel prefetch map so imported timers become visible.
-    target_wheel.reset_prefetch();
-    let _ = target_wheel.refill_prefetch(target_store, now_ms)?;
-
-    // 5. Load all unexpired idempotency records into `target_idem`.
-    let mut idem_loaded = 0u64;
-    for rec in idem_records {
-        if target_idem.import_entry(target_store, rec, now_ms)? {
-            idem_loaded += 1;
-        }
-    }
-
-    // 6. Replay the final cutover `wal_delta` idempotently.
+fn replay_wal_delta<S: StateStore>(
+    namespace_id: NamespaceId,
+    cutover_lsn: u64,
+    wal_delta: &[WalDeltaEntry],
+    target_store: &mut S,
+    target_wheel: &mut DiskTimerWheel,
+    target_idem: &mut TtlIdempotencyStore,
+    now_ms: u64,
+) -> Result<(u64, u64, u64, u64), NamespaceMigrationError> {
     let mut delta_applied = 0u64;
     let mut delta_skipped_lsn = 0u64;
     let mut delta_skipped_idempotent = 0u64;
-    let mut highest_lsn = header.cutover_lsn;
+    let mut highest_lsn = cutover_lsn;
 
     for entry in wal_delta {
-        if entry.lsn <= header.cutover_lsn {
+        if entry.lsn <= cutover_lsn {
             delta_skipped_lsn += 1;
             continue;
         }
@@ -1311,20 +3253,118 @@ pub fn import_namespace_snapshot<S: StateStore>(
 
         delta_applied += 1;
         highest_lsn = highest_lsn.max(entry.lsn);
+        if delta_applied.is_multiple_of(64) {
+            while target_store.step()? {}
+        }
     }
-
-    Ok(NamespaceImportReport {
-        namespace_id,
-        cutover_lsn: header.cutover_lsn,
-        records_loaded,
-        indexes_loaded,
-        timers_loaded,
-        idem_loaded,
+    while target_store.step()? {}
+    Ok((
         delta_applied,
         delta_skipped_lsn,
         delta_skipped_idempotent,
         highest_lsn,
-    })
+    ))
+}
+
+/// Imports a streaming per-namespace snapshot into `target_store` in bounded
+/// batches under a durable [`NS_IMPORT_MARKER_PREFIX`] marker, keeping the
+/// tenant invisible until the trailer SHA-256 digest verifies and rolling back
+/// via bounded purge on failure.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit namespace, header, chunk iterator, delta, target stores, timestamp, and batch options"
+)]
+pub fn import_namespace_snapshot_stream<S, I>(
+    namespace_id: NamespaceId,
+    header: &NamespaceSnapshotHeader,
+    chunks: I,
+    wal_delta: &[WalDeltaEntry],
+    target_store: &mut S,
+    target_wheel: &mut DiskTimerWheel,
+    target_idem: &mut TtlIdempotencyStore,
+    now_ms: u64,
+    options: NamespaceImportOptions,
+) -> Result<NamespaceImportReport, NamespaceMigrationError>
+where
+    S: StateStore,
+    I: IntoIterator<Item = Result<NamespaceSnapshotChunk, NamespaceMigrationError>>,
+{
+    let mut importer = NamespaceBatchImporter::begin(
+        namespace_id,
+        header.clone(),
+        target_store,
+        target_wheel,
+        options,
+    )?;
+    for item in chunks {
+        let chunk = match item {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = importer.abort(target_store, target_wheel, target_idem);
+                return Err(err);
+            }
+        };
+        importer.push_chunk(chunk, target_store, target_wheel, target_idem, now_ms)?;
+    }
+    importer.finish(wal_delta, target_store, target_wheel, target_idem, now_ms)
+}
+
+/// Validates a per-namespace snapshot and final cutover `wal_delta`, loads all
+/// key scopes, secondary indexes, durable timers, and idempotency entries into
+/// the target store in bounded batches under a durable
+/// [`NS_IMPORT_MARKER_PREFIX`] marker, and replays `wal_delta` idempotently
+/// (skipping any entry already covered by idempotency state or `<= cutover_lsn`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit namespace, snapshot header/chunks, delta, target stores, and timestamp"
+)]
+pub fn import_namespace_snapshot<S: StateStore>(
+    namespace_id: NamespaceId,
+    header: &NamespaceSnapshotHeader,
+    chunks: &[NamespaceSnapshotChunk],
+    wal_delta: &[WalDeltaEntry],
+    target_store: &mut S,
+    target_wheel: &mut DiskTimerWheel,
+    target_idem: &mut TtlIdempotencyStore,
+    now_ms: u64,
+) -> Result<NamespaceImportReport, NamespaceMigrationError> {
+    // 1. Pre-validate the entire snapshot stream, WAL delta, and timer
+    //    ownership WITHOUT allocating payload buffers or mutating target state.
+    verify_namespace_snapshot(namespace_id, header, chunks)?;
+    validate_wal_delta(
+        namespace_id,
+        header.cutover_lsn,
+        wal_delta,
+        target_store,
+        target_wheel,
+    )?;
+    let mut scratch_timer = Vec::new();
+    for chunk in &chunks[..chunks.len() - 1] {
+        if let NamespaceSnapshotChunk::DurableTimer { record } = chunk {
+            if let Some((_, owner)) = target_wheel.lookup_owner(target_store, record.timer_id)?
+                && owner != namespace_id
+            {
+                return Err(NamespaceMigrationError::NamespaceMismatch {
+                    expected: namespace_id,
+                    found: owner,
+                });
+            }
+            record.encode_into(&mut scratch_timer)?;
+        }
+    }
+
+    // 2. Delegate application to the bounded-batch streaming importer.
+    import_namespace_snapshot_stream(
+        namespace_id,
+        header,
+        chunks.iter().cloned().map(Ok),
+        wal_delta,
+        target_store,
+        target_wheel,
+        target_idem,
+        now_ms,
+        NamespaceImportOptions::default(),
+    )
 }
 
 /// Seals all live key-scope entries for `namespace_id` in `store` (`data_table`)
@@ -1615,6 +3655,20 @@ pub fn drop_namespace<S: StateStore>(
 
     let timers_purged = wheel.purge_namespace(store, namespace_id)?;
     let idem_purged = idem.purge_namespace(store, namespace_id)?;
+
+    if wheel.is_namespace_importing(store, namespace_id)? {
+        let marker_key = encode_ns_import_marker_key(namespace_id);
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record_durable(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused namespace import marker cleanup".into(),
+            ));
+        };
+        writer.delete(wheel.config().table, &marker_key);
+        store.commit_durable()?;
+        wheel.clear_importing(namespace_id);
+        while store.step()? {}
+    }
 
     Ok(DropNamespaceReport {
         namespace_id,

@@ -76,8 +76,9 @@ use zr_cluster::{
     FoundIncarnation, GroupArea, GroupRecord, IncarnationCause, IncarnationChange, JoinDecision,
     MAX_AREA_ADDRESSES, MAX_REPLICAS, Member as ClusterMember, MemberAddress, MemberChange,
     MemberRole, Members, MemoryAcks, MemoryStats, Message, NO_NODE, OnLoss, OpenReader, Output,
-    ReadOnlyFence, ReadOnlyFenceStats, ReadPoint, Replica, Role, StorePosition, TransferStatus,
-    Versions, check_join, retired_notice, valid_address,
+    ReadOnlyFence, ReadOnlyFenceStats, ReadPoint, Replica, ReplicaEvent, Role, SnapDone, SnapId,
+    SnapOp, SnapWriteOutcome, StorePosition, TransferStatus, Versions, check_join, retired_notice,
+    valid_address,
 };
 use zr_core::placement::{
     Address as PlacementAddress, Entry as PlacementEntry, Member as PlacementMember, NodeEntry,
@@ -86,7 +87,8 @@ use zr_core::placement::{
 use zr_core::{
     App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId,
     PartitionRule, Partitioner, Projection, Promise, Records, Refusal, RefusalCode, RefusalRoute,
-    RoutingSeed, Sink, SinkMode, SnapshotStore, StoreError, Timestamp, ViewStore,
+    RoutingSeed, Sink, SinkMode, SnapshotStore, StateStore, StateVersion, StoreError, Timestamp,
+    ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, Caller, CatchUpFollower, Core, Durability, EngineConfig,
@@ -94,6 +96,14 @@ use zr_engine::{
     SinkLead, ViewFollower, Wanted,
 };
 use zr_io::{Clock, Dir, File, IoBuf, Pending};
+use zr_state::cache::BlockCache;
+use zr_state::disk::{DiskOpenError, SharedCacheTracker};
+use zr_state::ladder::LadderError;
+use zr_state::listing::{DeviceRecord, RateSource};
+use zr_state::merge::{DeviceCounters, PROVISIONAL_RATE_CAP_BPS, SweepHold};
+use zr_state::reader::{cleanup_export_dir, default_export_bytes};
+use zr_state::transfer::{DiskRoomLedger, load_progress};
+use zr_state::{DiskStore, DiskStoreConfig, DiskStoreSealing, DiskVersion, ViewPool};
 use zr_store::FileSnapshotStore;
 use zr_store::batches::{BatchReader, BatchStore, batch_of};
 use zr_store::segments::{
@@ -126,21 +136,26 @@ use crate::fleet::{FleetBlock, FleetHintStats, FleetMember, load_fleet_hints};
 use crate::gossip::{
     GossipConfig, GossipOutbound, GossipStats, PlacementGossip, PlacementSnapshot,
 };
-use crate::transfer::{DiskTransferHub, PartitionTransferHandle};
+use crate::transfer::{
+    DEFAULT_DEVICE_RATE_BPS, DEFAULT_LINK_RATE_BPS, DeviceTransferConfig, DiskTransferHub,
+    PartitionTransferHandle, SnapReadResult,
+};
 
 use crate::catchup::deliver as deliver_item;
 use crate::config::{Profile, RuntimeConfig};
 use crate::drr::{PartitionDrr, request_namespace};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::error::RuntimeError;
+use crate::events::{EventKind, EventLevel};
 use crate::follow::{
-    self, FollowerInbox, FollowerLagTable, GroupPinCap, OpenedViewsStart, PartFollowers,
-    RebuildableViewCell, SharedProjection, ViewMeta, ViewSeed, open_view,
+    self, DiskStandby, FollowerInbox, FollowerLagTable, GroupPinCap, OpenedViewsStart,
+    PartFollowers, RebuildableViewCell, SharedProjection, ViewMeta, ViewSeed, open_view,
 };
 use crate::held::{Lease, Thread};
 use crate::links::{Inbound, KeyPlacement, PeerLinks};
 use crate::load::{
-    self, FollowerTables, LoaderInbox, LoaderPart, PartitionTables, TablesConfig, TablesShared,
+    self, FollowerTables, LoaderInbox, LoaderPart, PartitionTables, SharedDeviceState,
+    TablesConfig, TablesShared,
 };
 use crate::partition::{
     StagedSubscribe, begin_priority_admission_tick, build_staging_queues, guarded,
@@ -819,10 +834,12 @@ impl GroupConfig {
     /// Attaches a shared per-device [`DiskTransferHub`] to every partition of
     /// this replication group.
     ///
-    /// Preview (issue #173, D759): groups do not yet accept `disk_state`, so
-    /// the runtime opens no transfer senders or receivers through the hub. It
-    /// compares peers' `PrepareOk` store positions and paces `Now` moves, but
-    /// the local store position stays empty unless the embedder sets it.
+    /// Attaches a per-device [`DiskTransferHub`] for replicated `disk_state`
+    /// checkpoint stream transfers.
+    ///
+    /// When omitted on a group with `disk_state` configured, a hub backed by
+    /// the device's `MergePool` sweep-hold sink and `DiskRoomLedger` is created
+    /// automatically at startup.
     pub fn with_transfer_hub(mut self, hub: Arc<DiskTransferHub>) -> Self {
         self.transfer_hub = Some(hub);
         self
@@ -3511,6 +3528,9 @@ struct Copied<A: App> {
     /// Where the primary asked for it.
     at: Lsn,
     outcome: CopyOutcome<A>,
+    /// Disk-backed table version published alongside `outcome` when running
+    /// with `disk_state`.
+    disk_version: Option<Arc<zr_state::DiskVersion>>,
 }
 
 struct Copying<A: App> {
@@ -4653,6 +4673,22 @@ pub(crate) struct GroupInbox<A: App> {
     /// Latest per-partition replication metrics snapshot (updated on cold ticks
     /// or position/role changes, read only by `/metrics`).
     metrics: Mutex<Option<GroupPartitionMetrics>>,
+    /// Non-FIFO streaming snapshot completions queued by transfer workers or the
+    /// follower thread for the partition thread.
+    snap_dones: Mutex<VecDeque<SnapDone>>,
+    /// Lock-free flag paired with `snap_dones`.
+    has_snap_done: AtomicBool,
+    /// Pending `SnapOp::Install` handed from the partition thread to `zr-follow-<k>`.
+    snap_install: Mutex<Option<(u64, SnapId)>>,
+    /// Pending `SnapOp::CancelReceive` handed from the partition thread to `zr-follow-<k>`.
+    snap_cancel: AtomicBool,
+    /// Whether this partition uses non-FIFO streaming snapshots (`disk_state`).
+    streaming_snapshots: AtomicBool,
+    /// Optional one-shot `(lsn, next_offset)` resume hint seeded from durable
+    /// `incoming/progress.note` on boot.
+    resumed_transfer_hint: Mutex<Option<(u64, u64)>>,
+    /// Shared node-wide background transfer worker pool (`zr-xfer-<k>`).
+    transfer_workers: OnceLock<Arc<TransferWorkerPool>>,
 }
 
 /// Snapshot metadata forwarded from open, durable save, or peer install to
@@ -4750,7 +4786,68 @@ impl<A: App> GroupInbox<A> {
             without_primary_since_ns: AtomicU64::new(u64::MAX),
             without_primary_bound_ns: AtomicU64::new(0),
             metrics: Mutex::new(None),
+            snap_dones: Mutex::new(VecDeque::new()),
+            has_snap_done: AtomicBool::new(false),
+            snap_install: Mutex::new(None),
+            snap_cancel: AtomicBool::new(false),
+            streaming_snapshots: AtomicBool::new(false),
+            resumed_transfer_hint: Mutex::new(None),
+            transfer_workers: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn push_snap_done(&self, done: SnapDone) {
+        lock(&self.snap_dones).push_back(done);
+        self.has_snap_done.store(true, Ordering::Release);
+    }
+
+    fn take_snap_dones(&self, out: &mut VecDeque<SnapDone>) {
+        if !self.has_snap_done.load(Ordering::Acquire) {
+            return;
+        }
+        let mut q = lock(&self.snap_dones);
+        std::mem::swap(&mut *q, out);
+        self.has_snap_done.store(false, Ordering::Release);
+    }
+
+    fn push_snap_install(&self, req_id: u64, id: SnapId) {
+        *lock(&self.snap_install) = Some((req_id, id));
+    }
+
+    pub(crate) fn take_snap_install(&self) -> Option<(u64, SnapId)> {
+        lock(&self.snap_install).take()
+    }
+
+    fn push_snap_cancel(&self) {
+        self.snap_cancel.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_snap_cancel(&self) -> bool {
+        self.snap_cancel.swap(false, Ordering::AcqRel)
+    }
+
+    fn set_streaming_snapshots(&self, enabled: bool) {
+        self.streaming_snapshots.store(enabled, Ordering::Release);
+    }
+
+    fn streaming_snapshots(&self) -> bool {
+        self.streaming_snapshots.load(Ordering::Acquire)
+    }
+
+    fn set_resumed_transfer_hint(&self, lsn: u64, next_offset: u64) {
+        *lock(&self.resumed_transfer_hint) = Some((lsn, next_offset));
+    }
+
+    fn take_resumed_transfer_hint(&self) -> Option<(u64, u64)> {
+        lock(&self.resumed_transfer_hint).take()
+    }
+
+    fn set_transfer_workers(&self, workers: Arc<TransferWorkerPool>) {
+        let _ = self.transfer_workers.set(workers);
+    }
+
+    fn transfer_workers(&self) -> Option<&Arc<TransferWorkerPool>> {
+        self.transfer_workers.get()
     }
 
     fn set_follower(&self, follower: Arc<FollowerInbox<A>>) {
@@ -4856,6 +4953,12 @@ impl<A: App> GroupInbox<A> {
             self.failed.store(false, Ordering::Release);
         }
         *lock(&self.disk_failure) = None;
+        lock(&self.snap_dones).clear();
+        self.has_snap_done.store(false, Ordering::Release);
+        *lock(&self.snap_install) = None;
+        self.snap_cancel.store(false, Ordering::Release);
+        self.streaming_snapshots.store(false, Ordering::Release);
+        *lock(&self.resumed_transfer_hint) = None;
         self.log_batches.store(0, Ordering::Release);
         self.clear_health_and_metrics();
     }
@@ -5018,6 +5121,7 @@ impl<A: App> GroupInbox<A> {
     fn has_any(&self) -> bool {
         self.has_cmd.load(Ordering::Acquire)
             || self.failed.load(Ordering::Acquire)
+            || self.has_snap_done.load(Ordering::Acquire)
             || self.has_note.load(Ordering::Acquire)
             || self.reset_snapshot_to.load(Ordering::Acquire) != u64::MAX
             || self.needs_snapshot.load(Ordering::Acquire)
@@ -8606,6 +8710,11 @@ impl<A: App> MemberStepSink for PartStepSink<'_, A> {
     fn on_installed(&mut self, lsn: Lsn) {
         self.inbox.installed.fetch_max(lsn.0, Ordering::AcqRel);
         self.inbox.clear_erasure_snapshot_up_to(lsn);
+        self.shared.emit_event(
+            EventLevel::Info,
+            Some(self.id),
+            EventKind::SnapshotInstalled { lsn: lsn.0 },
+        );
         let me = &self.shared.parts[self.id as usize];
         if let Some(follower) = me.catch_up.follower.get() {
             follower.unpark();
@@ -8753,6 +8862,9 @@ struct GroupPart<A: App, H: Hooks<A>> {
     want_core_wait: Option<(Nanos, Lsn)>,
     peers: VecDeque<(u16, Message)>,
     dones: VecDeque<(DiskDone, Instant)>,
+    snap_dones: VecDeque<SnapDone>,
+    snap_ops_buf: Vec<SnapOp>,
+    streaming_enabled: bool,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
     /// The edge request being decided (edge, conn, request, arrival stamp),
@@ -9140,6 +9252,15 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         }
         let next_placement_check_at = started.saturating_add(self.gossip.digest_interval());
         let (drr, priority_admission) = build_staging_queues(&self.shared);
+        let mut replica = replica;
+        replica.set_record_events(self.shared.event_sink.is_some());
+        if replica.counters().distrusted_logs > 0 {
+            self.shared.emit_event(
+                EventLevel::Error,
+                Some(self.id),
+                EventKind::DistrustedLogAtOpen,
+            );
+        }
         let mut part = GroupPart {
             id: self.id,
             shared: self.shared,
@@ -9164,6 +9285,9 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             want_core_wait: None,
             peers: self.peers,
             dones: self.dones,
+            snap_dones: VecDeque::new(),
+            snap_ops_buf: Vec::new(),
+            streaming_enabled: false,
             touched: self.touched,
             current: None,
             taken: 0,
@@ -10082,7 +10206,56 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 has_learner_move: active.learner_move.is_some(),
                 wait_reason: active.info.wait_reason,
             };
+            let mut prev_pub_sig = self.last_pub_sig;
             self.last_pub_sig = Some(sig);
+            if let Some(prev) = prev_pub_sig.take()
+                && self.shared.event_sink.is_some()
+            {
+                let role_str = role_name(active.consensus_role);
+                let leader = active.leader.map(u64::from);
+                if prev.view != active.view {
+                    self.shared.emit_event(
+                        EventLevel::Info,
+                        Some(self.id),
+                        EventKind::ViewChanged {
+                            epoch: active.info.record.epoch,
+                            old_view: prev.view,
+                            new_view: active.view,
+                            role: role_str,
+                            leader,
+                        },
+                    );
+                }
+                if prev.consensus_role != active.consensus_role {
+                    self.shared.emit_event(
+                        EventLevel::Info,
+                        Some(self.id),
+                        EventKind::RoleChanged {
+                            epoch: active.info.record.epoch,
+                            view: active.view,
+                            old_role: role_name(prev.consensus_role),
+                            new_role: role_str,
+                            leader,
+                        },
+                    );
+                }
+                if prev.epoch != active.info.record.epoch
+                    || prev.durable_epoch != active.durable_epoch
+                {
+                    self.shared.emit_event(
+                        EventLevel::Info,
+                        Some(self.id),
+                        EventKind::EpochChanged {
+                            old_epoch: prev.epoch,
+                            new_epoch: active.info.record.epoch,
+                            durable_epoch: active.durable_epoch.unwrap_or(0),
+                            view: active.view,
+                            role: role_str,
+                            leader,
+                        },
+                    );
+                }
+            }
             self.last_pub_tick = now;
             self.published_node
                 .set_slot(self.id, PartitionSlotState::Active(Box::new(active)));
@@ -10750,6 +10923,19 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             // stragglers while no engine is mounted) before any tick runs.
             worked |= tables.before_group(self.member.engine_mut());
         }
+        if !self.streaming_enabled && self.inbox.streaming_snapshots() {
+            self.streaming_enabled = true;
+            self.replica.set_streaming_snapshots(true);
+            if let Some((lsn, off)) = self.inbox.take_resumed_transfer_hint() {
+                self.replica.set_resumed_transfer_hint(lsn, off);
+            }
+        }
+        self.inbox.take_snap_dones(&mut self.snap_dones);
+        while let Some(done) = self.snap_dones.pop_front() {
+            self.replica.snap_done(now, done, &mut self.out);
+            self.after();
+            worked = true;
+        }
         while let Some((done, _)) = self.dones.pop_front() {
             let prev_active_wv = self.replica.active_wire_ver();
             self.driver.note_disk_done(&done);
@@ -11396,6 +11582,117 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             &mut disk,
             &mut sink,
         );
+        if self.replica.has_events() {
+            let mut evs = Vec::new();
+            self.replica.take_events(&mut evs);
+            for ev in evs {
+                emit_replica_event(&self.shared, self.id, ev);
+            }
+        }
+        if self.streaming_enabled {
+            let mut ops = std::mem::take(&mut self.snap_ops_buf);
+            self.replica.take_snap_ops(&mut ops);
+            for op in ops.drain(..) {
+                match op {
+                    SnapOp::Read {
+                        req_id,
+                        to,
+                        lsn,
+                        offset,
+                        len,
+                        non_member: _,
+                    } => {
+                        if let (Some(workers), Some(xfer)) =
+                            (self.inbox.transfer_workers(), self.transfer.as_ref())
+                        {
+                            let weak = Arc::downgrade(&self.shared);
+                            let pid = self.id as usize;
+                            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                                if let Some(s) = weak.upgrade() {
+                                    s.parts[pid].wake();
+                                }
+                            });
+                            workers.submit_read(
+                                self.shared.clock.clone(),
+                                wake,
+                                self.inbox.clone(),
+                                xfer.clone(),
+                                req_id,
+                                to,
+                                lsn,
+                                offset,
+                                len,
+                            );
+                        } else {
+                            self.inbox.push_snap_done(SnapDone::Read {
+                                req_id,
+                                total: 0,
+                                bytes: Bytes::new(),
+                            });
+                            self.shared.parts[self.id as usize].wake();
+                        }
+                    }
+                    SnapOp::Write {
+                        req_id,
+                        id,
+                        offset,
+                        bytes,
+                    } => {
+                        if let (Some(workers), Some(xfer)) =
+                            (self.inbox.transfer_workers(), self.transfer.as_ref())
+                        {
+                            let job_gen = xfer.cancel_gen();
+                            let weak = Arc::downgrade(&self.shared);
+                            let pid = self.id as usize;
+                            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                                if let Some(s) = weak.upgrade() {
+                                    s.parts[pid].wake();
+                                }
+                            });
+                            workers.submit_write(
+                                self.shared.clock.clone(),
+                                wake,
+                                self.inbox.clone(),
+                                xfer.clone(),
+                                job_gen,
+                                req_id,
+                                id,
+                                offset,
+                                bytes,
+                            );
+                        } else {
+                            self.inbox.push_snap_done(SnapDone::Written {
+                                req_id,
+                                id,
+                                outcome: SnapWriteOutcome::Failed,
+                            });
+                            self.shared.parts[self.id as usize].wake();
+                        }
+                    }
+                    SnapOp::Install { req_id, id } => {
+                        self.inbox.push_snap_install(req_id, id);
+                        if let Some(follower) =
+                            self.shared.parts[self.id as usize].catch_up.follower.get()
+                        {
+                            follower.unpark();
+                        }
+                    }
+                    SnapOp::CancelReceive => {
+                        if let Some(ref xfer) = self.transfer {
+                            xfer.bump_cancel_gen();
+                        }
+                        self.inbox.push_snap_cancel();
+                        if let Some(follower) =
+                            self.shared.parts[self.id as usize].catch_up.follower.get()
+                        {
+                            follower.unpark();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.snap_ops_buf = ops;
+        }
         self.inbox
             .set_log_batches(self.replica.batches().count() as u64);
         self.publish_fence();
@@ -11602,6 +11899,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             Ok(true) => {
                 self.want_core_wait = None;
                 self.inbox.cancel_ask();
+                if let (Some(ver), Some(engine)) =
+                    (copied.disk_version.clone(), self.member.engine_mut())
+                {
+                    let dyn_ver: Arc<dyn StateVersion> = ver;
+                    if let Some(old) = engine.take_version(dyn_ver)
+                        && let Some(tables) = &mut self.tables
+                    {
+                        tables.retire(old);
+                    }
+                }
                 if let Some(tables) = &mut self.tables {
                     tables.on_promote();
                 }
@@ -11620,9 +11927,21 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 self.publish();
             }
             Ok(false) => {
-                if had_engine && self.tables.is_some() {
-                    self.after();
-                    self.publish();
+                if had_engine {
+                    if let (Some(ver), Some(engine)) =
+                        (copied.disk_version.clone(), self.member.engine_mut())
+                    {
+                        let dyn_ver: Arc<dyn StateVersion> = ver;
+                        if let Some(old) = engine.take_version(dyn_ver)
+                            && let Some(tables) = &mut self.tables
+                        {
+                            tables.retire(old);
+                        }
+                    }
+                    if self.tables.is_some() {
+                        self.after();
+                        self.publish();
+                    }
                 }
             }
             // A batch it replays is damaged and being repaired, for one.
@@ -12376,6 +12695,7 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) hooks: Box<dyn FnMut(PartitionId) -> H>,
     pub(crate) clone_hooks: fn(&H) -> H,
     pub(crate) views: Vec<MakeView<A>>,
+    pub(crate) state_views: Vec<crate::runtime::MakeStateView<A>>,
     pub(crate) sinks: Vec<MakeSink>,
     pub(crate) blobs: Option<Box<dyn BlobStore>>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -12413,6 +12733,8 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) disk_timer_wheel: Option<zr_state::TimerWheelConfig>,
     /// Optional TTL-bounded Bloom+disk idempotency store configuration.
     pub(crate) ttl_idempotency: Option<zr_engine::TtlIdemConfig>,
+    /// Optional disk-state sealing hook shared across group partitions.
+    pub(crate) disk_state_sealing: Option<DiskStoreSealing>,
     /// Root directory handle for auxiliary spill stores.
     pub(crate) aux_root_dir: Option<Arc<dyn Dir>>,
 }
@@ -12724,6 +13046,405 @@ impl<A: App> SlotControl<A> {
     }
 }
 
+const TRANSFER_WORKERS: usize = 2;
+
+struct XferJob {
+    run: Box<dyn FnMut() -> Option<Duration> + Send>,
+}
+
+struct TransferWorkerPool {
+    queue: Mutex<VecDeque<(Instant, XferJob)>>,
+    cv: Condvar,
+}
+
+impl TransferWorkerPool {
+    fn new() -> Arc<TransferWorkerPool> {
+        Arc::new(TransferWorkerPool {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn spawn(
+        self: &Arc<Self>,
+        lease: &Mutex<Lease>,
+        stop_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> io::Result<Vec<Thread>> {
+        let mut handles = Vec::with_capacity(TRANSFER_WORKERS);
+        for idx in 0..TRANSFER_WORKERS {
+            let pool = self.clone();
+            let stop = stop_check.clone();
+            let handle = lock(lease).spawn(&format!("zr-xfer-{idx}"), None, move || {
+                loop {
+                    if stop() {
+                        return;
+                    }
+                    let next = {
+                        let mut q = lock(&pool.queue);
+                        let now = Instant::now();
+                        if let Some(pos) = q.iter().position(|(ready, _)| *ready <= now) {
+                            q.remove(pos).map(|(_, job)| job)
+                        } else {
+                            let wait = q
+                                .iter()
+                                .map(|(ready, _)| ready.saturating_duration_since(now))
+                                .min()
+                                .unwrap_or(Duration::from_millis(10))
+                                .min(Duration::from_millis(10));
+                            let _ = pool.cv.wait_timeout(q, wait);
+                            None
+                        }
+                    };
+                    if let Some(mut job) = next
+                        && let Some(delay) = (job.run)()
+                    {
+                        if stop() {
+                            return;
+                        }
+                        let mut q = lock(&pool.queue);
+                        q.push_back((Instant::now() + delay, job));
+                        pool.cv.notify_one();
+                    }
+                }
+            })?;
+            handles.push(handle);
+        }
+        Ok(handles)
+    }
+
+    fn push(&self, job: XferJob) {
+        let mut q = lock(&self.queue);
+        q.push_back((Instant::now(), job));
+        self.cv.notify_one();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_read<A: App>(
+        &self,
+        clock: Arc<dyn Clock>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        inbox: Arc<GroupInbox<A>>,
+        transfer: Arc<PartitionTransferHandle>,
+        req_id: u64,
+        to: u16,
+        lsn: u64,
+        offset: u64,
+        len: usize,
+    ) {
+        self.push(XferJob {
+            run: Box::new(move || {
+                let now_ns = clock.now();
+                match transfer.serve_snap_chunk(to, lsn, offset, len, now_ns) {
+                    SnapReadResult::Chunk { total, bytes } => {
+                        inbox.push_snap_done(SnapDone::Read {
+                            req_id,
+                            total,
+                            bytes,
+                        });
+                        wake();
+                        None
+                    }
+                    SnapReadResult::WaitUntil(wake_ns) => {
+                        let delay_ns = wake_ns.saturating_sub(now_ns).max(100_000);
+                        Some(Duration::from_nanos(delay_ns))
+                    }
+                }
+            }),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_write<A: App>(
+        &self,
+        clock: Arc<dyn Clock>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        inbox: Arc<GroupInbox<A>>,
+        transfer: Arc<PartitionTransferHandle>,
+        job_gen: u64,
+        req_id: u64,
+        id: SnapId,
+        offset: u64,
+        bytes: Bytes,
+    ) {
+        self.push(XferJob {
+            run: Box::new(move || {
+                let now_ns = clock.now();
+                let outcome =
+                    transfer.write_snap_chunk(job_gen, id.lsn, id.total, offset, &bytes, now_ns);
+                inbox.push_snap_done(SnapDone::Written {
+                    req_id,
+                    id,
+                    outcome,
+                });
+                wake();
+                None
+            }),
+        });
+    }
+}
+
+struct GroupDiskCtx {
+    base: DiskStoreConfig,
+    effective_snapshot_every: u64,
+    stated_device_rate: Option<u64>,
+    device_dir: Arc<dyn Dir>,
+    block_cache: Arc<BlockCache>,
+    cache_tracker: Arc<SharedCacheTracker>,
+    counters: Arc<DeviceCounters>,
+    view_pool: Arc<ViewPool>,
+    device: Arc<SharedDeviceState>,
+    hub: Arc<DiskTransferHub>,
+    workers: Arc<TransferWorkerPool>,
+    clock: Arc<dyn Clock>,
+    wall_ms: u64,
+    sealing: Option<DiskStoreSealing>,
+}
+
+fn group_disk_open_error(err: DiskOpenError) -> RuntimeError {
+    match err {
+        DiskOpenError::DeviceRecordIo(e) => RuntimeError::Storage(StoreError::Io(e)),
+        DiskOpenError::Ladder(LadderError::Io(e)) => RuntimeError::Storage(StoreError::Io(e)),
+        DiskOpenError::Ladder(LadderError::SettingsMismatch(e)) => {
+            RuntimeError::Storage(StoreError::Invalid(e.to_string()))
+        }
+        DiskOpenError::Ladder(other) => {
+            RuntimeError::Storage(StoreError::Corrupt(other.to_string()))
+        }
+    }
+}
+
+fn clear_corrupt_checkpoint_metadata(state_dir: &dyn Dir) -> io::Result<()> {
+    let mut removed = false;
+    for name in state_dir.list()? {
+        if name.starts_with("seal.") || name.starts_with("intent.") || name.ends_with(".tmp") {
+            let _ = state_dir.remove(&name);
+            removed = true;
+        }
+    }
+    if removed {
+        state_dir.sync()?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn open_group_disk_standby<A: App>(
+    dctx: &GroupDiskCtx,
+    app: &Arc<A>,
+    cfg: &RuntimeConfig,
+    partition_rule: PartitionRule,
+    partition: PartitionId,
+    state_dir: Arc<dyn Dir>,
+    open: &OpenReader,
+    point: &ReadPoint,
+    base: Lsn,
+    chosen_boundaries: &[(u32, Lsn, u64)],
+    link_cfg: &TablesConfig,
+    transfer: Option<Arc<PartitionTransferHandle>>,
+    inbox: &GroupInbox<A>,
+    part: &mut PartFollowers<A>,
+    timer_factory: Option<zr_engine::TimerStoreFactory>,
+    idem_factory: Option<zr_engine::IdemStoreFactory>,
+) -> Result<(Lsn, Arc<TablesShared<A>>, PartitionTables<A>, LoaderPart<A>), RuntimeError> {
+    let failed = |error| RuntimeError::Partition { partition, error };
+    cleanup_export_dir(&*state_dir).map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+    let mut dcfg = dctx.base.clone();
+    dcfg.settings.snapshot_every = dctx.effective_snapshot_every;
+    dcfg.stated_device_rate = dctx.stated_device_rate;
+    dcfg.in_group = true;
+    dcfg.run_merges_in_step = false;
+
+    let open_once = || {
+        DiskStore::open_with_shared_tracked_and_sealing(
+            state_dir.clone(),
+            dctx.device_dir.clone(),
+            app.tables(),
+            dcfg.clone(),
+            dctx.clock.clone(),
+            dctx.wall_ms,
+            dctx.block_cache.clone(),
+            dctx.counters.clone(),
+            partition,
+            dctx.cache_tracker.clone(),
+            dctx.sealing.clone(),
+        )
+    };
+    let mut need_peer_snapshot = false;
+    let mut disk_store = match open_once() {
+        Ok(store) => store,
+        Err(DiskOpenError::Ladder(
+            LadderError::NeedsPeerRepair { .. } | LadderError::Unrecoverable { .. },
+        )) => {
+            // Preserve intact `.run` files so peer repair reuses them, remove
+            // unusable checkpoint metadata, and reopen an empty store (D376).
+            clear_corrupt_checkpoint_metadata(&*state_dir)
+                .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+            need_peer_snapshot = true;
+            open_once().map_err(group_disk_open_error)?
+        }
+        Err(err) => return Err(group_disk_open_error(err)),
+    };
+
+    let state_dir = disk_store.dir().clone();
+    let cp_lsn = disk_store.recovered_position();
+    if cp_lsn < base {
+        need_peer_snapshot = true;
+    }
+    let legacy_max = cfg.engine.effective_idem_legacy_max_records();
+    let mut standby_core = if !need_peer_snapshot && cp_lsn > Lsn::ZERO {
+        let small = disk_store.recovered_small();
+        if small.is_empty() {
+            need_peer_snapshot = true;
+            let mut c = Core::new(
+                app.clone(),
+                partition,
+                cfg.engine.idem_entries,
+                cfg.engine.idem_bytes,
+            );
+            if let Some(ref factory) = timer_factory {
+                let _ = c.set_disk_timer_wheel_factory(Arc::clone(factory));
+            }
+            if let Some(ref factory) = idem_factory {
+                let _ = c.set_ttl_idempotency_factory(Arc::clone(factory));
+            }
+            c
+        } else {
+            Core::restore_with_aux_factories(
+                app.clone(),
+                partition,
+                cfg.engine.idem_entries,
+                cfg.engine.idem_bytes,
+                cp_lsn,
+                small,
+                timer_factory.clone(),
+                idem_factory.clone(),
+            )
+            .map_err(failed)?
+        }
+    } else {
+        let mut c = Core::new(
+            app.clone(),
+            partition,
+            cfg.engine.idem_entries,
+            cfg.engine.idem_bytes,
+        );
+        if let Some(ref factory) = timer_factory {
+            let _ = c.set_disk_timer_wheel_factory(Arc::clone(factory));
+        }
+        if let Some(ref factory) = idem_factory {
+            let _ = c.set_ttl_idempotency_factory(Arc::clone(factory));
+        }
+        c
+    };
+    standby_core.set_partition_rule(partition_rule);
+    standby_core.set_idem_legacy_max_records(legacy_max);
+
+    if !need_peer_snapshot
+        && !chosen_boundaries.is_empty()
+        && standby_core
+            .check_snapshot_against(chosen_boundaries)
+            .is_err()
+    {
+        inbox.note_snapshot_discarded();
+        need_peer_snapshot = true;
+    }
+
+    let _ = disk_store.publish();
+    let _ = dctx
+        .device
+        .seed_from(disk_store.rate_monitor_mut().record_mut(), &dctx.view_pool);
+    let part_sealing = disk_store.sealing().cloned();
+    dctx.device.register_merge_partition(
+        partition,
+        state_dir.clone(),
+        disk_store.settings().clone(),
+        Arc::clone(disk_store.cache()),
+        part_sealing.clone(),
+    );
+    if let Ok(Some(prog)) = load_progress(&*state_dir, disk_store.reads())
+        && prog.seal_verified
+        && !prog.installing
+        && prog.next_offset > 0
+        && prog.next_offset < prog.announced_total
+    {
+        inbox.set_resumed_transfer_hint(prog.position, prog.next_offset);
+    }
+    if let Some(ref xfer) = transfer {
+        xfer.bind_store(&disk_store);
+    }
+    inbox.set_streaming_snapshots(true);
+    inbox.set_transfer_workers(dctx.workers.clone());
+
+    let head_disk = disk_store.disk_version();
+    let cp_disk =
+        (!disk_store.levels().kept_seals().is_empty()).then(|| disk_store.checkpoint_version());
+    let export_bytes = cfg
+        .export_bytes
+        .unwrap_or_else(|| default_export_bytes(disk_store.live_run_bytes()));
+    let residency = Arc::new(zr_engine::Residency::for_config(
+        app.tables(),
+        cfg.engine.state_table_bytes,
+    ));
+    let (link, _view_dir, _head_ver) = load::link_disk_standby(
+        residency,
+        &head_disk,
+        cp_disk.as_ref(),
+        partition,
+        state_dir,
+        dctx.view_pool.clone(),
+        export_bytes,
+        dctx.cache_tracker.clone(),
+        dctx.device.clone(),
+        disk_store.health(),
+        part_sealing,
+        link_cfg,
+    );
+    let reader = committed_reader(open, point).map_err(|e| failed(e.into()))?;
+    let mut ds = DiskStandby::new(
+        partition,
+        standby_core,
+        disk_store,
+        reader,
+        cfg,
+        dctx.clock.now(),
+    );
+    ds.configure_group(
+        partition_rule,
+        timer_factory,
+        idem_factory,
+        need_peer_snapshot,
+        transfer,
+    );
+    let newest = if need_peer_snapshot {
+        inbox.set_has_standby(true);
+        inbox.set_standby_applied(Lsn::ZERO);
+        inbox.reset_newest(Lsn::ZERO, true);
+        if cp_lsn > Lsn::ZERO {
+            inbox.request_erasure_snapshot_at(cp_lsn);
+        }
+        Lsn::ZERO
+    } else {
+        inbox.set_has_standby(true);
+        inbox.set_standby_applied(cp_lsn);
+        if cp_lsn > Lsn::ZERO {
+            let core = ds.core();
+            let rof = core.read_only_fence();
+            inbox.saved_with_fence(
+                cp_lsn,
+                core.at(),
+                core.incarnations().to_vec(),
+                (rof.current_epoch(), rof.is_fenced()),
+            );
+            cp_lsn
+        } else {
+            Lsn::ZERO
+        }
+    };
+    part.disk_standby = Some(ds);
+    part.tables = Some(link.follower);
+    Ok((newest, link.shared, link.partition, link.loader))
+}
+
 /// Live per-partition replica lifecycle controller stored once on partition 0
 /// of a replication group runtime. Holds no `Arc<Shared<A>>` so there is no
 /// reference cycle.
@@ -12734,6 +13455,7 @@ pub(crate) struct GroupControl<A: App> {
     follower_inboxes: Vec<Arc<FollowerInbox<A>>>,
     loader_inboxes: Vec<Arc<LoaderInbox<A>>>,
     tables_cfg: Option<TablesConfig>,
+    disk_ctx: Option<Arc<GroupDiskCtx>>,
     view_makers: Mutex<Vec<MakeView<A>>>,
     view_cells: Arc<[ViewCellEntry]>,
     sink_makers: Mutex<Vec<MakeSink>>,
@@ -12811,6 +13533,7 @@ fn boot_partition_store(
     dirs: &crate::storage::ReplicaDirs,
     snapshot_every: u64,
     may_format: bool,
+    use_disk_state: bool,
     tally: &Arc<AtomicDiskStats>,
 ) -> Result<BootedStore, RuntimeError> {
     let io = |e: io::Error| RuntimeError::Log {
@@ -13041,11 +13764,12 @@ fn boot_partition_store(
     let initial_batches = boot.batches.len() as u64;
     tally.started(&found);
     // Without a standby that takes snapshots, the replica keeps its whole log,
-    // and has no snapshot to send or to start from.
+    // and has no snapshot to send or to start from. Partitions using
+    // `disk_state` keep checkpoints in `state/` rather than `replica/snap/`.
     let snapshots = dirs
         .snapshots
         .as_ref()
-        .filter(|_| snapshot_every > 0)
+        .filter(|_| snapshot_every > 0 && !use_disk_state)
         .cloned();
     if let Some(dir) = &snapshots {
         store
@@ -13338,6 +14062,12 @@ impl<A: App> GroupControl<A> {
     }
 
     pub(crate) fn detach_partition_parts(&self, shared: &Shared<A>, partition: PartitionId) {
+        if let Some(ref dctx) = self.disk_ctx {
+            dctx.hub
+                .apply_sweep_hold(u64::from(partition), SweepHold::none());
+            dctx.view_pool.unregister_partition(u64::from(partition));
+            dctx.device.remove_partition(partition);
+        }
         let _ = self.follower_for(partition).give_up(partition);
         if let Some(loader) = self.loader_for(partition) {
             let _ = loader.give_up(partition);
@@ -13379,7 +14109,9 @@ impl<A: App> GroupControl<A> {
                  enabled"
             )));
         }
-        if self.tables_cfg.is_some() && (shared.cfg.snapshot_every == 0 || dirs.snapshots.is_none())
+        if self.tables_cfg.is_some()
+            && self.disk_ctx.is_none()
+            && (shared.cfg.snapshot_every == 0 || dirs.snapshots.is_none())
         {
             return Err(RuntimeError::Config(
                 "an application with tables needs a snapshot store: its standby saves the \
@@ -13501,39 +14233,86 @@ impl<A: App> GroupControl<A> {
         } else {
             None
         };
-        let newest = attach_standby(
-            &shared.app,
-            &shared.cfg,
-            shared.placement.rule(),
-            partition,
-            dirs,
-            snapshots,
-            snapshots_path,
-            stop_on_erased_fact,
-            erasure_floor,
-            open,
-            point,
-            base,
-            chosen_boundaries,
-            inbox,
-            &mut followers,
-            shared.disk_timer_wheel.map(|tw_cfg| {
+        let (newest, disk_tables) = if let (Some(dctx), Some(link_cfg)) =
+            (self.disk_ctx.as_ref(), self.tables_cfg.as_ref())
+        {
+            let Some(state_dir) = lock(&self.storage).state_dir(partition)? else {
+                return Err(RuntimeError::Config(
+                    "disk_state requires storage with per-partition state directories".to_string(),
+                ));
+            };
+            let timer_factory = shared.disk_timer_wheel.map(|tw_cfg| {
                 crate::runtime::build_timer_store_factory(
                     shared.aux_root_dir.clone(),
                     shared.clock.clone(),
                     partition,
                     tw_cfg,
                 )
-            }),
-            shared.ttl_idempotency.map(|idem_cfg| {
+            });
+            let idem_factory = shared.ttl_idempotency.map(|idem_cfg| {
                 crate::runtime::build_idem_store_factory(
                     shared.aux_root_dir.clone(),
                     shared.clock.clone(),
                     partition,
                     idem_cfg,
                 )
-            }),
-        )?;
+            });
+            let transfer = self.transfers.get(partition as usize).cloned().flatten();
+            let (newest, ts, pt, lp) = open_group_disk_standby(
+                dctx,
+                &shared.app,
+                &shared.cfg,
+                shared.placement.rule(),
+                partition,
+                state_dir,
+                open,
+                point,
+                base,
+                chosen_boundaries,
+                link_cfg,
+                transfer,
+                inbox,
+                &mut followers,
+                timer_factory,
+                idem_factory,
+            )?;
+            (newest, Some((ts, pt, lp)))
+        } else {
+            let newest = attach_standby(
+                &shared.app,
+                &shared.cfg,
+                shared.placement.rule(),
+                partition,
+                dirs,
+                snapshots,
+                snapshots_path,
+                stop_on_erased_fact,
+                erasure_floor,
+                open,
+                point,
+                base,
+                chosen_boundaries,
+                inbox,
+                &mut followers,
+                shared.disk_timer_wheel.map(|tw_cfg| {
+                    crate::runtime::build_timer_store_factory(
+                        shared.aux_root_dir.clone(),
+                        shared.clock.clone(),
+                        partition,
+                        tw_cfg,
+                    )
+                }),
+                shared.ttl_idempotency.map(|idem_cfg| {
+                    crate::runtime::build_idem_store_factory(
+                        shared.aux_root_dir.clone(),
+                        shared.clock.clone(),
+                        partition,
+                        idem_cfg,
+                    )
+                }),
+            )?;
+            (newest, None)
+        };
         if let Some(ref mut gate) = erasure_gate {
             let boot_up_to = point.get();
             gate.reconcile_boot(boot_up_to, &*shared.clock);
@@ -13552,8 +14331,9 @@ impl<A: App> GroupControl<A> {
                 inbox.request_erasure_snapshot_at(floor);
             }
         }
-        let (tables_shared, part_tables, loader_part) = if let Some(ref link_cfg) = self.tables_cfg
-        {
+        let (tables_shared, part_tables, loader_part) = if let Some((ts, pt, lp)) = disk_tables {
+            (Some(ts), Some(pt), Some(lp))
+        } else if let Some(ref link_cfg) = self.tables_cfg {
             let Some(standby) = followers.replica.as_ref() else {
                 return Err(RuntimeError::Config(
                     "an application with tables needs a snapshot store: its standby saves the \
@@ -13856,6 +14636,7 @@ impl<A: App> GroupControl<A> {
             &dirs,
             shared.cfg.snapshot_every,
             format,
+            self.disk_ctx.is_some(),
             &tally,
         )? {
             BootedStore::Active(active) => *active,
@@ -16510,6 +17291,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         mut hooks,
         clone_hooks,
         mut views,
+        state_views,
         mut sinks,
         mut blobs,
         clock,
@@ -16532,6 +17314,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         disk_timer_wheel,
         ttl_idempotency,
         aux_root_dir,
+        disk_state_sealing,
     } = s;
     for addr in &group.addresses {
         if !valid_address(&addr.address) {
@@ -16711,14 +17494,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let mut any_has_data = false;
     let mut blob_parts: Vec<(PartitionId, Lsn, bool, Option<Lsn>, BootBlobMeta)> = Vec::new();
     let mut boot_retired_blobs: Vec<(PartitionId, GroupArea)> = Vec::new();
-    let transfers: Vec<Option<Arc<PartitionTransferHandle>>> = (0..cfg.partitions)
-        .map(|p| {
-            group
-                .transfer_hub
-                .as_ref()
-                .map(|hub| PartitionTransferHandle::new(u64::from(p), hub.clone()))
-        })
-        .collect();
     let archives_published: Arc<[Mutex<Option<Arc<ArchivePublished>>>]> = (0..cfg.partitions)
         .map(|_| Mutex::new(None))
         .collect::<Vec<_>>()
@@ -16748,6 +17523,137 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             rc.max_batches, cfg.snapshot_every
         )));
     }
+    if !app.tables().is_empty()
+        && let Some(dc) = &cfg.disk_state
+    {
+        let snap_every = cfg.effective_disk_snapshot_every(dc);
+        if let Err(why) =
+            zr_state::checkpoint::check_disk_log_room(max_batches, snap_every, dc.l0_max, 1)
+        {
+            return Err(RuntimeError::Config(why));
+        }
+    }
+    let disk_ctx: Option<Arc<GroupDiskCtx>> = if !app.tables().is_empty()
+        && let Some(base_disk_cfg) = &cfg.disk_state
+    {
+        let Some(device_dir) = storage.state_device_dir()? else {
+            return Err(RuntimeError::Config(
+                "disk_state requires storage with a state device directory".to_string(),
+            ));
+        };
+        let effective_snapshot_every = cfg.effective_disk_snapshot_every(base_disk_cfg);
+        let stated_device_rate = base_disk_cfg.stated_device_rate.or(cfg.device_rate);
+        let init_limit = base_disk_cfg
+            .block_cache_bytes
+            .unwrap_or(1 << 30)
+            .min(base_disk_cfg.cache_account_bytes)
+            .max(base_disk_cfg.settings.block_size.max(1) as u64);
+        let block_cache = Arc::new(BlockCache::new(
+            init_limit,
+            base_disk_cfg.cache_shards.max(1),
+        ));
+        let cache_tracker = Arc::new(SharedCacheTracker::new());
+        let counters = Arc::new(DeviceCounters::default());
+        let wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let init_rate = stated_device_rate.unwrap_or(PROVISIONAL_RATE_CAP_BPS);
+        let view_pool = Arc::new(ViewPool::for_device_rate(init_rate, cfg.view_pool_bytes));
+        let seed_record = DeviceRecord {
+            rate: init_rate,
+            source: if stated_device_rate.is_some() {
+                RateSource::Stated
+            } else {
+                RateSource::Measured {
+                    window_ms: 1000,
+                    run_ms: 1000,
+                }
+            },
+            found_ms: wall_ms,
+            provisional: stated_device_rate.is_none(),
+            background_bytes: 0,
+            lowered: 0,
+            lowered_ms: 0,
+        };
+        let device = SharedDeviceState::with_scrubber(
+            seed_record,
+            cfg.scrub_rate,
+            cfg.scrub_interval,
+            base_disk_cfg.reads(),
+            counters.clone(),
+        );
+        let kept_cores =
+            zr_io::thread::allowed_cores().and_then(|allowed| cfg.unpinned_cores(Some(&allowed)));
+        device
+            .start_merge_pool(
+                base_disk_cfg.explicit_merge_threads,
+                kept_cores,
+                base_disk_cfg.settings.piece_bytes,
+                base_disk_cfg.reads(),
+                counters.clone(),
+                base_disk_cfg.adopt_existing,
+            )
+            .map_err(RuntimeError::Thread)?;
+        let hub = if let Some(existing) = group.transfer_hub.clone() {
+            existing
+        } else {
+            let (free_bytes, reserves_bytes) = match storage.free_bytes() {
+                Some(free) => (free, base_disk_cfg.log_reserve_bytes),
+                None => (u64::MAX / 2, 0),
+            };
+            let ledger = Arc::new(DiskRoomLedger::new(free_bytes, reserves_bytes));
+            let xfer_cfg = DeviceTransferConfig {
+                device_rate_bps: stated_device_rate.unwrap_or(DEFAULT_DEVICE_RATE_BPS),
+                lowered_rate_bps: 0,
+                link_bps: DEFAULT_LINK_RATE_BPS,
+                log_shares_device: base_disk_cfg.log_shares_device,
+                piece_bytes: base_disk_cfg.settings.piece_bytes.max(1),
+                queue_time_ns: zr_state::transfer::DEFAULT_TRANSFER_QUEUE_TIME_NS,
+                reserves_bytes,
+            };
+            if let Some(pool) = device.merge_pool() {
+                DiskTransferHub::with_sweep_sink(xfer_cfg, ledger, pool)
+            } else {
+                DiskTransferHub::with_ledger(xfer_cfg, ledger)
+            }
+        };
+        Some(Arc::new(GroupDiskCtx {
+            base: base_disk_cfg.clone(),
+            effective_snapshot_every,
+            stated_device_rate,
+            device_dir,
+            block_cache,
+            cache_tracker,
+            counters,
+            view_pool,
+            device,
+            hub,
+            workers: TransferWorkerPool::new(),
+            clock: clock.clone(),
+            wall_ms,
+            sealing: disk_state_sealing,
+        }))
+    } else {
+        None
+    };
+    let state_view_resources = crate::runtime::build_state_view_resources(
+        &cfg,
+        disk_ctx.as_ref().map(|d| &d.block_cache),
+        !state_views.is_empty(),
+        &clock,
+    );
+    crate::runtime::bind_state_views(&mut views, state_views, state_view_resources.as_ref());
+    let effective_hub = disk_ctx
+        .as_ref()
+        .map(|d| d.hub.clone())
+        .or_else(|| group.transfer_hub.clone());
+    let transfers: Vec<Option<Arc<PartitionTransferHandle>>> = (0..cfg.partitions)
+        .map(|p| {
+            effective_hub
+                .as_ref()
+                .map(|hub| PartitionTransferHandle::new(u64::from(p), hub.clone()))
+        })
+        .collect();
     let mut initial_active = vec![true; cfg.partitions as usize];
     if let Some(ref only) = group.initial_partitions {
         initial_active.fill(false);
@@ -16971,6 +17877,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 &dirs,
                 cfg.snapshot_every,
                 eff_group.new_group,
+                disk_ctx.is_some(),
                 &tally,
             )? {
                 BootedStore::Active(active) => *active,
@@ -17210,6 +18117,15 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             let next_placement_check_at =
                                 started.saturating_add(gossip_digest_interval);
                             let (drr, priority_admission) = build_staging_queues(&shared);
+                            let mut replica = replica;
+                            replica.set_record_events(shared.event_sink.is_some());
+                            if replica.counters().distrusted_logs > 0 {
+                                shared.emit_event(
+                                    EventLevel::Error,
+                                    Some(partition),
+                                    EventKind::DistrustedLogAtOpen,
+                                );
+                            }
                             let part = GroupPart {
                                 id: partition,
                                 shared,
@@ -17236,6 +18152,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                                 want_core_wait: None,
                                 peers: VecDeque::new(),
                                 dones: VecDeque::new(),
+                                snap_dones: VecDeque::new(),
+                                snap_ops_buf: Vec::new(),
+                                streaming_enabled: false,
                                 touched: Vec::new(),
                                 current: None,
                                 taken: 0,
@@ -17436,39 +18355,86 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             } else {
                 None
             };
-            let newest = attach_standby(
-                &app,
-                &cfg,
-                placement.rule(),
-                partition,
-                &dirs,
-                snapshots,
-                snapshots_path,
-                stop_on_erased_fact,
-                erasure_floor,
-                &open,
-                &point,
-                base,
-                &committed_boundaries,
-                &inbox,
-                &mut part,
-                disk_timer_wheel.map(|tw_cfg| {
-                    crate::runtime::build_timer_store_factory(
-                        aux_root_dir.clone(),
-                        clock.clone(),
+            let (newest, disk_tables) =
+                if let (Some(dctx), Some(link_cfg)) = (disk_ctx.as_ref(), link_cfg.as_ref()) {
+                    let Some(state_dir) = storage.state_dir(partition)? else {
+                        return Err(RuntimeError::Config(
+                            "disk_state requires storage with per-partition state directories"
+                                .to_string(),
+                        ));
+                    };
+                    let timer_factory = disk_timer_wheel.map(|tw_cfg| {
+                        crate::runtime::build_timer_store_factory(
+                            aux_root_dir.clone(),
+                            clock.clone(),
+                            partition,
+                            tw_cfg,
+                        )
+                    });
+                    let idem_factory = ttl_idempotency.map(|idem_cfg| {
+                        crate::runtime::build_idem_store_factory(
+                            aux_root_dir.clone(),
+                            clock.clone(),
+                            partition,
+                            idem_cfg,
+                        )
+                    });
+                    let transfer = transfers[partition as usize].clone();
+                    let (newest, ts, pt, lp) = open_group_disk_standby(
+                        dctx,
+                        &app,
+                        &cfg,
+                        placement.rule(),
                         partition,
-                        tw_cfg,
-                    )
-                }),
-                ttl_idempotency.map(|idem_cfg| {
-                    crate::runtime::build_idem_store_factory(
-                        aux_root_dir.clone(),
-                        clock.clone(),
+                        state_dir,
+                        &open,
+                        &point,
+                        base,
+                        &committed_boundaries,
+                        link_cfg,
+                        transfer,
+                        &inbox,
+                        &mut part,
+                        timer_factory,
+                        idem_factory,
+                    )?;
+                    (newest, Some((ts, pt, lp)))
+                } else {
+                    let newest = attach_standby(
+                        &app,
+                        &cfg,
+                        placement.rule(),
                         partition,
-                        idem_cfg,
-                    )
-                }),
-            )?;
+                        &dirs,
+                        snapshots,
+                        snapshots_path,
+                        stop_on_erased_fact,
+                        erasure_floor,
+                        &open,
+                        &point,
+                        base,
+                        &committed_boundaries,
+                        &inbox,
+                        &mut part,
+                        disk_timer_wheel.map(|tw_cfg| {
+                            crate::runtime::build_timer_store_factory(
+                                aux_root_dir.clone(),
+                                clock.clone(),
+                                partition,
+                                tw_cfg,
+                            )
+                        }),
+                        ttl_idempotency.map(|idem_cfg| {
+                            crate::runtime::build_idem_store_factory(
+                                aux_root_dir.clone(),
+                                clock.clone(),
+                                partition,
+                                idem_cfg,
+                            )
+                        }),
+                    )?;
+                    (newest, None)
+                };
             if let Some(ref mut gate) = erasure_gate {
                 let boot_up_to = blob_meta.commit.min(point.get());
                 gate.reconcile_boot(blob_meta.commit, &*clock);
@@ -17483,7 +18449,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     inbox.request_erasure_snapshot_at(floor);
                 }
             }
-            let (tables_shared, part_tables, loader_part) = if let Some(link_cfg) = &link_cfg {
+            let (tables_shared, part_tables, loader_part) = if let Some((ts, pt, lp)) = disk_tables
+            {
+                (Some(ts), Some(pt), Some(lp))
+            } else if let Some(link_cfg) = &link_cfg {
                 let Some(standby) = part.replica.as_ref() else {
                     return Err(RuntimeError::Config(
                         "an application with tables needs a snapshot store: its standby saves the \
@@ -18046,6 +19015,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         follower_inboxes: follower_inboxes.clone(),
         loader_inboxes: loader_inboxes.clone(),
         tables_cfg: link_cfg,
+        disk_ctx: disk_ctx.clone(),
         view_makers: Mutex::new(views),
         view_cells: view_cells.clone(),
         sink_makers: Mutex::new(sinks),
@@ -18058,7 +19028,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         staging,
         archives: archives_published,
         archive_worker: archive_worker.clone(),
-        transfer_hub: group.transfer_hub.clone(),
+        transfer_hub: effective_hub,
         transfers,
         join_lock: Mutex::new(()),
         slots: slot_controls,
@@ -18114,9 +19084,30 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         disk_timer_wheel,
         ttl_idempotency,
         aux_root_dir,
+        disk_device: {
+            let cell = OnceLock::new();
+            if let Some(ref dctx) = disk_ctx {
+                let _ = cell.set(dctx.device.clone());
+            }
+            cell
+        },
+        view_pool: {
+            let cell = OnceLock::new();
+            if let Some(ref dctx) = disk_ctx {
+                let _ = cell.set(dctx.view_pool.clone());
+            }
+            cell
+        },
+        state_view_resources,
+        node_id: Some(u64::from(group.me)),
+        event_sink: cfg.event_sink.as_arc().cloned(),
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });
+    shared.bind_part_event_sinks();
+    if let Some(sink) = &shared.event_sink {
+        links.set_event_sink(u64::from(group.me), sink.clone());
+    }
     let admin_queue = Arc::new(AdminQueue::new());
     {
         let weak_shared = Arc::downgrade(&shared);
@@ -18174,6 +19165,19 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         inbox.set_thread(handle.thread().clone());
         runtime.workers.push(handle);
     }
+    if let Some(ref dctx) = disk_ctx {
+        let weak_shared = Arc::downgrade(&shared);
+        let stop_check: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            weak_shared
+                .upgrade()
+                .is_none_or(|s| s.workers_stop.load(Ordering::Acquire))
+        });
+        let xfer_handles = dctx
+            .workers
+            .spawn(&runtime.lease, stop_check)
+            .map_err(thread)?;
+        runtime.workers.extend(xfer_handles);
+    }
     for launch in active_launches {
         let ActiveLaunch {
             id,
@@ -18219,6 +19223,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 let last_commit = u.replica.commit();
                 let last_committed_boundaries = u.replica.committed_boundaries();
                 let (drr, priority_admission) = build_staging_queues(&shared);
+                u.replica.set_record_events(shared.event_sink.is_some());
+                if u.replica.counters().distrusted_logs > 0 {
+                    shared.emit_event(EventLevel::Error, Some(id), EventKind::DistrustedLogAtOpen);
+                }
                 let part = GroupPart {
                     id,
                     shared: shared.clone(),
@@ -18245,6 +19253,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     want_core_wait: None,
                     peers: VecDeque::new(),
                     dones: VecDeque::new(),
+                    snap_dones: VecDeque::new(),
+                    snap_ops_buf: Vec::new(),
+                    streaming_enabled: false,
                     touched: Vec::new(),
                     current: None,
                     taken: 0,
@@ -18365,7 +19376,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     let Some(shared) = shared_weak.upgrade() else {
                         return Err(MembershipError::ShuttingDown);
                     };
-                    control_for_admin.execute(&shared, cmd)
+                    let meta = shared.event_sink.as_ref().map(|_| admin_command_meta(&cmd));
+                    let res = control_for_admin.execute(&shared, cmd);
+                    if let Some((partition, action, target_node)) = meta {
+                        emit_admin_command_event(&shared, partition, action, target_node, &res);
+                    }
+                    res
                 });
             })
             .map_err(thread)?;
@@ -18446,6 +19462,7 @@ pub(crate) fn answer_copy<A: App>(
     shared: &Shared<A>,
     partition: PartitionId,
     standby: Option<&mut Standby<A>>,
+    disk_standby: Option<&mut DiskStandby<A>>,
     tables: Option<&mut FollowerTables<A>>,
 ) -> bool {
     let part = &shared.parts[partition as usize];
@@ -18457,79 +19474,291 @@ pub(crate) fn answer_copy<A: App>(
     };
     let has_tables = !shared.app.tables().is_empty();
     let mut moved = false;
-    let outcome = match standby {
-        None if has_tables => CopyOutcome::Failed(
-            "the standby of an application with tables is no longer running".to_string(),
-        ),
-        None => CopyOutcome::None,
-        Some(standby) => {
-            if inbox.boundaries_gen() > 0 {
-                let chosen = inbox.boundaries();
-                if !chosen.is_empty() && standby.core().check_snapshot_against(&chosen).is_err() {
-                    // Wait for the follower's boundary sync to discard and rebuild the
-                    // stale standby rather than handing a pre-boundary copy to a primary.
-                    return false;
+    let mut disk_version: Option<Arc<DiskVersion>> = None;
+    let outcome = if let Some(ds) = disk_standby {
+        if ds.need_peer_snapshot() {
+            return false;
+        }
+        if inbox.boundaries_gen() > 0 {
+            let chosen = inbox.boundaries();
+            if !chosen.is_empty() && ds.core().check_snapshot_against(&chosen).is_err() {
+                return false;
+            }
+        }
+        for _ in 0..COPY_STEPS {
+            if ds.applied() >= at {
+                break;
+            }
+            let (applied_any, fatal, log_err) = ds.apply_batch_for_copy();
+            if applied_any {
+                moved = true;
+            }
+            if fatal.is_some() || log_err.is_some() || !applied_any {
+                break;
+            }
+        }
+        let applied = ds.applied();
+        if applied < at {
+            return moved;
+        }
+        if applied == at {
+            struct DuplicatingGuard<'a, A: App>(&'a GroupInbox<A>);
+            impl<A: App> Drop for DuplicatingGuard<'_, A> {
+                fn drop(&mut self) {
+                    self.0.duplicating_core.store(false, Ordering::Release);
                 }
             }
-            for _ in 0..COPY_STEPS {
-                if standby.core().applied() >= at {
-                    break;
+            inbox.duplicating_core.store(true, Ordering::Release);
+            let _dup_guard = DuplicatingGuard(inbox);
+            let _ = ds.store_mut().publish();
+            ds.clear_dirty_version();
+            let view_dir = tables
+                .as_deref()
+                .and_then(|t| t.disk_link().map(|l| l.view_dir.clone()));
+            match ds.duplicate_core() {
+                Ok(core) => {
+                    let ver = match view_dir {
+                        Some(dir) => {
+                            let dir_dyn: Arc<dyn Dir> = dir;
+                            Arc::new(ds.store_mut().disk_version().with_dir(dir_dyn))
+                        }
+                        None => ds.store_mut().disk_version(),
+                    };
+                    if let Some(tables) = tables {
+                        tables.slot_or_note_disk(ver.clone());
+                    }
+                    disk_version = Some(ver);
+                    CopyOutcome::Core(Box::new(core))
                 }
-                if standby.is_poisoned() {
-                    // Never copied. The follower's own round gives it up.
+                Err(why) => CopyOutcome::Failed(why),
+            }
+        } else {
+            CopyOutcome::None
+        }
+    } else {
+        match standby {
+            None if has_tables => CopyOutcome::Failed(
+                "the standby of an application with tables is no longer running".to_string(),
+            ),
+            None => CopyOutcome::None,
+            Some(standby) => {
+                if inbox.boundaries_gen() > 0 {
+                    let chosen = inbox.boundaries();
+                    if !chosen.is_empty() && standby.core().check_snapshot_against(&chosen).is_err()
+                    {
+                        // Wait for the follower's boundary sync to discard and rebuild the
+                        // stale standby rather than handing a pre-boundary copy to a primary.
+                        return false;
+                    }
+                }
+                for _ in 0..COPY_STEPS {
+                    if standby.core().applied() >= at {
+                        break;
+                    }
+                    if standby.is_poisoned() {
+                        // Never copied. The follower's own round gives it up.
+                        return moved;
+                    }
+                    match standby.step() {
+                        Ok(true) => moved = true,
+                        // A failure is noted, and tried again, by the
+                        // follower's own round.
+                        Ok(false) | Err(_) => break,
+                    }
+                }
+                let applied = standby.core().applied();
+                if applied < at {
+                    // The rest is read in the next round.
                     return moved;
                 }
-                match standby.step() {
-                    Ok(true) => moved = true,
-                    // A failure is noted, and tried again, by the
-                    // follower's own round.
-                    Ok(false) | Err(_) => break,
-                }
-            }
-            let applied = standby.core().applied();
-            if applied < at {
-                // The rest is read in the next round.
-                return moved;
-            }
-            if applied == at {
-                struct DuplicatingGuard<'a, A: App>(&'a GroupInbox<A>);
-                impl<A: App> Drop for DuplicatingGuard<'_, A> {
-                    fn drop(&mut self) {
-                        self.0.duplicating_core.store(false, Ordering::Release);
-                    }
-                }
-                inbox.duplicating_core.store(true, Ordering::Release);
-                let _dup_guard = DuplicatingGuard(inbox);
-                match standby.core().duplicate() {
-                    Ok(Some(core)) => {
-                        // Duplicating published the standby's store at `at`
-                        // and cleared its dirty flag: place that version in
-                        // the loader's slot before waking the partition so
-                        // the engine's first loads never read below R.
-                        if let (Some(tables), Some(version)) = (tables, core.tables_version()) {
-                            tables.slot_or_note(version);
+                if applied == at {
+                    struct DuplicatingGuard<'a, A: App>(&'a GroupInbox<A>);
+                    impl<A: App> Drop for DuplicatingGuard<'_, A> {
+                        fn drop(&mut self) {
+                            self.0.duplicating_core.store(false, Ordering::Release);
                         }
-                        CopyOutcome::Core(Box::new(core))
                     }
-                    Ok(None) if has_tables => CopyOutcome::Failed(
-                        "an application with tables must support snapshots so its standby can be \
-                         copied at the head"
-                            .to_string(),
-                    ),
-                    Ok(None) => CopyOutcome::None,
-                    Err(e) if has_tables => CopyOutcome::Failed(e.to_string()),
-                    Err(_) => CopyOutcome::None,
+                    inbox.duplicating_core.store(true, Ordering::Release);
+                    let _dup_guard = DuplicatingGuard(inbox);
+                    match standby.core().duplicate() {
+                        Ok(Some(core)) => {
+                            // Duplicating published the standby's store at `at`
+                            // and cleared its dirty flag: place that version in
+                            // the loader's slot before waking the partition so
+                            // the engine's first loads never read below R.
+                            if let (Some(tables), Some(version)) = (tables, core.tables_version()) {
+                                tables.slot_or_note(version);
+                            }
+                            CopyOutcome::Core(Box::new(core))
+                        }
+                        Ok(None) if has_tables => CopyOutcome::Failed(
+                            "an application with tables must support snapshots so its standby can \
+                             be copied at the head"
+                                .to_string(),
+                        ),
+                        Ok(None) => CopyOutcome::None,
+                        Err(e) if has_tables => CopyOutcome::Failed(e.to_string()),
+                        Err(_) => CopyOutcome::None,
+                    }
+                } else {
+                    // Asked for before the standby got where it is: the
+                    // partition has asked again since, or will not want it.
+                    CopyOutcome::None
                 }
-            } else {
-                // Asked for before the standby got where it is: the
-                // partition has asked again since, or will not want it.
-                CopyOutcome::None
             }
         }
     };
-    inbox.answer(Copied { at, outcome });
+    inbox.answer(Copied {
+        at,
+        outcome,
+        disk_version,
+    });
     part.wake();
     true
+}
+
+const fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Primary => "primary",
+        Role::Backup => "backup",
+        Role::ViewChange => "view_change",
+        Role::Recovering => "recovering",
+        Role::Stopped => "stopped",
+    }
+}
+
+fn emit_replica_event<A: App>(shared: &Shared<A>, partition: PartitionId, ev: ReplicaEvent) {
+    match ev {
+        ReplicaEvent::BatchDamaged {
+            first_lsn,
+            last_lsn,
+            reason,
+        } => shared.emit_event(
+            EventLevel::Warn,
+            Some(partition),
+            EventKind::BatchDamaged {
+                first_lsn,
+                last_lsn,
+                reason,
+            },
+        ),
+        ReplicaEvent::BatchRepaired {
+            first_lsn,
+            last_lsn,
+            view,
+            from_peer,
+        } => shared.emit_event(
+            EventLevel::Warn,
+            Some(partition),
+            EventKind::BatchRepaired {
+                first_lsn,
+                last_lsn,
+                view,
+                from_peer: from_peer.map(u64::from),
+            },
+        ),
+        ReplicaEvent::PrimarySteppedDown { view, reason } => shared.emit_event(
+            EventLevel::Warn,
+            Some(partition),
+            EventKind::PrimarySteppedDown { view, reason },
+        ),
+        ReplicaEvent::DistrustedLogAtOpen => shared.emit_event(
+            EventLevel::Error,
+            Some(partition),
+            EventKind::DistrustedLogAtOpen,
+        ),
+        ReplicaEvent::ProtocolAnomaly { site } => shared.emit_event(
+            EventLevel::Warn,
+            Some(partition),
+            EventKind::ProtocolAnomaly { site },
+        ),
+        _ => {}
+    }
+}
+
+fn admin_command_meta(cmd: &AdminCommand) -> (Option<PartitionId>, &'static str, Option<u64>) {
+    match cmd {
+        AdminCommand::Join { partition, .. } => (Some(*partition), "join", None),
+        AdminCommand::Change {
+            partition, change, ..
+        } => {
+            let (action, target) = match change {
+                MemberChange::Add(m) => ("add", Some(u64::from(m.node))),
+                MemberChange::Remove { node, .. } => ("remove", Some(u64::from(*node))),
+                MemberChange::Replace { new, .. } => ("replace", Some(u64::from(new.node))),
+                MemberChange::NewAddress { node, .. } => ("addresses", Some(u64::from(*node))),
+            };
+            (Some(*partition), action, target)
+        }
+        AdminCommand::DropChange { partition, .. } => (Some(*partition), "drop_change", None),
+        AdminCommand::DropPartition { partition, .. } => (Some(*partition), "drop_partition", None),
+        AdminCommand::Forget { partition } => (Some(*partition), "forget", None),
+        AdminCommand::ForgetForced { partition } => (Some(*partition), "forget_forced", None),
+        AdminCommand::NewGroup { partition, .. } => (Some(*partition), "new_group", None),
+        AdminCommand::TransferLeadership { partition, target } => (
+            Some(*partition),
+            "transfer_leadership",
+            Some(u64::from(*target)),
+        ),
+        AdminCommand::RebuildView { partition, .. } => (Some(*partition), "rebuild_view", None),
+        AdminCommand::FenceReadOnly { partition, .. } => (*partition, "fence_read_only", None),
+        AdminCommand::UnfenceReadOnly { partition, .. } => (*partition, "unfence_read_only", None),
+        AdminCommand::AcceptLoss { partition } => (Some(*partition), "accept_loss", None),
+    }
+}
+
+fn emit_admin_command_event<A: App>(
+    shared: &Shared<A>,
+    partition: Option<PartitionId>,
+    action: &'static str,
+    target_node: Option<u64>,
+    res: &Result<AdminOutcome, MembershipError>,
+) {
+    match res {
+        Ok(outcome) => {
+            let (epoch, detail) = match outcome {
+                AdminOutcome::Joined(_) => (None, "joined"),
+                AdminOutcome::Changed(ChangeAccepted::Done) => (None, "done"),
+                AdminOutcome::Changed(ChangeAccepted::UnderWay) => (None, "under_way"),
+                AdminOutcome::DroppedChange(true) => (None, "dropped"),
+                AdminOutcome::DroppedChange(false) => (None, "none_pending"),
+                AdminOutcome::DroppedPartition(true) => (None, "dropped"),
+                AdminOutcome::DroppedPartition(false) => (None, "not_present"),
+                AdminOutcome::Forgotten(_) => (None, "forgotten"),
+                AdminOutcome::Formed(f) => (Some(f.epoch), "formed"),
+                AdminOutcome::TransferredLeadership { .. } => (None, "transferred"),
+                AdminOutcome::RebuiltView(_) => (None, "rebuilt"),
+                AdminOutcome::FencedReadOnly { .. } => (None, "fenced"),
+                AdminOutcome::UnfencedReadOnly { .. } => (None, "unfenced"),
+                AdminOutcome::AcceptedLoss(_) => (None, "accepted_loss"),
+            };
+            shared.emit_event(
+                EventLevel::Info,
+                partition,
+                EventKind::MembershipChange {
+                    action,
+                    target_node,
+                    epoch,
+                    accepted: true,
+                    detail,
+                },
+            );
+        }
+        Err(err) => {
+            let detail = err.to_string();
+            shared.emit_event(
+                EventLevel::Warn,
+                partition,
+                EventKind::MembershipChange {
+                    action,
+                    target_node,
+                    epoch: None,
+                    accepted: false,
+                    detail: &detail,
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -19035,6 +20264,7 @@ mod tests {
         inbox.answer(Copied {
             at: Lsn(3),
             outcome: CopyOutcome::None,
+            disk_version: None,
         });
         assert!(inbox.has_any());
         let answer = inbox.take_answer().expect("answer present");
@@ -20467,7 +21697,7 @@ mod tests {
         format: bool,
         tally: &Arc<AtomicDiskStats>,
     ) -> ActiveBoot {
-        match boot_partition_store(0, group, dirs, 0, format, tally).unwrap() {
+        match boot_partition_store(0, group, dirs, 0, format, false, tally).unwrap() {
             BootedStore::Active(active) => *active,
             BootedStore::Retired { .. } => panic!("the replica is retired"),
         }

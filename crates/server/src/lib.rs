@@ -114,6 +114,12 @@ pub use zr_base::{Histogram, Latency};
 pub use zr_gateway::{
     ChangeRefusal, Changed, Check, CheckCtx, Checks, Ends, Limits, Lineup, Refused, Slot, Verdict,
 };
+pub use zr_runtime::{
+    BlobSummary, DEFAULT_LOG_QUEUE_CAPACITY, EventKind, EventLevel, EventSink, EventSinkHandle,
+    LogEventSink, LogFormat, NoopEventSink, OperationalEvent, REDACTED, REFUSAL_RATE_LIMIT_PER_SEC,
+    current_timestamp_ns, format_rfc3339_utc_micros, redact_bearer_principal, redact_blob_kind,
+    redact_secret,
+};
 #[cfg(feature = "latency-breakdown")]
 pub use zr_runtime::{
     BreakdownHistogram, LatencyBreakdown, RequestStamps, STEP_COUNT, STEP_NAMES, StepLatency,

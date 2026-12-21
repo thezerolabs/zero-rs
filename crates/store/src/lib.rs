@@ -47,7 +47,8 @@ pub mod view;
 pub use dview::{
     BackupRecord, BackupResult, BackupTicket, CheckFileKind, CheckFinding, CheckReport,
     DiskViewConfig, DiskViewHandle, DiskViewStats, DiskViewStore, LogAnchor, LogOracle,
-    LogPositionConfirmation, PEER_AHEAD_GUIDANCE, RestorePath, RestoreReport, StaticLogOracle,
+    LogPositionConfirmation, PEER_AHEAD_GUIDANCE, RestorePath, RestoreReport, StateViewResources,
+    StaticLogOracle,
 };
 pub use mem::{MemSnapshotStore, MemViewStore};
 pub use snapshot::{

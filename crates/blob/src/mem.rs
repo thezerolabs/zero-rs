@@ -453,13 +453,32 @@ impl BlobStore for MemBlobStore {
         blobs: &[BlobRef],
         out: &mut Vec<BlobPin>,
     ) -> Result<(), StoreError> {
+        self.pin_batch_for_keys(partition, &[(placement_key, blobs)], out)
+    }
+
+    fn pin_batch_for_keys(
+        &mut self,
+        partition: PartitionId,
+        groups: &[(&[u8], &[BlobRef])],
+        out: &mut Vec<BlobPin>,
+    ) -> Result<(), StoreError> {
+        for &(placement_key, blobs) in groups {
+            if !blobs.is_empty() && u16::try_from(placement_key.len()).is_err() {
+                return Err(StoreError::Invalid(format!(
+                    "placement key length {} exceeds u16::MAX for blob pin record",
+                    placement_key.len()
+                )));
+            }
+        }
         let mut state = self.lock();
-        let start = out.len();
-        state.pin(blobs, out);
-        for (blob, found) in blobs.iter().zip(&out[start..]) {
-            if matches!(found, BlobPin::Pinned | BlobPin::Kept) {
-                state.pin_keys.insert(partition, placement_key, *blob)?;
-                state.released.remove(blob);
+        for &(placement_key, blobs) in groups {
+            let start = out.len();
+            state.pin(blobs, out);
+            for (blob, found) in blobs.iter().zip(&out[start..]) {
+                if matches!(found, BlobPin::Pinned | BlobPin::Kept) {
+                    state.pin_keys.insert(partition, placement_key, *blob)?;
+                    state.released.remove(blob);
+                }
             }
         }
         Ok(())

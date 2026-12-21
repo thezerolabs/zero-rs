@@ -4115,7 +4115,17 @@ fn corrupt_blob_on_group_replica_is_quarantined_and_repaired_without_stopping_bl
             })
     });
     let health = nodes[damaged_peer].as_ref().unwrap().health();
-    assert_eq!(health.blob_damage, 2, "{health:?}");
+    assert!(health.blob_damage >= 2, "{health:?}");
+    let serve_unit = format!("{}:{}", blob_serve.hex(), blob_serve.len);
+    let client_unit = format!("{}:{}", blob_client.hex(), blob_client.len);
+    assert!(
+        health.last_blob_damage.iter().any(|d| d.unit == serve_unit)
+            && health
+                .last_blob_damage
+                .iter()
+                .any(|d| d.unit == client_unit),
+        "expected both damaged blobs in last_blob_damage: {health:?}"
+    );
     assert!(health.blob_workers.is_empty(), "{health:?}");
     assert!(
         disks[damaged_peer]

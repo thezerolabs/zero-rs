@@ -21,6 +21,7 @@ use crate::blob::{BlobJob, BlobShared, PastBytes, too_large};
 use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs, share_for};
+use crate::events::{EventKind, EventLevel, EventSink, OperationalEvent};
 use crate::follow::FollowerLagTable;
 use crate::group::{GroupControl, GroupInbox};
 use crate::load::TablesShared;
@@ -155,6 +156,10 @@ pub(crate) struct PartShared<A: App> {
     /// Lock-free published read-only fence state and control submission slot
     /// for this partition.
     pub(crate) fence: FenceSlot,
+    /// Optional structured event sink metadata (`(node_id, partition, sink)`),
+    /// populated once when an event sink is attached so partition stops emit
+    /// [`EventKind::ComponentStopped`] from every caller.
+    pub(crate) event_sink: OnceLock<(Option<u64>, u32, Arc<dyn EventSink>)>,
 }
 
 impl<A: App> PartShared<A> {
@@ -198,6 +203,7 @@ impl<A: App> PartShared<A> {
             resident_port: Mutex::new(ResidentPortSlot::Unallocated),
             path_counts: CachePadded::default(),
             fence: FenceSlot::new(),
+            event_sink: OnceLock::new(),
         }
     }
 
@@ -254,17 +260,36 @@ impl<A: App> PartShared<A> {
     /// Records why the partition stopped. A thread left running at shutdown
     /// is told of first, and stays told.
     pub(crate) fn report_stop(&self, reason: String) {
-        let mut held = self
-            .reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Under the lock that the note of a thread left is written under:
-        // whichever comes first, neither is lost.
-        *held = Some(match held.take() {
-            Some(note) if self.is_left() => format!("{note}; {reason}"),
-            _ => reason,
-        });
+        let event_reason = {
+            let mut held = self
+                .reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Under the lock that the note of a thread left is written under:
+            // whichever comes first, neither is lost.
+            let combined = match held.take() {
+                Some(note) if self.is_left() => format!("{note}; {reason}"),
+                _ => reason,
+            };
+            let copy = self.event_sink.get().map(|_| combined.clone());
+            *held = Some(combined);
+            copy
+        };
         self.stopped.store(true, Ordering::SeqCst);
+        if let (Some((node_id, partition, sink)), Some(reason)) =
+            (self.event_sink.get(), event_reason.as_deref())
+        {
+            sink.emit(&OperationalEvent::now(
+                EventLevel::Error,
+                *node_id,
+                Some(*partition),
+                EventKind::ComponentStopped {
+                    component: "partition",
+                    id: Some(*partition),
+                    reason,
+                },
+            ));
+        }
     }
 
     /// Records a setting the system refused, for health.
@@ -983,6 +1008,53 @@ pub(crate) struct Shared<A: App> {
     pub(crate) ttl_idempotency: Option<zr_engine::TtlIdemConfig>,
     /// Root directory handle used to open auxiliary spill stores, when available.
     pub(crate) aux_root_dir: Option<Arc<dyn zr_io::Dir>>,
+    /// Node-wide disk-state device coordinator (set even when 0 group partitions
+    /// are currently mounted so shutdown and device-wide stats still work).
+    pub(crate) disk_device: OnceLock<Arc<crate::load::SharedDeviceState>>,
+    /// Node-wide disk-state reader view pool (set even when 0 group partitions
+    /// are currently mounted).
+    pub(crate) view_pool: OnceLock<Arc<zr_state::ViewPool>>,
+    /// Optional node-wide [`zr_store::StateViewResources`] shared across
+    /// `StateBack` views opened via `Builder::state_view`.
+    pub(crate) state_view_resources: Option<zr_store::StateViewResources>,
+    /// Local node ID when running in a replication group (`None` standalone).
+    pub(crate) node_id: Option<u64>,
+    /// Optional structured operational event sink (normalized to `None` when
+    /// disabled so cold transition checks cost a single `Option` branch).
+    pub(crate) event_sink: Option<Arc<dyn EventSink>>,
+}
+
+impl<A: App> Shared<A> {
+    /// Emits a cold-path operational event if an event sink is attached.
+    #[inline]
+    pub(crate) fn emit_event(
+        &self,
+        level: EventLevel,
+        partition: Option<u32>,
+        kind: EventKind<'_>,
+    ) {
+        if let Some(sink) = &self.event_sink {
+            sink.emit(&OperationalEvent::now(level, self.node_id, partition, kind));
+        }
+    }
+
+    /// Propagates the configured event sink to every partition slot so
+    /// [`PartShared::report_stop`] emits [`EventKind::ComponentStopped`]
+    /// without needing a back-pointer to `Shared`.
+    pub(crate) fn bind_part_event_sinks(&self) {
+        let Some(sink) = &self.event_sink else {
+            return;
+        };
+        for (idx, part) in self.parts.iter().enumerate() {
+            let pid = idx as u32;
+            let _ = part.event_sink.set((self.node_id, pid, sink.clone()));
+            part.scrub
+                .set_event_sink(self.node_id, Some(pid), "wal", sink.clone());
+        }
+        if let Some(blobs) = &self.blobs {
+            blobs.set_event_sink(self.node_id, sink.clone());
+        }
+    }
 }
 
 /// Gate that pauses log release across all follower threads while one or more

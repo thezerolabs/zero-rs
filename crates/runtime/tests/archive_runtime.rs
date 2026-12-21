@@ -204,6 +204,18 @@ impl SecondCopy for FaultySecondCopy {
     fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {
         self.inner.exists(key)
     }
+
+    fn list(&self, partition: PartitionId) -> Result<Vec<SecondCopyKey>, ArchiveError> {
+        self.inner.list(partition)
+    }
+
+    fn put_manifest(&self, partition: PartitionId, bytes: &[u8]) -> Result<(), ArchiveError> {
+        self.inner.put_manifest(partition, bytes)
+    }
+
+    fn get_manifest(&self, partition: PartitionId) -> Result<Option<Vec<u8>>, ArchiveError> {
+        self.inner.get_manifest(partition)
+    }
 }
 
 #[test]
@@ -1992,6 +2004,18 @@ fn paged_archive_cursors_and_local_only_periodic_scrub_default() {
         fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {
             self.exists_calls.fetch_add(1, Ordering::Relaxed);
             self.inner.exists(key)
+        }
+
+        fn list(&self, partition: PartitionId) -> Result<Vec<SecondCopyKey>, ArchiveError> {
+            self.inner.list(partition)
+        }
+
+        fn put_manifest(&self, partition: PartitionId, bytes: &[u8]) -> Result<(), ArchiveError> {
+            self.inner.put_manifest(partition, bytes)
+        }
+
+        fn get_manifest(&self, partition: PartitionId) -> Result<Option<Vec<u8>>, ArchiveError> {
+            self.inner.get_manifest(partition)
         }
     }
 

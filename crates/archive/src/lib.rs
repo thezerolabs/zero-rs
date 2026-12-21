@@ -42,8 +42,9 @@ mod quota;
 mod remote;
 
 pub use archive::{
-    Archive, ArchiveConfig, ArchiveHead, DamageKind, DamageSpan, HeadComparison, VerifiedPageRef,
-    VerifyReport, compare_heads, read_dir_manifest_page, verify_dir_manifest_pages,
+    Archive, ArchiveConfig, ArchiveHead, DamageKind, DamageSpan, HeadComparison, RebuildConfig,
+    RebuildReport, VerifiedPageRef, VerifyReport, compare_heads, read_dir_manifest_page,
+    verify_dir_manifest_pages,
 };
 pub use error::ArchiveError;
 pub use format::{
@@ -66,4 +67,4 @@ pub use format::{
     segment_file_name, verify_segment_bytes, verify_segment_file,
 };
 pub use quota::{ArchiveHealth, ArchiveQuota, DEGRADED_PERCENT, FULL_PERCENT};
-pub use remote::{MemSecondCopy, SecondCopy, SecondCopyKey};
+pub use remote::{DirSecondCopy, MemSecondCopy, SecondCopy, SecondCopyKey};

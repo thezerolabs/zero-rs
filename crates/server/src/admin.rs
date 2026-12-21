@@ -39,14 +39,14 @@ use std::time::Instant;
 use mio::Waker;
 use zr_core::Timestamp;
 use zr_core::placement::Source as PlacementSource;
-use zr_gateway::{ChangeRefusal, ConnInfo, Message, Reply};
+use zr_gateway::{ChangeRefusal, ConnInfo, Message, Reply, VerifiedName};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::{
     ActiveMembers, AddressUse, AdminCommand, AdminCommandStatus, AdminHandle, AdminOutcome,
-    AdminQueueError, AreaMark, ChangeAccepted, DEFAULT_CHANGE_HOLD, ExpectedChange, GroupRecord,
-    IncarnationCause, LearnerMove, MAX_CHANGE_HOLD, Member, MemberAddress, MemberChange,
-    MemberRole, Members, PartitionMembers, PartitionSlotState, PlacementSnapshot, ReadOnlyFence,
-    Role, TransferStatus,
+    AdminQueueError, AreaMark, ChangeAccepted, DEFAULT_CHANGE_HOLD, EventKind, EventLevel,
+    EventSink, ExpectedChange, GroupRecord, IncarnationCause, LearnerMove, MAX_CHANGE_HOLD, Member,
+    MemberAddress, MemberChange, MemberRole, Members, OperationalEvent, PartitionMembers,
+    PartitionSlotState, PlacementSnapshot, ReadOnlyFence, Role, TransferStatus,
 };
 use zr_transport::pki_types::{CertificateDer, DnsName, ServerName, UnixTime};
 use zr_transport::rustls;
@@ -1567,6 +1567,10 @@ pub(crate) struct AdminBinding {
     /// Whether this listener is bound to a non-loopback address and therefore
     /// requires an authorized client certificate rather than a bearer token.
     require_cert: bool,
+    /// Optional local node ID for structured operational events.
+    node_id: Option<u64>,
+    /// Optional structured operational event sink.
+    event_sink: Option<Arc<dyn EventSink>>,
 }
 
 impl AdminBinding {
@@ -1575,13 +1579,62 @@ impl AdminBinding {
         runtime: Arc<dyn AdminRuntime>,
         token: Option<AdminToken>,
         require_cert: bool,
+        node_id: Option<u64>,
+        event_sink: Option<Arc<dyn EventSink>>,
     ) -> AdminBinding {
         AdminBinding {
             admin,
             runtime,
             token,
             require_cert,
+            node_id,
+            event_sink,
         }
+    }
+
+    fn emit_action(
+        &self,
+        request: &HttpRequest,
+        conn: &ConnInfo,
+        action: &'static str,
+        accepted: bool,
+        status: u16,
+        detail: &'static str,
+    ) {
+        let Some(sink) = &self.event_sink else {
+            return;
+        };
+        let principal = if conn.client_certificate {
+            match conn.verified_name.as_deref() {
+                Some(VerifiedName::Dns(s))
+                | Some(VerifiedName::Email(s))
+                | Some(VerifiedName::Uri(s))
+                | Some(VerifiedName::CommonName(s)) => s.as_str(),
+                _ => "mtls",
+            }
+        } else if request.headers.get("authorization").is_some() {
+            // D440: never log raw bearer token or Authorization header bytes.
+            "bearer"
+        } else {
+            "anonymous"
+        };
+        sink.emit(&OperationalEvent::now(
+            if accepted {
+                EventLevel::Info
+            } else {
+                EventLevel::Warn
+            },
+            self.node_id,
+            None,
+            EventKind::AdminAction {
+                principal,
+                peer: Some(conn.peer),
+                action,
+                accepted,
+                status,
+                detail,
+            },
+        ));
     }
 
     /// Whether the request carries a credential: an authorized client
@@ -3543,7 +3596,18 @@ impl HttpBinding for AdminBinding {
     }
 
     fn head(&self, head: &HttpRequest, conn: &ConnInfo) -> Result<Option<Message>, HttpResponse> {
-        self.check_head(head, conn).map(|_| None)
+        match self.check_head(head, conn) {
+            Ok(_) => Ok(None),
+            Err(resp) => {
+                let action = if resp.status == 401 {
+                    "unauthorized"
+                } else {
+                    Route::from_path(head.path_str()).map_or("unknown", route_action_name)
+                };
+                self.emit_action(head, conn, action, false, resp.status, "refused");
+                Err(resp)
+            }
+        }
     }
 
     /// Strict per-route body limit. Certificate and token key reloads take no
@@ -3573,7 +3637,15 @@ impl HttpBinding for AdminBinding {
     fn start(&self, request: HttpRequest, conn: &ConnInfo) -> Step {
         let route = match self.check_head(&request, conn) {
             Ok(route) => route,
-            Err(resp) => return Step::Respond(resp),
+            Err(resp) => {
+                let action = if resp.status == 401 {
+                    "unauthorized"
+                } else {
+                    Route::from_path(request.path_str()).map_or("unknown", route_action_name)
+                };
+                self.emit_action(&request, conn, action, false, resp.status, "refused");
+                return Step::Respond(resp);
+            }
         };
         let answer = match (request.method_str(), route) {
             ("POST", Route::ReloadTls) => match job_of(&request) {
@@ -3667,6 +3739,16 @@ impl HttpBinding for AdminBinding {
                 error_response(405, "methodnotallowed", "method not allowed").header("allow", allow)
             }
         };
+        let status = answer.status;
+        let accepted = status < 400;
+        self.emit_action(
+            &request,
+            conn,
+            route_action_name(route),
+            accepted,
+            status,
+            if accepted { "ok" } else { "refused" },
+        );
         Step::Respond(answer.header("cache-control", "no-store"))
     }
 
@@ -3675,6 +3757,31 @@ impl HttpBinding for AdminBinding {
             500,
             "{\"error\":\"internal\",\"detail\":\"\"}",
         ))
+    }
+}
+
+fn route_action_name(route: Route) -> &'static str {
+    match route {
+        Route::Node => "node",
+        Route::Placement => "placement",
+        Route::ReloadTls => "reload_tls",
+        Route::Token(TokenOpKind::Rotate) => "rotate_token_keys",
+        Route::Token(TokenOpKind::Retire) => "retire_token_keys",
+        Route::Token(TokenOpKind::Revoke) => "revoke_token",
+        Route::Token(TokenOpKind::Unrevoke) => "unrevoke_token",
+        Route::Members(_) => "members",
+        Route::CommandStatus(_) => "command_status",
+        Route::MemberJoin => "member_join",
+        Route::MemberChange => "member_change",
+        Route::MemberDropChange => "member_drop_change",
+        Route::MemberDropPartition => "member_drop_partition",
+        Route::MemberForget => "member_forget",
+        Route::MemberNewGroup => "member_new_group",
+        Route::MemberTransferLeadership => "member_transfer_leadership",
+        Route::ViewRebuild => "view_rebuild",
+        Route::Fence => "fence",
+        Route::Unfence => "unfence",
+        Route::AcceptLoss => "accept_loss",
     }
 }
 

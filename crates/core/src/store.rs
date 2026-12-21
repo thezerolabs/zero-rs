@@ -742,6 +742,24 @@ pub trait BlobStore: Send + 'static {
         self.pin(blobs, out)
     }
 
+    /// Keeps every blob across `groups` for good and records placement-key pins
+    /// for `partition`, pushing one [`BlobPin`] outcome per blob across all
+    /// groups in order onto `out`.
+    ///
+    /// The default calls [`BlobStore::pin_for_key`] for each `(placement_key,
+    /// blobs)` group in order.
+    fn pin_batch_for_keys(
+        &mut self,
+        partition: PartitionId,
+        groups: &[(&[u8], &[BlobRef])],
+        out: &mut Vec<BlobPin>,
+    ) -> Result<(), StoreError> {
+        for &(placement_key, blobs) in groups {
+            self.pin_for_key(partition, placement_key, blobs, out)?;
+        }
+        Ok(())
+    }
+
     /// Releases every blob pin recorded under `(partition, placement_key)`,
     /// returning the number of pin entries released, as
     /// [`BlobStore::release_placement_key_at`] does for an erasure stamped at
