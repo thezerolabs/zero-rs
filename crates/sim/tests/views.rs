@@ -162,11 +162,14 @@ fn again(world: &mut World<Ledger>) -> u64 {
     for (lsn, payload) in records {
         let record = RecordView::parse(&payload).expect("a record the log holds parses");
         let cctx = CodecCtx::new(0, record.key, Position { partition: 0, lsn });
+        let fact_count = record.fact_count();
         let facts: Vec<Fact> = record
             .facts()
-            .map(|bytes| {
+            .enumerate()
+            .map(|(idx, bytes)| {
+                let fact_ctx = cctx.with_fact_position(idx as u32, fact_count);
                 match Ledger
-                    .decode_fact(bytes, &cctx)
+                    .decode_fact(bytes, &fact_ctx)
                     .expect("a fact the log holds decodes")
                 {
                     DecodeOutcome::Value(fact) => fact,
@@ -875,9 +878,11 @@ fn replay_accounts(records: &[(Lsn, Vec<u8>)], checkpoint: Lsn) -> BTreeMap<Vec<
                 lsn: *lsn,
             },
         );
-        for bytes in record.facts() {
+        let fact_count = record.fact_count();
+        for (idx, bytes) in record.facts().enumerate() {
+            let fact_ctx = cctx.with_fact_position(idx as u32, fact_count);
             let DecodeOutcome::Value(fact) =
-                Ledger.decode_fact(bytes, &cctx).expect("fact decodes")
+                Ledger.decode_fact(bytes, &fact_ctx).expect("fact decodes")
             else {
                 panic!("unexpected erased fact");
             };

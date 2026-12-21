@@ -2626,3 +2626,437 @@ fn format_enforces_multi_member_peer_check_and_strict_404() {
         "{stdout}"
     );
 }
+
+#[test]
+fn placement_filters_by_partition_and_node_in_text_and_json() {
+    let fleet = MockFleet::start(709, 5);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        for p in 0..8u32 {
+            let a = (p % 5) as u16;
+            let b = ((p + 1) % 5) as u16;
+            let c = ((p + 2) % 5) as u16;
+            st.add_partition(p, &[a, b, c], a);
+        }
+    }
+
+    // Filter by --partition 3 (text).
+    let (p_text, _) = ok_ctl(&["--addr", fleet.addr(0), "placement", "--partition", "3"]);
+    assert!(
+        p_text.contains("PARTITION  EPOCH  VIEW  LEADER  MEMBERS"),
+        "{p_text}"
+    );
+    assert!(p_text.contains("\n3 "), "{p_text}");
+    for other in [0, 1, 2, 4, 5, 6, 7] {
+        assert!(!p_text.contains(&format!("\n{other} ")), "{p_text}");
+    }
+
+    // Filter by --partition 3 (json).
+    let (p_json, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "--json",
+        "placement",
+        "--partition",
+        "3",
+    ]);
+    assert!(p_json.contains("\"partition\":3"), "{p_json}");
+    for other in [0, 1, 2, 4, 5, 6, 7] {
+        assert!(
+            !p_json.contains(&format!("\"partition\":{other}")),
+            "{p_json}"
+        );
+    }
+
+    // Filter by --node 2 (memberships: partitions 0, 1, 2, 5, 6, 7; not 3 or 4).
+    let (n_text, _) = ok_ctl(&["--addr", fleet.addr(0), "placement", "--node", "2"]);
+    assert!(
+        n_text.contains("NODE  REPLICAS  PRIMARIES  DRAINING  CAUGHT_UP  UNHEARD"),
+        "{n_text}"
+    );
+    for held in [0, 1, 2, 5, 6, 7] {
+        assert!(n_text.contains(&format!("\n{held} ")), "{n_text}");
+    }
+    for absent in [3, 4] {
+        assert!(!n_text.contains(&format!("\n{absent} ")), "{n_text}");
+    }
+    let node_section = n_text
+        .split("NODE  REPLICAS  PRIMARIES  DRAINING  CAUGHT_UP  UNHEARD")
+        .nth(1)
+        .expect("node summary table");
+    assert!(node_section.contains("\nn2 "), "{node_section}");
+    for other in [0, 1, 3, 4] {
+        assert!(
+            !node_section.contains(&format!("\nn{other} ")),
+            "{node_section}"
+        );
+    }
+
+    // Filter by --node 2 (json).
+    let (n_json, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "--json",
+        "placement",
+        "--node",
+        "2",
+    ]);
+    for held in [0, 1, 2, 5, 6, 7] {
+        assert!(
+            n_json.contains(&format!("\"partition\":{held}")),
+            "{n_json}"
+        );
+    }
+    for absent in [3, 4] {
+        assert!(
+            !n_json.contains(&format!("\"partition\":{absent}")),
+            "{n_json}"
+        );
+    }
+    let nodes_part = n_json.split("\"nodes\":[").nth(1).expect("nodes array");
+    assert!(nodes_part.contains("\"node\":2"), "{nodes_part}");
+    for other in [0, 1, 3, 4] {
+        assert!(
+            !nodes_part.contains(&format!("\"node\":{other}")),
+            "{nodes_part}"
+        );
+    }
+
+    // Combined --partition 2 --node 2.
+    let (both_json, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "--json",
+        "placement",
+        "--partition",
+        "2",
+        "--node",
+        "2",
+    ]);
+    assert!(both_json.contains("\"partition\":2"), "{both_json}");
+    assert!(!both_json.contains("\"partition\":0"), "{both_json}");
+
+    // Reject id=addr syntax on placement --node.
+    let (code, _, err) = err_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "placement",
+        "--node",
+        "2=127.0.0.1:9000",
+    ]);
+    assert_eq!(code, 2, "{err}");
+}
+
+#[test]
+fn now_flag_only_accepted_on_rebalance_and_help_and_scheme_checks() {
+    let fleet = MockFleet::start(710, 5);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        for p in 0..8u32 {
+            let a = (p % 5) as u16;
+            let b = ((p + 1) % 5) as u16;
+            let c = ((p + 2) % 5) as u16;
+            st.add_partition(p, &[a, b, c], a);
+        }
+    }
+
+    // --now is rejected on non-rebalance ops subcommands.
+    for args in [
+        &["--addr", fleet.addr(0), "--now", "placement"][..],
+        &["--addr", fleet.addr(0), "--now", "drain", "0"][..],
+        &["--addr", fleet.addr(0), "--now", "move", "0", "0", "4"][..],
+        &["--now", "format"][..],
+        &["--addr", fleet.addr(0), "--now", "rebuild-view", "0", "v"][..],
+        &["--addr", fleet.addr(0), "--now", "accept-loss", "0"][..],
+    ] {
+        let (code, _, err) = err_ctl(args);
+        assert_eq!(code, 2, "{args:?}: {err}");
+        assert!(
+            err.contains("--now is only valid for rebalance"),
+            "{args:?}: {err}"
+        );
+    }
+
+    // --now is accepted on rebalance.
+    let (reb_out, _) = ok_ctl(&["--addr", fleet.addr(0), "rebalance", "--plan", "--now"]);
+    assert!(reb_out.contains("rebalance plan"), "{reb_out}");
+
+    // Top-level help lists archive, membership commands, and fleet commands.
+    let (top_help, _) = ok_ctl(&["--help"]);
+    for token in [
+        "archive",
+        "members",
+        "add",
+        "remove",
+        "replace",
+        "address",
+        "drop-change",
+        "forget",
+        "new-group",
+        "format",
+        "drain",
+        "placement",
+        "move",
+        "rebalance",
+        "rebuild-view",
+        "accept-loss",
+    ] {
+        assert!(top_help.contains(token), "missing {token} in:\n{top_help}");
+    }
+
+    // `zr-ctl --help <subcommand>` and `zr-ctl -h <subcommand>` match `<subcommand> --help`.
+    for sub in [
+        "members",
+        "add",
+        "remove",
+        "replace",
+        "address",
+        "drop-change",
+        "forget",
+        "new-group",
+        "format",
+        "drain",
+        "placement",
+        "move",
+        "rebalance",
+        "rebuild-view",
+        "accept-loss",
+    ] {
+        let (suffix, _) = ok_ctl(&[sub, "--help"]);
+        let (prefix_long, _) = ok_ctl(&["--help", sub]);
+        let (prefix_short, _) = ok_ctl(&["-h", sub]);
+        assert_eq!(prefix_long, suffix, "subcommand {sub} --help mismatch");
+        assert_eq!(prefix_short, suffix, "subcommand {sub} -h mismatch");
+        assert!(
+            suffix.contains("--timeout"),
+            "missing --timeout in {sub} help: {suffix}"
+        );
+        assert!(
+            suffix.contains("--token-file"),
+            "missing --token-file in {sub} help: {suffix}"
+        );
+        assert!(
+            suffix.contains("--tls"),
+            "missing --tls in {sub} help: {suffix}"
+        );
+        assert!(
+            suffix.contains("--json"),
+            "missing --json in {sub} help: {suffix}"
+        );
+    }
+
+    let (placement_help, _) = ok_ctl(&["placement", "--help"]);
+    assert!(
+        placement_help.contains("--partition <p>"),
+        "{placement_help}"
+    );
+    assert!(placement_help.contains("--node <id>"), "{placement_help}");
+    let (rebalance_help, _) = ok_ctl(&["rebalance", "--help"]);
+    assert!(rebalance_help.contains("--now"), "{rebalance_help}");
+
+    // Scheme validation: reject http:// + --tls, mixed schemes, and unsupported schemes.
+    let http_addr = format!("http://{}", fleet.addr(0));
+    let (code, _, err) = err_ctl(&["--addr", &http_addr, "--tls", "placement"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("http://"), "{err}");
+
+    let (code, _, err) = err_ctl(&["--addr", &http_addr, "--tls", "members"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("http://"), "{err}");
+
+    let (code, _, err) = err_ctl(&[
+        "--addr",
+        &http_addr,
+        "--at",
+        "https://127.0.0.1:9999",
+        "members",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("http://"), "{err}");
+
+    let (code, _, err) = err_ctl(&["--addr", "ftp://127.0.0.1:9999", "placement"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unsupported URL scheme"), "{err}");
+
+    // Plain http:// with trailing slash succeeds on both placement and members.
+    let http_slash = format!("{http_addr}/");
+    let (p_http, _) = ok_ctl(&["--addr", &http_slash, "placement"]);
+    assert!(p_http.contains("cluster_id: 710"), "{p_http}");
+    let (m_http, _) = ok_ctl(&["--addr", &http_slash, "members"]);
+    assert!(m_http.contains("partition 0"), "{m_http}");
+}
+
+#[test]
+fn zr_ctl_help_covers_documented_commands_and_flags() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let ops = std::fs::read_to_string(root.join("docs/OPERATIONS.md")).unwrap();
+    let placement = std::fs::read_to_string(root.join("docs/PLACEMENT.md")).unwrap();
+    let (top_help, _) = ok_ctl(&["--help"]);
+
+    let mut help_cache: BTreeMap<String, String> = BTreeMap::new();
+    let mut help_for = |sub: &str| -> String {
+        if let Some(h) = help_cache.get(sub) {
+            return h.clone();
+        }
+        let text = match sub {
+            "view" => {
+                let mut combined = ok_ctl(&["view", "--help"]).0;
+                for nested in ["status", "check", "backup", "restore", "put-run", "rebuild"] {
+                    combined.push('\n');
+                    combined.push_str(&ok_ctl(&["view", nested, "--help"]).0);
+                }
+                combined
+            }
+            "archive" => {
+                let mut combined = ok_ctl(&["archive", "--help"]).0;
+                for nested in ["verify", "head", "compare", "restore", "rebuild"] {
+                    combined.push('\n');
+                    combined.push_str(&ok_ctl(&["archive", nested, "--help"]).0);
+                }
+                combined
+            }
+            _ => ok_ctl(&[sub, "--help"]).0,
+        };
+        help_cache.insert(sub.to_string(), text.clone());
+        text
+    };
+
+    let extract_flags = |s: &str| -> Vec<String> {
+        let mut flags = Vec::new();
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i + 2 < bytes.len() {
+            if bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2].is_ascii_lowercase() {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i] == b'-') {
+                    i += 1;
+                }
+                flags.push(s[start..i].to_string());
+            } else {
+                i += 1;
+            }
+        }
+        flags
+    };
+
+    // 1. Check every row in `docs/OPERATIONS.md`'s `### `zr-ctl` subcommands` table.
+    let table = ops
+        .split("### `zr-ctl` subcommands")
+        .nth(1)
+        .and_then(|s| s.split("**`zr-ctl` exit statuses:**").next())
+        .expect("zr-ctl subcommands table");
+    let mut table_rows = 0usize;
+    let mut known_subs: BTreeSet<String> = BTreeSet::new();
+    for line in table.lines() {
+        if !line.starts_with("| `") {
+            continue;
+        }
+        let cols: Vec<&str> = line.trim().trim_matches('|').split('|').collect();
+        let sub = cols[0].trim().trim_matches('`');
+        assert!(
+            top_help.contains(sub),
+            "top-level zr-ctl --help missing documented subcommand `{sub}`"
+        );
+        let help = help_for(sub);
+        // Only column 1 (skipping escaped pipe splitting by joining cols[1..cols.len()-1]).
+        let flag_col = cols[1..cols.len() - 1].join(" ").replace('`', "");
+        for flag in extract_flags(&flag_col) {
+            assert!(
+                help.contains(&flag),
+                "`zr-ctl {sub} --help` missing documented flag `{flag}`:\n{help}"
+            );
+        }
+        known_subs.insert(sub.to_string());
+        table_rows += 1;
+    }
+    assert!(table_rows >= 25, "parsed too few table rows: {table_rows}");
+
+    // 2. Check every backticked `zr-ctl ...` span and fenced `zr-ctl ...` command
+    //    in both `docs/OPERATIONS.md` and `docs/PLACEMENT.md`.
+    let check_cmd = |doc_name: &str, cmd: &str, help_for: &mut dyn FnMut(&str) -> String| {
+        let cleaned = cmd.replace(['(', ')', '[', ']', ',', '`', ';'], " ");
+        let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+        let Some(pos) = tokens.iter().position(|t| *t == "zr-ctl") else {
+            return;
+        };
+        let mut sub: Option<&str> = None;
+        let mut i = pos + 1;
+        let mut flags = Vec::new();
+        while i < tokens.len() {
+            let t = tokens[i];
+            if t.starts_with("--") {
+                flags.extend(extract_flags(t));
+                if sub.is_none()
+                    && i + 1 < tokens.len()
+                    && !tokens[i + 1].starts_with("--")
+                    && !known_subs.contains(tokens[i + 1])
+                {
+                    i += 1;
+                }
+            } else if sub.is_none() && t.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+                sub = Some(t);
+            }
+            i += 1;
+        }
+        if let Some(sub) = sub {
+            assert!(
+                known_subs.contains(sub),
+                "{doc_name} references unknown zr-ctl subcommand `{sub}` in `{cmd}`"
+            );
+            let help = help_for(sub);
+            for flag in flags {
+                assert!(
+                    help.contains(&flag),
+                    "{doc_name}: `zr-ctl {sub} --help` missing flag `{flag}` from `{cmd}`:\n{help}"
+                );
+            }
+        }
+    };
+
+    for (doc_name, text) in [
+        ("docs/OPERATIONS.md", ops.as_str()),
+        ("docs/PLACEMENT.md", placement.as_str()),
+    ] {
+        // Backticked spans
+        let mut rest = text;
+        while let Some(start) = rest.find("`zr-ctl ") {
+            let after = &rest[start + 1..];
+            if let Some(end) = after.find('`') {
+                check_cmd(doc_name, &after[..end], &mut help_for);
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+        // Fenced shell blocks
+        let mut in_fence = false;
+        let mut buf = String::new();
+        for line in text.lines() {
+            if line.starts_with("```") {
+                in_fence = !in_fence;
+                buf.clear();
+                continue;
+            }
+            if !in_fence {
+                continue;
+            }
+            let trimmed = line.trim();
+            if let Some(cont) = trimmed.strip_suffix('\\') {
+                buf.push_str(cont.trim());
+                buf.push(' ');
+            } else {
+                buf.push_str(trimmed);
+                if buf.starts_with("zr-ctl ") {
+                    check_cmd(doc_name, &buf, &mut help_for);
+                }
+                buf.clear();
+            }
+        }
+    }
+}

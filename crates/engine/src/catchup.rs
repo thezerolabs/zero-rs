@@ -960,9 +960,11 @@ impl<T> CatchUpFollower<T> {
                 let mut rec_mismatches = 0u64;
                 let partition = jobs[ks[0]].partition;
                 let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn });
+                let fact_count = view.fact_count();
                 for (idx, bytes) in view.facts().enumerate() {
+                    let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
                     let fact = match app
-                        .decode_fact(bytes, &codec_ctx)
+                        .decode_fact(bytes, &fact_ctx)
                         .map_err(|error| EngineError::Record { lsn, error })?
                     {
                         DecodeOutcome::Value(fact) => fact,

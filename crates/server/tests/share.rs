@@ -866,7 +866,9 @@ fn over_http2_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
     assert_eq!(ok_json["sessionState"], session["state"]);
     drop(h2);
 
-    // Body + first call's held bytes == share succeeds.
+    // Body + first call's held bytes == share succeeds when sent in pieces
+    // with a pause inside the final 50 bytes before END_STREAM (never 503).
+    const TAIL: usize = 50;
     let mut h2 = H2::new(addr);
     let fits = jmap_body(H2_SHARE - JMAP_CALL_HELD);
     h2.open(
@@ -880,11 +882,19 @@ fn over_http2_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
         ],
         false,
     );
-    h2.send_bytes(1, &fits, true);
+    let (fits_head, fits_tail) = fits.split_at(fits.len() - TAIL);
+    h2.send_bytes(1, fits_head, false);
+    wait_for("first piece of fits held", || {
+        server.memory_held() == fits_head.len()
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    h2.data(1, fits_tail, true);
     assert_eq!(h2.response(1).status, 200);
     drop(h2);
 
-    // Body + first call's held bytes == share + 1 gets the limit problem.
+    // Body + first call's held bytes == share + 1 gets the limit problem
+    // (never 503), even when paused inside the final 50 bytes before END_STREAM.
+    wait_for("the budget to come back", || server.memory_held() == 0);
     let before = server.memory_refused().share;
     let mut h2 = H2::new(addr);
     let over = jmap_body(H2_SHARE - JMAP_CALL_HELD + 1);
@@ -899,7 +909,13 @@ fn over_http2_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
         ],
         false,
     );
-    h2.send_bytes(1, &over, true);
+    let (over_head, over_tail) = over.split_at(over.len() - TAIL);
+    h2.send_bytes(1, over_head, false);
+    wait_for("first piece of over held", || {
+        server.memory_held() == over_head.len()
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    h2.data(1, over_tail, true);
     assert_jmap_limit(&h2.response(1));
     assert!(server.memory_refused().share > before);
     drop(h2);

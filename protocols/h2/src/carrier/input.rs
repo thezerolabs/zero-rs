@@ -5,7 +5,7 @@
 use zr_gateway::Dispatch;
 use zr_http::HttpHandler;
 
-use super::{Action, Block, Closed, DRAIN_PING, H2Carrier, Phase, Recv, Turn};
+use super::{Action, Block, CLOSED_MEMORY, Closed, DRAIN_PING, H2Carrier, Phase, Recv, Turn};
 use crate::frame::{
     self, FrameHeader, HEADER_LEN, MAX_FRAME_SIZE, MAX_WINDOW, PREFACE, error, flag, kind, setting,
 };
@@ -330,6 +330,17 @@ impl<H: HttpHandler> H2Carrier<H> {
         if id > self.highest_seen {
             // A new stream. Opening it closes every lower one that was
             // never used (section 5.1.1).
+            let expected = if self.highest_seen == 0 {
+                1
+            } else {
+                self.highest_seen + 2
+            };
+            if id > expected {
+                if self.skipped.len() == CLOSED_MEMORY {
+                    self.skipped.pop_front();
+                }
+                self.skipped.push_back((expected, id - 2));
+            }
             self.highest_seen = id;
             return Some(if self_dependent {
                 // A stream cannot depend on itself (RFC 7540 section 5.3.1).
@@ -353,8 +364,16 @@ impl<H: HttpHandler> H2Carrier<H> {
                 None
             }
             None => {
-                self.connection_error(error::PROTOCOL_ERROR, "HEADERS on a closed stream", gateway);
-                None
+                if self.was_skipped(id) {
+                    self.connection_error(
+                        error::PROTOCOL_ERROR,
+                        "HEADERS on a closed stream",
+                        gateway,
+                    );
+                    None
+                } else {
+                    Some(Action::Reset(error::STREAM_CLOSED))
+                }
             }
         }
     }

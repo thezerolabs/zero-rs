@@ -19,7 +19,7 @@ here.
 *record* is a partition's member list for one epoch, committed in that
 partition's own log. The *table* is a node's hint of every partition's record
 and last-heard leader. The *fleet block* is a small two-copy binary file at the
-root of a node's data directory written only at format or enrollment. `P` is
+root of a node's data directory written offline at format. `P` is
 the partition count, `R` is the member count of one partition, and `n` is the
 number of nodes in the fleet.
 
@@ -29,12 +29,12 @@ number of nodes in the fleet.
 |---|---|
 | Naming a node, replica, and fleet ([Section 1](#1-naming-nodes-replicas-and-fleets)) | Node by `u16` (`0..=65_534`), replica by `(partition, node, stint)`, fleet by `cluster_id` (also sent in server hello). `P` and routing seed are fixed at format. |
 | Where membership lives and startup ([Section 2](#2-membership-and-startup-superblocks-and-the-fleet-block)) | In each partition's own log and superblock pair. A node runs only the partitions its superblocks mark as member or learner. A binary, checksummed fleet block holds `cluster_id`, node number, `P`, routing seed, and formation lists; `fleet.hints` caches the table across restarts. Nothing editable by an operator decides what a node holds. |
-| Peer links ([Section 3](#3-links-and-placement-table-exchange)) | One shared link between each pair of nodes that share at least one partition, plus one feeder link for an empty node. Placement entries ride in CRC-protected node-level frames, pushed on change and repaired by bounded digests. |
+| Peer links ([Section 3](#3-links-and-placement-table-exchange)) | One shared link between each pair of nodes that share at least one partition, plus one feeder link for an empty node. Placement entries ride as version-2 peer partition messages (tags `20`, `21`, and `22` in the control traffic class), pushed on change and repaired by bounded digests. |
 | Non-holder responses ([Section 4](#4-non-holder-responses-table-ranking-and-correction)) | Only `NotLeader` (code 13), extended with a length-prefixed TLV field block carrying leader address, partition, epoch, view, members, own-record marker, and correction count. Built once per entry change; zero lookup and zero lock on the held-partition request path. |
 | Wire protocol compatibility ([Section 5](#5-wire-protocol-notleader-and-server-hello)) | Three per-connection forms of code 13: code 2 `Stopped` without opt-in, hint-only code 13 for `PING zr1 reads 13` / WebSocket `zr.v2`, and TLV field block for `CAP_NOT_LEADER`. Server hello adds `cluster_id` once formatted. |
-| First placement ([Section 6](#6-first-placement-at-format)) | `zr-ctl format --placement ring` (default) or `--placement FILE`. The ring spreads replicas and first-view primaries within one of even and keeps the sharing graph connected. |
+| First placement ([Section 6](#6-first-placement-at-format)) | Offline `zr-ctl format` (`--partition <p>` for one group, or `--partitions <P> [--replicas <R>]` for ring placement). The ring spreads replicas and first-view primaries within one of even and keeps the sharing graph connected. |
 | Views, sinks, and subscriptions ([Section 7](#7-views-sinks-and-subscriptions)) | Per-partition, living only where the partition is held. One optional slot (`RwLock<Option<SharedView>>`) per `(view, partition)` with deferred name resolution, filled on live `join`/`new_group` and emptied on retirement (`View::held`, `StoreError::NotHeld`). Sinks and table standby loaders likewise attach and detach per slot, and refused `join`/`new_group` calls validate before writing `superblock` or `learner.move`. Moves build target views and seed sinks while the target is still a learner. Subscriptions end with `NotLeader` and resume with `after`. |
-| Moving, spreading, rebalancing ([Section 8](#8-moving-partitions-leader-spread-and-rebalancing)) | Eight idempotent steps driven by `MoveStep`, using one `replace` reconfiguration (never a four-member group). Data deleted only by `forget`, leaving a retired superblock tombstone. One deterministic `preferred_leaders` function drives leader spread and rebalance. |
+| Moving, spreading, rebalancing ([Section 8](#8-moving-partitions-leader-spread-and-rebalancing)) | Seven idempotent steps (`1..=7`, after pre-flight validation) driven by `MoveStep`, using one `replace` reconfiguration (never a four-member group). Data deleted only by `forget`, leaving a retired superblock tombstone. One deterministic `preferred_leaders` function drives leader spread and rebalance. |
 | Changes in `crates/cluster` ([Section 9](#9-scope-of-changes-in-cratescluster)) | One small addition beyond per-partition reconfiguration: exponential timeout back-off for learners under `move_rate` metering (member timing unchanged). |
 | Client routing ([Section 10](#10-client-routing-and-hop-bounds)) | Per-partition `Routes` cache pinned to `cluster_id`, `MAX_HOPS = 3`. At most 1 hop on first call and 2 hops after a move once the queried node's table has settled. |
 
@@ -54,9 +54,9 @@ number of nodes in the fleet.
   fleet and never follow a stale address to a different fleet.
 - **Fixed topology parameters.** The partition count `P` (up to
   `MAX_PARTITIONS = 1 << 31`) and the routing seed are fixed at format and
-  identical on every node: a key's partition never changes. A node enrolled
-  later receives them in its fleet block and refuses any start or join that
-  disagrees.
+  identical on every node: a key's partition never changes. A new empty node
+  starts with the same `cluster_id`, partition count, and routing seed via
+  `GroupConfig::node` and refuses any join that disagrees.
 
 Reusing a node number after a node is gone for good is safe for data because
 the stint changes. Over TLS, a retired node number may be reused once the
@@ -91,10 +91,9 @@ repair a damaged copy from the whole one). It holds:
   member's typed addresses (`USE_PEER = 1`, `USE_CLIENT = 2`, `USE_ADMIN = 3`);
 - the format timestamp.
 
-The fleet block is binary, checksummed, and written only through the
-administration listener by `zr-ctl format` or `zr-ctl enroll` (when adding a
-node to an existing fleet). A node never modifies its fleet block on its own,
-and operators never edit it by hand.
+The fleet block is binary, checksummed, and written offline by `zr-ctl format`
+(no remote HTTP formatting or enrollment subcommand exists). A node never
+modifies its fleet block on its own, and operators never edit it by hand.
 
 ### The table hint file
 
@@ -109,10 +108,11 @@ decides what a node holds.
 When a node starts, it runs these steps in order:
 
 1. **Read the fleet block.**
-   - *Absent:* the node is unformatted. It starts only its administration
-     listener (for `format` and `enroll`), sends a server hello without `P`,
+   - *Absent:* the node is unformatted. It sends a server hello without `P`,
      seed, or `cluster_id`, and refuses client requests with `Stopped` (`"not
-     formatted"`).
+     formatted"`). Format its data directory offline with `zr-ctl format` before
+     starting a formation member, or start a new empty node via
+     `GroupConfig::node`.
    - *One copy damaged:* overwrite the damaged copy from the whole copy and
      sync before proceeding.
    - *Both copies damaged:* refuse to start with an error naming the file.
@@ -133,14 +133,17 @@ When a node starts, it runs these steps in order:
    block's formation placement (lowest rank).
 
 If a node loses its entire disk (fleet block and all superblocks), treat it as
-a new node: wipe it, run `zr-ctl enroll`, and replace its lost replicas via
-moves from the down node.
+a new node: wipe it and start it empty via `GroupConfig::node` (learning live
+placement over its feeder link), then either replace its lost replicas onto a
+distinct `<new-node>` with `zr-ctl replace` (or `zr-ctl move`), or drain them
+with `zr-ctl rebalance --without <lost-node>` followed by fresh-stint moves back
+onto the wiped node.
 
 ### Alternatives not chosen
 
 - *Recomputing formation placement from configuration at each start:* breaks as
-  soon as `--placement FILE` is used or configuration changes, and makes an
-  operator-edited file control startup.
+  soon as membership changes after format, and makes an operator-edited file
+  control startup.
 - *A fleet-wide consensus group for membership:* introduces a second consensus
   log when every authoritative membership list already lives in its partition's
   log.
@@ -172,75 +175,51 @@ replica count.
 
 ### Empty nodes and feeder links
 
-A node holding no replicas (newly enrolled or drained via `rebalance
---without`) stays outside the sharing graph until it receives its first
-replica:
+A node holding no replicas (newly started via `GroupConfig::node` or drained
+via `zr-ctl rebalance --without`) stays outside the sharing graph until it
+receives its first replica:
 
-- `zr-ctl enroll` copies the live table from an existing fleet node (via its
-  administration listener) into the new node's `fleet.hints`.
+- Start the empty node with `GroupConfig::node` (matching `cluster_id`,
+  partition count, and routing seed); it populates its placement table via
+  feeder-link gossip and persists `fleet.hints` locally once learned.
 - While empty, the node maintains one **feeder link** to a replica-holding node
   chosen by lowest rendezvous rank of `(cluster_id, self_node, candidate)`,
   preventing all empty nodes from piling onto a single feeder.
-- The empty node sends a node hello, receives pushes like any other peer, and
-  exchanges digests at link-up and every `table_interval`. The feeder counts it
-  under `max_peers` and meters digest answers through the non-member move meter
-  ([Move limits and metering](#move-limits-and-metering)). When the node accepts its first
-  replica, the feeder link closes.
+- The empty node sends a peer hello, receives gossip pushes like any other peer,
+  and exchanges digests at link-up and every `table_interval`. The feeder counts
+  it under `max_peers` and meters digest answers through the non-member move
+  meter ([Move limits and metering](#move-limits-and-metering)). When the node
+  accepts its first replica, the feeder link closes.
 
-### Node-level frame format and checks
+### Gossip message transport and node-level frames
 
-Table traffic travels over the shared links as **node-level frames**, never as
-partition messages inside `crates/cluster`:
+Placement gossip travels over the shared peer links as **version-2 peer
+partition messages** defined in `crates/cluster/src/message.rs` (optional
+rule-5 tags in the **control** traffic class):
 
-- A peer link frame begins with a `u32` length (`0` remains the keep-alive).
-  Configuration keeps `max_message < 2^31`, so setting **bit 31** marks a
-  node-level frame.
-- Its body layout is:
+- **Tag `20` (`GossipPush`):** pushed encoded placement `Entries` wire bytes
+  (non-empty, bounded by `Body::GOSSIP_MAX_PAYLOAD_BYTES` = 1 MiB).
+- **Tag `21` (`GossipDigest`):** partition count `P` and canonical placement
+  `Digest` bytes (bounded by `Body::GOSSIP_MAX_PAYLOAD_BYTES`).
+- **Tag `22` (`GossipDiff`):** differing encoded placement `Entries` sent in
+  reply to a digest (bounded by `Body::GOSSIP_MAX_PAYLOAD_BYTES`).
 
-```text
-u8   kind
-u8   version
-u32  CRC-32C of the kind's payload (zero-rs-base crc32c)
-...  kind payload
-```
-
-The four frame kinds are:
-
-1. **Node hello (1):** sender's `cluster_id` and `NodeId` (16 bytes including
-   header).
-2. **Entries (2):** pushed table changes or the reply to a digest.
-3. **Digest (3):** hashes over partition ranges and node-entry buckets.
-4. **Node entry (4):** a node's own liveness and drain marks.
-
-Link readers validate frames in this strict order:
-
-1. Check bit 31 **before** the partition `len > max_message` check and before
-   reading any partition sender field.
-2. With bit 31 cleared, check length against `max_message` **at the header**,
-   before allocating a receive buffer. On a connection that is not yet proven,
-   any node-level frame longer than 64 bytes is rejected at the header and
-   closes the connection (D397).
-3. Verify CRC-32C; drop and count frames that fail.
-4. Skip unknown kinds or versions by length without closing the link so mixed
-   versions stay connected.
-5. On an unproven connection, drop every kind except node hello. Over TLS, the
-   handshake proves the peer with a certificate from the fleet authority. Over
-   plain links, a node hello whose `cluster_id` and `NodeId` match the opening
-   proves the connection. Table entries (kinds 2 and 4) are accepted only from
-   proven links.
-6. Deliver accepted node-level frames to the runtime's inbound handler;
-   `crates/cluster` never sees them.
+Node-level frames (bit 31 of the `u32` frame length set, carrying `u8 kind`,
+`u8 version`, and `u32` CRC-32C) carry only the link `Hello` (kind `1`) and,
+on Linux glibc, RDMA control frames (kind `5`). Kinds `2..=4` were reserved in
+an early design and are **never sent**; readers skip unknown node-frame kinds
+by length without closing the link.
 
 `cluster_id` is an identity, not a credential (every formatted server hello
 publishes it). On plain peer links without TLS, any sender able to reach a peer
-port can prove a connection and inject table entries; plain peer links belong
+port can prove a connection and inject gossip messages; plain peer links belong
 strictly on trusted networks.
 
 ### Push and digest exchange
 
-- **Traffic classes.** Pushed entries travel in the protocol class (small, and
-  staleness costs client hops). Digests and digest answers travel in the bulk
-  class.
+- **Traffic classes.** Pushed entries (`GossipPush`, tag `20`), digests
+  (`GossipDigest`, tag `21`), and digest diffs (`GossipDiff`, tag `22`) all
+  travel in the **control** traffic class.
 - **Push on change.** When a node's slot rises in rank, it pushes the entry to
   every link peer except the sender, coalesced per peer over a 10 ms link tick.
   Receivers propagate only entries that rise, so floods terminate naturally.
@@ -258,8 +237,8 @@ strictly on trusted networks.
   entries of the same message, so an entry that names a new member lets that
   member's node entry in. Every `table_interval` a node drops the entries of
   nodes that have left that set (`nodes_pruned`). So `/admin/placement`
-  lists a node without replicas only on its link peers; `zr-ctl rebalance
-  --node` names such a node to the planner.
+  lists a node without replicas only on its link peers; `zr-ctl rebalance`
+  accepts `--node <id=admin>` to supply an admin address for such a node.
 - **Node entries are their node's own.** A node never takes its own entry
   from a peer, and takes a link peer's entry only from a message whose
   `from` is that peer; a member it has no link to is still learned through
@@ -296,14 +275,16 @@ strictly on trusted networks.
     10 KB for `P = 4,096`, where `digest_len` is 644 bytes — roughly 40 entries
     at ~250 bytes each, estimated). If truncated, the answer records the cut
     point and the requester resumes there on its next digest.
-  - An empty node with `enroll`'s table or a warm `fleet.hints` catches up in
+  - An empty node with a warm `fleet.hints` catches up in
     one `table_interval` when missing entries fit one answer; starting completely
     blank at `P = 4,096` takes roughly 100 intervals (estimated).
 
 ### Alternatives not chosen
 
-- *New message tags in `crates/cluster/src/message.rs`:* node-level placement
-  is not per-partition protocol state.
+- *Node-frame kinds `2..=4` instead of control-class tags `20..=22`:* kinds
+  `2..=4` remain reserved and unsent; optional version-2 rule-5 tags `20..=22`
+  reuse existing peer message framing, CRC checks, and control-class queuing
+  while older version-2 peers drop unknown tags cleanly.
 - *A full mesh of `n(n - 1) / 2` links:* unnecessary connection growth.
 - *Uncoalesced floods:* a node failover changes roughly `P / n` leaders at once.
 - *Polling the administration listener from empty nodes:* administration ports
@@ -406,7 +387,7 @@ membership or view.
 
 One **placement thread** per runtime is the table's sole writer. Partition
 threads enqueue own entries and primary corrections; link threads enqueue
-received node-level frames. The placement thread merges updates, pre-encodes
+received placement gossip messages (tags `20..=22`). The placement thread merges updates, pre-encodes
 each new entry's wire refusal bytes (both code 13 TLV fields and code 2 detail
 text), swaps the partition's atomic slot (`ArcSwap`), increments the table
 version, notifies held partition threads on slot changes, drives digest timers
@@ -499,13 +480,12 @@ entry after one failure, and clients verify `cluster_id` on every connection.
 
 ### `zr-ctl placement`
 
-`zr-ctl placement` reads the table via HTTP GET from the administration
-listener of one given node, then fans out directly to each holder's
-administration address (`USE_ADMIN = 3`) to collect replica head, commit
-position, and role (nodes never relay administration calls). It reports each
-partition's members, epoch, correction count, primary, replica lag in batches
-and bytes, and every learner with its age and whether a change is registered
-for it. Options: `--partition`, `--node`, `--json`.
+`zr-ctl placement` reads the placement table via `GET /admin/placement` on the
+administration listener given by `--addr`. It prints each partition's epoch,
+view, leader, members, and source, followed by the node summary (`REPLICAS`,
+`PRIMARIES`, `DRAINING`, `CAUGHT_UP`, `UNHEARD`). Use `zr-ctl members` to
+inspect per-partition learners and live replica state. Options:
+`--partition <p>`, `--node <id>`, `--timeout <dur>`, `--json`.
 
 ### Partition-affine connections on partition departure
 
@@ -531,13 +511,21 @@ stale on every move.
 
 ## 6. First placement at format
 
-`zr-ctl format` checks all peers and refuses if any already belongs to a formed
-group with the same `cluster_id` (servers never self-format). It takes the node
-list (each node's `NodeId` and typed addresses), `--partitions P`,
-`--replicas R`, and `--placement ring` (default) or `--placement FILE`:
+`zr-ctl format` runs offline against a node's local data directory (no remote
+HTTP formatting and no `--placement` flag exist):
 
-- **Ring (`crates/core/src/placement/ring.rs`).** Sort the fleet's nodes by
-  `NodeId` into `v[0..n)` (requiring `R <= n`). Assign partition `p` to:
+```text
+zr-ctl format --dir <path> --cluster-id <id> (--partition <p> | --partitions <P> [--replicas <R>]) --node <id> --members <spec> [--routing-seed <32-hex>] [--peer-admin <addr>...] [--store <batches|segments>] [--confirm-unreachable] [--no-peer-check] [--json]
+```
+
+Unless `--no-peer-check` is passed, `format` checks peer administration
+endpoints given via `--peer-admin` (or derived from `--members`) and refuses
+if any peer already belongs to a group or is unreachable without
+`--confirm-unreachable`.
+
+- **Ring (`crates/core/src/placement/ring.rs`).** When `--partitions <P>` is
+  given (with optional odd `--replicas <R>`, `1..=15`), sort the fleet's nodes
+  by `NodeId` into `v[0..n)` (requiring `R <= n`) and assign partition `p` to:
 
   ```text
   [v[p mod n], v[(p + 1) mod n], ..., v[(p + R - 1) mod n]]
@@ -549,15 +537,13 @@ list (each node's `NodeId` and typed addresses), `--partitions P`,
   nodes share partitions, so the sharing graph is connected, and there are only
   `n` distinct replica sets (fewer simultaneous-loss copysets than random
   placement).
-- **Explicit file.** One line per partition listing distinct fleet node
-  numbers. Format warns if the sharing graph is disconnected and refuses
-  `R = 2` without `--yes` (a two-member group survives zero failures).
-- **Writes.** Through each node's administration listener, `format` writes the
-  fleet block on every node and the formation superblocks for each partition on
-  its assigned members.
+- **Single partition.** Pass `--partition <p>` to format one partition's
+  explicit `--members` list directly.
+- **Writes.** `format` writes `fleet.block` and the formation superblocks for
+  this node's assigned partitions directly into `--dir`.
 
 Failure-domain placement (zones and racks) is deferred as a future placement
-rule option passed to `format` and `rebalance`.
+rule option.
 
 ## 7. Views, sinks, and subscriptions
 
@@ -608,7 +594,7 @@ sinks before writing any `superblock` or `learner.move` file to disk.
 Because a replica seeded from a snapshot has log entries before the snapshot
 skipped past (D380), a move builds the target's views and seeds its sinks from
 an existing member while the target is still a **learner** (step 3 of
-[Eight-step move protocol](#eight-step-move-protocol)), before transferring leadership or
+[Seven-step move protocol](#seven-step-move-protocol)), before transferring leadership or
 registering the membership change. Leader-only sinks store their progress
 inside the partition's replicated state, so a new primary resumes without extra
 seeding.
@@ -623,12 +609,15 @@ leadership transfer.
 
 ## 8. Moving partitions, leader spread, and rebalancing
 
-### Eight-step move protocol
+### Seven-step move protocol
 
-`zr-ctl move <p> <from> <to>` supports `--hold`, `--timeout`, `--yes`, `--keep`,
-`--keep-learner`, and `--cancel`. Every move has a unique identity:
+`zr-ctl move <p> <from> <to>` supports `--at`, `--from-admin`, `--peer`,
+`--client`, `--admin-addr`, `--from-stint`, `--hold`, `--max-moves`, `--views`,
+`--timeout`, `--yes`, `--keep`, `--keep-learner`, `--cancel`, `--stop-after`,
+and `--json`. Every move has a unique identity:
 `(p, from, from_stint, to, to_stint)`. Sequencing is implemented as a pure
-state function `MoveStep` in `crates/core/src/placement/moves.rs`, shared by
+state function `MoveStep` in `crates/core/src/placement/moves.rs` (`7` steps,
+`1..=7`, after pre-flight validation), shared by
 `zr-ctl` and the simulated operator. Each step re-reads `members` first so an
 interrupted move can be re-run safely from any point.
 
@@ -799,18 +788,20 @@ primary):
 - **Phase 2 (primaries).** Apply `preferred_leaders` to the planned lists. For
   uniform `R`, Hall's marriage condition guarantees both `ceil(P / k)` cap
   feasibility and `floor(P / k)` floor feasibility after Phase 1.
-- **`--apply`.** Runs `forget --all-safe`, executes planned moves **one at a
-  time**, and waits for leadership spread (or requests the transfers directly
-  with `--now`). No rebalance ever starts automatically.
+- **`--apply`.** Runs planned moves **one at a time**, each forgetting its
+  retired source unless `--keep` is set, and transfers leaders directly
+  (`--now` is accepted as a compatibility alias for `--apply`'s immediate
+  leader transfers). It does not run `forget --all-safe` up front, and no
+  rebalance ever starts automatically.
 
 ## 9. Scope of changes in `crates/cluster`
 
 | Concern | Location | Reason not in `crates/cluster` |
 |---|---|---|
 | Per-partition membership & `primary_of` | `crates/cluster` | Part of per-partition reconfiguration. |
-| Placement table frames | `crates/runtime/src/links.rs` | Node-level, not per-partition protocol state. |
+| Placement table messages | `crates/cluster/src/message.rs` (tags `20..=22`) + `crates/runtime/src/gossip.rs` | Optional version-2 rule-5 control-class messages; not per-partition consensus state. |
 | Table type, rank, digest, planner, `MoveStep`, `Routes` | `crates/core/src/placement/` | Shared with `zero-rs-client`, which does not depend on `zero-rs-cluster`. |
-| Replica lag in `zr-ctl placement` | `zr-ctl` fan-out over published `head`, `commit`, `role` | Composed externally without adding fields to the core. |
+| Placement table in `zr-ctl placement` | `GET /admin/placement` on `--addr` (per-partition learners via `zr-ctl members`) | Reads the node's placement table directly without adding fields to the core. |
 | Move orchestration | `MoveStep` + `zr-ctl move` | Reuses single-step `replace` safely without a compound protocol path. |
 | Non-member bulk metering | `crates/runtime` links & send hook | Transport shaping; protocol unchanged. |
 | **Learner request timeout back-off** | **`crates/cluster/src/replica.rs`** | **The one addition beyond reconfiguration (see below).** |

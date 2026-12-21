@@ -695,6 +695,27 @@ impl Checks {
             .find_map(|(_, check)| check.misconfigured())
     }
 
+    /// Whether the lineup requires every caller to present a credential:
+    /// at least one check sits in [`Slot::Authenticate`], no check returns
+    /// `true` from [`Check::allows_anonymous`], and no check in
+    /// [`Slot::Authenticate`] or [`Slot::Tenant`] returns `true` from
+    /// [`Check::authenticates_without_principal`].
+    pub fn requires_credential(&self) -> bool {
+        let mut authenticates = false;
+        for (slot, check) in &self.checks {
+            if check.allows_anonymous() {
+                return false;
+            }
+            if *slot <= Slot::Tenant && check.authenticates_without_principal() {
+                return false;
+            }
+            if *slot == Slot::Authenticate {
+                authenticates = true;
+            }
+        }
+        authenticates
+    }
+
     /// Adds a check to a slot.
     pub fn with(mut self, slot: Slot, check: Box<dyn Check>) -> Checks {
         self.add(slot, check);

@@ -5108,6 +5108,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             // or the records before it. Stop before encoding another fact once
             // the remaining length prefixes alone cannot fit, and never append
             // a fact that would push the record past what one append holds.
+            let fact_count = facts.len() as u32;
             for (i, fact) in facts.iter().enumerate() {
                 let remaining_tags = (facts.len() - i).saturating_mul(4);
                 let floor = used.saturating_add(remaining_tags).saturating_add(4);
@@ -5116,7 +5117,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     break;
                 }
                 encoded.clear();
-                app.encode_fact(fact, &codec_ctx, encoded);
+                let fact_ctx = codec_ctx.with_fact_position(i as u32, fact_count);
+                app.encode_fact(fact, &fact_ctx, encoded);
                 let encoded = &encoded[..];
                 if encoded.len() > peak_encoded {
                     peak_encoded = encoded.len();

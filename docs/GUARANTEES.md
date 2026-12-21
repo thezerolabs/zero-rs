@@ -116,7 +116,14 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   when the directory is made, in one write, and never change: a runtime
   opened with another number is refused, one opened with another partition
   rule is refused naming both rules, and so is a replica given another seed,
-  by name, with the fingerprints of both seeds. If `partitions` is missing
+  by name, with the fingerprints of both seeds. Before hashing the placement
+  key, the runtime asks `App::route_key(placement_key)` (default `None`) and
+  uses any in-range `PartitionId` (`< partitions`) it returns, falling back
+  to the seeded or unseeded hash on `None` or an out-of-range id.
+  `App::route_key` is **not** recorded in `partitions`, so any override must
+  return the same partition for a key across restarts, upgrades, and every
+  replica for the life of that key's data (unless the application explicitly
+  migrates the key's state between partitions first). If `partitions` is missing
   or is not a regular file in a directory that already holds runtime data
   (`p<NNNN>`, `runs`, or `runs.tmp`), startup refuses with
   `StoreError::Corrupt` without writing a new `partitions` file or drawing a
@@ -145,14 +152,20 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   data is kept, so name only listeners whose clients you trust. The seed,
   and the key idempotency keys are derived with, are not told and cannot be
   worked out from it. Every native client is told the number of
-  partitions.
+  partitions. The native server hello does not communicate `App::route_key`
+  overrides; a client that routes by hash to a node that does not lead the
+  overridden partition receives `Moved` under `CAP_MOVED` (or `Stopped`
+  otherwise).
 - **Every replica of a group places keys alike:** the group's seed is
   given to each node in its configuration (`GroupConfig::new`), and a node
   never makes one. A node whose disk was lost takes the seed it is given.
   Each link between replicas begins with a hello each way that says the
   cluster, the node, its versions of the peer protocol, and how it places
   keys, by the number of partitions, the seed's fingerprint, and the partition
-  rule.
+  rule. Replica link hellos do **not** compare `App::route_key`; every
+  replica in a group must run builds and state that return the same
+  `App::route_key` answer, because differing overrides silently route the
+  same key differently without a link refusal.
   A link whose ends place keys otherwise carries nothing: the node that
   took it answers with its own hello so both ends know why, closes it,
   counts it in `LinkStats::misplaced`, and names the
@@ -1003,12 +1016,17 @@ says so.
 
 ## The native protocol
 
-- **zr1 is still version 1.** A client that never sends a `MESSAGE_BATCH`
-  sees the protocol of zero-rs 0.2 byte for byte, and is never sent an
-  `OUTBOUND_BATCH`. Once a client has sent one, its replies and pushes may
-  come gathered in `OUTBOUND_BATCH` frames, in the order they would have
-  come one by one. A 0.2 server answers a `MESSAGE_BATCH` with a `GOAWAY`
-  (D256).
+- **Version negotiation and batching.** A client that sends no hello speaks
+  version 1; if it never sends a `MESSAGE_BATCH`, it sees the protocol of
+  zero-rs 0.2 byte for byte and is never sent an `OUTBOUND_BATCH`, and once
+  it has sent a `MESSAGE_BATCH` its replies and pushes may come gathered in
+  `OUTBOUND_BATCH` frames in order (D256). A client that sends a hello
+  negotiates up to version 2 and may receive `OUTBOUND_BATCH` frames whenever
+  both hellos name `CAP_BATCHES` — which the shipped 0.3+ client does by
+  default whenever its limits allow — even if it never sends a
+  `MESSAGE_BATCH`; if its hello omits `CAP_BATCHES`, it is never sent an
+  `OUTBOUND_BATCH` even if it sends a `MESSAGE_BATCH`. A 0.2 server answers
+  a `MESSAGE_BATCH` with a `GOAWAY` (D256).
 - **A goodbye with a code the client does not know is taken as one,**
   `Unknown` with its code, not as a broken protocol; a goodbye with code 0
   is a broken protocol (D302).

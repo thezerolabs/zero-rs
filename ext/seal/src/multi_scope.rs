@@ -20,7 +20,14 @@
 //!   and derive a per-record symmetric AEAD subkey via HKDF-SHA256
 //!   (`scope_key`, info = `key_gen || record_id || salt_mode || sub_salt || nonce`)
 //!   using fast symmetric primitives only (never asymmetric crypto per record)
-//!   and injected [`Entropy`] for nonces (100% deterministic under `SimRng`).
+//!   and injected entropy for nonces (100% deterministic under `SimRng` with
+//!   the `testing` feature).
+//! * **Layer-1 block-seal bound:** each `(namespace_id, key_scope, key_gen)`
+//!   tracks an atomic count of Layer-1 blocks sealed under that key generation,
+//!   defaulting to [`DEFAULT_MAX_BLOCK_SEALS_PER_GEN`] (`2^32` blocks, 64 TiB at
+//!   16 KiB blocks) to stay well within the SP 800-38D random-nonce collision
+//!   bound. Once reached, `seal_block` fails closed with
+//!   [`BlockSealError::SealLimitReached`] until the scope key is rotated.
 //! * **Typed erasure:** when [`SaltResolver::resolve_salt`] reports
 //!   [`SaltLookup::Erased`], [`MultiScopeKeyRing::open_record`], WAL replay,
 //!   and compaction helpers return typed [`SealOpenError::RecordErased`] —
@@ -39,9 +46,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use aws_lc_rs::{aead, hkdf};
+use aws_lc_rs::{aead, hkdf, hmac};
 use zr_base::wipe::Wiped;
 use zr_base::{Entropy, EntropyError, KeyScopeId, NamespaceId, OsEntropy, crc32c};
 use zr_core::{
@@ -84,12 +92,24 @@ pub const RECORD_OVERHEAD: usize = RECORD_HEADER_LEN + RECORD_TAG_LEN;
 /// Magic prefix of a compact canonical erased-record marker emitted during compaction.
 pub const ERASED_MARKER_MAGIC: [u8; 4] = *b"ZRE1";
 
-/// Version byte of the compact canonical erased-record marker.
+/// Version byte of the legacy unauthenticated erased-record marker (45 bytes).
 pub const ERASED_MARKER_VERSION: u8 = 1;
 
-/// Exact byte length of a canonical erased-record marker:
+/// Version byte of the authenticated erased-record marker (81 bytes, HMAC-SHA256).
+pub const ERASED_MARKER_VERSION_V2: u8 = 2;
+
+/// Exact byte length of a legacy v1 erased-record marker:
 /// `magic (4 B) + version (1 B) + namespace_id (16 B) + key_scope (16 B) + record_id (8 B)`.
 pub const ERASED_MARKER_LEN: usize = 4 + 1 + 16 + 16 + 8;
+
+/// Exact byte length of an authenticated v2 erased-record marker:
+/// `magic (4 B) + version (1 B) + namespace_id (16 B) + key_scope (16 B) + key_gen (4 B) + record_id (8 B) + mac (32 B)`.
+pub const ERASED_MARKER_V2_LEN: usize = 4 + 1 + 16 + 16 + 4 + 8 + 32;
+
+/// Default maximum Layer-1 blocks sealed under a single `(namespace_id, key_scope, key_gen)`
+/// before [`BlockSealError::SealLimitReached`] requires rotation (`2^32` blocks,
+/// 64 TiB at 16 KiB blocks, matching the SP 800-38D random-nonce bound).
+pub const DEFAULT_MAX_BLOCK_SEALS_PER_GEN: u64 = 1u64 << 32;
 
 /// Domain tag bound into Layer-1 block AEAD associated data.
 const DOMAIN_BLOCK_V1: &[u8] = b"zr-seal-block-v1";
@@ -97,14 +117,29 @@ const DOMAIN_BLOCK_V1: &[u8] = b"zr-seal-block-v1";
 /// Domain tag bound into Layer-2 record AEAD associated data.
 const DOMAIN_RECORD_V1: &[u8] = b"zr-seal-record-v1";
 
+/// Domain tag signed by authenticated v2 `ZRE1` erased-record markers.
+const DOMAIN_ERASED_MARKER_V2: &[u8] = b"zr-seal-erased-v2";
+
+/// Domain tag signed by Layer-2 per-record scope MACs.
+const DOMAIN_RECORD_MAC_BODY_V1: &[u8] = b"zr-seal-rec-mac-body-v1";
+
 /// HKDF salt domain prefix for deriving Layer-1 cached block AEAD keys.
 const HKDF_SALT_BLOCK_V1: &[u8] = b"zr-seal-block-key-v1";
 
 /// HKDF salt domain prefix for deriving Layer-2 per-record AEAD subkeys.
 const HKDF_SALT_RECORD_V1: &[u8] = b"zr-seal-rec-v1";
 
+/// HKDF salt and info domain prefix for deriving cached Layer-2 record/marker MAC keys.
+const HKDF_SALT_RECORD_MAC_V1: &[u8] = b"zr-seal-rec-mac-v1";
+
 /// Layer-2 record header flag bit indicating a per-record `sub_salt` was used.
 const FLAG_HAS_SUB_SALT: u8 = 1 << 0;
+
+/// Layer-2 record header flag bit indicating a trailing 32-byte HMAC-SHA256 scope MAC.
+const FLAG_HAS_SCOPE_MAC: u8 = 1 << 1;
+
+/// Byte length of the trailing Layer-2 HMAC-SHA256 scope MAC.
+const RECORD_SCOPE_MAC_LEN: usize = 32;
 
 /// Fixed-length `hkdf::KeyType` wrapper for 256-bit derived keys.
 struct KeyLen(usize);
@@ -169,6 +204,77 @@ fn derive_block_aead_key(
     let unbound = aead::UnboundKey::new(alg, derived.as_slice())
         .map_err(|_| MultiScopeKeyError::CryptoInit)?;
     Ok(aead::LessSafeKey::new(unbound))
+}
+
+/// Derives the Layer-2 scope HMAC-SHA256 key bound to
+/// `(namespace_id, key_scope, key_gen, alg_id)` once on key insertion so
+/// verifying v2 `ZRE1` markers and `FLAG_HAS_SCOPE_MAC` records needs neither
+/// the per-record `sub_salt` nor per-record HKDF expansion.
+fn derive_record_mac_key(
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+    key_gen: u32,
+    alg_id: u16,
+    scope_key: &[u8; MULTI_SCOPE_KEY_LEN],
+) -> Result<hmac::Key, MultiScopeKeyError> {
+    let mut salt_buf = [0u8; 18 + 16 + 16];
+    salt_buf[0..18].copy_from_slice(HKDF_SALT_RECORD_MAC_V1);
+    salt_buf[18..34].copy_from_slice(&namespace_id.to_be_bytes());
+    salt_buf[34..50].copy_from_slice(&key_scope.to_be_bytes());
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt_buf);
+    let prk = salt.extract(scope_key);
+    let kg = key_gen.to_be_bytes();
+    let alg_bytes = alg_id.to_be_bytes();
+    let info: [&[u8]; 3] = [HKDF_SALT_RECORD_MAC_V1, &kg, &alg_bytes];
+    let okm = prk
+        .expand(&info, KeyLen(MULTI_SCOPE_KEY_LEN))
+        .map_err(|_| MultiScopeKeyError::CryptoInit)?;
+    let mut derived = Wiped::new([0u8; MULTI_SCOPE_KEY_LEN]);
+    okm.fill(derived.as_mut_slice())
+        .map_err(|_| MultiScopeKeyError::CryptoInit)?;
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, derived.as_slice()))
+}
+
+fn erased_marker_v2_mac_input(
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+    key_gen: u32,
+    record_id: u64,
+    extra_aad: &[u8],
+) -> Vec<u8> {
+    let mut msg =
+        Vec::with_capacity(DOMAIN_ERASED_MARKER_V2.len() + 16 + 16 + 4 + 8 + 8 + extra_aad.len());
+    msg.extend_from_slice(DOMAIN_ERASED_MARKER_V2);
+    msg.extend_from_slice(&namespace_id.to_be_bytes());
+    msg.extend_from_slice(&key_scope.to_be_bytes());
+    msg.extend_from_slice(&key_gen.to_be_bytes());
+    msg.extend_from_slice(&record_id.to_be_bytes());
+    msg.extend_from_slice(&(extra_aad.len() as u64).to_be_bytes());
+    msg.extend_from_slice(extra_aad);
+    msg
+}
+
+fn record_scope_mac_input(
+    aad: &[u8],
+    nonce: &[u8; RECORD_NONCE_LEN],
+    ciphertext: &[u8],
+    aead_tag: &[u8],
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(
+        DOMAIN_RECORD_MAC_BODY_V1.len()
+            + 8
+            + aad.len()
+            + RECORD_NONCE_LEN
+            + ciphertext.len()
+            + aead_tag.len(),
+    );
+    msg.extend_from_slice(DOMAIN_RECORD_MAC_BODY_V1);
+    msg.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+    msg.extend_from_slice(aad);
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(ciphertext);
+    msg.extend_from_slice(aead_tag);
+    msg
 }
 
 /// Derives a per-record symmetric AEAD subkey via HKDF-SHA256 over `scope_key` with
@@ -1257,6 +1363,53 @@ pub fn decode_erased_marker(bytes: &[u8]) -> Result<(NamespaceId, KeyScopeId, u6
     ))
 }
 
+/// Strictly decodes an authenticated 81-byte v2 erased-record marker.
+fn decode_erased_marker_v2(
+    bytes: &[u8],
+) -> Result<
+    (
+        NamespaceId,
+        KeyScopeId,
+        u32,
+        u64,
+        [u8; RECORD_SCOPE_MAC_LEN],
+    ),
+    SealOpenError,
+> {
+    if bytes.len() != ERASED_MARKER_V2_LEN {
+        return Err(SealOpenError::CorruptFrame(
+            "erased record marker has unexpected length",
+        ));
+    }
+    if bytes[0..4] != ERASED_MARKER_MAGIC {
+        return Err(SealOpenError::CorruptFrame(
+            "invalid erased record marker magic",
+        ));
+    }
+    if bytes[4] != ERASED_MARKER_VERSION_V2 {
+        return Err(SealOpenError::CorruptFrame(
+            "unsupported erased record marker version",
+        ));
+    }
+    let mut ns = [0u8; 16];
+    ns.copy_from_slice(&bytes[5..21]);
+    let mut sc = [0u8; 16];
+    sc.copy_from_slice(&bytes[21..37]);
+    let key_gen = u32::from_be_bytes([bytes[37], bytes[38], bytes[39], bytes[40]]);
+    let rid = u64::from_be_bytes([
+        bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47], bytes[48],
+    ]);
+    let mut mac = [0u8; RECORD_SCOPE_MAC_LEN];
+    mac.copy_from_slice(&bytes[49..81]);
+    Ok((
+        NamespaceId::from_be_bytes(ns),
+        KeyScopeId::from_be_bytes(sc),
+        key_gen,
+        rid,
+        mac,
+    ))
+}
+
 /// Returns `true` when `bytes` begins with [`ERASED_MARKER_MAGIC`].
 #[inline]
 pub fn is_erased_marker(bytes: &[u8]) -> bool {
@@ -1267,6 +1420,8 @@ struct ScopeKeyEntry {
     alg_id: u16,
     raw_key: Box<Wiped<[u8; MULTI_SCOPE_KEY_LEN]>>,
     block_aead: Arc<aead::LessSafeKey>,
+    record_mac_key: hmac::Key,
+    block_seals: AtomicU64,
 }
 
 #[derive(Default)]
@@ -1286,11 +1441,12 @@ struct ScopeBucket {
 /// Layer-2 per-record encryption via [`SaltResolver`].
 ///
 /// Parameterized by an injectable [`Entropy`] source (defaulting to
-/// [`OsEntropy`] for production; pass `zr_base::SimRng` for bit-for-bit
-/// deterministic simulations).
+/// [`OsEntropy`] for production; `MultiScopeKeyRing::with_entropy` is gated
+/// behind `cfg(test)` or the `testing` feature for deterministic tests).
 pub struct MultiScopeKeyRing<E: Entropy = OsEntropy> {
     scopes: BTreeMap<(NamespaceId, KeyScopeId), ScopeBucket>,
     entropy: E,
+    max_block_seals_per_gen: u64,
 }
 
 impl Default for MultiScopeKeyRing<OsEntropy> {
@@ -1302,17 +1458,68 @@ impl Default for MultiScopeKeyRing<OsEntropy> {
 impl MultiScopeKeyRing<OsEntropy> {
     /// Creates an empty multi-scope key ring backed by operating-system entropy.
     pub fn new() -> MultiScopeKeyRing<OsEntropy> {
-        MultiScopeKeyRing::with_entropy(OsEntropy::new())
+        MultiScopeKeyRing {
+            scopes: BTreeMap::new(),
+            entropy: OsEntropy::new(),
+            max_block_seals_per_gen: DEFAULT_MAX_BLOCK_SEALS_PER_GEN,
+        }
     }
 }
 
 impl<E: Entropy> MultiScopeKeyRing<E> {
     /// Creates an empty multi-scope key ring drawing nonces from `entropy`.
+    ///
+    /// Built only under `cfg(test)` or the `testing` feature so production
+    /// callers cannot supply a weak or fixed entropy source by mistake. Use
+    /// [`MultiScopeKeyRing::new`] in production.
+    #[cfg(any(test, feature = "testing"))]
     pub fn with_entropy(entropy: E) -> MultiScopeKeyRing<E> {
         MultiScopeKeyRing {
             scopes: BTreeMap::new(),
             entropy,
+            max_block_seals_per_gen: DEFAULT_MAX_BLOCK_SEALS_PER_GEN,
         }
+    }
+
+    /// Sets the maximum number of Layer-1 blocks that may be sealed under a
+    /// single `(namespace_id, key_scope, key_gen)` before
+    /// [`BlockSealError::SealLimitReached`] is returned.
+    pub fn with_max_block_seals_per_gen(mut self, limit: u64) -> Self {
+        self.max_block_seals_per_gen = limit;
+        self
+    }
+
+    /// Updates the maximum number of Layer-1 blocks that may be sealed under a
+    /// single `(namespace_id, key_scope, key_gen)`.
+    pub fn set_max_block_seals_per_gen(&mut self, limit: u64) {
+        self.max_block_seals_per_gen = limit;
+    }
+
+    /// Returns the configured per-generation Layer-1 block-seal limit.
+    #[inline]
+    pub fn max_block_seals_per_gen(&self) -> u64 {
+        self.max_block_seals_per_gen
+    }
+
+    /// Returns the number of Layer-1 blocks sealed under
+    /// `(namespace_id, key_scope, key_gen)`, or `None` if that key is absent.
+    pub fn block_seal_count(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        key_gen: u32,
+    ) -> Option<u64> {
+        self.scopes
+            .get(&(namespace_id, key_scope))?
+            .keys
+            .get(&key_gen)
+            .map(|e| e.block_seals.load(Ordering::Acquire))
+    }
+
+    /// Returns `true` if `(namespace_id, key_scope)` has been registered in
+    /// this ring (whether active, withheld, or retired).
+    pub fn has_scope(&self, namespace_id: NamespaceId, key_scope: KeyScopeId) -> bool {
+        self.scopes.contains_key(&(namespace_id, key_scope))
     }
 
     /// Borrows the ring's injectable [`Entropy`] source.
@@ -1367,12 +1574,16 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
             alg_id,
             &raw_key,
         )?);
+        let record_mac_key =
+            derive_record_mac_key(namespace_id, key_scope, key_gen, alg_id, &raw_key)?;
         bucket.keys.insert(
             key_gen,
             ScopeKeyEntry {
                 alg_id,
                 raw_key,
                 block_aead,
+                record_mac_key,
+                block_seals: AtomicU64::new(0),
             },
         );
         if bucket.active_gen.is_none_or(|cur| key_gen > cur) {
@@ -1701,9 +1912,18 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
     }
 
     /// Inspects the unauthenticated header of a Layer-2 sealed record or compact
-    /// erased-record marker without decrypting it.
+    /// erased-record marker (v1 or v2) without decrypting it.
     pub fn inspect_record(&self, sealed: &[u8]) -> Result<RecordInspection, SealOpenError> {
         if is_erased_marker(sealed) {
+            if sealed.len() >= 5 && sealed[4] == ERASED_MARKER_VERSION_V2 {
+                let (namespace_id, key_scope, _key_gen, record_id, _mac) =
+                    decode_erased_marker_v2(sealed)?;
+                return Ok(RecordInspection::ErasedMarker {
+                    namespace_id,
+                    key_scope,
+                    record_id,
+                });
+            }
             let (namespace_id, key_scope, record_id) = decode_erased_marker(sealed)?;
             return Ok(RecordInspection::ErasedMarker {
                 namespace_id,
@@ -1722,9 +1942,16 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
             rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
         ]);
         let flags = rest[8];
-        if flags & !FLAG_HAS_SUB_SALT != 0 {
+        if flags & !(FLAG_HAS_SUB_SALT | FLAG_HAS_SCOPE_MAC) != 0 {
             return Err(SealOpenError::CorruptFrame(
                 "unknown flag bits in sealed record header",
+            ));
+        }
+        if (flags & FLAG_HAS_SCOPE_MAC) != 0
+            && sealed.len() < RECORD_OVERHEAD + RECORD_SCOPE_MAC_LEN
+        {
+            return Err(SealOpenError::CorruptFrame(
+                "sealed record shorter than scope MAC overhead",
             ));
         }
         Ok(RecordInspection::Sealed {
@@ -1734,9 +1961,42 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
         })
     }
 
+    /// Emits an authenticated 81-byte `ZRE1` v2 erased-record marker signed with
+    /// the active generation's cached HMAC-SHA256 `record_mac_key`.
+    ///
+    /// Fails closed with [`SealOpenError::Authentication`] unless
+    /// `salts.resolve_salt(namespace_id, key_scope, record_id)` reports
+    /// [`SaltLookup::Erased`].
+    pub fn seal_erased_marker(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        record_id: u64,
+        extra_aad: &[u8],
+        salts: &(impl SaltResolver + ?Sized),
+    ) -> Result<Vec<u8>, SealOpenError> {
+        let (key_gen, entry) = self.resolve_active_for_record(namespace_id, key_scope)?;
+        if salts.resolve_salt(namespace_id, key_scope, record_id) != SaltLookup::Erased {
+            return Err(SealOpenError::Authentication);
+        }
+        let msg =
+            erased_marker_v2_mac_input(namespace_id, key_scope, key_gen, record_id, extra_aad);
+        let mac = hmac::sign(&entry.record_mac_key, &msg);
+        let mut out = Vec::with_capacity(ERASED_MARKER_V2_LEN);
+        out.extend_from_slice(&ERASED_MARKER_MAGIC);
+        out.push(ERASED_MARKER_VERSION_V2);
+        out.extend_from_slice(&namespace_id.to_be_bytes());
+        out.extend_from_slice(&key_scope.to_be_bytes());
+        out.extend_from_slice(&key_gen.to_be_bytes());
+        out.extend_from_slice(&record_id.to_be_bytes());
+        out.extend_from_slice(mac.as_ref());
+        Ok(out)
+    }
+
     /// Seals `plaintext` as a Layer-2 per-record encrypted frame under the active key
     /// generation for `(namespace_id, key_scope)`, deriving a per-record symmetric AEAD
-    /// subkey via HKDF-SHA256 using `salts` and a nonce drawn from [`Self::entropy`].
+    /// subkey via HKDF-SHA256 using `salts` and a nonce drawn from [`Self::entropy`],
+    /// and appending a 32-byte HMAC-SHA256 scope MAC (`FLAG_HAS_SCOPE_MAC`).
     ///
     /// Returns [`SealOpenError::KeyWithheld`] if `(namespace_id, key_scope)` is withheld
     /// and [`SealOpenError::RecordErased`] if `salts` reports [`SaltLookup::Erased`].
@@ -1750,7 +2010,7 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
         salts: &(impl SaltResolver + ?Sized),
     ) -> Result<Vec<u8>, SealOpenError> {
         let (key_gen, entry) = self.resolve_active_for_record(namespace_id, key_scope)?;
-        let (flags, sub_salt) = match salts.resolve_salt(namespace_id, key_scope, record_id) {
+        let (salt_flag, sub_salt) = match salts.resolve_salt(namespace_id, key_scope, record_id) {
             SaltLookup::Present(s) => (FLAG_HAS_SUB_SALT, Some(s)),
             SaltLookup::NoSalt => (0u8, None),
             SaltLookup::Erased => {
@@ -1761,6 +2021,7 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
                 });
             }
         };
+        let flags = salt_flag | FLAG_HAS_SCOPE_MAC;
         let header = SealedFrameHeader::new(namespace_id, key_scope, key_gen, entry.alg_id);
         let mut nonce = [0u8; RECORD_NONCE_LEN];
         self.entropy
@@ -1775,7 +2036,7 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
         )?;
         let aad = Self::encode_record_aad(&header, record_id, flags, extra_aad)?;
 
-        let mut out = Vec::with_capacity(RECORD_OVERHEAD + plaintext.len());
+        let mut out = Vec::with_capacity(RECORD_OVERHEAD + RECORD_SCOPE_MAC_LEN + plaintext.len());
         header.write_framed(&mut out);
         out.extend_from_slice(&record_id.to_be_bytes());
         out.push(flags);
@@ -1789,16 +2050,22 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
                 &mut out[ct_start..],
             )
             .map_err(|_| SealOpenError::TooLong)?;
+        let ct_end = out.len();
         out.extend_from_slice(tag.as_ref());
+        let mac_msg = record_scope_mac_input(&aad, &nonce, &out[ct_start..ct_end], tag.as_ref());
+        let scope_mac = hmac::sign(&entry.record_mac_key, &mac_msg);
+        out.extend_from_slice(scope_mac.as_ref());
         Ok(out)
     }
 
-    /// Opens a Layer-2 sealed record (or recognizes a canonical erased-record marker)
-    /// and returns its decrypted plaintext bytes.
+    /// Opens a Layer-2 sealed record (or recognizes an authenticated v2
+    /// erased-record marker) and returns its decrypted plaintext bytes.
     ///
-    /// When `salts` reports [`SaltLookup::Erased`], returns typed
-    /// [`SealOpenError::RecordErased`] — NEVER [`SealOpenError::CorruptFrame`].
-    /// When the scope's key is withheld, returns [`SealOpenError::KeyWithheld`].
+    /// Scope MAC verification runs before consulting `salts.resolve_salt`, so
+    /// forged markers and header-scope rewrites return
+    /// [`SealOpenError::Authentication`] rather than `RecordErased` or
+    /// `KeyWithheld`. When the scope's MAC is valid and `salts` reports
+    /// [`SaltLookup::Erased`], returns typed [`SealOpenError::RecordErased`].
     pub fn open_record(
         &self,
         expected_record_id: Option<u64>,
@@ -1806,8 +2073,28 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
         sealed: &[u8],
         salts: &(impl SaltResolver + ?Sized),
     ) -> Result<Vec<u8>, SealOpenError> {
-        self.open_record_with_header(expected_record_id, extra_aad, sealed, salts)
+        self.open_record_with_header_inner(None, expected_record_id, extra_aad, sealed, salts)
             .map(|r| r.plaintext)
+    }
+
+    /// Opens a Layer-2 sealed record verifying its header scope matches
+    /// `expected_scope` before withholding checks, key lookup, or salt lookup.
+    pub fn open_record_in_scope(
+        &self,
+        expected_scope: BlockScope,
+        expected_record_id: Option<u64>,
+        extra_aad: &[u8],
+        sealed: &[u8],
+        salts: &(impl SaltResolver + ?Sized),
+    ) -> Result<Vec<u8>, SealOpenError> {
+        self.open_record_with_header_inner(
+            Some(expected_scope),
+            expected_record_id,
+            extra_aad,
+            sealed,
+            salts,
+        )
+        .map(|r| r.plaintext)
     }
 
     /// Opens a Layer-2 sealed record and returns its authenticated header, record id,
@@ -1819,12 +2106,94 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
         sealed: &[u8],
         salts: &(impl SaltResolver + ?Sized),
     ) -> Result<OpenedRecord, SealOpenError> {
+        self.open_record_with_header_inner(None, expected_record_id, extra_aad, sealed, salts)
+    }
+
+    /// Opens a Layer-2 sealed record verifying its header scope matches
+    /// `expected_scope` before withholding checks, key lookup, or salt lookup,
+    /// and returns its authenticated header, record id, and plaintext bytes.
+    pub fn open_record_with_header_in_scope(
+        &self,
+        expected_scope: BlockScope,
+        expected_record_id: Option<u64>,
+        extra_aad: &[u8],
+        sealed: &[u8],
+        salts: &(impl SaltResolver + ?Sized),
+    ) -> Result<OpenedRecord, SealOpenError> {
+        self.open_record_with_header_inner(
+            Some(expected_scope),
+            expected_record_id,
+            extra_aad,
+            sealed,
+            salts,
+        )
+    }
+
+    fn open_record_with_header_inner(
+        &self,
+        expected_scope: Option<BlockScope>,
+        expected_record_id: Option<u64>,
+        extra_aad: &[u8],
+        sealed: &[u8],
+        salts: &(impl SaltResolver + ?Sized),
+    ) -> Result<OpenedRecord, SealOpenError> {
         if is_erased_marker(sealed) {
-            let (namespace_id, key_scope, record_id) = decode_erased_marker(sealed)?;
+            if sealed.len() < 5 {
+                return Err(SealOpenError::CorruptFrame(
+                    "erased record marker has unexpected length",
+                ));
+            }
+            if sealed[4] == ERASED_MARKER_VERSION {
+                // Reject unauthenticated 45-byte v1 `ZRE1` markers unconditionally.
+                return Err(SealOpenError::Authentication);
+            }
+            let (namespace_id, key_scope, key_gen, record_id, mac) =
+                decode_erased_marker_v2(sealed)?;
+            if expected_scope.is_some_and(|exp| exp != BlockScope::new(namespace_id, key_scope)) {
+                return Err(SealOpenError::Authentication);
+            }
             if expected_record_id.is_some_and(|exp| exp != record_id) {
                 return Err(SealOpenError::CorruptFrame(
                     "erased marker record_id mismatch",
                 ));
+            }
+            let Some(bucket) = self.scopes.get(&(namespace_id, key_scope)) else {
+                return Err(SealOpenError::UnknownKey {
+                    namespace_id,
+                    key_scope,
+                    key_gen,
+                });
+            };
+            if let Some(entry) = bucket.keys.get(&key_gen) {
+                let msg = erased_marker_v2_mac_input(
+                    namespace_id,
+                    key_scope,
+                    key_gen,
+                    record_id,
+                    extra_aad,
+                );
+                if hmac::verify(&entry.record_mac_key, &msg, &mac).is_err() {
+                    return Err(SealOpenError::Authentication);
+                }
+                if bucket.withheld {
+                    return Err(SealOpenError::KeyWithheld {
+                        namespace_id,
+                        key_scope,
+                        key_gen,
+                    });
+                }
+            } else if bucket.withheld {
+                return Err(SealOpenError::KeyWithheld {
+                    namespace_id,
+                    key_scope,
+                    key_gen,
+                });
+            } else {
+                let _ = self.resolve_gen_for_record(namespace_id, key_scope, key_gen)?;
+                unreachable!("bucket.keys.get returned None above");
+            }
+            if salts.resolve_salt(namespace_id, key_scope, record_id) != SaltLookup::Erased {
+                return Err(SealOpenError::Authentication);
             }
             return Err(SealOpenError::RecordErased {
                 namespace_id,
@@ -1843,29 +2212,95 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
             rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
         ]);
         let flags = rest[8];
-        if flags & !FLAG_HAS_SUB_SALT != 0 {
+        if flags & !(FLAG_HAS_SUB_SALT | FLAG_HAS_SCOPE_MAC) != 0 {
             return Err(SealOpenError::CorruptFrame(
                 "unknown flag bits in sealed record header",
             ));
+        }
+        if expected_scope
+            .is_some_and(|exp| exp != BlockScope::new(header.namespace_id, header.key_scope))
+        {
+            return Err(SealOpenError::Authentication);
         }
         if expected_record_id.is_some_and(|exp| exp != record_id) {
             return Err(SealOpenError::CorruptFrame(
                 "sealed record_id does not match expected record_id",
             ));
         }
+        if (flags & FLAG_HAS_SCOPE_MAC) == 0 {
+            return Err(SealOpenError::Authentication);
+        }
+        if sealed.len() < RECORD_OVERHEAD + RECORD_SCOPE_MAC_LEN {
+            return Err(SealOpenError::CorruptFrame(
+                "sealed record shorter than scope MAC overhead",
+            ));
+        }
         let has_sub_salt = (flags & FLAG_HAS_SUB_SALT) != 0;
 
-        // Withholding takes precedence so callers place the scope into SetAside::Withheld.
-        if self.is_withheld(header.namespace_id, header.key_scope) {
-            return Err(SealOpenError::KeyWithheld {
+        let mut nonce = [0u8; RECORD_NONCE_LEN];
+        nonce.copy_from_slice(&rest[9..9 + RECORD_NONCE_LEN]);
+        let body = &rest[9 + RECORD_NONCE_LEN..];
+        let (ct_and_tag, scope_mac) = body.split_at(body.len() - RECORD_SCOPE_MAC_LEN);
+        let (ciphertext, tag) = ct_and_tag.split_at(ct_and_tag.len() - RECORD_TAG_LEN);
+        let aad = Self::encode_record_aad(&header, record_id, flags, extra_aad)?;
+
+        let Some(bucket) = self.scopes.get(&(header.namespace_id, header.key_scope)) else {
+            return Err(SealOpenError::UnknownKey {
                 namespace_id: header.namespace_id,
                 key_scope: header.key_scope,
                 key_gen: header.key_gen,
             });
-        }
+        };
+        let entry = match bucket.keys.get(&header.key_gen) {
+            Some(entry) => {
+                if entry.alg_id != header.alg_id {
+                    if bucket.withheld {
+                        return Err(SealOpenError::Authentication);
+                    }
+                    return Err(SealOpenError::AlgorithmMismatch {
+                        expected: entry.alg_id,
+                        actual: header.alg_id,
+                    });
+                }
+                let mac_msg = record_scope_mac_input(&aad, &nonce, ciphertext, tag);
+                if hmac::verify(&entry.record_mac_key, &mac_msg, scope_mac).is_err() {
+                    return Err(SealOpenError::Authentication);
+                }
+                if bucket.withheld {
+                    return Err(SealOpenError::KeyWithheld {
+                        namespace_id: header.namespace_id,
+                        key_scope: header.key_scope,
+                        key_gen: header.key_gen,
+                    });
+                }
+                entry
+            }
+            None if bucket.withheld => {
+                return Err(SealOpenError::KeyWithheld {
+                    namespace_id: header.namespace_id,
+                    key_scope: header.key_scope,
+                    key_gen: header.key_gen,
+                });
+            }
+            None if header.key_gen < bucket.min_gen => {
+                return Err(SealOpenError::KeyRetired {
+                    namespace_id: header.namespace_id,
+                    key_scope: header.key_scope,
+                    key_gen: header.key_gen,
+                    min_gen: bucket.min_gen,
+                });
+            }
+            None => {
+                return Err(SealOpenError::UnknownKey {
+                    namespace_id: header.namespace_id,
+                    key_scope: header.key_scope,
+                    key_gen: header.key_gen,
+                });
+            }
+        };
 
-        // Consult SaltResolver BEFORE key lookup and AEAD authentication so wiped salts
-        // ALWAYS return typed RecordErased (never CorruptFrame or Authentication).
+        // Consult SaltResolver only AFTER verifying the scope MAC so rewritten
+        // frame headers targeting an erased scope fail with Authentication.
         let sub_salt = match salts.resolve_salt(header.namespace_id, header.key_scope, record_id) {
             SaltLookup::Erased => {
                 return Err(SealOpenError::RecordErased {
@@ -1892,20 +2327,6 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
             }
         };
 
-        let entry =
-            self.resolve_gen_for_record(header.namespace_id, header.key_scope, header.key_gen)?;
-        if entry.alg_id != header.alg_id {
-            return Err(SealOpenError::AlgorithmMismatch {
-                expected: entry.alg_id,
-                actual: header.alg_id,
-            });
-        }
-
-        let mut nonce = [0u8; RECORD_NONCE_LEN];
-        nonce.copy_from_slice(&rest[9..9 + RECORD_NONCE_LEN]);
-        let body = &rest[9 + RECORD_NONCE_LEN..];
-        let (ciphertext, tag) = body.split_at(body.len() - RECORD_TAG_LEN);
-
         let subkey = derive_record_aead_key(
             &header,
             &entry.raw_key,
@@ -1913,7 +2334,6 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
             sub_salt.as_ref(),
             &nonce,
         )?;
-        let aad = Self::encode_record_aad(&header, record_id, flags, extra_aad)?;
 
         let mut plaintext = ciphertext.to_vec();
         if subkey
@@ -2004,10 +2424,72 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
         Ok(report)
     }
 
+    fn compact_layer2_value(
+        &self,
+        aad: &[u8],
+        val: &[u8],
+        salts: &(impl SaltResolver + ?Sized),
+    ) -> Result<ValueCompaction, SealedRunError> {
+        match self.inspect_record(val) {
+            Ok(RecordInspection::ErasedMarker { record_id, .. }) => {
+                match self.open_record_with_header(Some(record_id), aad, val, salts) {
+                    Err(SealOpenError::RecordErased {
+                        namespace_id,
+                        key_scope,
+                        record_id,
+                    }) => self
+                        .seal_erased_marker(namespace_id, key_scope, record_id, aad, salts)
+                        .map(ValueCompaction::PreserveErased)
+                        .map_err(seal_open_to_run_err),
+                    Err(other) => Err(seal_open_to_run_err(other)),
+                    Ok(_) => Err(BlockSealError::Authentication.into()),
+                }
+            }
+            Ok(RecordInspection::Sealed {
+                header, record_id, ..
+            }) => {
+                let active = self.active_gen(header.namespace_id, header.key_scope);
+                match self.open_record_with_header(Some(record_id), aad, val, salts) {
+                    Ok(mut opened) => {
+                        if self.needs_reencrypt(&opened.header)
+                            || active.is_some_and(|a| a != opened.header.key_gen)
+                        {
+                            let resealed = self
+                                .seal_record(
+                                    opened.header.namespace_id,
+                                    opened.header.key_scope,
+                                    opened.record_id,
+                                    aad,
+                                    &opened.plaintext,
+                                    salts,
+                                )
+                                .map_err(seal_open_to_run_err)?;
+                            opened.plaintext.fill(0);
+                            Ok(ValueCompaction::Keep(resealed))
+                        } else {
+                            opened.plaintext.fill(0);
+                            Ok(ValueCompaction::Keep(val.to_vec()))
+                        }
+                    }
+                    Err(SealOpenError::RecordErased {
+                        namespace_id,
+                        key_scope,
+                        record_id,
+                    }) => self
+                        .seal_erased_marker(namespace_id, key_scope, record_id, aad, salts)
+                        .map(ValueCompaction::PreserveErased)
+                        .map_err(seal_open_to_run_err),
+                    Err(other) => Err(seal_open_to_run_err(other)),
+                }
+            }
+            Err(other) => Err(seal_open_to_run_err(other)),
+        }
+    }
+
     /// Compacts one or more Layer-1 sealed `zr-state` runs whose `Op::Put` values are
     /// Layer-2 sealed records, lazily re-encrypting both Layer-1 blocks and Layer-2
     /// values onto the scope's active key generation while preserving tombstones and
-    /// replacing erased records with compact canonical erased-record markers.
+    /// replacing erased records with authenticated `ZRE1` v2 erased-record markers.
     pub fn compact_two_layer_runs(
         &self,
         inputs: &[&SealedRunImage],
@@ -2019,52 +2501,7 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
     ) -> Result<SealedCompactionOutcome, SealedRunError> {
         compact_sealed_runs_with(inputs, spec, settings, self, opts, |key, val| {
             let aad = value_aad_for_key(key);
-            match self.inspect_record(val) {
-                Ok(RecordInspection::ErasedMarker {
-                    namespace_id,
-                    key_scope,
-                    record_id,
-                }) => Ok(ValueCompaction::PreserveErased(
-                    encode_erased_marker(namespace_id, key_scope, record_id).to_vec(),
-                )),
-                Ok(RecordInspection::Sealed {
-                    header, record_id, ..
-                }) => {
-                    let active = self.active_gen(header.namespace_id, header.key_scope);
-                    match self.open_record_with_header(Some(record_id), &aad, val, salts) {
-                        Ok(mut opened) => {
-                            if self.needs_reencrypt(&opened.header)
-                                || active.is_some_and(|a| a != opened.header.key_gen)
-                            {
-                                let resealed = self
-                                    .seal_record(
-                                        opened.header.namespace_id,
-                                        opened.header.key_scope,
-                                        opened.record_id,
-                                        &aad,
-                                        &opened.plaintext,
-                                        salts,
-                                    )
-                                    .map_err(seal_open_to_run_err)?;
-                                opened.plaintext.fill(0);
-                                Ok(ValueCompaction::Keep(resealed))
-                            } else {
-                                opened.plaintext.fill(0);
-                                Ok(ValueCompaction::Keep(val.to_vec()))
-                            }
-                        }
-                        Err(SealOpenError::RecordErased {
-                            namespace_id,
-                            key_scope,
-                            record_id,
-                        }) => Ok(ValueCompaction::PreserveErased(
-                            encode_erased_marker(namespace_id, key_scope, record_id).to_vec(),
-                        )),
-                        Err(other) => Err(seal_open_to_run_err(other)),
-                    }
-                }
-                Err(other) => Err(seal_open_to_run_err(other)),
-            }
+            self.compact_layer2_value(&aad, val, salts)
         })
     }
 }
@@ -2143,6 +2580,21 @@ impl<E: Entropy> BlockSealer for MultiScopeKeyRing<E> {
                 key_scope: scope.key_scope,
                 key_gen,
             })?;
+        let limit = self.max_block_seals_per_gen;
+        if entry
+            .block_seals
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .is_err()
+        {
+            return Err(BlockSealError::SealLimitReached {
+                namespace_id: scope.namespace_id,
+                key_scope: scope.key_scope,
+                key_gen,
+                limit,
+            });
+        }
         let header =
             SealedFrameHeader::new(scope.namespace_id, scope.key_scope, key_gen, entry.alg_id);
         let mut nonce = [0u8; RECORD_NONCE_LEN];
@@ -2305,7 +2757,7 @@ type CompactorAadFn = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 
 /// Streaming Layer-2 [`ValueCompactionHook`] backed by [`MultiScopeKeyRing`] and a
 /// [`SaltResolver`], lazily re-encrypting Layer-2 record values onto active key generations,
-/// converting wiped `sub_salt`s into compact 45-byte `ZRE1` markers, and reporting withheld
+/// converting wiped `sub_salt`s into authenticated 81-byte `ZRE1` v2 markers, and reporting withheld
 /// scopes via [`BlockSealError::KeyWithheld`] (`SetAside::Withheld`).
 pub struct MultiScopeValueCompactor<S = DirSaltStore, E: Entropy = OsEntropy> {
     keys: Arc<RwLock<MultiScopeKeyRing<E>>>,
@@ -2357,52 +2809,7 @@ where
     ) -> Result<ValueCompaction, SealedRunError> {
         let aad = (self.aad_fn)(internal_key);
         let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
-        match ring.inspect_record(value) {
-            Ok(RecordInspection::ErasedMarker {
-                namespace_id,
-                key_scope,
-                record_id,
-            }) => Ok(ValueCompaction::PreserveErased(
-                encode_erased_marker(namespace_id, key_scope, record_id).to_vec(),
-            )),
-            Ok(RecordInspection::Sealed {
-                header, record_id, ..
-            }) => {
-                let active = ring.active_gen(header.namespace_id, header.key_scope);
-                match ring.open_record_with_header(Some(record_id), &aad, value, &*self.salts) {
-                    Ok(mut opened) => {
-                        if ring.needs_reencrypt(&opened.header)
-                            || active.is_some_and(|a| a != opened.header.key_gen)
-                        {
-                            let resealed = ring
-                                .seal_record(
-                                    opened.header.namespace_id,
-                                    opened.header.key_scope,
-                                    opened.record_id,
-                                    &aad,
-                                    &opened.plaintext,
-                                    &*self.salts,
-                                )
-                                .map_err(seal_open_to_run_err)?;
-                            opened.plaintext.fill(0);
-                            Ok(ValueCompaction::Keep(resealed))
-                        } else {
-                            opened.plaintext.fill(0);
-                            Ok(ValueCompaction::Keep(value.to_vec()))
-                        }
-                    }
-                    Err(SealOpenError::RecordErased {
-                        namespace_id,
-                        key_scope,
-                        record_id,
-                    }) => Ok(ValueCompaction::PreserveErased(
-                        encode_erased_marker(namespace_id, key_scope, record_id).to_vec(),
-                    )),
-                    Err(other) => Err(seal_open_to_run_err(other)),
-                }
-            }
-            Err(other) => Err(seal_open_to_run_err(other)),
-        }
+        ring.compact_layer2_value(&aad, value, &*self.salts)
     }
 
     fn forces_rewrite(&self) -> bool {
@@ -2560,7 +2967,7 @@ where
                 let ns = NamespaceId::from_be_bytes(ns_b);
                 let sc = KeyScopeId::from_be_bytes(sc_b);
                 let ring = keys_for_scope.read().unwrap_or_else(|e| e.into_inner());
-                if ring.is_withheld(ns, sc) || ring.active_gen(ns, sc).is_some() {
+                if ring.has_scope(ns, sc) {
                     return BlockScope::new(ns, sc);
                 }
             }
@@ -2738,10 +3145,15 @@ where
     fn wal_aad(tag: &[u8], ctx: &CodecCtx<'_>) -> Vec<u8> {
         let pos: Position = ctx.position();
         let key = ctx.key();
-        let mut aad = Vec::with_capacity(tag.len() + 4 + 8 + 4 + key.len());
+        let fact_pos_len = if tag == b"fact" { 8 } else { 0 };
+        let mut aad = Vec::with_capacity(tag.len() + 4 + 8 + fact_pos_len + 4 + key.len());
         aad.extend_from_slice(tag);
         aad.extend_from_slice(&pos.partition.to_be_bytes());
         aad.extend_from_slice(&pos.lsn.0.to_be_bytes());
+        if tag == b"fact" {
+            aad.extend_from_slice(&ctx.fact_index().to_be_bytes());
+            aad.extend_from_slice(&ctx.fact_count().to_be_bytes());
+        }
         aad.extend_from_slice(&(key.len() as u32).to_be_bytes());
         aad.extend_from_slice(key);
         aad
@@ -2788,8 +3200,21 @@ where
                 key_scope,
                 record_id,
             }) => {
-                let marker = encode_erased_marker(namespace_id, key_scope, record_id);
-                self.inner.put(table, key, &marker);
+                match ring.seal_erased_marker(namespace_id, key_scope, record_id, &aad, self.salts)
+                {
+                    Ok(marker) => self.inner.put(table, key, &marker),
+                    Err(err) => {
+                        if let Some(aside) = err.as_set_aside() {
+                            let mut guard =
+                                self.set_aside.lock().unwrap_or_else(|e| e.into_inner());
+                            if !guard.contains(&aside) {
+                                guard.push(aside);
+                            }
+                            return;
+                        }
+                        panic!("MultiScopeSealed erased marker could not be sealed: {err}");
+                    }
+                }
             }
             Err(err) => {
                 if let Some(aside) = err.as_set_aside() {
@@ -3004,12 +3429,13 @@ where
         bytes: &[u8],
         ctx: &CodecCtx<'_>,
     ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+        let scope = (self.scope_of)(ctx.key());
         let aad = Self::wal_aad(b"fact", ctx);
         let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
         let opened = if self.fact_record_id.is_some() {
-            ring.open_record_with_header(None, &aad, bytes, &*self.salts)
+            ring.open_record_with_header_in_scope(scope, None, &aad, bytes, &*self.salts)
         } else {
-            ring.open_record_with_header(Some(0), &aad, bytes, &NoSaltResolver)
+            ring.open_record_with_header_in_scope(scope, Some(0), &aad, bytes, &NoSaltResolver)
         };
         match opened {
             Ok(mut rec) => {
@@ -3067,12 +3493,13 @@ where
         bytes: &[u8],
         ctx: &CodecCtx<'_>,
     ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        let scope = (self.scope_of)(ctx.key());
         let aad = Self::wal_aad(b"fact", ctx);
         let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
         let opened = if self.fact_record_id.is_some() {
-            ring.open_record_with_header(None, &aad, bytes, &*self.salts)
+            ring.open_record_with_header_in_scope(scope, None, &aad, bytes, &*self.salts)
         } else {
-            ring.open_record_with_header(Some(0), &aad, bytes, &NoSaltResolver)
+            ring.open_record_with_header_in_scope(scope, Some(0), &aad, bytes, &NoSaltResolver)
         };
         match opened {
             Ok(rec) => {
@@ -3113,9 +3540,10 @@ where
         bytes: &[u8],
         ctx: &CodecCtx<'_>,
     ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+        let scope = (self.scope_of)(ctx.key());
         let aad = Self::wal_aad(b"reply", ctx);
         let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
-        match ring.open_record_with_header(Some(0), &aad, bytes, &NoSaltResolver) {
+        match ring.open_record_with_header_in_scope(scope, Some(0), &aad, bytes, &NoSaltResolver) {
             Ok(mut rec) => {
                 let res = self.inner.decode_reply(&rec.plaintext, ctx);
                 rec.plaintext.fill(0);
@@ -3154,7 +3582,13 @@ where
         let aad = Self::snapshot_aad(ctx);
         let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
         let mut rec = ring
-            .open_record_with_header(Some(0), &aad, bytes, &NoSaltResolver)
+            .open_record_with_header_in_scope(
+                self.default_scope,
+                Some(0),
+                &aad,
+                bytes,
+                &NoSaltResolver,
+            )
             .map_err(|e| CodecError::new(e.to_string()))?;
         let res = self.inner.restore(&rec.plaintext, ctx);
         rec.plaintext.fill(0);
@@ -3366,5 +3800,160 @@ mod tests {
                 .unwrap(),
             b"payload-bad"
         );
+    }
+
+    #[test]
+    fn forged_erased_markers_and_header_scope_rewrites_fail_authentication() {
+        let ns = NamespaceId::new(10);
+        let s_live = KeyScopeId::new(1);
+        let s_erased = KeyScopeId::new(2);
+        let s_withheld = KeyScopeId::new(3);
+        let mut ring = MultiScopeKeyRing::with_entropy(SimRng::new(0xD831));
+        ring.insert_aes256_key(ns, s_live, 1, &[0x11; MULTI_SCOPE_KEY_LEN])
+            .unwrap();
+        ring.insert_aes256_key(ns, s_erased, 1, &[0x22; MULTI_SCOPE_KEY_LEN])
+            .unwrap();
+        ring.insert_aes256_key(ns, s_withheld, 1, &[0x33; MULTI_SCOPE_KEY_LEN])
+            .unwrap();
+        ring.revoke_or_withhold(ns, s_withheld);
+
+        let mut salts = InMemorySaltStore::new();
+        let salt_rng = SimRng::new(0x5A17);
+        salts.provision(ns, s_live, 42, &salt_rng).unwrap();
+        salts.provision(ns, s_erased, 42, &salt_rng).unwrap();
+        assert!(salts.erase(ns, s_erased, 42));
+
+        let live_sealed = ring
+            .seal_record(ns, s_live, 42, b"p0", b"live-secret", &salts)
+            .unwrap();
+
+        // (a1) Replacing a sealed WAL entry with a hand-made v1 ZRE1 marker fails Authentication.
+        let v1_marker = encode_erased_marker(ns, s_erased, 42);
+        assert_eq!(
+            ring.replay_wal_batch(
+                &[WalSealedEntry {
+                    record_id: 42,
+                    extra_aad: b"p0",
+                    sealed: &v1_marker,
+                }],
+                &salts,
+            ),
+            Err(SealOpenError::Authentication)
+        );
+
+        // (a2) Forging a v2 ZRE1 marker fails Authentication; an authentic one returns RecordErased.
+        let mut auth_marker = ring
+            .seal_erased_marker(ns, s_erased, 42, b"p0", &salts)
+            .unwrap();
+        assert_eq!(auth_marker.len(), ERASED_MARKER_V2_LEN);
+        let report = ring
+            .replay_wal_batch(
+                &[WalSealedEntry {
+                    record_id: 42,
+                    extra_aad: b"p0",
+                    sealed: &auth_marker,
+                }],
+                &salts,
+            )
+            .unwrap();
+        assert_eq!(
+            report.erased,
+            vec![SealOpenError::RecordErased {
+                namespace_id: ns,
+                key_scope: s_erased,
+                record_id: 42,
+            }]
+        );
+        // Flipping a MAC byte in the v2 marker fails Authentication.
+        let last = auth_marker.len() - 1;
+        auth_marker[last] ^= 0x01;
+        assert_eq!(
+            ring.replay_wal_batch(
+                &[WalSealedEntry {
+                    record_id: 42,
+                    extra_aad: b"p0",
+                    sealed: &auth_marker,
+                }],
+                &salts,
+            ),
+            Err(SealOpenError::Authentication)
+        );
+
+        // (b1) Rewriting a live record's 43-byte header scope to an erased scope fails Authentication.
+        let mut rewritten_erased = live_sealed.clone();
+        let hdr_erased = SealedFrameHeader::aes_256_gcm(ns, s_erased, 1).encode_framed();
+        rewritten_erased[..SealedFrameHeader::FRAMED_LEN].copy_from_slice(&hdr_erased);
+        assert_eq!(
+            ring.replay_wal_batch(
+                &[WalSealedEntry {
+                    record_id: 42,
+                    extra_aad: b"p0",
+                    sealed: &rewritten_erased,
+                }],
+                &salts,
+            ),
+            Err(SealOpenError::Authentication)
+        );
+
+        // (b2) Rewriting a live record's 43-byte header scope to a withheld scope fails Authentication.
+        let mut rewritten_withheld = live_sealed;
+        let hdr_withheld = SealedFrameHeader::aes_256_gcm(ns, s_withheld, 1).encode_framed();
+        rewritten_withheld[..SealedFrameHeader::FRAMED_LEN].copy_from_slice(&hdr_withheld);
+        assert_eq!(
+            ring.replay_wal_batch(
+                &[WalSealedEntry {
+                    record_id: 42,
+                    extra_aad: b"p0",
+                    sealed: &rewritten_withheld,
+                }],
+                &salts,
+            ),
+            Err(SealOpenError::Authentication)
+        );
+    }
+
+    #[test]
+    fn layer1_block_seal_limit_stops_at_bound_and_resets_after_rotate() {
+        let ns = NamespaceId::new(11);
+        let sc = KeyScopeId::new(22);
+        let mut ring =
+            MultiScopeKeyRing::with_entropy(SimRng::new(0xD832)).with_max_block_seals_per_gen(3);
+        assert_eq!(ring.max_block_seals_per_gen(), 3);
+        ring.insert_aes256_key(ns, sc, 1, &[0x44; MULTI_SCOPE_KEY_LEN])
+            .unwrap();
+        let scope = BlockScope::new(ns, sc);
+        let run_id = FileId::new(1, 0, 0).unwrap();
+
+        for slot in 0..3u32 {
+            let ctx = BlockContext::new(run_id, slot, BlockKind::Data);
+            ring.seal_block(scope, ctx, b"block-data").unwrap();
+        }
+        assert_eq!(ring.block_seal_count(ns, sc, 1), Some(3));
+        assert_eq!(
+            ring.seal_block(
+                scope,
+                BlockContext::new(run_id, 3, BlockKind::Data),
+                b"block-data",
+            ),
+            Err(BlockSealError::SealLimitReached {
+                namespace_id: ns,
+                key_scope: sc,
+                key_gen: 1,
+                limit: 3,
+            })
+        );
+        // Rotating to gen 2 gives a fresh counter and succeeds.
+        let gen2 = ring
+            .rotate_key(ns, sc, ALG_AES_256_GCM, &[0x55; MULTI_SCOPE_KEY_LEN])
+            .unwrap();
+        assert_eq!(gen2, 2);
+        assert_eq!(ring.block_seal_count(ns, sc, 2), Some(0));
+        ring.seal_block(
+            scope,
+            BlockContext::new(run_id, 3, BlockKind::Data),
+            b"block-data",
+        )
+        .unwrap();
+        assert_eq!(ring.block_seal_count(ns, sc, 2), Some(1));
     }
 }

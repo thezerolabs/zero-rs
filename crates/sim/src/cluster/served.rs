@@ -2644,8 +2644,10 @@ impl Served {
                         );
                         let mut decoded = Vec::new();
                         let mut decode_ok = true;
-                        for bytes in view.facts() {
-                            match self.app.decode_fact(bytes, &codec_ctx) {
+                        let fact_count = view.fact_count();
+                        for (idx, bytes) in view.facts().enumerate() {
+                            let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
+                            match self.app.decode_fact(bytes, &fact_ctx) {
                                 Ok(DecodeOutcome::Value(fact)) => decoded.push(fact),
                                 _ => {
                                     decode_ok = false;
@@ -2783,11 +2785,13 @@ impl Served {
             }
             let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn: p });
             let mut items = Vec::new();
+            let fact_count = view.fact_count();
             for (idx, bytes) in view.facts().enumerate() {
                 let Some(fact_id) = u32::try_from(idx).ok().and_then(MarkFact::try_index) else {
                     break;
                 };
-                let Ok(DecodeOutcome::Value(fact)) = app.decode_fact(bytes, &codec_ctx) else {
+                let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
+                let Ok(DecodeOutcome::Value(fact)) = app.decode_fact(bytes, &fact_ctx) else {
                     break;
                 };
                 let mut buf = zr_core::PublishBuf::new();
@@ -3101,11 +3105,13 @@ impl Served {
             }
             let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn: p });
             let mut items = Vec::new();
+            let fact_count = view.fact_count();
             for (idx, bytes) in view.facts().enumerate() {
                 let Some(fact_id) = u32::try_from(idx).ok().and_then(MarkFact::try_index) else {
                     break;
                 };
-                let Ok(DecodeOutcome::Value(fact)) = self.app.decode_fact(bytes, &codec_ctx) else {
+                let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
+                let Ok(DecodeOutcome::Value(fact)) = self.app.decode_fact(bytes, &fact_ctx) else {
                     break;
                 };
                 let mut buf = zr_core::PublishBuf::new();

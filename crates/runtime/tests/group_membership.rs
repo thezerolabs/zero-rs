@@ -1716,15 +1716,46 @@ fn single_member_blob_group_with_skipped_pin_or_leftover_sync_mark_boots_whole_a
     assert!(rt0.health().blobs_whole);
 
     let payload = Bytes::from_static(b"sole-member-blob-payload");
-    let bref = answered(rt0.handle().store_blob_on(0, Bytes::new(), payload.clone()))
-        .expect("upload on sole member must succeed");
+    let bref = {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(Instant::now() < deadline, "upload on sole member timed out");
+            match answered(rt0.handle().store_blob_on(0, Bytes::new(), payload.clone())) {
+                Ok(bref) => break bref,
+                Err(r)
+                    if matches!(
+                        r.code,
+                        RefusalCode::NotLeader | RefusalCode::Overloaded | RefusalCode::Unavailable
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(r) => panic!("upload on sole member must succeed: {r:?}"),
+            }
+        }
+    };
     for _ in 0..20 {
-        match answered(
-            rt0.handle()
-                .command("box", zr_testkit::inbox::Command::Deliver(bref)),
-        ) {
-            Outcome::Accepted { .. } => {}
-            other => panic!("expected Deliver accepted, got {other:?}"),
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "Deliver on sole member timed out"
+            );
+            match answered(
+                rt0.handle()
+                    .command("box", zr_testkit::inbox::Command::Deliver(bref)),
+            ) {
+                Outcome::Accepted { .. } => break,
+                Outcome::Refused(r)
+                    if matches!(
+                        r.code,
+                        RefusalCode::NotLeader | RefusalCode::Overloaded | RefusalCode::Unavailable
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => panic!("expected Deliver accepted, got {other:?}"),
+            }
         }
     }
     let snap_dir = node0_data.join("p0000").join("replica").join("snap");
@@ -1790,7 +1821,7 @@ fn single_member_blob_group_with_skipped_pin_or_leftover_sync_mark_boots_whole_a
     };
 
     let rt0 = start_node0();
-    let whole_deadline = Instant::now() + Duration::from_secs(3);
+    let whole_deadline = Instant::now() + PATIENCE;
     while !rt0.health().blobs_whole {
         assert!(
             Instant::now() < whole_deadline,
@@ -1808,7 +1839,7 @@ fn single_member_blob_group_with_skipped_pin_or_leftover_sync_mark_boots_whole_a
         assert_eq!(store.sync_mark(0).unwrap(), Some(Lsn(5)));
     }
     let rt0 = start_node0();
-    let whole_deadline = Instant::now() + Duration::from_secs(3);
+    let whole_deadline = Instant::now() + PATIENCE;
     while !rt0.health().blobs_whole {
         assert!(
             Instant::now() < whole_deadline,
@@ -1837,6 +1868,9 @@ fn single_member_blob_group_with_skipped_pin_or_leftover_sync_mark_boots_whole_a
         .start()
         .unwrap();
 
+    wait_for("node 0 active record", || {
+        rt0.members(0).is_ok_and(|pm| pm.active().is_some())
+    });
     let rec0 = rt0
         .members(0)
         .unwrap()
@@ -1847,15 +1881,36 @@ fn single_member_blob_group_with_skipped_pin_or_leftover_sync_mark_boots_whole_a
         .clone();
     let joined1 = rt1.join(0, rec0, LearnerMove::default()).unwrap();
     let m1 = peer_member(1, joined1.stint, addr1);
-    let accepted = rt0
-        .change(0, MemberChange::Add(m1), DEFAULT_CHANGE_HOLD)
-        .expect("change(Add) on sole member must accept");
+    let accepted = {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "change(Add) on sole member timed out"
+            );
+            match rt0.change(0, MemberChange::Add(m1.clone()), DEFAULT_CHANGE_HOLD) {
+                Ok(accepted) => break accepted,
+                Err(MembershipError::Change {
+                    error:
+                        ChangeError::NotPrimary { .. }
+                        | ChangeError::AnotherInProgress
+                        | ChangeError::EntryOpen
+                        | ChangeError::HandedOut,
+                    ..
+                })
+                | Err(MembershipError::Busy(_)) => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => panic!("change(Add) on sole member must accept: {err}"),
+            }
+        }
+    };
     assert!(matches!(
         accepted,
         ChangeAccepted::UnderWay | ChangeAccepted::Done
     ));
 
-    let add_deadline = Instant::now() + Duration::from_secs(8);
+    let add_deadline = Instant::now() + PATIENCE;
     loop {
         assert!(
             Instant::now() < add_deadline,

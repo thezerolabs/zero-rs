@@ -233,8 +233,10 @@ fn hook_and_decide_see_the_records_position() {
         .read(Lsn(1), usize::MAX, &mut |lsn, payload| {
             let view = RecordView::parse(payload).expect("a record");
             let cctx = CodecCtx::new(0, view.key, Position { partition: 0, lsn });
-            for bytes in view.facts() {
-                let id = match app.decode_fact(bytes, &cctx).expect("a fact") {
+            let fact_count = view.fact_count();
+            for (idx, bytes) in view.facts().enumerate() {
+                let fact_ctx = cctx.with_fact_position(idx as u32, fact_count);
+                let id = match app.decode_fact(bytes, &fact_ctx).expect("a fact") {
                     DecodeOutcome::Value(Fact::Tag(tag, _)) => tag,
                     DecodeOutcome::Value(Fact::Item(_, value)) => value,
                     other => panic!("a fact the test did not make: {other:?}"),

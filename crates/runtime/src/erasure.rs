@@ -162,8 +162,10 @@ impl RuntimeErasureGate {
                     && view.incarnation.is_none()
                 {
                     let ctx = CodecCtx::new(partition, view.key, Position { partition, lsn });
-                    for fact_bytes in view.facts() {
-                        match app.decode_fact(fact_bytes, &ctx) {
+                    let fact_count = view.fact_count();
+                    for (idx, fact_bytes) in view.facts().enumerate() {
+                        let fact_ctx = ctx.with_fact_position(idx as u32, fact_count);
+                        match app.decode_fact(fact_bytes, &fact_ctx) {
                             Ok(DecodeOutcome::Value(fact)) => {
                                 if let Some(pk) = app.erases(&fact) {
                                     let pos = Position { partition, lsn };

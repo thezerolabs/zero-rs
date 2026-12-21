@@ -380,6 +380,18 @@ pub enum BlockSealError {
         /// The scope the block was sealed under.
         found: BlockScope,
     },
+    /// The key generation reached its maximum allowed Layer-1 block-seal count
+    /// and must be rotated before sealing additional blocks.
+    SealLimitReached {
+        /// 128-bit namespace identifier.
+        namespace_id: NamespaceId,
+        /// 128-bit key-scope identifier.
+        key_scope: KeyScopeId,
+        /// Exhausted key generation.
+        key_gen: u32,
+        /// Configured per-generation block-seal limit.
+        limit: u64,
+    },
 }
 
 impl BlockSealError {
@@ -443,6 +455,15 @@ impl fmt::Display for BlockSealError {
                 f,
                 "sealed block of namespace {} scope {} in a run of namespace {} scope {}",
                 found.namespace_id, found.key_scope, expected.namespace_id, expected.key_scope
+            ),
+            BlockSealError::SealLimitReached {
+                namespace_id,
+                key_scope,
+                key_gen,
+                limit,
+            } => write!(
+                f,
+                "layer-1 block seal limit ({limit}) reached for namespace {namespace_id} scope {key_scope} gen {key_gen}"
             ),
         }
     }

@@ -426,6 +426,7 @@ fn changing_any_bit_anywhere_fails() {
                         "{algorithm:?} {kind:?}: byte {at} bit {bit} changed and it still opened"
                     );
                     let expected = match at {
+                        0 if matches!(changed[0], 1 | 2) => OpenV2Error::Authentication,
                         0 => OpenV2Error::Version(changed[0]),
                         1..=4 => OpenV2Error::UnknownKey(u32::from_be_bytes(
                             changed[1..5].try_into().unwrap(),

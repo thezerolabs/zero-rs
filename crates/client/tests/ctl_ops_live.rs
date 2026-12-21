@@ -2532,3 +2532,142 @@ fn incarnation_changes_and_accept_loss_surface_in_health_stats_and_zr_ctl() {
         rt.shutdown();
     }
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn live_zr_ctl_https_scheme_placement_and_members() {
+    use zero_rs_client::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use zr_server::TlsSettings;
+
+    let root = Folder::new("https-scheme");
+    let token_file = root.write_token();
+
+    // Generate self-signed CA and server certificate valid for 127.0.0.1.
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.distinguished_name = rcgen::DistinguishedName::new();
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "zr-ctl test CA");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem_path = root.0.join("ca.pem");
+    std::fs::write(&ca_pem_path, ca_cert.pem()).unwrap();
+
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let mut srv_params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    srv_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+    let tls_settings = TlsSettings::new(
+        vec![CertificateDer::from(srv_cert.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_key.serialize_der())),
+    );
+
+    let cluster_id = 8801u64;
+    let listener = bind_ephemeral();
+    let links = Arc::new(TcpLinks::listen(0, listener, LinkConfig::default()).unwrap());
+    let peer_addr = links.local_addr();
+    let mut gcfg = GroupConfig::node(cluster_id, 0, SEED)
+        .with_peer_address(peer_addr.to_string())
+        .with_gossip_config(fast_gossip());
+    gcfg.tune = quick;
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(DirStorage::open(root.sub("n0")).unwrap())
+        .group(gcfg, links)
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.max_connections = TEST_MAX_CONNECTIONS;
+        })
+        .listen_with_admin(Protocol::Https, local_v4())
+        .tls(tls_settings)
+        .admin_token(admin_token())
+        .start()
+        .unwrap();
+    let admin_addr = server.addr(Protocol::Https).expect("https admin listener");
+    runtime
+        .admin()
+        .unwrap()
+        .set_listener_addresses(None, Some(admin_addr.to_string()));
+
+    let member = Member {
+        node: 0,
+        stint: 0,
+        addresses: vec![
+            MemberAddress {
+                use_kind: AddressUse::Peer,
+                address: peer_addr.to_string(),
+            },
+            MemberAddress {
+                use_kind: AddressUse::Admin,
+                address: admin_addr.to_string(),
+            },
+        ],
+    };
+    let members = Members::from_vec(vec![member]).unwrap();
+    runtime
+        .new_group(0, members)
+        .expect("form single-node group on partition 0");
+    wait_for("partition 0 primary ready", || {
+        runtime
+            .members(0)
+            .ok()
+            .and_then(|pm| pm.active().cloned())
+            .is_some_and(|a| a.consensus_role == Role::Primary)
+    });
+
+    let https_url = format!("https://{admin_addr}");
+    let https_url_slash = format!("https://{admin_addr}/");
+    let http_url = format!("http://{admin_addr}");
+    let ca_str = ca_pem_path.to_str().unwrap();
+
+    let (p_out, _) = ok_ctl(&[
+        "--addr",
+        &https_url,
+        "--roots",
+        ca_str,
+        "--token-file",
+        &token_file,
+        "placement",
+    ]);
+    assert!(p_out.contains("cluster_id: 8801"), "{p_out}");
+    assert!(p_out.contains("partitions: 2"), "{p_out}");
+
+    let (m_out, _) = ok_ctl(&[
+        "--addr",
+        &https_url_slash,
+        "--roots",
+        ca_str,
+        "--token-file",
+        &token_file,
+        "members",
+    ]);
+    assert!(m_out.contains("partition 0"), "{m_out}");
+
+    // `http://` combined with `--tls` must exit 2 for both placement and members.
+    for sub in ["placement", "members"] {
+        let out = run_ctl(&[
+            "--addr",
+            &http_url,
+            "--tls",
+            "--roots",
+            ca_str,
+            "--token-file",
+            &token_file,
+            sub,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "{sub}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("http://"), "{sub}: {err}");
+    }
+
+    server.shutdown();
+    runtime.shutdown();
+}

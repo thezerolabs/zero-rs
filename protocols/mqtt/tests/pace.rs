@@ -36,7 +36,10 @@ fn drip(h: &mut Harness, every: Nanos, until: Nanos, mut step: impl FnMut(&mut H
 
 #[test]
 fn a_client_that_takes_a_byte_of_its_output_just_inside_the_timeout_is_closed_all_the_same() {
-    let config = MqttConfig::default();
+    let config = MqttConfig {
+        idle_timeout: 0,
+        ..MqttConfig::default()
+    };
     let grace = config.write_timeout;
     // The client asks for no keep-alive, so that only the time its output
     // may wait can close it: it sends nothing while it reads.
@@ -170,7 +173,11 @@ fn a_client_that_keeps_to_the_minimum_rate_is_never_closed_for_being_slow() {
     assert_eq!(h.carrier.next_timeout(), Some(h.now + 45 * SECOND));
 
     // Output that takes as long to be read.
-    let mut h = connected_with_no_keep_alive(config);
+    let output_config = MqttConfig {
+        idle_timeout: 0,
+        ..config
+    };
+    let mut h = connected_with_no_keep_alive(output_config);
     h.send(&subscribe(1, &[("t/room", 0)]));
     let request = h.gateway.take()[0].request;
     h.deliver(request, subscribed());
@@ -195,10 +202,7 @@ fn a_client_that_keeps_to_the_minimum_rate_is_never_closed_for_being_slow() {
     assert!(h.now - start > 3 * grace);
     assert_eq!(support::decode_all(&bytes), [publish("t/room", &body)]);
     // Nothing is owed any more.
-    assert_eq!(
-        h.carrier.next_timeout(),
-        Some(MqttConfig::default().idle_timeout)
-    );
+    assert_eq!(h.carrier.next_timeout(), None);
 }
 
 #[test]
@@ -275,9 +279,9 @@ fn bytes_that_come_once_the_time_is_up_buy_no_more_of_it() {
 }
 
 #[test]
-fn a_client_with_no_keep_alive_is_given_the_silence_of_the_longest_one() {
-    let longest = 65_535 * SECOND * 3 / 2;
-    assert_eq!(MqttConfig::default().idle_timeout, longest);
+fn a_client_with_no_keep_alive_is_given_the_default_idle_timeout() {
+    let default_idle = 60 * SECOND;
+    assert_eq!(MqttConfig::default().idle_timeout, default_idle);
     let mut h = Harness::new(MqttConfig::default());
     h.now = SECOND;
     h.send(&Packet::Connect(Connect {
@@ -285,26 +289,59 @@ fn a_client_with_no_keep_alive_is_given_the_silence_of_the_longest_one() {
         ..connect()
     }));
     assert_eq!(h.read(), CONNACK_ACCEPTED);
-    assert_eq!(h.carrier.next_timeout(), Some(SECOND + longest));
+    assert_eq!(h.carrier.next_timeout(), Some(SECOND + default_idle));
     // A packet starts the count again.
-    h.now = 1000 * SECOND;
+    h.now = 50 * SECOND;
     h.send(&Packet::Pingreq);
     assert_eq!(h.packets(), [Packet::Pingresp]);
-    assert_eq!(h.carrier.next_timeout(), Some(1000 * SECOND + longest));
-    h.now = 1000 * SECOND + longest - 1;
+    assert_eq!(h.carrier.next_timeout(), Some(50 * SECOND + default_idle));
+    h.now = 50 * SECOND + default_idle - 1;
     h.drive();
     assert!(!h.carrier.is_done());
-    h.now = 1000 * SECOND + longest;
+    h.now = 50 * SECOND + default_idle;
     h.drive();
     h.assert_closed("idle timeout");
 
     // A deployment sets its own bound.
     let config = MqttConfig {
-        idle_timeout: 60 * SECOND,
+        idle_timeout: 120 * SECOND,
         ..MqttConfig::default()
     };
     let mut h = connected_with_no_keep_alive(config);
-    assert_eq!(h.carrier.next_timeout(), Some(60 * SECOND));
+    assert_eq!(h.carrier.next_timeout(), Some(120 * SECOND));
     assert_eq!(h.follow_timer(), 1);
     h.assert_closed("idle timeout");
+}
+
+#[test]
+fn under_default_config_silent_unauthenticated_clients_hit_idle_and_keep_alive_caps() {
+    // keep_alive = 0 closes at 60 s.
+    let mut h = Harness::new(MqttConfig::default());
+    h.send(&Packet::Connect(Connect {
+        keep_alive: 0,
+        ..connect()
+    }));
+    assert_eq!(h.read(), CONNACK_ACCEPTED);
+    assert_eq!(h.carrier.next_timeout(), Some(60 * SECOND));
+    h.now = 60 * SECOND - 1;
+    h.drive();
+    assert!(!h.carrier.is_done());
+    h.now = 60 * SECOND;
+    h.drive();
+    h.assert_closed("idle timeout");
+
+    // keep_alive = u16::MAX is capped at max_keep_alive (300 s -> 450 s silence).
+    let mut h = Harness::new(MqttConfig::default());
+    h.send(&Packet::Connect(Connect {
+        keep_alive: u16::MAX,
+        ..connect()
+    }));
+    assert_eq!(h.read(), CONNACK_ACCEPTED);
+    assert_eq!(h.carrier.next_timeout(), Some(450 * SECOND));
+    h.now = 450 * SECOND - 1;
+    h.drive();
+    assert!(!h.carrier.is_done());
+    h.now = 450 * SECOND;
+    h.drive();
+    h.assert_closed("keep-alive timeout");
 }

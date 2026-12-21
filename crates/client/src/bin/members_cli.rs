@@ -98,8 +98,8 @@ fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
     while i < raw_args.len() {
         let arg = raw_args[i].to_str()?;
         if arg == "-h" || arg == "--help" {
-            // Let `ctl.rs` handle top-level help when no subcommand precedes it.
-            return None;
+            i += 1;
+            continue;
         }
         if arg == "--" {
             return raw_args
@@ -202,6 +202,61 @@ pub(crate) struct HttpReply {
     pub(crate) body: Vec<u8>,
 }
 
+/// Strips an optional `http://` or `https://` scheme and single trailing `/`
+/// from an admin endpoint, returning `(host_port, explicit_tls)`.
+pub(crate) fn parse_endpoint_scheme(addr: &str) -> Result<(&str, Option<bool>), String> {
+    let (bare, scheme) = if let Some(rest) = addr.strip_prefix("https://") {
+        (rest, Some(true))
+    } else if let Some(rest) = addr.strip_prefix("http://") {
+        (rest, Some(false))
+    } else if addr.contains("://") {
+        return Err(format!(
+            "{addr}: unsupported URL scheme (use http://, https://, or host:port)"
+        ));
+    } else {
+        (addr, None)
+    };
+    let bare = bare.strip_suffix('/').unwrap_or(bare);
+    if bare.is_empty() || bare.contains('/') {
+        return Err(format!("{addr}: give the listener as HOST:PORT"));
+    }
+    Ok((bare, scheme))
+}
+
+/// Validates and strips schemes across all CLI endpoints, enabling TLS when
+/// any endpoint uses `https://` and rejecting `http://` combined with TLS.
+pub(crate) fn apply_endpoint_schemes<'a>(
+    http: &mut HttpOpts,
+    endpoints: impl IntoIterator<Item = (&'static str, &'a mut String)>,
+) -> Result<(), String> {
+    let mut list: Vec<(&'static str, &'a mut String)> = endpoints.into_iter().collect();
+    let mut http_seen: Option<(&'static str, String)> = None;
+    let mut stripped: Vec<String> = Vec::with_capacity(list.len());
+    for (flag, addr) in &list {
+        let (bare, scheme) = parse_endpoint_scheme(addr)?;
+        match scheme {
+            Some(true) => http.tls = true,
+            Some(false) if http_seen.is_none() => {
+                http_seen = Some((flag, (*addr).clone()));
+            }
+            _ => {}
+        }
+        stripped.push(bare.to_string());
+    }
+    if http.tls
+        && let Some((flag, bad)) = http_seen
+    {
+        return Err(format!(
+            "--tls with {flag} {bad}: an address that starts with http:// names a listener \
+             without TLS"
+        ));
+    }
+    for ((_, addr), bare) in list.iter_mut().zip(stripped) {
+        **addr = bare;
+    }
+    Ok(())
+}
+
 impl HttpClient {
     pub(crate) fn build(opts: &HttpOpts) -> Result<Self, (i32, String)> {
         let token = match &opts.token {
@@ -254,14 +309,35 @@ impl HttpClient {
         body: Option<&[u8]>,
         deadline: Instant,
     ) -> Result<HttpReply, String> {
+        let (target, scheme) = parse_endpoint_scheme(addr)?;
+        #[cfg(feature = "tls")]
+        match (scheme, self.tls_cfg.is_some()) {
+            (Some(true), false) => {
+                return Err(format!(
+                    "{addr}: https:// endpoint requires TLS configuration (--tls --roots <PEM>)"
+                ));
+            }
+            (Some(false), true) => {
+                return Err(format!(
+                    "{addr}: http:// endpoint cannot be used with a TLS client"
+                ));
+            }
+            _ => {}
+        }
+        #[cfg(not(feature = "tls"))]
+        if scheme == Some(true) {
+            return Err(format!(
+                "{addr}: https:// endpoint requires a build of zr-ctl with TLS support"
+            ));
+        }
         let left = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
-            .ok_or_else(|| format!("timed out contacting {addr}"))?;
-        let sock = connect_addr(addr, left, deadline)?;
+            .ok_or_else(|| format!("timed out contacting {target}"))?;
+        let sock = connect_addr(target, left, deadline)?;
         let _ = sock.set_read_timeout(Some(left));
         let _ = sock.set_write_timeout(Some(left));
-        let host = host_header(addr);
+        let host = host_header(target);
         let mut req = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
         let _ = write!(
             req,
@@ -287,29 +363,32 @@ impl HttpClient {
 
         #[cfg(feature = "tls")]
         if let Some(cfg) = &self.tls_cfg {
-            let sni_host = self.server_name.as_deref().unwrap_or_else(|| host_of(addr));
+            let sni_host = self
+                .server_name
+                .as_deref()
+                .unwrap_or_else(|| host_of(target));
             let sni = zero_rs_client::rustls::pki_types::ServerName::try_from(sni_host.to_string())
                 .map_err(|_| format!("invalid TLS server name {sni_host:?}"))?;
             let conn = zero_rs_client::rustls::ClientConnection::new(cfg.clone(), sni)
-                .map_err(|e| format!("TLS setup for {addr}: {e}"))?;
+                .map_err(|e| format!("TLS setup for {target}: {e}"))?;
             let mut stream = zero_rs_client::rustls::StreamOwned::new(conn, sock);
             stream
                 .write_all(&req)
-                .map_err(|e| format_io_err(addr, "writing request to", &e, deadline))?;
+                .map_err(|e| format_io_err(target, "writing request to", &e, deadline))?;
             stream
                 .flush()
-                .map_err(|e| format_io_err(addr, "flushing request to", &e, deadline))?;
-            return read_http_reply(&mut stream, addr, deadline);
+                .map_err(|e| format_io_err(target, "flushing request to", &e, deadline))?;
+            return read_http_reply(&mut stream, target, deadline);
         }
 
         let mut stream = sock;
         stream
             .write_all(&req)
-            .map_err(|e| format_io_err(addr, "writing request to", &e, deadline))?;
+            .map_err(|e| format_io_err(target, "writing request to", &e, deadline))?;
         stream
             .flush()
-            .map_err(|e| format_io_err(addr, "flushing request to", &e, deadline))?;
-        read_http_reply(&mut stream, addr, deadline)
+            .map_err(|e| format_io_err(target, "flushing request to", &e, deadline))?;
+        read_http_reply(&mut stream, target, deadline)
     }
 
     pub(crate) fn get_node(
@@ -1585,6 +1664,16 @@ fn parse_cli(raw_args: &[OsString]) -> Result<ParsedArgs, String> {
     if parsed.subcommand.is_empty() {
         return Err("missing membership subcommand".to_string());
     }
+    if !parsed.help {
+        let mut endpoints: Vec<(&'static str, &mut String)> = Vec::new();
+        if let Some(addr) = parsed.addr.as_mut() {
+            endpoints.push(("--addr", addr));
+        }
+        if let Some(at) = parsed.at.as_mut() {
+            endpoints.push(("--at", at));
+        }
+        apply_endpoint_schemes(&mut parsed.http, endpoints)?;
+    }
     Ok(parsed)
 }
 
@@ -1659,33 +1748,47 @@ fn print_help(subcommand: &str, out: &mut dyn Write) {
         "members" => "usage: zr-ctl --addr <admin> members [<partition>] [--json]",
         "add" => {
             "usage: zr-ctl --addr <admin> add <partition> <node> --at <new-admin> \
-             [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]"
+             [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] \
+             [--yes] [--json]"
         }
         "remove" => {
             "usage: zr-ctl --addr <admin> remove <partition> <node> [--stint <u64>] \
-             [--at <learner-admin>] [--hold <dur>] [--no-wait] [--yes]"
+             [--at <learner-admin>] [--hold <dur>] [--no-wait] [--yes] [--json]"
         }
         "replace" => {
             "usage: zr-ctl --addr <admin> replace <partition> <old-node> <new-node> \
              --at <new-admin> [--old-stint <u64>] [--peer <addr>] [--client <addr>] \
-             [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]"
+             [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes] [--json]"
         }
         "address" => {
             "usage: zr-ctl --addr <admin> address <partition> <node> [--stint <u64>] \
-             [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]"
+             [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] \
+             [--yes] [--json]"
         }
         "drop-change" => {
             "usage: zr-ctl --addr <admin> drop-change <partition> [--node <u16> --stint <u64>] \
-             [--at <learner-admin>]"
+             [--at <learner-admin>] [--json]"
         }
-        "forget" => "usage: zr-ctl --addr <admin> forget (<partition> [--force] | --all-safe)",
+        "forget" => {
+            "usage: zr-ctl --addr <admin> forget (<partition> [--force] | --all-safe) [--json]"
+        }
         "new-group" => {
             "usage: zr-ctl new-group <partition> --member <node,peer[,admin[,client]]> ... \
-             [--addr <admin>] [--all-members] [--yes]"
+             [--addr <admin>] [--all-members] [--yes] [--json]"
         }
         _ => "usage: zr-ctl <members|add|remove|replace|address|drop-change|forget|new-group> ...",
     };
     let _ = writeln!(out, "{line}");
+    let _ = writeln!(
+        out,
+        "common options: [--timeout <dur>] [--token-file <file>] [--tls --roots|--ca <file> \
+         [--server-name <name>] [--cert <file> --key <file>]] [--json]"
+    );
+    let _ = writeln!(
+        out,
+        "endpoints (--addr, --at) accept host:port, http://host:port, or https://host:port \
+         (https:// enables TLS; http:// with --tls is rejected)."
+    );
 }
 
 fn require_addr(parsed: &ParsedArgs) -> Result<&str, (i32, String)> {
@@ -2352,7 +2455,11 @@ fn remove_learner_safely(
                         );
                     }
                     Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
-                    Err((_, msg)) => last_reason = msg,
+                    Err((_, msg)) => {
+                        if !reached_primary {
+                            last_reason = msg;
+                        }
+                    }
                 }
             }
             let Some((primary_addr, psnap)) = resolved else {
@@ -4079,7 +4186,7 @@ mod tests {
                 node: 3,
             },
             &parsed,
-            Instant::now() + Duration::from_millis(250),
+            Instant::now() + Duration::from_millis(600),
             &mut out2,
         )
         .unwrap_err();

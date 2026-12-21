@@ -48,7 +48,7 @@ transport headers rather than durable files; see [WIRE.md](WIRE.md).)
 | Upload expiry mark | `expiry.time`, `expiry.tmp` | 1: `ZREX` | none | none | writes, reads | `crates/blob/src/file.rs` |
 | Released blob mark | `released-<until>-<name>-<length>.mark`, empty | none | none | none | writes, reads | `crates/blob/src/file.rs` |
 | JSON Lines export | `<name>-<number>.jsonl`, `<name>-<number>.jsonl.tmp`, `<name>.lock` | none; in 0.3.1+ every line ends with its `crc32c` | writes, reads its newest file's header; refuses an export 0.3.1+ has opened | reads both forms, writes lines with checksums | reads both forms, writes lines with checksums | `ext/sinks/src/jsonl.rs` |
-| Sealed envelope & erasure files | sealed fact/reply/snapshot bytes; `ZRE1` erased fact; `ZRTB0001` key tombstones; `salts.zrs` / `salts.zrs.tmp` (`ZRSSALT1`); `pending_erasures.bin` (`ZRPE0001` / `ZRPEND01`); `erasure_gate.bin` (`ZREG0001`) | envelopes 1 and 2; `ZRE1`, `ZRTB0001`, `ZRSSALT1`, `ZRPE0001`, `ZREG0001` v1 | writes and reads envelope 1, refuses 2 | reads 1 and 2, writes 2; `ZRE1`, `ZRTB0001`, `ZRPE0001` | as 0.3.1, plus runtime `erasure_gate.bin` (`ZREG0001`, D656) and durable per-record salt store `salts.zrs` (`ZRSSALT1`) | `ext/seal/src/`, `crates/engine/src/erasure.rs`, `crates/runtime/src/erasure.rs`, [ERASURE.md](ERASURE.md) |
+| Sealed envelope & erasure files | sealed fact/reply/snapshot bytes; `ZRE1` erased fact (v1 45 B legacy, v2 81 B HMAC-SHA256 authenticated); Layer-2 `FLAG_HAS_SCOPE_MAC` (+32 B HMAC-SHA256); `ZRTB0001` key tombstones; `salts.zrs` / `salts.zrs.tmp` (`ZRSSALT1`); `pending_erasures.bin` (`ZRPE0001` / `ZRPEND01`); `erasure_gate.bin` (`ZREG0001`) | envelopes 1, 2, and 3; `ZRE1`, `ZRTB0001`, `ZRSSALT1`, `ZRPE0001`, `ZREG0001` v1 | writes and reads envelope 1, refuses 2 and 3 | reads 1 and 2, writes 2; `ZRE1` v1, `ZRTB0001`, `ZRPE0001` | reads 1 (within per-key/partition cut-offs), 2, and 3, writes 3; authenticated `ZRE1` v2 and `FLAG_HAS_SCOPE_MAC`; runtime `erasure_gate.bin` (`ZREG0001`, D656) and durable per-record salt store `salts.zrs` (`ZRSSALT1`) | `ext/seal/src/`, `crates/engine/src/erasure.rs`, `crates/runtime/src/erasure.rs`, [ERASURE.md](ERASURE.md) |
 | Partition count & rule | `partitions`, `partitions.tmp` | decimal count, optional `seed siphash-1-3 <32 hex>`, and optional `rule prefix <sep_hex> <fields>` | writes and reads the count; refuses extra lines as damage | writes, reads count, seed, and prefix rule | writes, reads count, seed, and prefix rule | `crates/runtime/src/storage.rs` |
 | Run book | `runs`, `runs.tmp` | 1: `ZRUN` | none | writes, reads | writes, reads | `crates/runtime/src/storage.rs` |
 | Learner move & fleet files | `learner.move`, `fleet.block`, `fleet.block.1`, `fleet.hints` | 1: `ZRMOVE\0\x01`, `ZRFLTB01`, `ZRFHNT01` | none | writes, reads (`fleet.*` library API) | writes, reads | `crates/runtime/src/group.rs`, `crates/runtime/src/fleet.rs`, [PLACEMENT.md](PLACEMENT.md) |
@@ -462,25 +462,42 @@ reads its newest file's header at a start, so it refuses an export once
 this version has opened it: "does not begin with a header this sink
 wrote".
 
-The sealed envelope is version 1 in 0.2 and version 2 in this version, with the
-same 17-byte header and 16-byte authentication tag (`33` bytes overhead: the
-version byte, a big-endian `u32` key id, a 12-byte nonce, the ciphertext and a
-tag):
+The sealed envelope is version 1 in 0.2, version 2 in 0.3.1, and version 3
+in 0.4.1+, all with the same 17-byte header and 16-byte authentication tag
+(`33` bytes overhead: the version byte, a big-endian `u32` key id, a 12-byte
+nonce, the ciphertext and a tag):
 
 - **Version 1** (`0.2`) authenticates the version byte, the kind of item
   (`Fact`, `Reply` or `Snapshot`), and the key id as additional authenticated
   data.
-- **Version 2** (this version) binds each item to its storage context via
-  canonical little-endian additional authenticated data: the ASCII domain tag
+- **Version 2** (`0.3.1`) binds each item to its storage context via canonical
+  little-endian additional authenticated data: the ASCII domain tag
   (`zr-seal-fact-v2`, `zr-seal-reply-v2` or `zr-seal-snap-v2`), the `key_id`
   (`u32`), `partition` (`u32`), `lsn` (`u64`), and — for facts and replies —
   `key_len` (`u32`) followed by the routing key bytes (see
   [ERASURE.md](ERASURE.md)). Moving a version-2 fact, reply or snapshot to
   another partition, position, domain or routing key fails authentication.
+- **Version 3** (`0.4.1+`, D830) extends version-2 context binding inside each
+  record: `zr-seal-fact-v3` appends `fact_index` (`u32`) and `fact_count`
+  (`u32`) before `key_len`, requiring `fact_index < fact_count`, so repeating,
+  reordering, or dropping a sealed fact inside a record fails authentication.
+  Replies and snapshots use `zr-seal-reply-v3` and `zr-seal-snap-v3`.
 
-This version reads both version 1 and version 2 envelopes (preserving upgrades
-from 0.2 data directories) and writes version 2. 0.2 reads version 1 only and
-refuses version 2 with an unsupported-version error.
+This version writes version 3 by default and reads versions 3, 2, and 1
+(preserving upgrades from 0.2 and 0.3.1 data directories). `KeyRing` supports
+per-key/per-partition version-1 LSN cut-offs (`set_v1_cutoff`) and strict mode
+(`new_strict` / `forbid_v1` / `forbid_key_v1`, `Sealed::seeded_by_os_strict`,
+D833) so upgraded keys stop accepting pasted version-1 items above the upgrade
+point. 0.2 reads version 1 only and 0.3.1 reads versions 1 and 2 only.
+
+For multi-scope Layer-2 sealed records (`ext/seal/src/multi_scope.rs`, D831),
+every newly sealed record sets `FLAG_HAS_SCOPE_MAC` (`0x02`) and appends a
+32-byte HMAC-SHA256 tag under a per-`(namespace, scope, generation, alg)`
+`record_mac_key` verified before consulting the salt store or withholding
+state, and erased-record markers use `ZRE1` version 2 (`81` bytes: magic,
+version `2`, `namespace_id`, `key_scope`, `key_gen`, `record_id`, and 32-byte
+HMAC-SHA256); legacy unauthenticated 45-byte `ZRE1` version-1 markers are
+rejected with an authentication error.
 
 ## Tested against 0.2
 

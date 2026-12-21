@@ -1074,7 +1074,10 @@ fn a_keep_alive_of_zero_means_no_limit() {
 
 #[test]
 fn the_longest_keep_alive_is_counted_without_overflow() {
-    let mut h = Harness::new(MqttConfig::default());
+    let mut h = Harness::new(MqttConfig {
+        max_keep_alive: 0,
+        ..MqttConfig::default()
+    });
     h.send(&Packet::Connect(Connect {
         keep_alive: u16::MAX,
         ..connect()

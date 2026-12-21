@@ -47,6 +47,34 @@ direction:
   bidirectional, both with the application error code 2. When the server
   gives a connection up (section 9) it closes it with the application error
   code 1.
+* **Shared memory (`ServerConfig::shm_*`)**, on a local Unix-domain stream
+  socket (`shm_path`, permission mode `shm_socket_mode` default `0o600` in
+  `1..=0o777`, peer authorization `shm_peer_uid` default
+  `PeerUidRule::SameAsOwner`; where the mapping cannot be sealed against
+  truncation — every platform other than Linux, and whenever a backing
+  directory is configured — only the server's own effective UID is admitted).
+  The client sends a 16-byte handshake request: 8 bytes `"ZRSHMHS1"`, `u32`
+  version `1`, `u8` requested wake mode (`0` = `None`, `1` = `Enabled`/split
+  pipes, `2` = `EventFd`), and 3 zero reserved bytes. The server replies with
+  a 24-byte handshake response: 8 bytes `"ZRSHMHS1"`, `u32` version `1`, `u8`
+  status (`0` = accepted), `u8` wire wake mode (`0` = `None` with 1 descriptor
+  `[map_fd]`, `1` = `EventFd` with 3 descriptors `[map_fd, c2s, s2c]`, `2` =
+  `Pipe` with 3 descriptors `[map_fd, c2s_write, s2c_read]`), 2 zero reserved
+  bytes, `u32` `ring_cap` (power of two in `4096..=67_108_864`, default
+  `262_144`), and `u32` `max_frame` (`1..=ring_cap - 4`, default `65_536`),
+  passing the descriptors via `SCM_RIGHTS`. The mapped region is
+  `4096 + 2 * ring_cap` bytes:
+  * bytes `0..64`: `"ZRSHM001"`, `u32` layout version `1`, `u32` flags `0`,
+    `u64` `cap`, `u64` `max_frame`, and zero bytes at `32..64`;
+  * six 64-byte cache-line-aligned `AtomicU64` slots at offsets `64`
+    (`c2s` producer `tail`), `128` (`c2s` consumer `head`), `192` (`c2s`
+    `closed`: `0` open, `1` closed), `256` (`s2c` producer `tail`), `320`
+    (`s2c` consumer `head`), and `384` (`s2c` `closed`), followed by zeroed
+    reserved padding at `448..4096`;
+  * the `c2s` byte ring at offset `4096` and the `s2c` byte ring at offset
+    `4096 + ring_cap`, each `ring_cap` bytes long. Each chunk in a ring is
+    framed as a `u32` length (`0..=max_frame`) followed by that many bytes of
+    the `zr1` byte stream.
 
 Under TLS 1.3 a server may take a client's first bytes as early
 data. The server marks every message that arrives that way, and refuses one
@@ -73,8 +101,13 @@ to the server and another to the client.
   does not know ends the connection (section 9).
 * Types `0x80` to `0xFF` may be skipped. A receiver that gets one it does
   not know discards it and goes on, as long as its length is within the
-  receiver's frame limit for a `MESSAGE` (section 8). No such type is
-  defined yet. A sender sends one only on a connection whose version is 2
+  receiver's frame limit for a `MESSAGE` (section 8). Type `0x81`
+  (`CAUSAL_ENVELOPE_FRAME`) is defined in `zero-rs-wire::envelope`: a
+  canonical `"ZREN"` version-1 causal metadata header (`108` bytes without
+  `base_cursor`, `116` bytes with `base_cursor`, protected by a trailing
+  CRC-32C) followed by an inner payload. `WireCarrier` does not emit `0x81`
+  today and skips it like any unknown `0x80..=0xFF` frame within `max_frame`.
+  A sender sends one only on a connection whose version is 2
   or more (section 4.3), since a receiver of version 1 ends the connection
   on any type it does not know.
 * Type `0x00` is never used.
@@ -928,17 +961,22 @@ The kinds of frames of the node:
 | Kind | What it carries |
 |------|-----------------|
 | 1 | The hello (section 11.2). |
-| 2 | Entries of the table of partitions: changes pushed, or the answer to a digest. |
-| 3 | A digest of the table of partitions. |
-| 4 | A node's entry: the node's own marks. |
-| 5 | A control frame of the RDMA transport. The first byte of what follows the CRC names it: 1 `Offer`, 2 `Accept`, 3 `No`, 4 `Switch`, 5 `Down`, 6 `Ping`, 7 `Pong`. |
+| 2 | Reserved in an early design; never sent (placement gossip travels as version-2 partition messages instead; see below). |
+| 3 | Reserved in an early design; never sent. |
+| 4 | Reserved in an early design; never sent. |
+| 5 | A control frame of the RDMA transport (`KIND_RDMA = 5`, version `1`). The first byte of what follows the CRC names it: 1 `Offer`, 2 `Accept`, 3 `No`, 4 `Switch`, 5 `Down`, 6 `Ping`, 7 `Pong`. |
 
-Kinds 2 to 5 are set aside: no node of this release sends them yet, and a
-node skips them as any kind it does not know (step 5 of section 11.2). A new
-kind, or a new first byte of kind 5, is added to this table in the same
-commit that first sends it, and the commit that first sends a kind set aside
-here takes it off that list. A number once in the table is never given
-another meaning.
+Kinds 2 to 4 were reserved in an early design and are never sent; placement
+gossip travels instead as version-2 partition messages with tags `20`
+(`GossipPush`), `21` (`GossipDigest`), and `22` (`GossipDiff`) in the control
+traffic class, alongside tag `23` (`LowWater`). Kind 5 is live on Linux glibc:
+under `RdmaMode::Auto` or `RdmaMode::On` it sends `1 Offer`, `2 Accept`,
+`3 No`, `4 Switch`, `5 Down`, `6 Ping`, and `7 Pong`, and even under the
+default `RdmaMode::Off` a Linux glibc node answers a proven peer's `Offer`
+with `3 No` (`NoReason::Off`). Non-Linux (and non-glibc Linux) builds skip
+kind 5 as an unknown kind (step 5 of section 11.2). A new kind, or a new
+first byte of kind 5, is added to this table in the same commit that first
+sends it. A number once in the table is never given another meaning.
 
 ### 11.2 The hello
 
@@ -946,7 +984,10 @@ Every connection between nodes opens with a hello: a frame of the node of
 kind 1, which each end sends once.
 
 ```
-u32  length, with bit 31 set: 22 with no field, 36 with key placement
+u32  length, with bit 31 set: Hello::read accepts a bare 22-byte body (26 framed
+     bytes), while Hello::encode always writes field 2, giving body lengths
+     36..=189 (0x8000_0024..=0x8000_00bd on the wire) and total wire lengths
+     40..=193 bytes
 u8   kind = 1
 u8   version of the kind = 1
 u32  CRC-32C of everything after it
@@ -965,20 +1006,18 @@ carry, and a node whose links are set to name another does not start.
 The bytes from the cluster id to the highest version are the fixed part,
 which no later version of the kind changes: a later version only adds
 fields, and a reader reads the fixed part whatever the version of the kind.
-A reader skips a field whose id it does not know. Id 1 is kept for the
-address a node says it listens at. Id 2 (length 12) carries how the node
-places keys: the number of partitions (`u32`, little-endian) and the
-fingerprint of the routing seed (`u64`, little-endian). A repeated field 2,
-or one whose length is not 12, is refused as no hello; when field 2 is
-absent, both numbers default to 0. Id 3 (length 8) carries the dialler's
-optional keep-alive period in milliseconds (`u64`, little-endian, at least 1).
-Id 4 carries the optional partition rule using the same payload encoding as
-client hello field 12: tag `0` (1 byte total) for `WholeKey`, or tag `1`
-followed by `u8` `separator` and `u8` `fields` in `1..=4` (3 bytes total) for
-`Prefix`. Nodes omit field 4 when using `WholeKey` so fixed-length frames and
-older peers stay compatible; when field 4 is absent, `WholeKey` applies. A
-repeated, empty, mis-sized, unknown-tag, or out-of-range field 4 is refused
-as no hello.
+A reader skips a field whose id it does not know. The five defined fields
+are:
+
+| Id | Name | Value | Notes |
+|----|------|-------|-------|
+| 1 | `FIELD_ADDRESS` | 1 to 128 ASCII bytes (`"host:port"`, non-zero port) | Listening address the dialler says; omitted in answers and when unset. |
+| 2 | `FIELD_PLACEMENT` | 12 bytes: `u32` partitions, `u64` routing seed fingerprint | How the node places keys. Always written by `Hello::encode`; defaults to `(0, 0)` when omitted by a bare hello. |
+| 3 | `FIELD_KEEP_ALIVE` | 8 bytes: `u64` milliseconds (`>= 1`) | Dialler's optional keep-alive period; omitted in answers and when disabled. |
+| 4 | `FIELD_PARTITION_RULE` | tag `0` (1 byte) for `WholeKey`, or tag `1`, `u8` `separator`, `u8` `fields` in `1..=4` (3 bytes) for `Prefix` | Same encoding as client hello field 12. Omitted for `WholeKey`; absent defaults to `WholeKey`. |
+| 5 | `FIELD_WIRE_CAPS` | 6 bytes: three `u16` values (`min_supported_ver`, `max_supported_ver`, `active_wire_ver`) | Optional `PeerWireCaps` (`1 <= min <= active <= max`); omitted when unset. |
+
+A repeated or malformed field 1, 2, 3, 4, or 5 is refused as no hello.
 
 1. The node that dials makes the connection. Over TLS, the handshake and the
    proof of each end's replica number come first. It sends its hello, and
@@ -988,8 +1027,8 @@ as no hello.
    that, and a node holds no more for a connection that has not yet said
    who it is. So do a hello of another kind, one of version 0 of the kind,
    one whose CRC does not match, one whose fields do not fill it, one with
-   a repeated or mis-sized field 2, a repeated or malformed field 1, 3, or 4,
-   one whose range holds no version (a
+   a repeated or mis-sized field 2, a repeated or malformed field 1, 3, 4, or
+   5, one whose range holds no version (a
    lowest of 0, or a lowest above the highest), and a hello that has not
    come whole within the setup time, 2 seconds from the connection, over
    TLS as over plain TCP, however its bytes are spaced.
@@ -1023,8 +1062,15 @@ stay right.
 Versions of the peer protocol are numbered from 1. Each node speaks a range
 of them, from its lowest to its highest. Each end of a connection works out
 the version of the link alone, from the two ranges: the lower of the two
-highest, if it is not below the higher of the two lowest. Both ends get the
-same answer, so no byte says it.
+highest, if it is not below the higher of the two lowest. When a node has
+local `PeerWireCaps` configured (hello field 5), it further intersects that
+range with both sides' `[min_supported_ver, max_supported_ver]` (treating a
+peer without field 5 as having its hello version range and
+`active_wire_ver = Versions::RELEASED.lowest().clamp(lowest, highest)`),
+refuses the link if the intersection is empty, and clamps
+`max(ours.active_wire_ver, theirs.active_wire_ver)` into the intersection so
+upgraded pairs remain on the active wire version until Phase 2. Both ends get
+the same answer, so no byte says it.
 
 If the ranges share no version, both ends refuse the link, name why (no
 shared version, with both ranges) and count it. The node that dialled tries
@@ -1079,10 +1125,9 @@ sends again what matters.
 6. The protocol identifier `zr-peer` names the framing below the hello. It
    does not change with the version.
 7. Version 1 is the messages as release 0.2 sends them, with no hello, so a
-   group of 0.2 is upgraded to 0.3 all at once. Version 2 is the first
-   version that changes a message: it gathers every field 0.3 adds to one,
-   and is frozen when 0.3 is released. Until it is added, a node speaks
-   version 1 behind its hello. The release that adds it speaks it alone
-   unless told otherwise, since no node before it says a hello; a release
-   after it that adds a version speaks that version and the one before it
+   group of 0.2 is upgraded to 0.3 all at once. Version 2 is released
+   (`NEWEST = 2`, `Versions::RELEASED` is `2..=2`): it gathers every field
+   0.3 added to a message, and is spoken alone because 0.2 sent no hello.
+   Release 0.4 adds optional rule-5 tags `18..=23` at version 2. A later
+   release that adds a version speaks that version and the one before it
    (rule 3), so from then on a group is upgraded one node at a time.

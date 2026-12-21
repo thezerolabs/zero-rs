@@ -111,10 +111,12 @@ impl<S: Sink> Sink for OpeningSink<S> {
                     lsn: record.lsn,
                 },
             );
+            let fact_count = record.facts.len() as u32;
             for (i, fact) in record.facts.iter().enumerate() {
+                let fact_ctx = ctx.with_fact_position(i as u32, fact_count);
                 let plain = match envelope::open_with_context(
                     &self.keys,
-                    AadContext::Fact(ctx),
+                    AadContext::Fact(fact_ctx),
                     fact,
                 ) {
                     Ok(DecodeOutcome::Value(plain)) => plain,

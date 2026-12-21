@@ -387,14 +387,20 @@ fn runtime_refuses_damaged_acknowledged_overlapping_batches_after_idle_or_snapsh
         // Wait deterministically for the partition thread to enter `Engine::wait`
         // (idle) and land the async idle mark before clean `shutdown()` writes
         // `closed` (and removes `idle`), then restore the unclosed crash state.
-        let idle_deadline = Instant::now() + Duration::from_secs(5);
+        let idle_deadline = Instant::now() + WAIT;
         let saved_idle = loop {
-            if let Some(bytes) = disk.read_file("rt/p0000/log", "idle") {
+            if let Some(bytes) = disk.read_file("rt/p0000/log", "idle")
+                && bytes.len() == 8192
+                && bytes.as_chunks::<4096>().0.iter().any(|slot| {
+                    &slot[..8] == b"ZRWALI\0\x01"
+                        && u64::from_le_bytes(slot[24..32].try_into().unwrap()) >= 9
+                })
+            {
                 break Some(bytes);
             }
             assert!(
                 Instant::now() < idle_deadline,
-                "timed out waiting for async idle mark to land on disk"
+                "timed out waiting for post-burst async idle mark (last >= 9) to land on disk"
             );
             std::thread::sleep(Duration::from_millis(5));
         };

@@ -614,9 +614,11 @@ fn movements_in(log: &MemLog) -> (BTreeMap<Vec<u8>, Vec<u8>>, u64) {
         .replay(handle.first(), &mut |lsn, payload| {
             let view = zr_core::record::RecordView::parse(payload).unwrap();
             let cctx = CodecCtx::new(0, view.key, Position { partition: 0, lsn });
-            for bytes in view.facts() {
+            let fact_count = view.fact_count();
+            for (idx, bytes) in view.facts().enumerate() {
                 facts += 1;
-                let text = match zr_core::App::decode_fact(&Ledger, bytes, &cctx).unwrap() {
+                let fact_ctx = cctx.with_fact_position(idx as u32, fact_count);
+                let text = match zr_core::App::decode_fact(&Ledger, bytes, &fact_ctx).unwrap() {
                     DecodeOutcome::Value(Fact::Deposited(n)) => format!("+{n}"),
                     DecodeOutcome::Value(Fact::Withdrawn(n)) => format!("-{n}"),
                     _ => continue,

@@ -668,7 +668,7 @@ Over HTTP, error bodies are JSON `{"error":"<lowercase>","detail":"..."}`. Any
 refusal carrying a non-zero `retry_after_ms` adds `retry-after` (rounded up to
 whole seconds, at least `1`) and `zr-retry-after-ms` (exact milliseconds).
 
-Byte `0` is never a refusal code. Free bytes `18..=254` decode as `Unknown`
+Byte `0` is never a refusal code. Free bytes `19..=254` decode as `Unknown`
 (`255`) so older clients safely handle codes introduced by newer servers
 (D303).
 
@@ -803,13 +803,18 @@ Refusal `reason` values on token admin reports: `full`, `passed`, `rebound`,
 
 ### `zr-ctl` subcommands
 
-Defaults: `--addr 127.0.0.1:8080`, `--timeout 5` (seconds; `60` s for online
-membership and operational fleet commands). Pass `--json` for single-line JSON
-output. For HTTPS, pass `--tls --roots <CA_PEM>` (or `--ca <CA_PEM>`, an alias
-for `--roots`, or an `https://` address with `--roots` / `--ca`), plus optional
+Defaults: for server, reload, and token commands (`health` through
+`unrevoke-token`), `--addr` defaults to `127.0.0.1:8080` and `--timeout` to
+`5` seconds. Online membership and operational fleet commands (`members`
+through `accept-loss`, except offline `format`) **require** `--addr` (exit `2`
+if omitted) and default `--timeout` to `60` seconds. All HTTP command families
+accept `http://` and `https://` URLs (with optional trailing `/`); for HTTPS,
+pass `--tls --roots <CA_PEM>` (or `--ca <CA_PEM>`, an alias for `--roots`, or
+an `https://` address with `--roots` / `--ca`), plus optional
 `--server-name <NAME>` and `--cert <PEM> --key <PEM>` (requires default feature
-`tls`; HTTP/3-only listeners are not supported by `zr-ctl`). Local directory
-commands require default feature `dir` and reject HTTP/TLS options (exit `2`).
+`tls`; HTTP/3-only listeners are not supported by `zr-ctl`). Pass `--json` for
+single-line JSON output. Local directory commands require default feature `dir`
+and reject HTTP/TLS options (exit `2`).
 
 | Subcommand | Arguments & specific flags | Purpose |
 |---|---|---|
@@ -835,11 +840,11 @@ commands require default feature `dir` and reject HTTP/TLS options (exit `2`).
 | `drop-change` | `<partition> [--node <u16> --stint <u64>] [--at <learner-admin>]` | Cancels an uncommitted pending membership change via `/admin/members/drop-change` (and optionally drops the learner). |
 | `forget` | `(<partition> [--force] \| --all-safe)` | Verifies `durable_epoch` on peers and calls `POST /admin/members/forget` to delete retired partition data while preserving the tombstone. |
 | `new-group` | `<partition> --member <node,peer[,admin[,client]]> ... [--addr <admin>] [--all-members] [--yes]` | Forms a new group on an unformed partition via `POST /admin/members/new-group`. |
-| `format` | `--dir <path> --cluster-id <id> --partition <p> --node <id> --members <spec> [--peer-admin <addr>...] [--store <batches\|segments>] [--confirm-unreachable]` | Formats initial format-4 superblock pair and `GroupArea` v1 after verifying no peer already holds a formed group for that `cluster_id`. |
+| `format` | `--dir <path> --cluster-id <id> (--partition <p> \| --partitions <P> [--replicas <R>]) --node <id> --members <spec> [--routing-seed <32-hex>] [--peer-admin <addr>...] [--store <batches\|segments>] [--confirm-unreachable] [--no-peer-check]` | Formats initial format-4 superblock pair(s), `GroupArea` v1, and (with `--partitions`) `fleet.block` / `fleet.block.1` after verifying no peer already holds a formed group for that `cluster_id`. |
 | `drain` | `<node> [--partitions <n>] [--timeout <dur>]` | Transfers leadership off `<node>` across every partition it currently leads using `POST /admin/members/transfer-leadership` and `preferred_leaders`. |
-| `placement` | `--addr <admin> [--timeout <dur>]` | Calls `GET /admin/placement` and prints the node's fleet table, node marks, correction counts, and per-partition holders/learners. |
-| `move` | `<partition> <from> <to> [--at <to-admin>] [--from-admin <addr>] [--peer/--client/--admin-addr] [--from-stint <u64>] [--hold <dur>] [--max-moves <n>] [--views <v1,v2>] [--keep] [--keep-learner] [--yes] [--cancel] [--stop-after <step>]` | Runs the idempotent 8-step `MoveStep` workflow (join learner, catch up, seed views/sinks, transfer leadership if needed, register/commit `replace`, forget retired replica). |
-| `rebalance` | `(--plan \| --apply) [--without <node>...] [--node <id=admin>...] [--max-moves <n>] [--hold <dur>] [--keep] [--yes]` | Computes (`--plan`) or executes (`--apply`) deterministic partition moves via `zr_core::placement::plan` to even replica counts and spread primaries without disconnecting the sharing graph. |
+| `placement` | `--addr <admin> [--partition <p>] [--node <id>] [--timeout <dur>]` | Calls `GET /admin/placement` on `--addr` and prints the node's fleet table and node marks (optionally filtered by `--partition` or `--node`). |
+| `move` | `<partition> <from> <to> [--at <to-admin>] [--from-admin <addr>] [--peer/--client/--admin-addr] [--from-stint <u64>] [--hold <dur>] [--max-moves <n>] [--views <v1,v2>] [--keep] [--keep-learner] [--yes] [--cancel] [--stop-after <step>]` | Runs the idempotent 7-step `MoveStep` workflow (join learner, catch up, seed views/sinks, transfer leadership if needed, register/commit `replace`, forget retired replica). |
+| `rebalance` | `(--plan \| --apply) [--now] [--without <node>...] [--node <id=admin>...] [--max-moves <n>] [--hold <dur>] [--keep] [--yes]` | Computes (`--plan`) or executes (`--apply`) deterministic partition moves via `zr_core::placement::plan` and transfers leaders directly (optional `--now` compatibility alias). |
 | `rebuild-view` | `<partition> <view> [--timeout <dur>]` | Triggers an online view rebuild on a running node via `POST /admin/views/rebuild` and polls `/admin/commands/<id>` until complete. |
 | `accept-loss` | `<partition> [--peer-admin <addr>...] [--timeout <dur>]` | Waives the `MemoryAcks::On` kept-memory rule across `--addr` (and optional `--peer-admin` peers to satisfy `restart_quorum`) via `POST /admin/accept-loss` and reports `durable_head` and the span of memory-acknowledged positions that may be lost. |
 
@@ -1463,33 +1468,44 @@ subscriptions opened under a revoked token end with a refusal across every edge.
 #### 5. Retiring seal keys (`zero-rs-seal`)
 
 `KeyRing` holds up to `MAX_KEYS = 64` 256-bit AEAD keys (`Aes256Gcm` or
-`ChaCha20Poly1305`), wiped on drop. Production sealing draws nonces from CSPRNG
-(`Sealed::new` with a fixed caller seed is only available under `test` /
-feature `testing`). Removing a seal key that still protects any retained record,
-snapshot, or remembered reply makes that data unreadable, so `KeyRing::retire`
-requires a complete reference count. There is no standalone `zr-ctl` offline
-seal-key scanner yet; scanning runs through the embedded `References` API.
+`ChaCha20Poly1305`), wiped on drop. Production sealing draws all randomness
+from the OS CSPRNG (`Sealed::new`, `Sealed::seeded_by`,
+`CounterNonces::seeded_by`, and `MultiScopeKeyRing::with_entropy` are only
+available under `test` / feature `testing`, D834). Removing a seal key that
+still protects any retained record, snapshot, or remembered reply makes that
+data unreadable, so `KeyRing::retire` requires a complete reference count.
+There is no standalone `zr-ctl` offline seal-key scanner yet; scanning runs
+through the embedded `References` API.
 
-1. Add the new key to `KeyRing` and set it as `current` so all newly sealed
-   facts, replies, and snapshots use the new key id.
-2. Wait for new snapshots to be written and old WAL segments / remembered
+1. Add the new key to `KeyRing`, forbid legacy version-1 envelopes on it
+   (`ring.forbid_key_v1(new_id)`), and set it as `current` so all newly sealed
+   facts, replies, and snapshots use envelope version 3 under `new_id` (D830,
+   D833).
+2. If upgrading from 0.2 (where version-1 envelopes may still exist under
+   `old_id`), record each partition's upgrade LSN cut-off via
+   `ring.set_v1_cutoff(old_id, partition, max_v1_lsn)` so pasted version-1
+   items above the cut-off (or on unlisted partitions) fail authentication.
+   Fresh deployments with no version-1 data should construct `KeyRing::new_strict`
+   or `Sealed::seeded_by_os_strict`.
+3. Wait for new snapshots to be written and old WAL segments / remembered
    idempotency replies sealed under the old key id to roll off retention.
-3. Take a reference counter bound to the ring's current generation:
+4. Take a reference counter bound to the ring's current generation:
    `let mut refs = ring.references();`. Do not add keys or switch `current`
    until retirement finishes (or `retire` returns `RetireError::Stale`).
-4. Walk **every** retained stored item across all partitions:
+5. Walk **every** retained stored item across all partitions:
    - For each parsed log record (`RecordView`), call
-     `References::count_record(&record)`. Group and system records are skipped;
-     every fact and every idempotent or non-empty reply is counted (a corrupt or
-     empty idempotent reply counts toward `other`).
+     `References::count_record_any(&record)` (or `count_record` for v1-only
+     legacy stores). Group and system records are skipped; every fact and every
+     idempotent or non-empty reply is counted (a corrupt or empty idempotent
+     reply counts toward `other`).
    - For each retained snapshot and remembered reply outside log records, call
-     `References::count(bytes)`.
+     `References::count_any(bytes)`.
    - For any item that could not be read, call `References::count_unreadable()`.
-5. Inspect `refs.referenced_ids()` (along with `refs.of(old_id)`,
+6. Inspect `refs.referenced_ids()` (along with `refs.of(old_id)`,
    `refs.counts()`, and `refs.other()`). If `old_id` still appears, keep the key
    and wait until remaining items are re-sealed or released.
-6. Mark the scan whole with `refs.complete()` and call `ring.retire(old_id, &refs)`.
-7. Handle `RetireError` outcomes:
+7. Mark the scan whole with `refs.complete()` and call `ring.retire(old_id, &refs)`.
+8. Handle `RetireError` outcomes:
    - `Unknown(id)` / `Current(id)`: wrong id or still active sealing key.
    - `Stale(id)`: ring changed after `references()`; re-scan from step 3.
    - `Incomplete(id)`: `complete()` was not called.
@@ -1753,7 +1769,11 @@ zr-ctl verify /var/lib/zero-rs/data.new
   run-book validation for runs prior to the earlier restore (resumes may answer
   `Lagged`; see [GUARANTEES.md](GUARANTEES.md)).
 
-### Upgrading from 0.2.0 to 0.3.0 and rolling back
+### Upgrading from 0.2.0 to 0.3.1 and rolling back
+
+(`0.3.1` superseded `0.3.0` as the release following `0.2.0` and includes all
+`0.3.0` and `0.3.1` changes; `0.4.x` reads all `0.2.0` and `0.3.1` formats as
+described in [FORMATS.md](FORMATS.md).)
 
 Cross-reference [FORMATS.md](FORMATS.md) (exact format matrix) and
 [RELEASING.md](RELEASING.md) (peer protocol version rules).
@@ -1761,20 +1781,20 @@ Cross-reference [FORMATS.md](FORMATS.md) (exact format matrix) and
 #### Before upgrading
 
 1. **Take a verified backup of the 0.2.0 directory** (plus views, blobs, and
-   JSON Lines export directories) while stopped. Once 0.3.0 writes new data,
+   JSON Lines export directories) while stopped. Once 0.3.1 writes new data,
    this backup is your rollback source.
-2. **Check disk capacity for batch padding.** 0.3.0 pads every WAL batch with
+2. **Check disk capacity for batch padding.** 0.3.1 pads every WAL batch with
    zeros to the directory's write unit (`4 KiB`–`64 KiB`; D501, D502). Small
    unbatched single-command appends occupy far more space than in 0.2.0 (roughly
    48× on a 4 KiB unit and 190× on a 16 KiB unit for tiny single-record
    batches). Directories whose write unit exceeds `64 KiB` are refused at open.
-3. **Check Server-Sent Events (SSE) compatibility.** In a mixed 0.2.0 / 0.3.0
+3. **Check Server-Sent Events (SSE) compatibility.** In a mixed 0.2.0 / 0.3.1
    fleet (or if you may roll back with active browser subscribers), configure
-   `EventIds::Compatible` before upgrading. The 0.3.0 default (`EventIds::Marks`)
+   `EventIds::Compatible` before upgrading. The 0.3.1 default (`EventIds::Marks`)
    emits three-part `@run` event ids that 0.2.0 rejects with HTTP `400`. Switch
-   to `EventIds::Marks` only after every node runs 0.3.0.
+   to `EventIds::Marks` only after every node runs 0.3.1.
 4. **Check token claim settings.** `TokenAuth::require_claims` defaults to
-   `true` in 0.3.0 (requiring audience, token id, and `iat`). Verify issuers
+   `true` in 0.3.1 (requiring audience, token id, and `iat`). Verify issuers
    supply those claims (or configure `require_claims(false)` explicitly) before
    cutting over.
 5. **Check for 0.2.0 crash leftovers.** Run `zr-ctl verify <DIR>` against the
@@ -1782,9 +1802,9 @@ Cross-reference [FORMATS.md](FORMATS.md) (exact format matrix) and
    from a stopped 0.2.0 open, resolve with `drop-prepared-above-gap` only when
    confirmed safe ([Partition halted after a failed write or sync](#partition-halted-after-a-failed-write-or-sync)).
 
-#### How 0.3.0 opens a 0.2.0 directory
+#### How 0.3.1 opens a 0.2.0 directory
 
-| Store | What 0.3.0 reads | When 0.3.0 writes a new format |
+| Store | What 0.3.1 reads | When 0.3.1 writes a new format |
 |---|---|---|
 | `partitions` | Reads 0.2.0 decimal count; leaves file untouched (adds empty `lock`, ignored by 0.2.0). | Only fresh directories configured with a routing seed write a `seed siphash-1-3` line. |
 | WAL (`p<NNNN>/log/*.seg`) | Reads formats `1` (0.2.0), `2`, `3`, and `5`. Never rewrites or pools existing format-1 segments. | **First append** opens a new format-5 (`ZRWAL\0\0\x05`) segment with unit-aligned zero-padded batches (D293, D294). An open with no append and no crash recovery leaves format-1 segments and `closed` untouched. Crash recovery uses temporary `settle` (`settle.new` -> `settle`; D511). |
@@ -1793,7 +1813,7 @@ Cross-reference [FORMATS.md](FORMATS.md) (exact format matrix) and
 | Views (`view-*`) | Reads journal v1/v2 and base v1/v2. Does not append to journal v1. | **First commit** moves the view to the next generation with a unit-aligned journal v2 (D503) and empty `view.open` mark. Incremental compaction writes base v2. |
 | Blobs (`00..ff/*.blob`) | Reads all 0.2.0 shared-naming blobs unchanged. **Do not switch an existing shared store to `BlobScope::TenantKeyed` in place** (no migration; old names return `NotFound`). | Writes `staged-*.blob`, `pinned-*.lsn`, and `swept.time` only when `App::TRACKS_BLOBS` enables staging. |
 | JSON Lines exports | Reads unchecksummed 0.2.0 files. | **At open**, immediately begins a new numbered `.jsonl` file with per-line `crc32c` checksums and unit-aligned space padding (D504), plus `<name>.lock`. |
-| Replicated groups (`replica/`) | New in 0.3.0 (not present in 0.2.0; D317). Peer protocol `Versions::RELEASED` is `2..=2` ([RELEASING.md](RELEASING.md), [WIRE.md](WIRE.md) section 11). | Refuses development-build superblock versions `1`–`3` and legacy layout-1 `<first:020>.batch` files (`Unsupported`; expected `.frame`). Replace one replica at a time on an empty directory without `new_group`. |
+| Replicated groups (`replica/`) | New in 0.3.1 (not present in 0.2.0; D317). Peer protocol `Versions::RELEASED` is `2..=2` ([RELEASING.md](RELEASING.md), [WIRE.md](WIRE.md) section 11). | Refuses development-build superblock versions `1`–`3` and legacy layout-1 `<first:020>.batch` files (`Unsupported`; expected `.frame`). Replace one replica at a time on an empty directory without `new_group`. |
 
 Future releases that bump the peer protocol keep the preceding version in
 `Versions::RELEASED` for rolling upgrades; during such upgrades monitor
@@ -1807,32 +1827,37 @@ subprotocol `zr.v3` automatically; 0.2.0 clients continue to interoperate.
 
 1. Stop 0.2.0 cleanly and complete the backup and verification steps above.
 2. Verify `ServerConfig::shutdown_grace >= ServerConfig::linger` (both default
-   to `5 s`) and configure any new 0.3.0 settings (`stall_after`,
+   to `5 s`) and configure any new 0.3.1 settings (`stall_after`,
    `scrub_interval`, `follower_slow_after`, `max_follower_lag_bytes`,
    `admin_listeners`, `token_keys_loader`).
-3. Start the 0.3.0 binary against the data directory.
+3. Start the 0.3.1 binary against the data directory.
 4. Check `zr-ctl health` (exit `0`), `zr-ctl stats`, and run read/query smoke
    checks matching pre-upgrade balances/state.
 5. Once traffic is healthy across every node, switch SSE `EventIds::Compatible`
    to `EventIds::Marks` if applicable.
+6. For `zero-rs-seal` deployments upgraded from 0.2.0, rotate to a fresh seal
+   key marked `forbid_key_v1`, record each partition's upgrade LSN cut-off via
+   `set_v1_cutoff` on the pre-upgrade key, and retire the pre-upgrade key once
+   `References::count_record_any` / `count_any` reports zero references (see
+   [Retiring seal keys (`zero-rs-seal`)](#5-retiring-seal-keys-zero-rs-seal)).
 
 #### Rolling back to 0.2.0
 
-- **After any 0.3.0 write (format-5 segment, snapshot payload v3, or view
+- **After any 0.3.1 write (format-5 segment, snapshot payload v3, or view
   journal/base v2):** 0.2.0 **cannot** open the directory (it refuses format-5
   segments with `"segment N has a damaged header"`, snapshot payload `3` with
   `"not a snapshot of this version"`, and view journal/base v2 by version).
-  Stop 0.3.0 and **restore the pre-upgrade 0.2.0 backup** taken before the
+  Stop 0.3.1 and **restore the pre-upgrade 0.2.0 backup** taken before the
   upgrade.
-- **If 0.3.0 opened and stopped cleanly with zero appends and no shutdown
+- **If 0.3.1 opened and stopped cleanly with zero appends and no shutdown
   snapshot (`snapshot_on_shutdown = false`):**
-  1. If 0.3.0 crashed mid-open and left a `settle` file in any `p<NNNN>/log`,
-     open and close cleanly **once with 0.3.0 first** so `settle` is applied and
+  1. If 0.3.1 crashed mid-open and left a `settle` file in any `p<NNNN>/log`,
+     open and close cleanly **once with 0.3.1 first** so `settle` is applied and
      removed — 0.2.0 ignores `settle` and could cut and overwrite the tail it
      guards.
   2. `partitions`, format-1 `.seg` files, payload-v2 snapshots, v1 views, and
      shared `.blob` files remain readable by 0.2.0 (`lock` is ignored).
-  3. For JSON Lines exports, 0.3.0 creates a new empty header-only `.jsonl` file
+  3. For JSON Lines exports, 0.3.1 creates a new empty header-only `.jsonl` file
      at open, which 0.2.0 refuses (`"does not begin with a header this sink wrote"`).
      Confirm that newest file contains only the header (no committed record
      lines) and remove it (or restore the export directory from the pre-upgrade
@@ -1842,7 +1867,7 @@ subprotocol `zr.v3` automatically; 0.2.0 clients continue to interoperate.
     so a crash losing a record followed by a rewrite at the same position while
     running 0.2.0 is not caught by run checks later.
   - If staged blobs exist and 0.2.0 releases WAL segments past unpinned facts,
-    the next 0.3.0 start permanently keeps every remaining staged blob so none
+    the next 0.3.1 start permanently keeps every remaining staged blob so none
     is lost.
 
 ### Blob storage and shared-store operations
@@ -2005,7 +2030,7 @@ zr-ctl --addr <ADMIN> --token-file admin.tok \
   --views <v1,v2>
 ```
 
-- **Idempotent 8-step sequence (`MoveStep`):** join `<to>` as a learner
+- **Idempotent 7-step sequence (`MoveStep`):** join `<to>` as a learner
   (`POST /admin/members/join` with `learner.move` metadata), wait for log and
   snapshot catch-up, wait for requested `--views` and sinks to catch up,
   transfer leadership away from `<from>` if it currently leads
@@ -2091,8 +2116,14 @@ partitions:
    `NodeId` is safe for data because the new learner draws a fresh `stint`, but
    over peer TLS reuse a retired `NodeId` only after the old node's certificate
    has expired or the fleet CA trust roots have been rotated, because peer TLS
-   does not rely on CRLs for every peer).
-3. Enroll the replacement node (or select healthy surviving nodes with capacity).
+   does not rely on CRLs for every peer). Because `MemberChange::Replace`
+   rejects replacing a node with itself (`DuplicateNode`), `<new-node>` must be
+   a distinct node id from `<lost-node>`; once `<lost-node>`'s old replicas are
+   replaced elsewhere, a wiped `<lost-node>` can rejoin partitions under fresh
+   stints.
+3. Start the replacement node empty (with `GroupConfig::node` and a feeder link,
+   or pre-formatted via `zr-ctl format --partitions ...`) — or select healthy
+   surviving nodes with capacity.
 4. For each affected partition, **one partition at a time** (or bounded by
    `--max-moves`), either run:
    ```sh

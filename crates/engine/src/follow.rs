@@ -1292,9 +1292,11 @@ impl<A: App> Follower for ViewFollower<A> {
                 record.clear();
                 let mut asked = 0usize;
                 let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn });
-                for bytes in view.facts() {
+                let fact_count = view.fact_count();
+                for (idx, bytes) in view.facts().enumerate() {
+                    let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
                     let fact = match app
-                        .decode_fact(bytes, &codec_ctx)
+                        .decode_fact(bytes, &fact_ctx)
                         .map_err(|error| EngineError::Record { lsn, error })?
                     {
                         DecodeOutcome::Value(fact) => fact,

@@ -784,6 +784,8 @@ fn group_stats_of(runtime: &Runtime<Ledger>) -> GroupStats {
 /// log-release work settles before starting the next allocation window.
 fn wait_followers_settled(runtimes: &[Runtime<Ledger>], min_snapshot: Option<Lsn>) {
     let deadline = Instant::now() + PATIENCE;
+    let mut prev_disk: Option<Vec<(u64, u64, u64, u64)>> = None;
+    let mut stable_ticks = 0u8;
     loop {
         let settled = runtimes.iter().all(|rt| {
             let caught_up = rt.handle().stats_snapshot(0).is_some_and(|stats| {
@@ -802,8 +804,36 @@ fn wait_followers_settled(runtimes: &[Runtime<Ledger>], min_snapshot: Option<Lsn
             caught_up && snap_ok
         });
         if settled {
-            return;
+            let cur_disk: Vec<(u64, u64, u64, u64)> = runtimes
+                .iter()
+                .map(|rt| {
+                    let g = group_stats_of(rt);
+                    (
+                        g.disk.appends,
+                        g.disk.others,
+                        g.disk.segments.segments_zeroed,
+                        g.disk.segments.segments_reused,
+                    )
+                })
+                .collect();
+            if prev_disk.as_ref() == Some(&cur_disk) {
+                stable_ticks += 1;
+                if stable_ticks >= 3 {
+                    return;
+                }
+            } else {
+                prev_disk = Some(cur_disk);
+                stable_ticks = 0;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for all 3 nodes' disk/release work to settle (min_snapshot={min_snapshot:?})"
+            );
+            std::thread::sleep(Duration::from_millis(60));
+            continue;
         }
+        prev_disk = None;
+        stable_ticks = 0;
         assert!(
             Instant::now() < deadline,
             "timed out waiting for all 3 nodes' snapshot followers to settle (min_snapshot={min_snapshot:?})"

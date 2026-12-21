@@ -1000,7 +1000,7 @@ fn every_required_runbook_procedure_has_a_heading() {
         "### Graceful shutdown and draining connections",
         "### Cold-segment scrubbing and snapshot-covered damage",
         "### Backup and restore",
-        "### Upgrading from 0.2.0 to 0.3.0 and rolling back",
+        "### Upgrading from 0.2.0 to 0.3.1 and rolling back",
         "### Blob storage and shared-store operations",
     ];
     for heading in required {
@@ -1130,5 +1130,84 @@ fn the_documentation_of_memory_budget_names_everything_charged_to_it() {
                 "{name} does not name what is charged to the budget: {charged:?} is missing"
             );
         }
+    }
+}
+
+#[test]
+fn protocols_doc_matches_conformance_results_files() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let doc = read_workspace(root, "docs/PROTOCOLS.md");
+    for stale in [
+        "last result is a skip",
+        "6.9.2/2 was skipped",
+        "(h2spec is not installed)",
+        "results/http2.txt`: skipped",
+        "results/http3.txt`: skipped",
+        "results/websocket.txt`: skipped",
+        "results/mqtt.txt`: skipped",
+    ] {
+        assert!(
+            !doc.contains(stale),
+            "docs/PROTOCOLS.md must not contain stale conformance claim: {stale}"
+        );
+    }
+    assert!(
+        doc.contains("/healthz"),
+        "docs/PROTOCOLS.md must mention /healthz for HTTP/2 h2spec"
+    );
+    assert!(
+        doc.contains("/echo"),
+        "docs/PROTOCOLS.md must mention /echo for Autobahn WebSocket"
+    );
+    assert!(
+        doc.contains("scripts/conformance/websocket-expected-failures.txt"),
+        "docs/PROTOCOLS.md must reference websocket-expected-failures.txt"
+    );
+    for proto in [
+        "http1",
+        "http2",
+        "http3",
+        "websocket",
+        "mqtt",
+        "smtp",
+        "jmap",
+    ] {
+        let script = format!("scripts/conformance/{proto}.sh");
+        let results_rel = format!("scripts/conformance/results/{proto}.txt");
+        assert!(
+            doc.contains(&script),
+            "docs/PROTOCOLS.md must reference {script}"
+        );
+        assert!(
+            doc.contains(&results_rel),
+            "docs/PROTOCOLS.md must reference {results_rel}"
+        );
+        let results = read_workspace(root, &results_rel);
+        for field in ["date:", "commit:", "tool:", "result:"] {
+            assert!(
+                results.lines().any(|l| l.starts_with(field)),
+                "{results_rel} is missing {field} header"
+            );
+        }
+        let result_line = results
+            .lines()
+            .find(|l| l.starts_with("result:"))
+            .expect("result line checked above");
+        assert!(
+            result_line.contains("failed 0") && !result_line.contains("skipped"),
+            "{results_rel} does not record a passing run: {result_line}"
+        );
+        let passed: usize = result_line
+            .split("passed ")
+            .nth(1)
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        assert!(
+            passed > 0,
+            "{results_rel} must record at least one passed case: {result_line}"
+        );
     }
 }

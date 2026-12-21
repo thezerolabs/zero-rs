@@ -837,6 +837,7 @@ pub struct ServerBuilder<'r, A: App> {
     uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig,
     ingress_shedder: Option<crate::ingress_shed::EdgeIngressShedder>,
     event_sink_override: Option<EventSinkHandle>,
+    mqtt_require_credential: Option<bool>,
 }
 
 impl<'r, A: App> ServerBuilder<'r, A> {
@@ -1131,6 +1132,16 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// [`zr_runtime::NoopEventSink`] to suppress server events independently.
     pub fn event_sink(mut self, sink: impl EventSink) -> Self {
         self.event_sink_override = Some(EventSinkHandle::new(sink));
+        self
+    }
+
+    /// Explicitly sets whether MQTT `CONNECT` requires a password accepted by
+    /// the gateway's checks, overriding both
+    /// [`MqttConfig::require_credential`](zr_mqtt::MqttConfig::require_credential)
+    /// and the automatic default that enables it when the lineup reports
+    /// [`Checks::requires_credential`].
+    pub fn mqtt_require_credential(mut self, require: bool) -> Self {
+        self.mqtt_require_credential = Some(require);
         self
     }
 
@@ -1782,6 +1793,34 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             };
         let edge_lent: Arc<[AtomicUsize]> = (0..edges).map(|_| AtomicUsize::new(0)).collect();
 
+        // Every edge's and resident's checks are made and validated before
+        // `Shared` is built or any edge starts, so a server refused here
+        // leaves `shm_guard` armed to clean up and nothing running. A
+        // listener with TLS carries the server name a client asks for.
+        let named = config.listeners.iter().enumerate().find(|(_, l)| {
+            l.protocol.needs_tls() || (l.protocol == Protocol::Smtp && config.tls.is_some())
+        });
+        let mut edge_checks = Vec::with_capacity(total_instances);
+        for index in 0..total_instances {
+            let checks = (self.checks)(index, total_instances);
+            if let Some(why) = checks.misconfigured()
+                && let Some((at, listener)) = named
+            {
+                return Err(ServerError::Config(format!(
+                    "listener {at} ({:?} on {}) carries the server name a client asks for, and {why}",
+                    listener.protocol, listener.addr
+                )));
+            }
+            edge_checks.push(checks);
+        }
+        if let Some(req) = self.mqtt_require_credential {
+            config.mqtt.require_credential = req;
+        } else if !config.mqtt.require_credential
+            && edge_checks.iter().any(Checks::requires_credential)
+        {
+            config.mqtt.require_credential = true;
+        }
+
         let shared = Arc::new(Shared {
             h1,
             h2,
@@ -1886,26 +1925,6 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             tokens: Arc::new(TokenOps::new(shared.clone(), wakers.clone(), None, None)),
             feed: None,
         };
-        // Every edge's and resident's checks are made and asked before any
-        // edge takes its port or starts, so a server refused here leaves
-        // nothing running. A listener with TLS carries the server name a
-        // client asks for.
-        let named = shared.config.listeners.iter().enumerate().find(|(_, l)| {
-            l.protocol.needs_tls() || (l.protocol == Protocol::Smtp && shared.config.tls.is_some())
-        });
-        let mut edge_checks = Vec::with_capacity(total_instances);
-        for index in 0..total_instances {
-            let checks = (self.checks)(index, total_instances);
-            if let Some(why) = checks.misconfigured()
-                && let Some((at, listener)) = named
-            {
-                return Err(ServerError::Config(format!(
-                    "listener {at} ({:?} on {}) carries the server name a client asks for, and {why}",
-                    listener.protocol, listener.addr
-                )));
-            }
-            edge_checks.push(checks);
-        }
         // Hand every token check the freshness gate and, when at least one
         // takes it, take partition 0's system feed and seed every edge's
         // checks from the copy's whole set before any edge runs.
@@ -2260,6 +2279,7 @@ impl Server {
             ),
             ingress_shedder: None,
             event_sink_override: None,
+            mqtt_require_credential: None,
         }
     }
 

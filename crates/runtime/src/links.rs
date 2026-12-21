@@ -9891,4 +9891,221 @@ mod tests {
         assert!(!links.send(1, AT, msg));
         assert_eq!(links.stats().dropped, 4);
     }
+
+    #[test]
+    fn hello_encode_golden_bytes_and_wire_md_lengths() {
+        // 1. Minimal Hello::encode output (always carries field 2): 36-byte body, 40 wire bytes.
+        let minimal = Hello {
+            cluster_id: 0x0102_0304_0506_0708,
+            node: 1,
+            to: 2,
+            versions: Versions::new(2, 2).unwrap(),
+            address: None,
+            placement: KeyPlacement {
+                partitions: 16,
+                fingerprint: 0x1122_3344_5566_7788,
+                rule: PartitionRule::WholeKey,
+            },
+            keep_alive_ms: None,
+            wire_caps: None,
+        };
+        let (min_buf, min_len) = minimal.encode();
+        let min_bytes = &min_buf[..min_len];
+        assert_eq!(min_len, HELLO_BYTES);
+        assert_eq!(min_len, 40);
+        assert_eq!(
+            u32::from_le_bytes(min_bytes[..4].try_into().unwrap()),
+            36 | NODE_FRAME
+        );
+        let min_crc = zr_base::crc32c(&min_bytes[10..]).to_le_bytes();
+        let mut min_expected = Vec::with_capacity(40);
+        min_expected.extend_from_slice(&[0x24, 0x00, 0x00, 0x80, 0x01, 0x01]);
+        min_expected.extend_from_slice(&min_crc);
+        min_expected.extend_from_slice(&[
+            0x08,
+            0x07,
+            0x06,
+            0x05,
+            0x04,
+            0x03,
+            0x02,
+            0x01, // cluster_id
+            0x01,
+            0x00, // node
+            0x02,
+            0x00, // to
+            0x02,
+            0x00,
+            0x02,
+            0x00, // versions 2..=2
+            FIELD_PLACEMENT,
+            12, // field 2
+            0x10,
+            0x00,
+            0x00,
+            0x00, // partitions = 16
+            0x88,
+            0x77,
+            0x66,
+            0x55,
+            0x44,
+            0x33,
+            0x22,
+            0x11, // fingerprint
+        ]);
+        assert_eq!(min_bytes, min_expected.as_slice());
+        assert_eq!(Hello::read(&min_bytes[4..]), Some(minimal.clone()));
+
+        // 2. Dialler hello with "127.0.0.1:7000" and 5000 ms keep-alive: 62-byte body, 66 wire bytes.
+        let dialler = Hello {
+            address: Some("127.0.0.1:7000".to_string()),
+            keep_alive_ms: Some(5_000),
+            ..minimal.clone()
+        };
+        let (dial_buf, dial_len) = dialler.encode();
+        let dial_bytes = &dial_buf[..dial_len];
+        assert_eq!(dial_len, 66);
+        assert_eq!(
+            u32::from_le_bytes(dial_bytes[..4].try_into().unwrap()),
+            62 | NODE_FRAME
+        );
+        let dial_crc = zr_base::crc32c(&dial_bytes[10..]).to_le_bytes();
+        let mut dial_expected = Vec::with_capacity(66);
+        dial_expected.extend_from_slice(&[0x3e, 0x00, 0x00, 0x80, 0x01, 0x01]);
+        dial_expected.extend_from_slice(&dial_crc);
+        dial_expected.extend_from_slice(&[
+            0x08,
+            0x07,
+            0x06,
+            0x05,
+            0x04,
+            0x03,
+            0x02,
+            0x01, // cluster_id
+            0x01,
+            0x00, // node
+            0x02,
+            0x00, // to
+            0x02,
+            0x00,
+            0x02,
+            0x00, // versions 2..=2
+            FIELD_ADDRESS,
+            14, // field 1
+        ]);
+        dial_expected.extend_from_slice(b"127.0.0.1:7000");
+        dial_expected.extend_from_slice(&[
+            FIELD_PLACEMENT,
+            12, // field 2
+            0x10,
+            0x00,
+            0x00,
+            0x00, // partitions = 16
+            0x88,
+            0x77,
+            0x66,
+            0x55,
+            0x44,
+            0x33,
+            0x22,
+            0x11, // fingerprint
+            FIELD_KEEP_ALIVE,
+            8, // field 3
+        ]);
+        dial_expected.extend_from_slice(&5_000u64.to_le_bytes());
+        assert_eq!(dial_bytes, dial_expected.as_slice());
+        assert_eq!(Hello::read(&dial_bytes[4..]), Some(dialler));
+
+        // 3. Maximum hello with 128-byte address + field 2 + field 3 + Prefix field 4 + field 5.
+        // Note: body length is 189 (0x8000_00bd) and total framed length is MAX_HELLO_BYTES = 193.
+        let max_addr = format!("{}.{}:7000", "a".repeat(63), "b".repeat(59));
+        assert_eq!(max_addr.len(), MAX_ADDRESS_LEN);
+        assert!(valid_address(&max_addr, true));
+        let prefix = PartitionRule::prefix(b':', 2).unwrap();
+        let caps = PeerWireCaps::new(2, 3, 2).unwrap();
+        let maximal = Hello {
+            address: Some(max_addr.clone()),
+            placement: minimal.placement.with_rule(prefix).unwrap(),
+            keep_alive_ms: Some(5_000),
+            wire_caps: Some(caps),
+            ..minimal
+        };
+        let (max_buf, max_len) = maximal.encode();
+        let max_bytes = &max_buf[..max_len];
+        assert_eq!(max_len, MAX_HELLO_BYTES);
+        assert_eq!(max_len, 193);
+        assert_eq!(
+            u32::from_le_bytes(max_bytes[..4].try_into().unwrap()),
+            189 | NODE_FRAME
+        );
+        let max_crc = zr_base::crc32c(&max_bytes[10..]).to_le_bytes();
+        let mut max_expected = Vec::with_capacity(193);
+        max_expected.extend_from_slice(&[0xbd, 0x00, 0x00, 0x80, 0x01, 0x01]);
+        max_expected.extend_from_slice(&max_crc);
+        max_expected.extend_from_slice(&[
+            0x08,
+            0x07,
+            0x06,
+            0x05,
+            0x04,
+            0x03,
+            0x02,
+            0x01, // cluster_id
+            0x01,
+            0x00, // node
+            0x02,
+            0x00, // to
+            0x02,
+            0x00,
+            0x02,
+            0x00, // versions 2..=2
+            FIELD_ADDRESS,
+            128, // field 1
+        ]);
+        max_expected.extend_from_slice(max_addr.as_bytes());
+        max_expected.extend_from_slice(&[
+            FIELD_PLACEMENT,
+            12, // field 2
+            0x10,
+            0x00,
+            0x00,
+            0x00, // partitions = 16
+            0x88,
+            0x77,
+            0x66,
+            0x55,
+            0x44,
+            0x33,
+            0x22,
+            0x11, // fingerprint
+            FIELD_KEEP_ALIVE,
+            8, // field 3
+        ]);
+        max_expected.extend_from_slice(&5_000u64.to_le_bytes());
+        max_expected.extend_from_slice(&[
+            FIELD_PARTITION_RULE,
+            3,
+            1,
+            b':',
+            2, // field 4 (Prefix)
+            FIELD_WIRE_CAPS,
+            6,
+            0x02,
+            0x00,
+            0x03,
+            0x00,
+            0x02,
+            0x00, // field 5 (2, 3, 2)
+        ]);
+        assert_eq!(max_bytes, max_expected.as_slice());
+        assert_eq!(Hello::read(&max_bytes[4..]), Some(maximal));
+
+        let wire_md = include_str!("../../../docs/WIRE.md");
+        for expected in ["36..=189", "0x8000_0024..=0x8000_00bd", "40..=193"] {
+            assert!(
+                wire_md.contains(expected),
+                "docs/WIRE.md is missing Hello length {expected}"
+            );
+        }
+    }
 }

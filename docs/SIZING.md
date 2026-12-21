@@ -410,8 +410,9 @@ where:
     `idle_timeout` alone leaves `zr_client` at its `20 s` default).
   - HTTP/1.1: `H1Config::idle_timeout = 60 s` default, no periodic ping (`1 / I = 0`).
   - WebSocket: `WebLimits::keep_alive = 15 s` default (closes after 2 missed pongs).
-  - MQTT: `MqttConfig::idle_timeout = 1.5 × keep_alive` (or `98,302.5 s` when
-    the client connects with `keep_alive = 0`).
+  - MQTT: `1.5 × min(keep_alive, max_keep_alive)` (at most `450 s` at the
+    default `max_keep_alive = 300 s`), or `MqttConfig::idle_timeout` (`60 s`
+    default) when the client connects with `keep_alive = 0`.
 - Target **`C_edge / E <= 0.65`** at peak steady state so edge threads absorb
   short bursts, idle sweeps, and run-to-run variance without queuing latency.
 

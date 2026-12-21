@@ -380,8 +380,13 @@ fn apply_record_to_disk(
             lsn,
         },
     );
-    for fbytes in rv.facts() {
-        let DecodeOutcome::Value(fact) = core.app().decode_fact(fbytes, &ctx).expect("decode fact")
+    let fact_count = rv.fact_count();
+    for (idx, fbytes) in rv.facts().enumerate() {
+        let fact_ctx = ctx.with_fact_position(idx as u32, fact_count);
+        let DecodeOutcome::Value(fact) = core
+            .app()
+            .decode_fact(fbytes, &fact_ctx)
+            .expect("decode fact")
         else {
             panic!("unexpected erased fact in disk store simulator");
         };

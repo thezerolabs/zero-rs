@@ -87,11 +87,14 @@ fn encoded<A: App<Fact = Fact>>(app: &A) -> Vec<Vec<Vec<u8>>> {
                     lsn: Lsn(10 + i as u64),
                 },
             );
+            let fact_count = record.len() as u32;
             record
                 .iter()
-                .map(|fact| {
+                .enumerate()
+                .map(|(fi, fact)| {
                     let mut out = Vec::new();
-                    app.encode_fact(fact, &ctx, &mut out);
+                    let fact_ctx = ctx.with_fact_position(fi as u32, fact_count);
+                    app.encode_fact(fact, &fact_ctx, &mut out);
                     out
                 })
                 .collect()

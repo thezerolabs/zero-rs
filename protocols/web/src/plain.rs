@@ -101,6 +101,15 @@ use crate::ws::close;
 /// binary form, one to a WebSocket message.
 pub const SUBPROTOCOL: &str = "zr.v1";
 
+/// Whether `Sec-WebSocket-Protocol` lists `token` using exact, case-sensitive
+/// matching (RFC 6455 §4.2.2), matching the confirmation check in `handler`.
+fn has_subprotocol(headers: &Headers, token: &str) -> bool {
+    headers.get_all("sec-websocket-protocol").any(|v| {
+        v.split(|&b| b == b',')
+            .any(|t| t.trim_ascii() == token.as_bytes())
+    })
+}
+
 /// The name of the event each push of a subscription is sent as.
 const PUSH: &str = "push";
 
@@ -541,13 +550,9 @@ impl HttpBinding for PlainBinding {
                 "GET" | "CONNECT" if request.wants_websocket() => {
                     reject_promise_headers(&request.headers).map(|()| {
                         let credential = bearer_token(&request.headers);
-                        let reads_marks = request
-                            .headers
-                            .has_token("sec-websocket-protocol", SUBPROTOCOL_V3);
-                        let reads_not_leader = reads_marks
-                            || request
-                                .headers
-                                .has_token("sec-websocket-protocol", SUBPROTOCOL_V2);
+                        let reads_marks = has_subprotocol(&request.headers, SUBPROTOCOL_V3);
+                        let reads_not_leader =
+                            reads_marks || has_subprotocol(&request.headers, SUBPROTOCOL_V2);
                         Step::WebSocket {
                             session: Box::new(PlainSession {
                                 credential,
