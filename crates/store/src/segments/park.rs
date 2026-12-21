@@ -14,7 +14,7 @@ use super::{Io, unsound};
 #[cfg(test)]
 use crate::batches::files::record_for;
 use crate::batches::files::{classify_frame, copy_into_part, probe_unreadable_frame, sector_of};
-use crate::batches::mark::{DoubtMark, MARK, MarkPolicy, MarkRead, read_mark};
+use crate::batches::mark::{BULK_MARK, DoubtMark, MARK, MARK_CAP, MarkPolicy, MarkRead, read_mark};
 use crate::batches::{
     BATCH_AT, SECTOR, SPARE_MARK, batch_file, batch_of, part_file, part_of, read_all,
 };
@@ -282,6 +282,7 @@ pub(super) fn walk(
     if mark_read.unread {
         walked.marks_unread += 1;
     }
+    let all_in_doubt = mark_read.set.contains(&BULK_MARK);
     let mut entries = Vec::with_capacity(non_empty.len());
     let mut unreadable: BTreeSet<u64> = BTreeSet::new();
     for first in non_empty {
@@ -383,7 +384,7 @@ pub(super) fn walk(
         && let Some(entry) = kept.iter_mut().find(|e| e.relabelled)
     {
         relabel_kept = true;
-        if mark_read.set.contains(&from) || mark_read.set.contains(&after) {
+        if all_in_doubt || mark_read.set.contains(&from) || mark_read.set.contains(&after) {
             let bytes = if unreadable.contains(&from) {
                 Vec::new()
             } else {
@@ -448,16 +449,25 @@ pub(super) fn walk(
     }
     let kept_firsts: BTreeSet<u64> = kept.iter().map(|e| e.first).collect();
     let relabel_settled = relabel_kept && !relabelled_uncopied;
-    let mut remaining: BTreeSet<u64> = mark_read
-        .set
-        .iter()
-        .copied()
-        .filter(|f| {
-            kept_firsts.contains(f)
-                && Some(*f) != relabelled_from
-                && !(relabel_settled && *f == after)
-        })
-        .collect();
+    let mut remaining: BTreeSet<u64> = if all_in_doubt {
+        kept_firsts
+            .iter()
+            .copied()
+            .filter(|f| Some(*f) != relabelled_from && !(relabel_settled && *f == after))
+            .collect()
+    } else {
+        mark_read
+            .set
+            .iter()
+            .copied()
+            .filter(|f| {
+                *f != BULK_MARK
+                    && kept_firsts.contains(f)
+                    && Some(*f) != relabelled_from
+                    && !(relabel_settled && *f == after)
+            })
+            .collect()
+    };
     if relabelled_uncopied && kept_firsts.contains(&after) {
         remaining.insert(after);
     }
@@ -510,6 +520,9 @@ pub(super) fn walk(
             }
             Err(e) => return Err(e),
         }
+    }
+    if remaining.len() > MARK_CAP {
+        remaining = BTreeSet::from([BULK_MARK]);
     }
     if let Some(from) = relabelled_copied_from
         && from != after

@@ -21,6 +21,8 @@
 #           advisories, the yanked versions, the licences, the banned crates and the sources
 #   loom    the loom models of zero-rs-base, zero-rs-state and zero-rs-runtime compile (the
 #           nightly runs them)
+#   interop scripts/interop.sh: third-party clients (OpenSSL, curl, quiche-client, aioquic, Node,
+#           Python, and Paho when present) against one live zr-ledger across all 10 protocols
 #
 #   scripts/gate.sh [<step>...]
 #       Runs the steps named. With none named, runs those of GATE_STEPS, or all of them in the
@@ -63,7 +65,7 @@
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${GATE_LOGS:-$root/target/gate}"
-steps="lock fmt readme api clippy test doc fuzz msrv deny loom"
+steps="lock fmt readme api clippy test doc fuzz msrv deny loom interop"
 limit="${GATE_TEST_LIMIT:-2700}"
 
 # raise_open_files: on Linux, raise the soft open-files limit to at least 524288 when the hard
@@ -180,6 +182,10 @@ step_loom() {
     --release --no-run --target-dir target/loom
 }
 
+step_interop() {
+  limited scripts/interop.sh
+}
+
 step_doc() {
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 }
@@ -282,9 +288,11 @@ run() {
   took=$(($(date +%s) - start))
   if [ "$code" -eq 0 ]; then
     echo "gate: $1: ok, ${took}s$(counts "$log")"
+    [ "$1" = interop ] && grep '^interop: ' "$log" || true
     return
   fi
   echo "gate: $1: FAILED with exit $code, ${took}s$(counts "$log")"
+  [ "$1" = interop ] && grep '^interop: ' "$log" || true
   case "$1:$code" in
     test:124 | test:137 | msrv:124 | msrv:137)
       echo "gate: $1: HIT ITS TIME LIMIT OF ${limit}s (GATE_TEST_LIMIT): a test hung; the last lines of its output:"

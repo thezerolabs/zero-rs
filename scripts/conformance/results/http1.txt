@@ -1,0 +1,37 @@
+protocol: http1
+date: 2026-12-21T07:04:17Z
+commit: a97c3f90
+tool: curl 8.2.1-DEV, python3 3.12.3
+result: passed 32, failed 0
+pass: curl: GET /healthz over HTTP/1.1
+pass: curl: GET /healthz advertises alt-svc h3=:47435
+pass: curl: POST /c/deposit returns balance and zr-position
+pass: curl: GET /q/balance?after= reads committed deposit
+pass: curl: POST /c/deposit with zr-key header and chunked body
+pass: curl: POST /c/deposit with Expect: 100-continue
+pass: curl: Idempotency-Key deduplicates text key
+pass: curl: Idempotency-Key deduplicates 32-hex key
+pass: curl: overdraw returns 422
+pass: curl: unknown path returns 404
+pass: curl: DELETE /healthz returns 405 with allow
+pass: curl: POST /blobs and GET /blobs/{id} round-trip
+pass: curl: HTTPS HTTP/1.1 healthz, deposit, balance
+pass: python: persistent keep-alive socket reuse
+pass: python: pipelined requests answered in order
+pass: python: HTTP/1.0 response framing without chunked
+pass: python: exact Content-Length request framing
+pass: python: chunked request with extension and trailer
+pass: python: Expect: 100-continue before body
+pass: python: bare LF ends request head lines
+pass: python: bare LF chunk size line refused 400
+pass: python: RFC 9112 CL+TE refused 400
+pass: python: RFC 9112 duplicate differing CL refused 400
+pass: python: RFC 9112 non-numeric CL refused 400
+pass: python: RFC 9112 TE not ending in chunked refused 400
+pass: python: RFC 9112 TE in HTTP/1.0 refused 400
+pass: python: missing Host refused 400
+pass: python: duplicate Host refused 400
+pass: python: invalid header field name refused 400
+pass: python: CONNECT returns 501
+pass: python: HTTP/2.0 request line returns 505
+pass: python: SSE live push, Last-Event-ID catch-up, and 406

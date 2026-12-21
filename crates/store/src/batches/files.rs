@@ -213,19 +213,20 @@ fn copy_into_spare(
     mark: BatchMark,
     bytes: &[u8],
 ) -> io::Result<(u64, u64)> {
-    let existed = log.exists(SPARE)?;
-    let mut spare = if existed {
-        log.open(SPARE)?
-    } else {
-        log.create(SPARE)?
+    let had = match log.open(SPARE) {
+        Ok(f) => f.len().unwrap_or(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
     };
-    let had = spare.len()?;
+    remove_if_present(log, SPARE)?;
+    let mut spare = log.create(SPARE)?;
     match copy_frame(&mut *spare, header, mark, bytes) {
         Ok(len) => Ok((had, len)),
         Err(e) => {
             drop(spare);
-            if !existed {
-                let _ = remove_if_present(log, SPARE);
+            let _ = remove_if_present(log, SPARE);
+            if had > 0 {
+                let _ = make_spare(log, had);
             }
             Err(e)
         }
@@ -521,6 +522,7 @@ impl BatchFiles {
                 Err(e) => return Err(e),
             }
         }
+        let mut copied_unmarked_tail: Option<u64> = None;
         if let (Some(last), Some(last_mark)) = (entries.last_mut(), marks.last_mut()) {
             let name = batch_file(last.first);
             let last_marked = remaining.contains(&last.first);
@@ -546,6 +548,8 @@ impl BatchFiles {
                     if last_marked {
                         remaining.remove(&last.first);
                         stats.in_doubt += 1;
+                    } else {
+                        copied_unmarked_tail = Some(last.first);
                     }
                     make_spare(log, had.max(longest))?;
                 }
@@ -573,7 +577,14 @@ impl BatchFiles {
             drop(log.create(&gone)?);
             log.remove(&gone)?;
         }
-        log.sync()?;
+        if let Err(e) = log.sync() {
+            if let Some(tail_first) = copied_unmarked_tail {
+                let mut dm = DoubtMark::default();
+                dm.seed(&mark_read);
+                let _ = dm.add(log, tail_first);
+            }
+            return Err(e);
+        }
         self.mark = DoubtMark::finish_boot(log, mark_read, remaining)?;
         self.highest = entries.last().map(|e| e.first);
         let mut held = Vec::new();

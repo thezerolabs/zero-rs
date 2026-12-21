@@ -884,8 +884,16 @@ flag, stale flag) plus a `NodeId -> address` map:
 Fleet behavior is validated in simulation over multi-replica nodes (5 nodes /
 8 partitions and 7 nodes / 7 partitions on ring sets of 3) under node crashes,
 stalls, lost disks, network partitions, asymmetric cuts, concurrent moves,
-returning retired disks, and planted wrong table entries, checking seven
-fleet-level invariants alongside the per-group replication rules:
+returning retired disks, and planted wrong table entries. `FleetWorld` drives
+production `zr_runtime::gossip::PlacementGossip`, persists and reloads
+`fleet.hints` via `save_fleet_hints` / `load_fleet_hints`, emits unheld
+`NotLeader` refusals with `build_unheld_refusal` and decodes them through
+`zero-rs-client`'s (`zr_client`) `RefusalRoute` TLV helpers
+(`decode_refusal_route_entry` / `apply_refusal_to_routes`), combines
+asynchronous published admin snapshots with `zr-ctl`'s shared snapshot combiner
+(`move_state::combine_move_snapshots`), executes D380 view/sink rebuilds, and
+exercises `Replace`, `Add`, `Remove`, and `NewAddress` moves while checking
+seven fleet-level invariants alongside the per-group replication rules:
 
 - **`NonHolder`:** non-holders answer client requests only with code 13 (or
   code 2 without opt-in).

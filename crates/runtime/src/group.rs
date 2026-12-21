@@ -393,6 +393,7 @@ struct SegmentStoreOptions {
     max_group_batches: usize,
     max_in_flight_bytes: usize,
     secret: Option<u64>,
+    shape_override: Option<Shape>,
 }
 
 impl Default for SegmentStoreOptions {
@@ -408,6 +409,7 @@ impl Default for SegmentStoreOptions {
             max_group_batches: DEFAULT_MAX_GROUP_BATCHES,
             max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
             secret: None,
+            shape_override: None,
         }
     }
 }
@@ -703,6 +705,16 @@ impl GroupConfig {
         self
     }
 
+    /// Configures segment-backed formatting using an exact [`Shape`]
+    /// (including its secret and byte length).
+    #[doc(hidden)]
+    pub fn with_segment_shape(mut self, shape: Shape) -> Self {
+        self.segment.enabled = true;
+        self.segment.segment_bytes = shape.segment_bytes();
+        self.segment.shape_override = Some(shape);
+        self
+    }
+
     fn segment_config(&self) -> SegmentConfig {
         SegmentConfig {
             reuse_segments: self.segment.reuse_segments,
@@ -721,6 +733,9 @@ impl GroupConfig {
         log: &dyn Dir,
         secret: LogSecret,
     ) -> Result<Shape, RuntimeError> {
+        if let Some(shape) = self.segment.shape_override {
+            return Ok(shape);
+        }
         let unit = Shape::unit_for(log.write_unit());
         if self.segment.segment_bytes == 0 {
             return Err(RuntimeError::Config(format!(
@@ -1118,6 +1133,16 @@ fn is_recoverable_half_format(
 /// Formats an empty partition directory and durably writes `area` into both
 /// copies of its superblock. Removes any half-formatted superblock files on
 /// error so a subsequent retry does not observe an empty-area superblock.
+#[doc(hidden)]
+pub fn format_partition_with_area(
+    partition: PartitionId,
+    group: &GroupConfig,
+    dirs: &crate::storage::ReplicaDirs,
+    area: &GroupArea,
+) -> Result<(), RuntimeError> {
+    format_with_area(partition, group, dirs, area)
+}
+
 fn format_with_area(
     partition: PartitionId,
     group: &GroupConfig,
@@ -1593,15 +1618,17 @@ impl AddressBook {
 }
 
 /// Converts a consensus [`GroupRecord`] and leader/view metadata into a valid
-/// [`PlacementEntry`] for [`PlacementGossip`], falling back to the address book
+/// [`PlacementEntry`] for [`PlacementGossip`], falling back to `peer_addr`
 /// or a synthetic peer tag when fixed-formation tests carry no addresses.
-fn record_to_placement_entry(
+#[doc(hidden)]
+pub fn record_to_placement_entry(
     partition: PartitionId,
     record: &GroupRecord,
     view: u64,
     leader: Option<u16>,
-    address_book: &AddressBook,
-    published_node: &PublishedNode,
+    own_node: u16,
+    own_addrs: &[MemberAddress],
+    peer_addr: impl Fn(u16) -> Option<String>,
 ) -> Option<PlacementEntry> {
     fn push_placement_addr(addrs: &mut Vec<PlacementAddress>, usage: u8, text: &str) {
         if addrs.len() < 3
@@ -1611,8 +1638,6 @@ fn record_to_placement_entry(
             addrs.push(a);
         }
     }
-    let own_node = published_node.node();
-    let own_addrs = published_node.own_addresses();
     let mut members = Vec::with_capacity(record.members.len());
     for m in record.members.iter() {
         let mut addrs: Vec<PlacementAddress> = Vec::new();
@@ -1625,7 +1650,7 @@ fn record_to_placement_entry(
             push_placement_addr(&mut addrs, usage, &a.address);
         }
         if m.node == own_node {
-            for a in &own_addrs {
+            for a in own_addrs {
                 let usage = match a.use_kind {
                     AddressUse::Peer => USE_PEER,
                     AddressUse::Client => USE_CLIENT,
@@ -1635,7 +1660,7 @@ fn record_to_placement_entry(
             }
         }
         if addrs.is_empty()
-            && let Some(peer) = address_book.peer_addr(m.node)
+            && let Some(peer) = peer_addr(m.node)
         {
             push_placement_addr(&mut addrs, USE_PEER, &peer);
         }
@@ -1655,6 +1680,27 @@ fn record_to_placement_entry(
         members,
     )
     .ok()
+}
+
+fn record_to_placement_entry_for(
+    partition: PartitionId,
+    record: &GroupRecord,
+    view: u64,
+    leader: Option<u16>,
+    address_book: &AddressBook,
+    published_node: &PublishedNode,
+) -> Option<PlacementEntry> {
+    let own_node = published_node.node();
+    let own_addrs = published_node.own_addresses();
+    record_to_placement_entry(
+        partition,
+        record,
+        view,
+        leader,
+        own_node,
+        &own_addrs,
+        |node| address_book.peer_addr(node),
+    )
 }
 
 /// The peer-protocol version the link to `peer` speaks, for any valid node
@@ -2013,7 +2059,7 @@ impl GroupGossip {
         view: u64,
         leader: Option<u16>,
     ) {
-        let Some(entry) = record_to_placement_entry(
+        let Some(entry) = record_to_placement_entry_for(
             partition,
             record,
             view,
@@ -2051,7 +2097,7 @@ impl GroupGossip {
         leader: Option<u16>,
         links: &dyn PeerLinks,
     ) {
-        let Some(entry) = record_to_placement_entry(
+        let Some(entry) = record_to_placement_entry_for(
             partition,
             record,
             view,
@@ -2080,7 +2126,7 @@ impl GroupGossip {
         view: u64,
         leader: Option<u16>,
     ) -> Option<u64> {
-        let entry = record_to_placement_entry(
+        let entry = record_to_placement_entry_for(
             partition,
             record,
             view,
@@ -2089,13 +2135,7 @@ impl GroupGossip {
             &self.published_node,
         )?;
         let gossip = lock(&self.inner);
-        if !gossip.disagrees_with_own(&entry) {
-            return None;
-        }
-        gossip
-            .table()
-            .get(partition)
-            .map(|slot| slot.entry().hash())
+        gossip.disagreement_hash(&entry)
     }
 
     fn confirm_partition_correction(
@@ -2107,7 +2147,7 @@ impl GroupGossip {
         target_hash: u64,
         links: &dyn PeerLinks,
     ) {
-        let Some(entry) = record_to_placement_entry(
+        let Some(entry) = record_to_placement_entry_for(
             partition,
             record,
             view,
@@ -2119,14 +2159,7 @@ impl GroupGossip {
         };
         let outbound = {
             let mut gossip = lock(&self.inner);
-            if !gossip
-                .table()
-                .get(partition)
-                .is_some_and(|slot| slot.entry().hash() == target_hash)
-            {
-                return;
-            }
-            if !gossip.disagrees_with_own(&entry) {
+            if gossip.disagreement_hash(&entry) != Some(target_hash) {
                 return;
             }
             let peers = self.known_peers_locked(&gossip);
@@ -2151,7 +2184,8 @@ impl GroupGossip {
 
     fn handle_inbound(&self, msg: &Message, now: Nanos, links: &dyn PeerLinks) -> Vec<PartitionId> {
         let is_digest = matches!(msg.body, Body::GossipDigest { .. });
-        let (outcome, is_empty) = {
+        let is_push_or_diff = matches!(msg.body, Body::GossipPush { .. } | Body::GossipDiff { .. });
+        let (outcome, offered_wake, is_empty) = {
             let mut gossip = lock(&self.inner);
             let me = gossip.node_id();
             if is_digest
@@ -2168,18 +2202,29 @@ impl GroupGossip {
             }
             let peers = self.known_peers_locked(&gossip);
             let outcome = gossip.handle_peer_message(msg, now, &peers);
-            (outcome, gossip.held_partitions().is_empty())
+            let offered_wake = if is_push_or_diff {
+                gossip.offered_disagreement_partitions()
+            } else {
+                Vec::new()
+            };
+            (outcome, offered_wake, gossip.held_partitions().is_empty())
         };
-        for &p in &outcome.adopted_partitions {
+        let mut wake_partitions = outcome.adopted_partitions;
+        for p in offered_wake {
+            if !wake_partitions.contains(&p) {
+                wake_partitions.push(p);
+            }
+        }
+        for &p in &wake_partitions {
             if let Some(flag) = self.slot_dirty.get(p as usize) {
                 flag.store(true, Ordering::Release);
             }
         }
-        if is_empty && !outcome.adopted_partitions.is_empty() {
+        if is_empty && !wake_partitions.is_empty() {
             self.refresh_feeder(links);
         }
         Self::send_outbound(links, outcome.outbound);
-        outcome.adopted_partitions
+        wake_partitions
     }
 
     fn broadcast_initial(&self, links: &dyn PeerLinks) {
@@ -3497,7 +3542,7 @@ struct PubSig {
 const CATCH_UP_READERS: usize = 2;
 /// How long a primary waits before it asks again for an engine that could
 /// not be built, as while a batch it would replay is being repaired.
-const BUILD_RETRY: Duration = Duration::from_millis(10);
+const BUILD_RETRY_NS: Nanos = 10_000_000;
 /// The shortest time between two ticks of a replica.
 const MIN_TICK: Nanos = 1_000_000;
 /// How many steps the follower takes in one round to bring the standby up
@@ -3512,7 +3557,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the follower produced for a primary that asked for a copy of its
 /// standby.
-enum CopyOutcome<A: App> {
+#[doc(hidden)]
+pub enum StandbyCopyOutcome<A: App> {
     /// A copy at the requested position.
     Core(Box<Core<A>>),
     /// No copy (snapshots off, or the standby moved past the requested
@@ -3524,18 +3570,20 @@ enum CopyOutcome<A: App> {
 }
 
 /// A copy of the standby, for the primary to build its engine from.
-struct Copied<A: App> {
+#[doc(hidden)]
+pub struct StandbyCopied<A: App> {
     /// Where the primary asked for it.
-    at: Lsn,
-    outcome: CopyOutcome<A>,
+    pub at: Lsn,
+    /// Outcome produced for the requested position.
+    pub outcome: StandbyCopyOutcome<A>,
     /// Disk-backed table version published alongside `outcome` when running
     /// with `disk_state`.
-    disk_version: Option<Arc<zr_state::DiskVersion>>,
+    pub disk_version: Option<Arc<zr_state::DiskVersion>>,
 }
 
 struct Copying<A: App> {
     asked: Option<Lsn>,
-    answer: Option<Copied<A>>,
+    answer: Option<StandbyCopied<A>>,
 }
 
 /// Lifecycle phase of a partition slot whose threads have been created.
@@ -4693,12 +4741,17 @@ pub(crate) struct GroupInbox<A: App> {
 
 /// Snapshot metadata forwarded from open, durable save, or peer install to
 /// [`Replica::note_time`].
+#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub(crate) struct SnapshotNote {
-    lsn: Lsn,
-    time: Timestamp,
-    incarnations: Vec<(u32, Lsn, u64)>,
-    read_only_fence: (u64, bool),
+pub struct SnapshotNote {
+    /// Snapshot position covered by this note.
+    pub lsn: Lsn,
+    /// Partition record timestamp (`Core::at`) at `lsn`.
+    pub time: Timestamp,
+    /// Committed incarnation boundaries recorded at `lsn`.
+    pub incarnations: Vec<(u32, Lsn, u64)>,
+    /// Read-only fence `(epoch, fenced)` captured at `lsn`.
+    pub read_only_fence: (u64, bool),
 }
 
 /// Latest `zr_cluster::Replica::note_time` status published by one partition of
@@ -5172,7 +5225,7 @@ impl<A: App> GroupInbox<A> {
 
     /// Hands the partition the copy it asked for. A request made since,
     /// for another position, stays asked.
-    fn answer(&self, copied: Copied<A>) {
+    fn answer(&self, copied: StandbyCopied<A>) {
         let mut copying = lock(&self.copying);
         if copying.asked == Some(copied.at) {
             copying.asked = None;
@@ -5181,7 +5234,7 @@ impl<A: App> GroupInbox<A> {
         self.has_answer.store(true, Ordering::Release);
     }
 
-    fn take_answer(&self) -> Option<Copied<A>> {
+    fn take_answer(&self) -> Option<StandbyCopied<A>> {
         if !self.has_answer.load(Ordering::Acquire) {
             return None;
         }
@@ -5792,30 +5845,185 @@ fn detect_store_kind(
     }
 }
 
-/// Replica log storage owned by a partition's disk thread.
-enum ReplicaLogStore {
+/// In-flight phased operation handle on a [`ReplicaLogStore`].
+#[doc(hidden)]
+pub enum ReplicaDiskPending {
+    /// Phased batch-store operation.
+    Batches(zr_store::batches::Pending),
+    /// Phased segment-store operation.
+    Segments(zr_store::segments::Pending),
+}
+
+impl ReplicaDiskPending {
+    /// Returns whether the last step is waiting on background I/O or segment
+    /// preparation.
+    pub fn waiting(&self) -> bool {
+        match self {
+            ReplicaDiskPending::Batches(_) => false,
+            ReplicaDiskPending::Segments(p) => p.waiting(),
+        }
+    }
+}
+
+/// Replica log storage owned by a partition's disk thread (or simulated disk
+/// worker).
+#[doc(hidden)]
+pub enum ReplicaLogStore {
+    /// One file per batch ([`BatchStore`]).
     Batches {
+        /// Underlying batch store.
         store: Box<BatchStore>,
+        /// Highest position whose physical removal is deferred under a release hold.
         deferred_upto: Option<u64>,
     },
+    /// Pre-allocated reusable segment files ([`SegmentStore`]).
     Segments {
+        /// Underlying segment store.
         store: Box<SegmentStore>,
+        /// Whether contiguous queued appends are grouped.
         group_appends: bool,
     },
 }
 
 impl ReplicaLogStore {
-    fn batches(store: BatchStore) -> Self {
+    /// Wraps a [`BatchStore`].
+    pub fn batches(store: BatchStore) -> Self {
         ReplicaLogStore::Batches {
             store: Box::new(store),
             deferred_upto: None,
         }
     }
 
-    fn has_deferred_release(&self) -> bool {
+    /// Wraps a [`SegmentStore`].
+    pub fn segments(store: SegmentStore, group_appends: bool) -> Self {
+        ReplicaLogStore::Segments {
+            store: Box::new(store),
+            group_appends,
+        }
+    }
+
+    /// Whether contiguous queued appends are grouped on this store.
+    pub fn group_appends(&self) -> bool {
+        match self {
+            ReplicaLogStore::Batches { .. } => false,
+            ReplicaLogStore::Segments { group_appends, .. } => *group_appends,
+        }
+    }
+
+    /// Starts one phased disk operation.
+    pub fn begin(&mut self, op: DiskOp) -> ReplicaDiskPending {
+        match self {
+            ReplicaLogStore::Batches { store, .. } => ReplicaDiskPending::Batches(store.begin(op)),
+            ReplicaLogStore::Segments { store, .. } => {
+                ReplicaDiskPending::Segments(store.begin(op))
+            }
+        }
+    }
+
+    /// Advances `pending` by one phase, returning `Some(done)` when finished.
+    pub fn step(&mut self, pending: &mut ReplicaDiskPending) -> Option<DiskDone> {
+        match (self, pending) {
+            (ReplicaLogStore::Batches { store, .. }, ReplicaDiskPending::Batches(p)) => {
+                store.step(p)
+            }
+            (ReplicaLogStore::Segments { store, .. }, ReplicaDiskPending::Segments(p)) => {
+                store.step(p)
+            }
+            _ => Some(DiskDone::Failed),
+        }
+    }
+
+    /// Starts one piece of background segment tidy work when supported and
+    /// available.
+    pub fn begin_tidy(&mut self) -> Option<ReplicaDiskPending> {
+        match self {
+            ReplicaLogStore::Batches { .. } => None,
+            ReplicaLogStore::Segments { store, .. } => {
+                store.begin_tidy().map(ReplicaDiskPending::Segments)
+            }
+        }
+    }
+
+    /// Waits for any asynchronous write or segment preparation currently in
+    /// flight on segment-backed stores.
+    pub fn wait_io(&mut self) {
+        if let ReplicaLogStore::Segments { store, .. } = self {
+            store.wait_append();
+        }
+    }
+
+    /// Enables tracking of durable held-batch changes for simulation oracles.
+    pub fn track_held(&mut self) {
+        match self {
+            ReplicaLogStore::Batches { store, .. } => store.track_held(),
+            ReplicaLogStore::Segments { store, .. } => store.track_held(),
+        }
+    }
+
+    /// Drains tracked held-batch changes recorded since the previous call.
+    pub fn take_held(&mut self) -> Vec<zr_store::batches::Held> {
+        match self {
+            ReplicaLogStore::Batches { store, .. } => store.take_held(),
+            ReplicaLogStore::Segments { store, .. } => store.take_held(),
+        }
+    }
+
+    /// Whether the underlying store has stopped after an error.
+    pub fn stopped(&self) -> bool {
+        match self {
+            ReplicaLogStore::Batches { store, .. } => store.stopped(),
+            ReplicaLogStore::Segments { store, .. } => store.stopped(),
+        }
+    }
+
+    /// Generation of the superblock state held durable.
+    pub fn superblock_generation(&self) -> u64 {
+        match self {
+            ReplicaLogStore::Batches { store, .. } => store.superblock_generation(),
+            ReplicaLogStore::Segments { store, .. } => store.superblock_generation(),
+        }
+    }
+
+    /// Superblock state held durable.
+    pub fn superblock_state(&self) -> &zr_wal::SuperblockState {
+        match self {
+            ReplicaLogStore::Batches { store, .. } => store.superblock_state(),
+            ReplicaLogStore::Segments { store, .. } => store.superblock_state(),
+        }
+    }
+
+    /// Segment-store counters, or `None` on batch-file stores.
+    pub fn counters(&self) -> Option<&zr_store::segments::SegmentCounters> {
+        match self {
+            ReplicaLogStore::Batches { .. } => None,
+            ReplicaLogStore::Segments { store, .. } => Some(store.counters()),
+        }
+    }
+
+    /// Opens readers against this store without runtime counting wrappers.
+    pub fn raw_opener(&self, log: Arc<dyn Dir>) -> OpenReader {
+        match self {
+            ReplicaLogStore::Batches { .. } => BatchReader::opener(log),
+            ReplicaLogStore::Segments { store, .. } => store.opener(),
+        }
+    }
+
+    /// Whether any released log files are awaiting physical removal after a
+    /// release hold drops.
+    pub fn has_deferred_release(&self) -> bool {
         match self {
             ReplicaLogStore::Batches { deferred_upto, .. } => deferred_upto.is_some(),
             ReplicaLogStore::Segments { store, .. } => store.has_deferred_release(),
+        }
+    }
+
+    /// Active segment sequence numbers containing at least one batch at or
+    /// below `commit_floor` (empty for batch-backed stores).
+    #[doc(hidden)]
+    pub fn committed_segment_seqs(&self, commit_floor: u64) -> Vec<u64> {
+        match self {
+            ReplicaLogStore::Batches { .. } => Vec::new(),
+            ReplicaLogStore::Segments { store, .. } => store.committed_segment_seqs(commit_floor),
         }
     }
 
@@ -5877,21 +6085,24 @@ impl ReplicaLogStore {
         };
     }
 
-    fn run(&mut self, op: DiskOp) -> DiskDone {
+    /// Runs `op` to completion synchronously.
+    pub fn run(&mut self, op: DiskOp) -> DiskDone {
         match self {
             ReplicaLogStore::Batches { store, .. } => store.run(op),
             ReplicaLogStore::Segments { store, .. } => store.run(op),
         }
     }
 
-    fn failure(&self) -> Option<String> {
+    /// First failure message recorded by this store, if stopped.
+    pub fn failure(&self) -> Option<String> {
         match self {
             ReplicaLogStore::Batches { store, .. } => store.failure().map(str::to_string),
             ReplicaLogStore::Segments { store, .. } => store.failure_message(),
         }
     }
 
-    fn keep_snapshots(&mut self, dir: Arc<dyn Dir>) -> io::Result<()> {
+    /// Attaches the snapshot directory used for peer snapshot transfers.
+    pub fn keep_snapshots(&mut self, dir: Arc<dyn Dir>) -> io::Result<()> {
         match self {
             ReplicaLogStore::Batches { store, .. } => store.keep_snapshots(dir),
             ReplicaLogStore::Segments { store, .. } => store.keep_snapshots(dir),
@@ -5966,25 +6177,142 @@ enum DiskEvent {
 struct DiskQueue {
     ops: Mutex<DiskOps>,
     ready: Condvar,
-    /// Mirrors `!ops.queue.is_empty() || ops.overflow || ops.stop || !ops.control.is_empty()`
+    /// Mirrors `!ops.core.is_empty() || ops.core.has_overflow() || ops.stop || !ops.control.is_empty()`
     /// so a spinning disk thread polls without acquiring `ops`.
     has_work: AtomicBool,
     /// Mirrors `ops.draining` so disk completions check without re-locking `ops`.
     draining: AtomicBool,
-    cap: usize,
     spin: Duration,
     meta: Option<Arc<dyn Dir>>,
 }
 
-#[derive(Default)]
-struct DiskOps {
+/// Bounded FIFO disk queue core shared by live [`DiskQueue`] and deterministic
+/// simulation.
+#[doc(hidden)]
+pub struct ReplicaDiskQueue {
     queue: VecDeque<Given>,
-    control: VecDeque<DiskControl>,
-    /// An operation found the queue full. Once those before it are done it
-    /// fails, and nothing after it is run until the store is replaced.
+    cap: usize,
     overflow: bool,
-    /// An overflow has already been reported for the current store.
     halted: bool,
+}
+
+impl ReplicaDiskQueue {
+    /// Creates an empty bounded queue holding at most `cap` operations (at
+    /// least `1`).
+    pub fn new(cap: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            cap: cap.max(1),
+            overflow: false,
+            halted: false,
+        }
+    }
+
+    /// Number of operations currently waiting in the FIFO queue.
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether no operation is waiting in the FIFO queue.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Whether an overflow is pending report or has already halted this queue.
+    pub fn is_overflowed_or_halted(&self) -> bool {
+        self.overflow || self.halted
+    }
+
+    /// Whether an overflow report is waiting behind queued operations.
+    pub fn has_overflow(&self) -> bool {
+        self.overflow
+    }
+
+    /// Whether queued operations or a pending overflow exist.
+    pub fn has_work(&self) -> bool {
+        !self.queue.is_empty() || self.overflow
+    }
+
+    fn push_inner(
+        &mut self,
+        op: DiskOp,
+        wire_versions: Option<SuperblockWireVersions>,
+        at: Instant,
+        woke: bool,
+    ) -> Option<bool> {
+        if self.overflow || self.halted {
+            return None;
+        }
+        if self.queue.len() >= self.cap {
+            self.overflow = true;
+            return None;
+        }
+        self.queue.push_back(Given {
+            op,
+            wire_versions,
+            at,
+            woke,
+        });
+        Some(woke)
+    }
+
+    fn pop_front_inner(&mut self) -> Option<Given> {
+        self.queue.pop_front()
+    }
+
+    fn pop_front_append_inner(&mut self) -> Option<Given> {
+        if !matches!(
+            self.queue.front().map(|g| &g.op),
+            Some(DiskOp::Append { .. })
+        ) {
+            return None;
+        }
+        self.queue.pop_front()
+    }
+
+    /// Consumes a pending overflow flag after earlier queued ops have drained,
+    /// latching `halted` until reset.
+    pub fn take_overflow(&mut self) -> bool {
+        if self.overflow {
+            self.overflow = false;
+            self.halted = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears overflow and halted flags without dropping queued ops.
+    pub fn clear_flags(&mut self) {
+        self.overflow = false;
+        self.halted = false;
+    }
+
+    /// Clears queued operations and resets overflow/halted flags.
+    pub fn reset(&mut self) {
+        self.queue.clear();
+        self.overflow = false;
+        self.halted = false;
+    }
+}
+
+impl MemberDiskSink for ReplicaDiskQueue {
+    fn give(&mut self, op: DiskOp) -> Option<bool> {
+        self.give_with_wire_versions(op, None)
+    }
+
+    fn give_with_wire_versions(
+        &mut self,
+        op: DiskOp,
+        wire_versions: Option<SuperblockWireVersions>,
+    ) -> Option<bool> {
+        self.push_inner(op, wire_versions, Instant::now(), false)
+    }
+}
+
+struct DiskOps {
+    core: ReplicaDiskQueue,
+    control: VecDeque<DiskControl>,
     /// The slot is giving up its store or currently holds none: refuse new ops
     /// until `Take` installs a store.
     draining: bool,
@@ -5997,6 +6325,19 @@ struct DiskOps {
     /// The disk thread waits for an operation. The first one given takes
     /// the mark with it, so that one wait is counted once.
     waiting: bool,
+}
+
+impl DiskOps {
+    fn new(cap: usize) -> Self {
+        Self {
+            core: ReplicaDiskQueue::new(cap),
+            control: VecDeque::new(),
+            draining: false,
+            stop: false,
+            closed: false,
+            waiting: false,
+        }
+    }
 }
 
 /// An operation on its way to the disk thread.
@@ -6017,11 +6358,10 @@ impl DiskQueue {
 
     fn with_spin(cap: usize, spin: Duration) -> DiskQueue {
         DiskQueue {
-            ops: Mutex::new(DiskOps::default()),
+            ops: Mutex::new(DiskOps::new(cap)),
             ready: Condvar::new(),
             has_work: AtomicBool::new(false),
             draining: AtomicBool::new(false),
-            cap: cap.max(1),
             spin,
             meta: None,
         }
@@ -6037,7 +6377,7 @@ impl DiskQueue {
     }
 
     fn has_work_locked(ops: &DiskOps) -> bool {
-        !ops.queue.is_empty() || ops.overflow || ops.stop || !ops.control.is_empty()
+        ops.core.has_work() || ops.stop || !ops.control.is_empty()
     }
 
     /// Gives the disk thread an operation. Returns whether it found the
@@ -6054,22 +6394,11 @@ impl DiskQueue {
     ) -> Option<bool> {
         let at = Instant::now();
         let mut ops = lock(&self.ops);
-        if ops.overflow || ops.halted || ops.draining || ops.stop || ops.closed {
+        if ops.core.is_overflowed_or_halted() || ops.draining || ops.stop || ops.closed {
             return None;
         }
         let notify = std::mem::take(&mut ops.waiting);
-        let mut given = None;
-        if ops.queue.len() >= self.cap {
-            ops.overflow = true;
-        } else {
-            ops.queue.push_back(Given {
-                op,
-                wire_versions,
-                at,
-                woke: notify,
-            });
-            given = Some(notify);
-        }
+        let given = ops.core.push_inner(op, wire_versions, at, notify);
         self.has_work.store(true, Ordering::Release);
         drop(ops);
         if notify {
@@ -6161,13 +6490,7 @@ impl DiskQueue {
             return None;
         }
         let mut ops = lock(&self.ops);
-        if !matches!(
-            ops.queue.front().map(|g| &g.op),
-            Some(DiskOp::Append { .. })
-        ) {
-            return None;
-        }
-        let given = ops.queue.pop_front();
+        let given = ops.core.pop_front_append_inner();
         self.has_work
             .store(Self::has_work_locked(&ops), Ordering::Release);
         given
@@ -6175,8 +6498,7 @@ impl DiskQueue {
 
     fn finish_give_up(&self) {
         let mut ops = lock(&self.ops);
-        ops.overflow = false;
-        ops.halted = false;
+        ops.core.clear_flags();
         ops.draining = true;
         self.draining.store(true, Ordering::Release);
         self.has_work
@@ -6185,9 +6507,7 @@ impl DiskQueue {
 
     fn finish_take(&self) {
         let mut ops = lock(&self.ops);
-        ops.queue.clear();
-        ops.overflow = false;
-        ops.halted = false;
+        ops.core.reset();
         ops.draining = false;
         self.draining.store(false, Ordering::Release);
         self.has_work
@@ -6238,14 +6558,12 @@ impl DiskQueue {
         let mut ops = lock(&self.ops);
         loop {
             if has_store {
-                if let Some(given) = ops.queue.pop_front() {
+                if let Some(given) = ops.core.pop_front_inner() {
                     self.has_work
                         .store(Self::has_work_locked(&ops), Ordering::Release);
                     return DiskEvent::Op(given);
                 }
-                if ops.overflow {
-                    ops.overflow = false;
-                    ops.halted = true;
+                if ops.core.take_overflow() {
                     self.has_work
                         .store(Self::has_work_locked(&ops), Ordering::Release);
                     return DiskEvent::Overflow;
@@ -6401,6 +6719,10 @@ impl Dir for CountedDir {
             .map(|dir| CountedDir::over(dir, &self.tally)))
     }
 
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_empty_subdir(name)
+    }
+
     fn begin_sync(&self) -> Box<dyn Pending> {
         Box::new(CountedPending {
             inner: self.inner.begin_sync(),
@@ -6546,6 +6868,10 @@ impl Dir for ListedDir {
             .inner
             .open_subdir(name)?
             .map(|dir| ListedDir::over(dir, &self.tally)))
+    }
+
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_empty_subdir(name)
     }
 
     fn begin_sync(&self) -> Box<dyn Pending> {
@@ -6753,26 +7079,663 @@ impl Pending for CountedPending {
     }
 }
 
-/// Runs one operation on a replica's store, which the disk thread took at
-/// `began`, and counts it and how long it took. Returns when it ended
-/// beside its report. The clock is read as the thread takes an operation,
-/// here as the operation ends, and at the store's calls of its files, once
-/// before and once after each: never for a command. For an operation that
-/// writes and syncs the log (an append, a replacement, a truncation or the
-/// superblock), or that releases its batches (whose removals and sync hold
-/// every write queued behind them), the partition's stall stamp says from
-/// `began` until the end that it is outstanding, for the watch: two stores,
-/// and no reading of the clock. Reads, and the work of snapshots, take as
-/// long as they take, and are not stamped.
-fn run_from(
-    store: &mut ReplicaLogStore,
-    tally: &AtomicDiskStats,
-    op: DiskOp,
+/// Outcome of one non-blocking step of [`ReplicaDiskWorker`].
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReplicaDiskStep {
+    /// No active operation, no queued operation, and no deferred release ready
+    /// to flush.
+    Idle,
+    /// Advanced one phase (or flushed/deferred work); step again when the
+    /// simulated or physical phase completes.
+    Progress,
+    /// Waiting on asynchronous I/O or background segment preparation.
+    Waiting,
+    /// Finished one or more operations or deferred release acknowledgements
+    /// (see [`ReplicaDiskTrace::completed`]).
+    Done,
+}
+
+/// Oracle and completion trace emitted by one [`ReplicaDiskWorker`] step.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct ReplicaDiskTrace {
+    /// Completed FIFO [`DiskDone`] reports to deliver to `MemberDriver`.
+    pub completed: Vec<DiskDone>,
+    /// Durable held-batch transitions captured when oracle tracking is enabled.
+    pub held: Vec<zr_store::batches::Held>,
+    /// Superblock write answered during this step: `(state, generation, wrote_area)`.
+    pub sb_answered: Option<(zr_wal::SuperblockState, u64, bool)>,
+    /// Durable group area written by [`Self::sb_answered`] when `wrote_area` is `true`.
+    pub sb_area: Option<Arc<[u8]>>,
+    /// `(first, last)` ranges of batch writes begun during this step.
+    pub wrote_ranges: Vec<(u64, u64)>,
+    /// `(after, succeeded)` truncations answered during this step.
+    pub cuts: Vec<(u64, bool)>,
+    /// `(first, last, succeeded)` removals answered during this step.
+    pub removes: Vec<(u64, u64, bool)>,
+    /// Whether deferred log release files were physically flushed this step.
+    pub deferred_release_flushed: bool,
+    /// First fatal store error message observed during this step.
+    pub failure: Option<String>,
+}
+
+impl ReplicaDiskTrace {
+    /// Clears all recorded events while retaining allocated buffers.
+    pub fn clear(&mut self) {
+        self.completed.clear();
+        self.held.clear();
+        self.sb_answered = None;
+        self.sb_area = None;
+        self.wrote_ranges.clear();
+        self.cuts.clear();
+        self.removes.clear();
+        self.deferred_release_flushed = false;
+        self.failure = None;
+    }
+}
+
+struct StandaloneDiskOp {
+    pending: ReplicaDiskPending,
+    is_append: bool,
+    stamped: bool,
     began: Instant,
-    stall: &Stall,
-) -> (DiskDone, Instant) {
-    tally.begin(matches!(op, DiskOp::Append { .. }));
-    let stamped = matches!(
+    clear_learner_move: bool,
+    early_acked: bool,
+    is_release: bool,
+    cutting: Option<u64>,
+    removing: Option<(u64, u64)>,
+    sb_area: Option<Arc<[u8]>>,
+    sb_state: Option<zr_wal::SuperblockState>,
+}
+
+struct AppendGroupState {
+    inflight: VecDeque<(u64, Instant, bool)>,
+    carry_retryable: bool,
+    can_retry_carry: bool,
+}
+
+enum ActiveDiskOp {
+    Standalone(StandaloneDiskOp),
+    AppendGroup(AppendGroupState),
+    Tidy(ReplicaDiskPending),
+}
+
+/// Shared phased replica disk worker used by both the live `disk_loop` thread
+/// and deterministic simulation.
+#[doc(hidden)]
+pub struct ReplicaDiskWorker {
+    store: ReplicaLogStore,
+    active: Option<ActiveDiskOp>,
+    carry: Option<Given>,
+    resubmits: zr_io::Resubmits,
+    last_sb_area: Option<Arc<[u8]>>,
+    track_oracle: bool,
+    plant_early_ack: bool,
+    plant_ignore_release_hold: bool,
+}
+
+impl ReplicaDiskWorker {
+    /// Wraps `store` and optional initial superblock group area bytes.
+    pub fn new(store: ReplicaLogStore, initial_area: Option<Arc<[u8]>>) -> Self {
+        Self {
+            store,
+            active: None,
+            carry: None,
+            resubmits: zr_io::Resubmits::default(),
+            last_sb_area: initial_area,
+            track_oracle: false,
+            plant_early_ack: false,
+            plant_ignore_release_hold: false,
+        }
+    }
+
+    /// Enables oracle tracking (`store.track_held()` plus cut/remove/superblock
+    /// write traces in [`ReplicaDiskTrace`]).
+    pub fn set_track_oracle(&mut self, on: bool) {
+        self.track_oracle = on;
+        if on {
+            self.store.track_held();
+        }
+    }
+
+    /// Planted-defect toggle that emits `DiskDone::Done` as soon as an append
+    /// starts (before its write and sync phases finish). Always `false` in
+    /// production.
+    #[doc(hidden)]
+    pub fn set_plant_early_ack(&mut self, on: bool) {
+        self.plant_early_ack = on;
+    }
+
+    /// Planted-defect toggle that runs `DiskOp::Release` directly even while a
+    /// [`ReleaseGate`] hold is active. Always `false` in production.
+    #[doc(hidden)]
+    pub fn set_plant_ignore_release_hold(&mut self, on: bool) {
+        self.plant_ignore_release_hold = on;
+    }
+
+    /// Borrows the underlying [`ReplicaLogStore`].
+    pub fn store(&self) -> &ReplicaLogStore {
+        &self.store
+    }
+
+    /// Mutably borrows the underlying [`ReplicaLogStore`].
+    pub fn store_mut(&mut self) -> &mut ReplicaLogStore {
+        &mut self.store
+    }
+
+    /// Consumes this worker and returns its underlying [`ReplicaLogStore`].
+    pub fn into_store(self) -> ReplicaLogStore {
+        self.store
+    }
+
+    /// Whether an operation, grouped append pipeline, or tidy step is active.
+    pub fn is_busy(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Whether a non-deferred `DiskOp::Release` is currently executing phases.
+    pub fn is_releasing(&self) -> bool {
+        matches!(
+            &self.active,
+            Some(ActiveDiskOp::Standalone(op)) if op.is_release
+        )
+    }
+
+    /// Number of operations currently executing inside this worker (excluding
+    /// background tidy work and operations still waiting in the queue).
+    pub fn in_flight_len(&self) -> usize {
+        match &self.active {
+            None | Some(ActiveDiskOp::Tidy(_)) => 0,
+            Some(ActiveDiskOp::Standalone(op)) => usize::from(!op.early_acked),
+            Some(ActiveDiskOp::AppendGroup(g)) => g
+                .inflight
+                .iter()
+                .filter(|(_, _, early_acked)| !*early_acked)
+                .count(),
+        }
+    }
+
+    /// Number of carried-over operations waiting ahead of the queue.
+    pub fn carry_len(&self) -> usize {
+        usize::from(self.carry.is_some())
+    }
+
+    /// Last durable group area written by a superblock operation (or the
+    /// initial area passed to [`Self::new`]).
+    pub fn last_sb_area(&self) -> Option<&Arc<[u8]>> {
+        self.last_sb_area.as_ref()
+    }
+
+    /// Whether logically released files await physical deletion.
+    pub fn has_deferred_release(&self) -> bool {
+        self.store.has_deferred_release()
+    }
+
+    /// Warms and briefly polls the spare segment file on segment-backed stores.
+    pub fn prepare_spare(&mut self) {
+        if let ReplicaLogStore::Segments { store, .. } = &mut self.store {
+            store.warm_spare();
+            for _ in 0..4 {
+                if store.poll_spare() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Advances spare segment preparation if not yet ready.
+    pub fn poll_spare(&mut self) {
+        if let ReplicaLogStore::Segments { store, .. } = &mut self.store
+            && !store.spare_ready()
+        {
+            let _ = store.poll_spare();
+        }
+    }
+
+    fn note_oracle_begin(op: &DiskOp, trace: &mut ReplicaDiskTrace) {
+        match op {
+            DiskOp::Append { first, frame }
+            | DiskOp::Replace { first, frame }
+            | DiskOp::Overwrite { first, frame } => {
+                let last = zr_wal::batch::decode_replica_batch_header_mark(frame)
+                    .map_or(u64::MAX, |(h, _)| h.last().0);
+                trace.wrote_ranges.push((*first, last));
+            }
+            _ => {}
+        }
+    }
+
+    fn drain_held(&mut self, trace: &mut ReplicaDiskTrace) {
+        if self.track_oracle {
+            let held = self.store.take_held();
+            if !held.is_empty() {
+                trace.held.extend(held);
+            }
+        }
+    }
+
+    fn start_given(
+        &mut self,
+        given: Given,
+        began: Instant,
+        release_hold: &crate::shared::ReleaseGate,
+        meta: Option<&dyn Dir>,
+        live: Option<(&AtomicDiskStats, &Stall, &AtomicBool)>,
+        trace: &mut ReplicaDiskTrace,
+    ) -> ReplicaDiskStep {
+        let _ = meta;
+        if let Some(wv) = given.wire_versions {
+            self.store.set_wire_versions(wv);
+        }
+        if matches!(given.op, DiskOp::Append { .. })
+            && let ReplicaLogStore::Segments {
+                store: seg_store,
+                group_appends: true,
+            } = &mut self.store
+            && !seg_store.stopped()
+            && let DiskOp::Append { first, frame } = &given.op
+            && seg_store.enqueue_append(*first, frame.clone()).is_ok()
+        {
+            if self.track_oracle {
+                Self::note_oracle_begin(&given.op, trace);
+            }
+            if let Some((tally, stall, _)) = live {
+                tally.begin(true);
+                stall.begin(began);
+            }
+            let early_acked = if self.plant_early_ack {
+                trace.completed.push(DiskDone::Done);
+                true
+            } else {
+                false
+            };
+            let mut inflight = VecDeque::new();
+            inflight.push_back((*first, began, early_acked));
+            self.active = Some(ActiveDiskOp::AppendGroup(AppendGroupState {
+                inflight,
+                carry_retryable: false,
+                can_retry_carry: false,
+            }));
+            return if early_acked {
+                ReplicaDiskStep::Done
+            } else {
+                ReplicaDiskStep::Progress
+            };
+        }
+
+        let is_release = matches!(given.op, DiskOp::Release { .. });
+        if let DiskOp::Release { upto } = given.op
+            && !self.plant_ignore_release_hold
+            && release_hold.try_enter().is_none()
+        {
+            if let Some((tally, stall, _)) = live {
+                tally.begin(false);
+                stall.begin(began);
+            }
+            let defer_res = self.store.defer_release(upto);
+            if let Some((tally, stall, _)) = live {
+                stall.end();
+                tally.end(nanos_since(began));
+                self.store.sync_counters(tally);
+            }
+            self.drain_held(trace);
+            match defer_res {
+                Ok(()) => trace.completed.push(DiskDone::Done),
+                Err(err) => {
+                    trace.failure = Some(format!("deferred release failed: {err}"));
+                    trace.completed.push(DiskDone::Failed);
+                }
+            }
+            return ReplicaDiskStep::Done;
+        }
+
+        if let Some((tally, stall, _)) = live {
+            tally.begin(matches!(given.op, DiskOp::Append { .. }));
+            let stamped = is_stamped_disk_op(&given.op);
+            if stamped {
+                stall.begin(began);
+            }
+        }
+        let is_append = matches!(given.op, DiskOp::Append { .. });
+        let stamped = is_stamped_disk_op(&given.op);
+        let clear_learner_move = matches!(
+            &given.op,
+            DiskOp::SuperblockWithArea(_, area)
+                if GroupArea::decode(area)
+                    .is_ok_and(|a| a.role != MemberRole::Learner)
+        );
+        let cutting = if self.track_oracle {
+            match &given.op {
+                DiskOp::Truncate { after } => Some(*after),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let removing = if self.track_oracle {
+            match &given.op {
+                DiskOp::Remove { first, last } => Some((*first, *last)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (sb_state, sb_area) = if self.track_oracle {
+            match &given.op {
+                DiskOp::Superblock(st) => (Some(*st), None),
+                DiskOp::SuperblockWithArea(st, area) => (Some(*st), Some(area.clone())),
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        if self.track_oracle {
+            Self::note_oracle_begin(&given.op, trace);
+        }
+        let pending = self.store.begin(given.op);
+        let early_acked = if self.plant_early_ack && is_append {
+            trace.completed.push(DiskDone::Done);
+            true
+        } else {
+            false
+        };
+        self.active = Some(ActiveDiskOp::Standalone(StandaloneDiskOp {
+            pending,
+            is_append,
+            stamped,
+            began,
+            clear_learner_move,
+            early_acked,
+            is_release,
+            cutting,
+            removing,
+            sb_area,
+            sb_state,
+        }));
+        if early_acked {
+            ReplicaDiskStep::Done
+        } else {
+            ReplicaDiskStep::Progress
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_active_phase(
+        &mut self,
+        release_hold: &crate::shared::ReleaseGate,
+        meta: Option<&dyn Dir>,
+        mut pop_append: impl FnMut() -> Option<Given>,
+        mut on_extra_taken: impl FnMut(&Given, Instant),
+        live: Option<(&AtomicDiskStats, &Stall)>,
+        trace: &mut ReplicaDiskTrace,
+    ) -> ReplicaDiskStep {
+        let _ = release_hold;
+        let Some(mut active) = self.active.take() else {
+            return ReplicaDiskStep::Idle;
+        };
+        match &mut active {
+            ActiveDiskOp::Tidy(pending) => {
+                let done = self.store.step(pending);
+                self.drain_held(trace);
+                if let Some((tally, _)) = live {
+                    self.store.sync_counters(tally);
+                }
+                match done {
+                    None => {
+                        let waiting = pending.waiting();
+                        self.active = Some(active);
+                        if waiting {
+                            ReplicaDiskStep::Waiting
+                        } else {
+                            ReplicaDiskStep::Progress
+                        }
+                    }
+                    Some(DiskDone::Failed) => {
+                        trace.failure = self.store.failure();
+                        ReplicaDiskStep::Progress
+                    }
+                    Some(_) => ReplicaDiskStep::Progress,
+                }
+            }
+            ActiveDiskOp::Standalone(op) => {
+                let done = self.store.step(&mut op.pending);
+                self.drain_held(trace);
+                if let Some(done) = done {
+                    if let Some((tally, stall)) = live {
+                        if op.stamped {
+                            stall.end();
+                        }
+                        tally.end(nanos_since(op.began));
+                        self.store.sync_counters(tally);
+                    }
+                    if op.clear_learner_move
+                        && done == DiskDone::Done
+                        && let Some(meta_dir) = meta
+                    {
+                        let _ = remove_learner_move(meta_dir);
+                    }
+                    if let Some(after) = op.cutting {
+                        trace.cuts.push((after, done == DiskDone::Done));
+                    }
+                    if let Some((first, last)) = op.removing {
+                        trace.removes.push((first, last, done == DiskDone::Done));
+                    }
+                    if let Some(st) = op.sb_state
+                        && done == DiskDone::Done
+                    {
+                        let wrote_area = op.sb_area.is_some();
+                        if let Some(area) = op.sb_area.take() {
+                            self.last_sb_area = Some(area.clone());
+                            trace.sb_area = Some(area);
+                        }
+                        let generation = self.store.superblock_generation();
+                        trace.sb_answered = Some((st, generation, wrote_area));
+                    }
+                    if done == DiskDone::Failed {
+                        trace.failure = self.store.failure();
+                    }
+                    if !op.early_acked {
+                        trace.completed.push(done);
+                    }
+                    ReplicaDiskStep::Done
+                } else {
+                    let waiting = op.pending.waiting();
+                    let _ = op.is_append;
+                    self.active = Some(active);
+                    if waiting {
+                        ReplicaDiskStep::Waiting
+                    } else {
+                        ReplicaDiskStep::Progress
+                    }
+                }
+            }
+            ActiveDiskOp::AppendGroup(group) => {
+                let ReplicaLogStore::Segments {
+                    store: seg_store, ..
+                } = &mut self.store
+                else {
+                    trace.failure = Some("append group active on non-segment store".to_string());
+                    trace.completed.push(DiskDone::Failed);
+                    return ReplicaDiskStep::Done;
+                };
+                while !seg_store.stopped() {
+                    let extra = if self.carry.is_some() {
+                        if !group.can_retry_carry {
+                            break;
+                        }
+                        match self.carry.take() {
+                            Some(held) => held,
+                            None => break,
+                        }
+                    } else {
+                        match pop_append() {
+                            Some(next) => next,
+                            None => break,
+                        }
+                    };
+                    let Given {
+                        op: extra_op,
+                        wire_versions: extra_wv,
+                        at: extra_at,
+                        woke: extra_woke,
+                    } = extra;
+                    match extra_op {
+                        DiskOp::Append { first, frame } => {
+                            match seg_store.enqueue_append(first, frame.clone()) {
+                                Ok(()) => {
+                                    group.carry_retryable = false;
+                                    group.can_retry_carry = false;
+                                    let taken = Instant::now();
+                                    let taken_given = Given {
+                                        op: DiskOp::Append { first, frame },
+                                        wire_versions: extra_wv,
+                                        at: extra_at,
+                                        woke: extra_woke,
+                                    };
+                                    on_extra_taken(&taken_given, taken);
+                                    if self.track_oracle {
+                                        Self::note_oracle_begin(&taken_given.op, trace);
+                                    }
+                                    let early_acked = if self.plant_early_ack {
+                                        trace.completed.push(DiskDone::Done);
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    group.inflight.push_back((first, taken, early_acked));
+                                }
+                                Err(err) => {
+                                    group.carry_retryable = err.kind() == io::ErrorKind::WouldBlock;
+                                    group.can_retry_carry = false;
+                                    self.carry = Some(Given {
+                                        op: DiskOp::Append { first, frame },
+                                        wire_versions: extra_wv,
+                                        at: extra_at,
+                                        woke: extra_woke,
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                        other => {
+                            group.carry_retryable = false;
+                            group.can_retry_carry = false;
+                            self.carry = Some(Given {
+                                op: other,
+                                wire_versions: extra_wv,
+                                at: extra_at,
+                                woke: extra_woke,
+                            });
+                            break;
+                        }
+                    }
+                }
+                let step = seg_store.step_appends();
+                self.drain_held(trace);
+                if let Some((tally, _)) = live {
+                    self.store.sync_counters(tally);
+                }
+                let mut emitted = false;
+                if !step.done.is_empty() {
+                    if group.carry_retryable && self.carry.is_some() {
+                        group.can_retry_carry = true;
+                    }
+                    let ended = Instant::now();
+                    for (_, done) in step.done {
+                        let (_, started, early_acked) =
+                            group.inflight.pop_front().unwrap_or((0, ended, false));
+                        if let Some((tally, _)) = live {
+                            tally.record_append(nanos_between(started, ended));
+                        }
+                        if done == DiskDone::Failed {
+                            trace.failure = self.store.failure();
+                        }
+                        if !early_acked {
+                            trace.completed.push(done);
+                            emitted = true;
+                        }
+                    }
+                    if let Some((_, oldest, _)) = group.inflight.front()
+                        && let Some((_, stall)) = live
+                    {
+                        stall.begin(*oldest);
+                    }
+                }
+                if !step.active {
+                    if let Some((tally, stall)) = live {
+                        stall.end();
+                        tally.finish_appends();
+                        self.store.sync_counters(tally);
+                    }
+                    if emitted {
+                        ReplicaDiskStep::Done
+                    } else {
+                        ReplicaDiskStep::Progress
+                    }
+                } else {
+                    self.active = Some(active);
+                    if emitted {
+                        ReplicaDiskStep::Done
+                    } else if step.waiting {
+                        ReplicaDiskStep::Waiting
+                    } else {
+                        ReplicaDiskStep::Progress
+                    }
+                }
+            }
+        }
+    }
+
+    /// Executes one non-blocking phase against `queue` and `release_hold`,
+    /// recording completions and oracle traces in `trace`.
+    pub fn step_with_queue(
+        &mut self,
+        queue: &mut ReplicaDiskQueue,
+        release_hold: &crate::shared::ReleaseGate,
+        meta: Option<&dyn Dir>,
+        trace: &mut ReplicaDiskTrace,
+    ) -> ReplicaDiskStep {
+        trace.clear();
+        if self.active.is_some() {
+            return self.step_active_phase(
+                release_hold,
+                meta,
+                || queue.pop_front_append_inner(),
+                |_, _| {},
+                None,
+                trace,
+            );
+        }
+        if self.store.has_deferred_release() && release_hold.try_enter().is_some() {
+            let flush_res = self.store.flush_deferred_release();
+            self.drain_held(trace);
+            trace.deferred_release_flushed = true;
+            if let Err(err) = flush_res {
+                trace.failure = Some(format!("deferred release failed: {err}"));
+            }
+            return ReplicaDiskStep::Progress;
+        }
+        if let Some(given) = self.carry.take().or_else(|| queue.pop_front_inner()) {
+            return self.start_given(given, Instant::now(), release_hold, meta, None, trace);
+        }
+        if queue.take_overflow() {
+            trace.failure =
+                Some("an operation for the disk found the disk thread's queue full".to_string());
+            trace.completed.push(DiskDone::Failed);
+            return ReplicaDiskStep::Done;
+        }
+        if let Some(tidy) = self.store.begin_tidy() {
+            self.active = Some(ActiveDiskOp::Tidy(tidy));
+            return ReplicaDiskStep::Progress;
+        }
+        self.poll_spare();
+        ReplicaDiskStep::Idle
+    }
+}
+
+fn is_stamped_disk_op(op: &DiskOp) -> bool {
+    matches!(
         op,
         DiskOp::Append { .. }
             | DiskOp::Replace { .. }
@@ -6781,7 +7744,22 @@ fn run_from(
             | DiskOp::Superblock(_)
             | DiskOp::SuperblockWithArea(_, _)
             | DiskOp::Release { .. }
-    );
+    )
+}
+
+/// Runs one operation on a replica's store, which the disk thread took at
+/// `began`, and counts it and how long it took. Returns when it ended
+/// beside its report.
+#[cfg(test)]
+fn run_from(
+    store: &mut ReplicaLogStore,
+    tally: &AtomicDiskStats,
+    op: DiskOp,
+    began: Instant,
+    stall: &Stall,
+) -> (DiskDone, Instant) {
+    tally.begin(matches!(op, DiskOp::Append { .. }));
+    let stamped = is_stamped_disk_op(&op);
     if stamped {
         stall.begin(began);
     }
@@ -6793,163 +7771,6 @@ fn run_from(
     tally.end(nanos_between(began, ended));
     store.sync_counters(tally);
     (done, ended)
-}
-
-/// Streams `initial` and any contiguous queued [`DiskOp::Append`]s through
-/// `store`'s grouped append pipeline, reporting outcomes strictly in log order
-/// over the unbroken durable prefix. Returns `Err(initial)` when `initial`
-/// cannot join the fast tail (stopped store, open tail, non-empty park,
-/// gap/malformed batch, or oversized batch) so the caller runs it standalone.
-/// Returns `Ok(false)` when shutdown abandoned the disk thread mid-drain.
-#[allow(clippy::too_many_arguments, clippy::result_large_err)]
-fn run_segment_append_group<A: App>(
-    store: &mut SegmentStore,
-    part: &PartShared<A>,
-    inbox: &GroupInbox<A>,
-    queue: &DiskQueue,
-    initial: Given,
-    began: Instant,
-    carry: &mut Option<Given>,
-    resubmits: &mut zr_io::Resubmits,
-) -> Result<bool, Given> {
-    if store.stopped() {
-        return Err(initial);
-    }
-    let Given {
-        op,
-        wire_versions,
-        at,
-        woke,
-    } = initial;
-    let DiskOp::Append { first, frame } = op else {
-        return Err(Given {
-            op,
-            wire_versions,
-            at,
-            woke,
-        });
-    };
-    if store.enqueue_append(first, frame.clone()).is_err() {
-        return Err(Given {
-            op: DiskOp::Append { first, frame },
-            wire_versions,
-            at,
-            woke,
-        });
-    }
-    let counts = &inbox.counts;
-    let mut inflight_starts = VecDeque::new();
-    inflight_starts.push_back(began);
-    counts.disk.begin(true);
-    part.stall.begin(began);
-    let mut left = false;
-    let mut carry_retryable = false;
-    let mut can_retry_carry = false;
-    loop {
-        while !part.is_left() && !store.stopped() {
-            let extra = if carry.is_some() {
-                if !can_retry_carry {
-                    break;
-                }
-                match carry.take() {
-                    Some(held) => held,
-                    None => break,
-                }
-            } else {
-                match queue.pop_front_append() {
-                    Some(next) => next,
-                    None => break,
-                }
-            };
-            let Given {
-                op: extra_op,
-                wire_versions: extra_wv,
-                at: extra_at,
-                woke: extra_woke,
-            } = extra;
-            match extra_op {
-                DiskOp::Append { first, frame } => {
-                    match store.enqueue_append(first, frame.clone()) {
-                        Ok(()) => {
-                            carry_retryable = false;
-                            can_retry_carry = false;
-                            let taken = Instant::now();
-                            let waited = nanos_between(extra_at, taken);
-                            counts.disk_side.queue.record(waited);
-                            if extra_woke {
-                                counts.disk_side.wake.record(waited);
-                            }
-                            inflight_starts.push_back(taken);
-                        }
-                        Err(err) => {
-                            carry_retryable = err.kind() == io::ErrorKind::WouldBlock;
-                            can_retry_carry = false;
-                            *carry = Some(Given {
-                                op: DiskOp::Append { first, frame },
-                                wire_versions: extra_wv,
-                                at: extra_at,
-                                woke: extra_woke,
-                            });
-                            break;
-                        }
-                    }
-                }
-                other => {
-                    carry_retryable = false;
-                    can_retry_carry = false;
-                    *carry = Some(Given {
-                        op: other,
-                        wire_versions: extra_wv,
-                        at: extra_at,
-                        woke: extra_woke,
-                    });
-                    break;
-                }
-            }
-        }
-        let step = store.step_appends();
-        counts.disk.set_segments(store.counters());
-        if !step.done.is_empty() {
-            if carry_retryable && carry.is_some() {
-                can_retry_carry = true;
-            }
-            let ended = Instant::now();
-            let mut woke_any = false;
-            for (_, done) in step.done {
-                let started = inflight_starts.pop_front().unwrap_or(began);
-                counts.disk.record_append(nanos_between(started, ended));
-                if done == DiskDone::Failed {
-                    let msg = store.failure_message();
-                    inbox.disk_failed(msg.as_deref().unwrap_or("an operation of the store failed"));
-                }
-                if !queue.is_draining() {
-                    inbox.push_disk((done, ended));
-                    woke_any = true;
-                }
-            }
-            if woke_any && part.wake_noting(|| counts.found_asleep()) {
-                bump(&counts.disk_side.woke, 1);
-            }
-            if let Some(&oldest) = inflight_starts.front() {
-                part.stall.begin(oldest);
-            }
-        }
-        if part.is_left() {
-            left = true;
-            break;
-        }
-        if !step.active {
-            break;
-        }
-        if step.waiting {
-            store.wait_append();
-        }
-    }
-    part.stall.end();
-    counts.disk.finish_appends();
-    counts.disk.set_segments(store.counters());
-    part.note_resubmits(resubmits);
-    Ok(!left)
 }
 
 /// The body of a partition's disk thread: runs the operations in the
@@ -6987,87 +7808,54 @@ fn disk_loop<A: App>(
 ) {
     let _close_guard = CloseDiskOnDrop(queue);
     let counts = &inbox.counts;
-    let mut resubmits = zr_io::Resubmits::default();
     store.prepare_spare(&counts.disk);
-    let mut store = Some(store);
-    let mut carry: Option<Given> = None;
+    let mut worker = Some(ReplicaDiskWorker::new(store, None));
+    let mut trace = ReplicaDiskTrace::default();
+    let meta = queue.meta().map(|d| &**d);
     loop {
-        if let Some(active) = store.as_mut() {
+        if let Some(active) = worker.as_mut() {
             if !part.is_left()
                 && active.has_deferred_release()
                 && let Some(_guard) = release_hold.try_enter()
             {
                 let flush_began = Instant::now();
                 part.stall.begin(flush_began);
-                let flush_res = active.flush_deferred_release();
+                let flush_res = active.store_mut().flush_deferred_release();
                 part.stall.end();
-                active.sync_counters(&counts.disk);
+                active.store().sync_counters(&counts.disk);
                 if let Err(err) = flush_res {
                     inbox.disk_failed(&format!("deferred release failed: {err}"));
                 }
             }
-            let event = if let Some(pending) = carry.take() {
+            let event = if let Some(pending) = active.carry.take() {
                 DiskEvent::Op(pending)
             } else {
                 if !queue.has_work_hint() {
-                    active.poll_spare(&counts.disk);
+                    active.store_mut().poll_spare(&counts.disk);
                 }
                 queue.next_event_poll(workers_stop, true, active.has_deferred_release())
             };
             match event {
                 DiskEvent::Idle => continue,
                 DiskEvent::Op(given) => {
-                    // A shutdown that left this thread running has given up on
-                    // the disk: the operation it was held in has ended, and
-                    // none queued after it is run.
                     if part.is_left() {
                         break;
                     }
-                    // The two readings of the clock around the operation also
-                    // say how long it waited to be taken, and when its report
-                    // was ready.
                     let began = Instant::now();
                     let waited = nanos_between(given.at, began);
                     counts.disk_side.queue.record(waited);
                     if given.woke {
                         counts.disk_side.wake.record(waited);
                     }
-                    let given = if matches!(given.op, DiskOp::Append { .. })
-                        && let ReplicaLogStore::Segments {
-                            store: seg_store,
-                            group_appends: true,
-                        } = active
-                    {
-                        match run_segment_append_group(
-                            seg_store,
-                            part,
-                            inbox,
-                            queue,
-                            given,
-                            began,
-                            &mut carry,
-                            &mut resubmits,
-                        ) {
-                            Ok(true) => continue,
-                            Ok(false) => break,
-                            Err(fallback) => fallback,
-                        }
-                    } else {
-                        given
-                    };
-                    // Handle `DiskOp::Release` without parking the disk thread
-                    // when `release_hold` is held: defer physical unlinks and
-                    // report `DiskDone::Done` in FIFO order, flushing once the
-                    // hold clears on a later iteration or `DISK_POLL` wakeup.
-                    let _release_guard = if let DiskOp::Release { upto } = given.op {
+                    let _release_guard = if matches!(given.op, DiskOp::Release { .. }) {
                         match release_hold.try_enter() {
                             Some(guard) => {
                                 if active.has_deferred_release() {
                                     let flush_began = Instant::now();
                                     part.stall.begin(flush_began);
-                                    let flush_res = active.flush_deferred_release();
+                                    let flush_res = active.store_mut().flush_deferred_release();
                                     part.stall.end();
-                                    active.sync_counters(&counts.disk);
+                                    active.store().sync_counters(&counts.disk);
                                     if let Err(err) = flush_res {
                                         inbox.disk_failed(&format!(
                                             "deferred release failed: {err}"
@@ -7076,33 +7864,7 @@ fn disk_loop<A: App>(
                                 }
                                 Some(guard)
                             }
-                            None => {
-                                let defer_began = Instant::now();
-                                counts.disk.begin(false);
-                                part.stall.begin(defer_began);
-                                let defer_res = active.defer_release(upto);
-                                part.stall.end();
-                                let ended = Instant::now();
-                                counts.disk.end(nanos_between(defer_began, ended));
-                                active.sync_counters(&counts.disk);
-                                let report = match defer_res {
-                                    Ok(()) => (DiskDone::Done, ended),
-                                    Err(err) => {
-                                        inbox.disk_failed(&format!(
-                                            "deferred release failed: {err}"
-                                        ));
-                                        (DiskDone::Failed, ended)
-                                    }
-                                };
-                                part.note_resubmits(&mut resubmits);
-                                if !queue.is_draining() {
-                                    inbox.push_disk(report);
-                                    if part.wake_noting(|| counts.found_asleep()) {
-                                        bump(&counts.disk_side.woke, 1);
-                                    }
-                                }
-                                continue;
-                            }
+                            None => None,
                         }
                     } else {
                         None
@@ -7112,34 +7874,82 @@ fn disk_loop<A: App>(
                     } else {
                         began
                     };
-                    let clear_learner_move = matches!(
-                        &given.op,
-                        DiskOp::SuperblockWithArea(_, area)
-                            if GroupArea::decode(area)
-                                .is_ok_and(|a| a.role != MemberRole::Learner)
+                    trace.clear();
+                    let _ = active.start_given(
+                        given,
+                        run_began,
+                        release_hold,
+                        meta,
+                        Some((&counts.disk, &part.stall, workers_stop)),
+                        &mut trace,
                     );
-                    if let Some(wv) = given.wire_versions {
-                        active.set_wire_versions(wv);
+                    if let Some(msg) = trace.failure.take() {
+                        inbox.disk_failed(&msg);
                     }
-                    let report = run_from(active, &counts.disk, given.op, run_began, &part.stall);
-                    if clear_learner_move
-                        && report.0 == DiskDone::Done
-                        && let Some(meta) = queue.meta()
-                    {
-                        let _ = remove_learner_move(&**meta);
-                    }
-                    if report.0 == DiskDone::Failed {
-                        let msg = active.failure();
-                        inbox.disk_failed(
-                            msg.as_deref().unwrap_or("an operation of the store failed"),
-                        );
-                    }
-                    part.note_resubmits(&mut resubmits);
-                    if !queue.is_draining() {
-                        inbox.push_disk(report);
-                        if part.wake_noting(|| counts.found_asleep()) {
-                            bump(&counts.disk_side.woke, 1);
+                    if !trace.completed.is_empty() {
+                        let ended = Instant::now();
+                        part.note_resubmits(&mut active.resubmits);
+                        if !queue.is_draining() {
+                            let mut woke_any = false;
+                            for done in trace.completed.drain(..) {
+                                inbox.push_disk((done, ended));
+                                woke_any = true;
+                            }
+                            if woke_any && part.wake_noting(|| counts.found_asleep()) {
+                                bump(&counts.disk_side.woke, 1);
+                            }
+                        } else {
+                            trace.completed.clear();
                         }
+                    }
+                    while active.is_busy() {
+                        trace.clear();
+                        let step = active.step_active_phase(
+                            release_hold,
+                            meta,
+                            || {
+                                if part.is_left() {
+                                    None
+                                } else {
+                                    queue.pop_front_append()
+                                }
+                            },
+                            |extra, taken| {
+                                let waited = nanos_between(extra.at, taken);
+                                counts.disk_side.queue.record(waited);
+                                if extra.woke {
+                                    counts.disk_side.wake.record(waited);
+                                }
+                            },
+                            Some((&counts.disk, &part.stall)),
+                            &mut trace,
+                        );
+                        if let Some(msg) = trace.failure.take() {
+                            inbox.disk_failed(&msg);
+                        }
+                        if !trace.completed.is_empty() {
+                            let ended = Instant::now();
+                            if !queue.is_draining() {
+                                let mut woke_any = false;
+                                for done in trace.completed.drain(..) {
+                                    inbox.push_disk((done, ended));
+                                    woke_any = true;
+                                }
+                                if woke_any && part.wake_noting(|| counts.found_asleep()) {
+                                    bump(&counts.disk_side.woke, 1);
+                                }
+                            } else {
+                                trace.completed.clear();
+                            }
+                        }
+                        if step == ReplicaDiskStep::Waiting {
+                            active.store_mut().wait_io();
+                        }
+                    }
+                    part.stall.end();
+                    part.note_resubmits(&mut active.resubmits);
+                    if part.is_left() {
+                        break;
                     }
                 }
                 DiskEvent::Overflow => {
@@ -7150,7 +7960,7 @@ fn disk_loop<A: App>(
                     inbox.disk_failed(
                         "an operation for the disk found the disk thread's queue full",
                     );
-                    part.note_resubmits(&mut resubmits);
+                    part.note_resubmits(&mut active.resubmits);
                     if !queue.is_draining() {
                         inbox.push_disk((DiskDone::Failed, began));
                         if part.wake_noting(|| counts.found_asleep()) {
@@ -7162,9 +7972,7 @@ fn disk_loop<A: App>(
                     if part.is_left() {
                         break;
                     }
-                    // Drop the store (and its open file handles) strictly after
-                    // every queued operation has finished and before answering.
-                    store = None;
+                    worker = None;
                     queue.finish_give_up();
                     let _ = reply.send(());
                 }
@@ -7187,7 +7995,7 @@ fn disk_loop<A: App>(
                         break;
                     }
                     incoming.prepare_spare(&counts.disk);
-                    store = Some(*incoming);
+                    worker = Some(ReplicaDiskWorker::new(*incoming, None));
                     queue.finish_take();
                     let _ = reply.send(Ok(()));
                 }
@@ -7797,6 +8605,90 @@ pub trait MemberStepSink {
     /// Called when [`Replica::replay_low_water`] changes.
     #[inline]
     fn on_replay_low_water(&mut self, _lsn: Lsn) {}
+
+    /// Local standby applied/installed/snapshot position for `want_core_wait`.
+    #[inline]
+    fn local_standby_pos(&self) -> Lsn {
+        Lsn::ZERO
+    }
+
+    /// Whether the follower is currently duplicating or ready to answer a
+    /// standby copy request at `at`.
+    #[inline]
+    fn is_copying_ready(&self, _at: Lsn) -> bool {
+        false
+    }
+
+    /// Requests a standby copy at `at`.
+    #[inline]
+    fn on_ask_core(&mut self, _at: Lsn) {}
+
+    /// Cancels any outstanding standby copy request.
+    #[inline]
+    fn on_cancel_ask_core(&mut self) {}
+
+    /// Called when the partition has no active primary engine.
+    #[inline]
+    fn on_engine_left(&mut self) {}
+
+    /// This node's advertised listener addresses for `ActiveMembers`.
+    #[inline]
+    fn own_addresses(&self) -> Vec<MemberAddress> {
+        Vec::new()
+    }
+
+    /// Active durable learner move metadata when this replica is a learner.
+    #[inline]
+    fn learner_move(&self) -> Option<LearnerMoveInfo> {
+        None
+    }
+
+    /// Called when a [`SnapshotNote`] ran or `unnoted_base` changed.
+    #[inline]
+    fn on_time_note(&mut self, _note: GroupTimeNote) {}
+
+    /// Called with the combined replica/engine [`ReadOnlyFence`].
+    #[inline]
+    fn on_read_only_fence(&mut self, _fence: ReadOnlyFence) {}
+
+    /// Called with the replica's current batch count.
+    #[inline]
+    fn on_log_batches(&mut self, _count: u64) {}
+
+    /// Called when committed incarnation boundaries change.
+    #[inline]
+    fn on_boundaries(&mut self, _boundaries: Vec<(u32, Lsn, u64)>) {}
+
+    /// Called with newly recorded incarnation changes.
+    #[inline]
+    fn on_incarnation_changes(&mut self, _changes: &[IncarnationChange]) {}
+
+    /// Called when primary leadership state transitions.
+    #[inline]
+    fn on_leads(&mut self, _is_primary: bool) {}
+
+    /// Called with published `(commit, readable, held, without_primary_since_ns)`.
+    #[inline]
+    fn on_positions(
+        &mut self,
+        _commit: u64,
+        _readable: u64,
+        _held: u64,
+        _without_primary_since_ns: Option<Nanos>,
+    ) {
+    }
+
+    /// Called when structural membership snapshot metadata updates.
+    #[inline]
+    fn on_active_members(&mut self, _active: ActiveMembers) {}
+
+    /// Called with periodic or structural [`GroupPartitionMetrics`].
+    #[inline]
+    fn on_metrics(&mut self, _metrics: GroupPartitionMetrics) {}
+
+    /// Called when replicated-memory statistics change.
+    #[inline]
+    fn on_memory_stats(&mut self, _stats: MemoryStats) {}
 }
 
 /// Summary of state changes observed during one [`DriverState::after`] pass.
@@ -7811,6 +8703,19 @@ struct AfterSummary {
 
 type SendQueue = Vec<(u16, u16, Bytes)>;
 type SendBatch = Vec<(u16, Bytes)>;
+
+/// Result of [`DriverState::promote_copied`].
+enum PromoteOutcome {
+    Promoted {
+        disk_version: Option<Arc<zr_state::DiskVersion>>,
+    },
+    KeptExisting {
+        disk_version: Option<Arc<zr_state::DiskVersion>>,
+    },
+    Retry,
+    Ignored,
+    Failed(String),
+}
 
 /// Core shipped member driver state shared directly by [`GroupPart`] (in the
 /// live runtime) and [`MemberDriver`] (in the deterministic simulator).
@@ -7840,10 +8745,40 @@ struct DriverState {
     avg_log_record_bytes: u64,
     /// Last aggregated [`Replica::replay_low_water`] published by this driver.
     last_replay_low_water: Lsn,
+    /// Where the follower was last asked for a copy of the standby.
+    asked: Option<Lsn>,
+    /// Monotonic deadline when an engine that could not be built is retried.
+    retry_at: Option<Nanos>,
+    /// `(last_progress_at, last_standby_pos)` while waiting for a standby copy.
+    want_core_wait: Option<(Nanos, Lsn)>,
+    /// Number of [`Replica::note_time`] calls delivered.
+    note_calls: u64,
+    /// Last `unnoted_base` counter value published.
+    last_unnoted: u64,
+    /// Compact signature of the last structural membership snapshot published.
+    last_pub_sig: Option<PubSig>,
+    /// Monotonic time of the last periodic progress snapshot publication.
+    last_pub_tick: Nanos,
+    /// Last replicated-memory snapshot published.
+    published_memory: MemoryStats,
+    /// Number of entries in `Replica::incarnation_changes()` already published.
+    logged_incarnations: usize,
+    /// Last committed incarnation boundary list published.
+    last_committed_boundaries: Vec<(u32, Lsn, u64)>,
+    /// Last published primary-leadership boolean.
+    last_leads: bool,
+    /// Whether an active primary engine was last observed mounted.
+    had_engine: bool,
 }
 
 impl DriverState {
-    fn new(durable_epoch: Option<u32>, send_queue: SendQueue, send_batch: SendBatch) -> Self {
+    fn new(
+        durable_epoch: Option<u32>,
+        started: Nanos,
+        last_committed_boundaries: Vec<(u32, Lsn, u64)>,
+        send_queue: SendQueue,
+        send_batch: SendBatch,
+    ) -> Self {
         Self {
             send_queue,
             send_batch,
@@ -7855,6 +8790,453 @@ impl DriverState {
             last_blob_whole_q: None,
             avg_log_record_bytes: 0,
             last_replay_low_water: Lsn::ZERO,
+            asked: None,
+            retry_at: None,
+            want_core_wait: None,
+            note_calls: 0,
+            last_unnoted: 0,
+            last_pub_sig: None,
+            last_pub_tick: started,
+            published_memory: MemoryStats::default(),
+            logged_incarnations: 0,
+            last_committed_boundaries,
+            last_leads: false,
+            had_engine: false,
+        }
+    }
+
+    /// Pairs the oldest queued [`DiskOp`] completion with its recorded
+    /// superblock group-area epoch, calls [`Replica::disk_done`], syncs peer
+    /// versions/caps, and updates `links.set_local_wire_caps` if the active
+    /// wire version changed.
+    fn handle_disk_done<L: PeerLinks + ?Sized>(
+        &mut self,
+        replica: &mut Replica,
+        out: &mut Vec<Output>,
+        now: Nanos,
+        done: DiskDone,
+        links: &L,
+    ) {
+        let prev_active_wv = replica.active_wire_ver();
+        self.note_disk_done(&done);
+        replica.disk_done(now, done, out);
+        self.sync_peer_versions_and_caps(replica, links, out);
+        if replica.active_wire_ver() != prev_active_wv {
+            links.set_local_wire_caps(Some(replica.wire_caps()));
+        }
+    }
+
+    /// Delivers an optional durable [`SnapshotNote`] to `replica`, restores its
+    /// read-only fence, publishes the combined fence, and emits a
+    /// [`GroupTimeNote`] when a note ran or `unnoted_base` moved.
+    fn apply_notes<S: MemberStepSink>(
+        &mut self,
+        replica: &mut Replica,
+        out: &mut Vec<Output>,
+        note: Option<SnapshotNote>,
+        engine_fence: Option<ReadOnlyFenceStats>,
+        sink: &mut S,
+    ) {
+        let mut changed = false;
+        if let Some(note) = note {
+            replica.snapshot_saved(note.lsn);
+            replica.note_time(note.lsn, note.time, &note.incarnations);
+            replica.restore_read_only_fence(note.read_only_fence.0, note.read_only_fence.1, out);
+            self.publish_fence(replica, engine_fence, sink);
+            self.note_calls += 1;
+            changed = true;
+        }
+        let unnoted = replica.counters().unnoted_base;
+        if changed || unnoted != self.last_unnoted {
+            self.last_unnoted = unnoted;
+            sink.on_time_note(GroupTimeNote {
+                noted: replica.noted_time(),
+                base_incarnation: replica.base_incarnation(),
+                unnoted_base: unnoted,
+                calls: self.note_calls,
+            });
+        }
+    }
+
+    /// Publishes the combined replica + optional engine [`ReadOnlyFence`].
+    fn publish_fence<S: MemberStepSink>(
+        &self,
+        replica: &Replica,
+        engine_fence: Option<ReadOnlyFenceStats>,
+        sink: &mut S,
+    ) {
+        let rep = replica.read_only_fence();
+        let mut stats = rep.stats();
+        if let Some(es) = engine_fence {
+            stats = ReadOnlyFenceStats {
+                blocked_client_commands: stats
+                    .blocked_client_commands
+                    .saturating_add(es.blocked_client_commands),
+                blocked_namespace_mutations: stats
+                    .blocked_namespace_mutations
+                    .saturating_add(es.blocked_namespace_mutations),
+                blocked_timer_commits: stats
+                    .blocked_timer_commits
+                    .saturating_add(es.blocked_timer_commits),
+            };
+        }
+        let combined = ReadOnlyFence::from_parts(rep.current_epoch(), rep.is_fenced(), stats);
+        sink.on_read_only_fence(combined);
+    }
+
+    /// Publishes newly committed incarnation boundaries when they change.
+    fn sync_boundaries<S: MemberStepSink>(&mut self, replica: &Replica, sink: &mut S) {
+        if replica.incarnation() > 0 || !self.last_committed_boundaries.is_empty() {
+            let mut changed = false;
+            for entry in replica.committed_boundaries() {
+                match self
+                    .last_committed_boundaries
+                    .iter_mut()
+                    .find(|(j, _, _)| *j == entry.0)
+                {
+                    Some(existing) if *existing == entry => {}
+                    Some(existing) => {
+                        *existing = entry;
+                        changed = true;
+                    }
+                    None => {
+                        self.last_committed_boundaries.push(entry);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.last_committed_boundaries.sort_by_key(|&(j, _, _)| j);
+                sink.on_boundaries(self.last_committed_boundaries.clone());
+            }
+        }
+    }
+
+    /// Publishes newly recorded [`Replica::incarnation_changes`].
+    fn sync_incarnations<S: MemberStepSink>(&mut self, replica: &Replica, sink: &mut S) {
+        let list = replica.incarnation_changes();
+        if list.len() <= self.logged_incarnations {
+            return;
+        }
+        sink.on_incarnation_changes(&list[self.logged_incarnations..]);
+        self.logged_incarnations = list.len();
+    }
+
+    fn build_active_members<S: MemberStepSink>(
+        &self,
+        replica: &Replica,
+        sink: &S,
+    ) -> ActiveMembers {
+        let info = replica.members();
+        let leader = replica.leader();
+        let leader_admin = leader.and_then(|node| {
+            info.record
+                .members
+                .address_of(node, AddressUse::Admin)
+                .map(str::to_string)
+        });
+        let learner_move = if info.role == MemberRole::Learner {
+            sink.learner_move()
+        } else {
+            None
+        };
+        ActiveMembers {
+            info,
+            durable_epoch: self.durable_epoch,
+            consensus_role: replica.role(),
+            view: replica.view(),
+            leader,
+            leader_admin,
+            learner_move,
+            commit: replica.commit().0,
+            readable: replica.readable().0,
+            held: replica.held().0,
+            addresses: sink.own_addresses(),
+            views_live: true,
+            skipped_views: Vec::new(),
+            sinks_live: true,
+        }
+    }
+
+    /// Publishes positions, structural [`ActiveMembers`], and periodic
+    /// [`GroupPartitionMetrics`].
+    fn publish_members<S: MemberStepSink>(
+        &mut self,
+        replica: &Replica,
+        now: Nanos,
+        tick_every: Nanos,
+        force: bool,
+        sink: &mut S,
+    ) {
+        let commit = replica.commit().0;
+        let readable = replica.readable().0;
+        let held = replica.held().0;
+        sink.on_positions(commit, readable, held, replica.without_primary_since());
+        let metrics_tick = now.saturating_sub(self.last_pub_tick) >= tick_every.max(MIN_TICK);
+        let learner_move_present = sink.learner_move().is_some();
+        let info_preview = if force {
+            Some(self.build_active_members(replica, sink))
+        } else {
+            let has_active_change = self
+                .last_pub_sig
+                .is_some_and(|s| s.has_pending || s.has_open_entry);
+            let tick_due = has_active_change && metrics_tick;
+            let quick_changed = self.last_pub_sig.is_none_or(|prev| {
+                prev.epoch != replica.epoch()
+                    || prev.durable_epoch != self.durable_epoch
+                    || prev.durable_log_view != replica.durable_log_view()
+                    || prev.settling != (replica.is_crossing() || replica.is_loading_open_entry())
+                    || prev.stint != replica.stint()
+                    || prev.member_role != replica.member_role()
+                    || prev.consensus_role != replica.role()
+                    || prev.view != replica.view()
+                    || prev.leader != replica.leader()
+                    || prev.has_learner_move != learner_move_present
+            });
+            if quick_changed || tick_due {
+                Some(self.build_active_members(replica, sink))
+            } else {
+                None
+            }
+        };
+        let update_metrics = info_preview.is_some() || metrics_tick;
+        if let Some(active) = info_preview {
+            let sig = PubSig {
+                epoch: active.info.record.epoch,
+                durable_epoch: active.durable_epoch,
+                durable_log_view: active.info.durable_log_view,
+                settling: active.info.settling,
+                stint: active.info.stint,
+                member_role: active.info.role,
+                consensus_role: active.consensus_role,
+                view: active.view,
+                leader: active.leader,
+                has_pending: active.info.pending.is_some(),
+                pending_handed_out: active.info.pending.as_ref().is_some_and(|p| p.handed_out),
+                pending_holding: active.info.pending.as_ref().is_some_and(|p| p.holding),
+                has_open_entry: active.info.open_entry.is_some(),
+                has_learner_move: active.learner_move.is_some(),
+                wait_reason: active.info.wait_reason,
+            };
+            self.last_pub_sig = Some(sig);
+            self.last_pub_tick = now;
+            sink.on_active_members(active);
+        }
+        if update_metrics {
+            self.last_pub_tick = now;
+            let role = match replica.role() {
+                Role::Primary => "primary",
+                Role::Backup => "backup",
+                Role::ViewChange => "view_change",
+                Role::Recovering => "recovering",
+                Role::Stopped => "stopped",
+            };
+            let replica_lag_records = if replica.role() == Role::Primary {
+                0
+            } else {
+                replica.primary_commit_hint().0.saturating_sub(held)
+            };
+            let mut raw_acks = Vec::new();
+            replica.member_acks(&mut raw_acks);
+            let member_acks = raw_acks.into_iter().map(|(n, l)| (n, l.0)).collect();
+            sink.on_metrics(GroupPartitionMetrics {
+                partition: replica.partition(),
+                role,
+                view: replica.view(),
+                commit_lsn: commit,
+                held_lsn: held,
+                replica_lag_records,
+                member_acks,
+            });
+        }
+    }
+
+    /// Publishes replicated-memory statistics when memory acknowledgements are
+    /// configured, exposed, in a nonzero incarnation, or explicitly forced.
+    fn publish_memory<S: MemberStepSink>(
+        &mut self,
+        replica: &mut Replica,
+        now: Nanos,
+        force: bool,
+        sink: &mut S,
+    ) {
+        if !force
+            && !replica.config().memory_acks.is_on()
+            && !replica.exposed()
+            && replica.incarnation() == 0
+        {
+            return;
+        }
+        let stats = replica.memory_stats(now);
+        if stats != self.published_memory {
+            self.published_memory = stats;
+            sink.on_memory_stats(stats);
+        }
+    }
+
+    /// Updates `want_core_wait` and requests or cancels standby copies.
+    fn sync_want_core<A: App, T: Clone + Eq + Hash, H: Hooks<A>, S: MemberStepSink>(
+        &mut self,
+        replica: &Replica,
+        member: &Member<A, T, H>,
+        now: Nanos,
+        sink: &mut S,
+    ) {
+        if let Some(at) = member.wants_core(replica) {
+            let pos = sink.local_standby_pos();
+            match self.want_core_wait {
+                Some((_, prev_pos)) if pos > prev_pos => {
+                    self.want_core_wait = Some((now, pos));
+                }
+                None => {
+                    self.want_core_wait = Some((now, pos));
+                }
+                Some(_) => {}
+            }
+            if self.asked != Some(at) && self.retry_at.is_none() {
+                self.asked = Some(at);
+                sink.on_ask_core(at);
+            }
+        } else if self.want_core_wait.is_some() || self.asked.is_some() || self.retry_at.is_some() {
+            self.want_core_wait = None;
+            self.asked = None;
+            self.retry_at = None;
+            sink.on_cancel_ask_core();
+        }
+    }
+
+    fn take_due_retry(&mut self, now: Nanos) -> bool {
+        if self.retry_at.is_some_and(|at| now >= at) {
+            self.retry_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn step_want_core_wait<A: App, T: Clone + Eq + Hash, H: Hooks<A>, S: MemberStepSink>(
+        &mut self,
+        replica: &mut Replica,
+        member: &Member<A, T, H>,
+        out: &mut Vec<Output>,
+        now: Nanos,
+        sink: &S,
+    ) -> bool {
+        if let Some((since, prev_pos)) = self.want_core_wait {
+            let pos = sink.local_standby_pos();
+            let copying_ready = self
+                .retry_at
+                .is_none()
+                .then(|| member.wants_core(replica))
+                .flatten()
+                .is_some_and(|at| sink.is_copying_ready(at));
+            if pos > prev_pos || copying_ready {
+                self.want_core_wait = Some((now, pos));
+            } else if now.saturating_sub(since) >= replica.config().transfer_timeout_in_force()
+                && replica.give_up_leadership(now, out)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn step_timers_and_waits<A: App, T: Clone + Eq + Hash, H: Hooks<A>, S: MemberStepSink>(
+        &mut self,
+        replica: &mut Replica,
+        member: &Member<A, T, H>,
+        out: &mut Vec<Output>,
+        now: Nanos,
+        sink: &S,
+    ) -> (bool, bool) {
+        let retry_fired = self.take_due_retry(now);
+        let stepped_down = self.step_want_core_wait(replica, member, out, now, sink);
+        (retry_fired, stepped_down)
+    }
+
+    /// Runs the shared post-`after()` state publication bookkeeping used by
+    /// both `GroupPart::after` and `MemberDriver::after`.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_after<A: App, T: Clone + Eq + Hash, H: Hooks<A>, S: MemberStepSink>(
+        &mut self,
+        replica: &mut Replica,
+        member: &Member<A, T, H>,
+        now: Nanos,
+        tick_every: Nanos,
+        publish_force: bool,
+        sink: &mut S,
+    ) {
+        self.sync_boundaries(replica, sink);
+        let is_primary = replica.role() == Role::Primary;
+        if self.last_leads != is_primary {
+            self.last_leads = is_primary;
+            sink.on_leads(is_primary);
+        }
+        self.sync_incarnations(replica, sink);
+        self.publish_members(replica, now, tick_every, publish_force, sink);
+        self.publish_memory(replica, now, publish_force, sink);
+        if member.engine().is_none() {
+            self.had_engine = false;
+            sink.on_engine_left();
+        } else {
+            self.had_engine = true;
+        }
+        self.sync_want_core(replica, member, now, sink);
+    }
+
+    /// Promotes a primary engine from a standby copy answer using the exact
+    /// shipped retry and cancellation semantics.
+    #[allow(clippy::too_many_arguments)]
+    fn promote_copied<A: App, T: Clone + Eq + Hash, H: Hooks<A>, S: MemberStepSink>(
+        &mut self,
+        replica: &Replica,
+        member: &mut Member<A, T, H>,
+        copied: StandbyCopied<A>,
+        now: Nanos,
+        hooks: H,
+        fallback_core: impl FnOnce() -> Option<Core<A>>,
+        sink: &mut S,
+    ) -> PromoteOutcome {
+        if self.asked == Some(copied.at) {
+            self.asked = None;
+        }
+        if member.wants_core(replica) != Some(copied.at) {
+            return PromoteOutcome::Ignored;
+        }
+        let core = match copied.outcome {
+            StandbyCopyOutcome::Core(core) => *core,
+            StandbyCopyOutcome::None => match fallback_core() {
+                Some(core) => core,
+                None => {
+                    self.retry_at = Some(now.saturating_add(BUILD_RETRY_NS));
+                    return PromoteOutcome::Retry;
+                }
+            },
+            StandbyCopyOutcome::Failed(why) => return PromoteOutcome::Failed(why),
+        };
+        let had_engine = member.engine().is_some();
+        match member.promote(replica, core, hooks) {
+            Ok(true) => {
+                self.want_core_wait = None;
+                self.had_engine = true;
+                sink.on_cancel_ask_core();
+                PromoteOutcome::Promoted {
+                    disk_version: copied.disk_version,
+                }
+            }
+            Ok(false) => {
+                if had_engine {
+                    PromoteOutcome::KeptExisting {
+                        disk_version: copied.disk_version,
+                    }
+                } else {
+                    PromoteOutcome::Ignored
+                }
+            }
+            Err(_) => {
+                self.retry_at = Some(now.saturating_add(BUILD_RETRY_NS));
+                PromoteOutcome::Retry
+            }
         }
     }
 
@@ -8372,11 +9754,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> MemberDriver<A, T, H> {
         peer_cap: usize,
     ) -> Self {
         let tick_every = tick_every.max(1);
+        let boundaries = replica.committed_boundaries();
         Self {
             replica,
             member,
             out,
-            state: DriverState::new(durable_epoch, Vec::new(), Vec::new()),
+            state: DriverState::new(durable_epoch, started, boundaries, Vec::new(), Vec::new()),
             tick_every,
             next_tick: started.saturating_add(tick_every),
             peers: VecDeque::new(),
@@ -8398,14 +9781,29 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> MemberDriver<A, T, H> {
         let wall = clock.wall();
         self.member.set_time(wall);
         self.replica.set_wall(wall.0 / 1_000_000);
+        let engine_fence = self.member.engine().map(|e| e.read_only_fence().stats());
+        self.state
+            .apply_notes(&mut self.replica, &mut self.out, None, engine_fence, sink);
+        self.state.publish_fence(&self.replica, engine_fence, sink);
         self.state.sync_peer_versions(&mut self.replica, links);
-        self.state.after(
+        let summary = self.state.after(
             &mut self.replica,
             &mut self.member,
             &mut self.out,
             now,
             links,
             disk,
+            sink,
+        );
+        sink.on_log_batches(self.replica.batches().count() as u64);
+        let engine_fence = self.member.engine().map(|e| e.read_only_fence().stats());
+        self.state.publish_fence(&self.replica, engine_fence, sink);
+        self.state.finish_after(
+            &mut self.replica,
+            &self.member,
+            now,
+            self.tick_every,
+            summary.publish_force,
             sink,
         );
     }
@@ -8425,17 +9823,72 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> MemberDriver<A, T, H> {
         self.dones.push_back(done);
     }
 
-    /// Delivers a durable snapshot time note to [`Replica::snapshot_saved`] and
-    /// [`Replica::note_time`].
+    /// Delivers a durable snapshot time note via shared [`DriverState::apply_notes`].
     pub fn note_time(&mut self, lsn: Lsn, time: Timestamp, incarnations: &[(u32, Lsn, u64)]) {
         self.replica.snapshot_saved(lsn);
         self.replica.note_time(lsn, time, incarnations);
+        self.state.note_calls += 1;
+    }
+
+    /// Delivers a durable [`SnapshotNote`] through shared
+    /// [`DriverState::apply_notes`].
+    pub fn apply_note<S: MemberStepSink>(&mut self, note: SnapshotNote, sink: &mut S) {
+        let engine_fence = self.member.engine().map(|e| e.read_only_fence().stats());
+        self.state.apply_notes(
+            &mut self.replica,
+            &mut self.out,
+            Some(note),
+            engine_fence,
+            sink,
+        );
+    }
+
+    /// Returns the currently requested standby copy position, if any.
+    pub fn asked_core(&self) -> Option<Lsn> {
+        self.state.asked
+    }
+
+    /// Promotes a primary engine from a standby copy answer using the exact
+    /// shipped [`DriverState::promote_copied`] path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copied<L: PeerLinks + ?Sized, D: MemberDiskSink, S: MemberStepSink>(
+        &mut self,
+        clock: &dyn Clock,
+        copied: StandbyCopied<A>,
+        hooks: H,
+        fallback_core: impl FnOnce() -> Option<Core<A>>,
+        links: &L,
+        disk: &mut D,
+        sink: &mut S,
+    ) -> Result<bool, String> {
+        let now = clock.now();
+        match self.state.promote_copied(
+            &self.replica,
+            &mut self.member,
+            copied,
+            now,
+            hooks,
+            fallback_core,
+            sink,
+        ) {
+            PromoteOutcome::Promoted { .. } => {
+                self.after(clock, links, disk, sink);
+                Ok(true)
+            }
+            PromoteOutcome::KeptExisting { .. } => {
+                self.after(clock, links, disk, sink);
+                Ok(false)
+            }
+            PromoteOutcome::Retry | PromoteOutcome::Ignored => Ok(false),
+            PromoteOutcome::Failed(why) => Err(why),
+        }
     }
 
     /// Executes one full shipped driver turn matching `GroupPart::turn`:
     /// reads time from `clock`, drains queued FIFO disk reports (pairing
-    /// superblock group-area epochs), drains queued FIFO peer messages, and
-    /// fires [`Replica::tick`] when `clock.now() >= next_tick`.
+    /// superblock group-area epochs and syncing wire caps), drains queued FIFO
+    /// peer messages, fires [`Replica::tick`] when due, and steps retry/wait
+    /// timers.
     pub fn step<L: PeerLinks + ?Sized, D: MemberDiskSink, S: MemberStepSink>(
         &mut self,
         clock: &dyn Clock,
@@ -8447,19 +9900,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> MemberDriver<A, T, H> {
         let wall = clock.wall();
         self.member.set_time(wall);
         self.replica.set_wall(wall.0 / 1_000_000);
+        let engine_fence = self.member.engine().map(|e| e.read_only_fence().stats());
+        self.state
+            .apply_notes(&mut self.replica, &mut self.out, None, engine_fence, sink);
         let mut worked = false;
         while let Some(done) = self.dones.pop_front() {
-            self.state.note_disk_done(&done);
-            self.replica.disk_done(now, done, &mut self.out);
-            self.state.after(
-                &mut self.replica,
-                &mut self.member,
-                &mut self.out,
-                now,
-                links,
-                disk,
-                sink,
-            );
+            self.state
+                .handle_disk_done(&mut self.replica, &mut self.out, now, done, links);
+            self.after(clock, links, disk, sink);
             worked = true;
         }
         while let Some((version, message)) = self.peers.pop_front() {
@@ -8468,31 +9916,27 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> MemberDriver<A, T, H> {
                     sink.on_peer_store(from, store);
                 });
             self.replica.receive(now, message, &mut self.out);
-            self.state.after(
-                &mut self.replica,
-                &mut self.member,
-                &mut self.out,
-                now,
-                links,
-                disk,
-                sink,
-            );
+            self.after(clock, links, disk, sink);
             worked = true;
         }
         if now >= self.next_tick {
             self.next_tick = now.saturating_add(self.tick_every);
-            self.state.sync_peer_versions(&mut self.replica, links);
+            self.state
+                .sync_peer_versions_and_caps(&mut self.replica, links, &mut self.out);
             self.replica.tick(now, &mut self.out);
-            self.state.after(
-                &mut self.replica,
-                &mut self.member,
-                &mut self.out,
-                now,
-                links,
-                disk,
-                sink,
-            );
+            self.after(clock, links, disk, sink);
             worked = true;
+        }
+        let (retry_fired, stepped_down) = self.state.step_timers_and_waits(
+            &mut self.replica,
+            &self.member,
+            &mut self.out,
+            now,
+            sink,
+        );
+        if retry_fired || stepped_down {
+            self.after(clock, links, disk, sink);
+            worked |= stepped_down;
         }
         worked
     }
@@ -8526,16 +9970,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> MemberDriver<A, T, H> {
             |w| w,
             sink,
         );
+        sink.on_log_batches(self.replica.batches().count() as u64);
         if !self.out.is_empty() {
-            self.state.after(
-                &mut self.replica,
-                &mut self.member,
-                &mut self.out,
-                now,
-                links,
-                disk,
-                sink,
-            );
+            self.after(clock, links, disk, sink);
         }
     }
 
@@ -8554,13 +9991,24 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> MemberDriver<A, T, H> {
         let wall = clock.wall();
         self.member.set_time(wall);
         self.replica.set_wall(wall.0 / 1_000_000);
-        self.state.after(
+        let summary = self.state.after(
             &mut self.replica,
             &mut self.member,
             &mut self.out,
             now,
             links,
             disk,
+            sink,
+        );
+        sink.on_log_batches(self.replica.batches().count() as u64);
+        let engine_fence = self.member.engine().map(|e| e.read_only_fence().stats());
+        self.state.publish_fence(&self.replica, engine_fence, sink);
+        self.state.finish_after(
+            &mut self.replica,
+            &self.member,
+            now,
+            self.tick_every,
+            summary.publish_force,
             sink,
         );
     }
@@ -8647,12 +10095,14 @@ struct PartStepSink<'a, A: App> {
     inbox: &'a GroupInbox<A>,
     links: &'a dyn PeerLinks,
     address_book: &'a AddressBook,
+    published_node: &'a PublishedNode,
     sink_lead: &'a Option<SinkLead>,
     archive: &'a Option<Arc<ArchivePartHandle>>,
     transfer: &'a Option<Arc<PartitionTransferHandle>>,
     last_commit: &'a mut Lsn,
     last_commit_at: &'a mut Nanos,
     learner_move: &'a mut Option<LearnerMoveInfo>,
+    prev_pub_sig: Option<PubSig>,
 }
 
 impl<A: App> MemberStepSink for PartStepSink<'_, A> {
@@ -8819,6 +10269,172 @@ impl<A: App> MemberStepSink for PartStepSink<'_, A> {
     fn on_replay_low_water(&mut self, lsn: Lsn) {
         self.inbox.set_replay_low_water(lsn);
     }
+
+    #[inline]
+    fn local_standby_pos(&self) -> Lsn {
+        self.inbox
+            .standby_applied()
+            .max(self.inbox.installed())
+            .max(self.inbox.newest())
+    }
+
+    #[inline]
+    fn is_copying_ready(&self, at: Lsn) -> bool {
+        self.inbox.is_duplicating_or_ready_to_copy(at)
+    }
+
+    #[inline]
+    fn on_ask_core(&mut self, at: Lsn) {
+        self.inbox.ask(at);
+        if let Some(follower) = self.shared.parts[self.id as usize].catch_up.follower.get() {
+            follower.unpark();
+        }
+    }
+
+    #[inline]
+    fn on_cancel_ask_core(&mut self) {
+        self.inbox.cancel_ask();
+    }
+
+    #[inline]
+    fn own_addresses(&self) -> Vec<MemberAddress> {
+        self.published_node.own_addresses()
+    }
+
+    #[inline]
+    fn learner_move(&self) -> Option<LearnerMoveInfo> {
+        *self.learner_move
+    }
+
+    #[inline]
+    fn on_time_note(&mut self, note: GroupTimeNote) {
+        self.inbox.publish_note(note);
+    }
+
+    #[inline]
+    fn on_read_only_fence(&mut self, fence: ReadOnlyFence) {
+        self.shared.parts[self.id as usize].fence.publish(&fence);
+    }
+
+    #[inline]
+    fn on_log_batches(&mut self, count: u64) {
+        self.inbox.set_log_batches(count);
+    }
+
+    #[inline]
+    fn on_boundaries(&mut self, boundaries: Vec<(u32, Lsn, u64)>) {
+        self.inbox.publish_boundaries(boundaries);
+        if let Some(follower) = self.shared.parts[self.id as usize].catch_up.follower.get() {
+            follower.unpark();
+        }
+    }
+
+    #[inline]
+    fn on_incarnation_changes(&mut self, changes: &[IncarnationChange]) {
+        self.inbox.record_incarnation_changes(changes);
+    }
+
+    #[inline]
+    fn on_leads(&mut self, is_primary: bool) {
+        let me = &self.shared.parts[self.id as usize];
+        if me.leads.load(Ordering::Relaxed) != is_primary {
+            me.leads.store(is_primary, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn on_positions(
+        &mut self,
+        commit: u64,
+        readable: u64,
+        held: u64,
+        without_primary_since_ns: Option<Nanos>,
+    ) {
+        self.published_node
+            .set_positions(self.id, commit, readable, held);
+        self.inbox
+            .set_without_primary_since_ns(without_primary_since_ns);
+    }
+
+    #[inline]
+    fn on_active_members(&mut self, active: ActiveMembers) {
+        let sig = PubSig {
+            epoch: active.info.record.epoch,
+            durable_epoch: active.durable_epoch,
+            durable_log_view: active.info.durable_log_view,
+            settling: active.info.settling,
+            stint: active.info.stint,
+            member_role: active.info.role,
+            consensus_role: active.consensus_role,
+            view: active.view,
+            leader: active.leader,
+            has_pending: active.info.pending.is_some(),
+            pending_handed_out: active.info.pending.as_ref().is_some_and(|p| p.handed_out),
+            pending_holding: active.info.pending.as_ref().is_some_and(|p| p.holding),
+            has_open_entry: active.info.open_entry.is_some(),
+            has_learner_move: active.learner_move.is_some(),
+            wait_reason: active.info.wait_reason,
+        };
+        if let Some(prev) = self.prev_pub_sig.replace(sig)
+            && self.shared.event_sink.is_some()
+        {
+            let role_str = role_name(active.consensus_role);
+            let leader = active.leader.map(u64::from);
+            if prev.view != active.view {
+                self.shared.emit_event(
+                    EventLevel::Info,
+                    Some(self.id),
+                    EventKind::ViewChanged {
+                        epoch: active.info.record.epoch,
+                        old_view: prev.view,
+                        new_view: active.view,
+                        role: role_str,
+                        leader,
+                    },
+                );
+            }
+            if prev.consensus_role != active.consensus_role {
+                self.shared.emit_event(
+                    EventLevel::Info,
+                    Some(self.id),
+                    EventKind::RoleChanged {
+                        epoch: active.info.record.epoch,
+                        view: active.view,
+                        old_role: role_name(prev.consensus_role),
+                        new_role: role_str,
+                        leader,
+                    },
+                );
+            }
+            if prev.epoch != active.info.record.epoch || prev.durable_epoch != active.durable_epoch
+            {
+                self.shared.emit_event(
+                    EventLevel::Info,
+                    Some(self.id),
+                    EventKind::EpochChanged {
+                        old_epoch: prev.epoch,
+                        new_epoch: active.info.record.epoch,
+                        durable_epoch: active.durable_epoch.unwrap_or(0),
+                        view: active.view,
+                        role: role_str,
+                        leader,
+                    },
+                );
+            }
+        }
+        self.published_node
+            .set_slot(self.id, PartitionSlotState::Active(Box::new(active)));
+    }
+
+    #[inline]
+    fn on_metrics(&mut self, metrics: GroupPartitionMetrics) {
+        self.inbox.set_metrics(Some(metrics));
+    }
+
+    #[inline]
+    fn on_memory_stats(&mut self, stats: MemoryStats) {
+        self.inbox.publish_memory_stats(stats);
+    }
 }
 
 /// The thread of one partition that is a replica of its group.
@@ -8852,14 +10468,6 @@ struct GroupPart<A: App, H: Hooks<A>> {
     out: Vec<Output>,
     tick_every: Nanos,
     next_tick: Nanos,
-    /// Where the follower was last asked for a copy of the standby.
-    asked: Option<Lsn>,
-    /// When an engine that could not be built is asked for again.
-    retry_at: Option<Instant>,
-    /// `(last_progress_at, last_standby_pos)` while this primary is waiting for
-    /// a standby copy so it steps down if its standby makes no progress within
-    /// `transfer_timeout`.
-    want_core_wait: Option<(Nanos, Lsn)>,
     peers: VecDeque<(u16, Message)>,
     dones: VecDeque<(DiskDone, Instant)>,
     snap_dones: VecDeque<SnapDone>,
@@ -8891,10 +10499,6 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// Shared leadership handle updated on role transitions when this
     /// partition has any [`SinkMode::LeaderOnly`] sink.
     sink_lead: Option<SinkLead>,
-    /// Number of [`Replica::note_time`] calls delivered on this thread.
-    note_calls: u64,
-    /// Last `unnoted_base` counter value published to `inbox`.
-    last_unnoted: u64,
     /// Latest timestamp a staged-blob sweep removed blobs before at open; no
     /// record is stamped earlier than this.
     swept: Timestamp,
@@ -8905,7 +10509,8 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// was appended.
     last_commit_at: Nanos,
     /// Shared shipped member driver state (send batching, FIFO disk pairing,
-    /// peer-version tracking, blob control sync, and `replay_low_water`).
+    /// peer-version tracking, blob control sync, `replay_low_water`, timers,
+    /// notes, publication, and standby-copy waits).
     driver: DriverState,
     /// Replication group identity, retained when transitioning to the empty-slot
     /// loop so retired peer notices carry the cluster id without a `Replica`.
@@ -8916,19 +10521,9 @@ struct GroupPart<A: App, H: Hooks<A>> {
     published_node: Arc<PublishedNode>,
     /// Durable learner move metadata when this replica is a learner.
     learner_move: Option<LearnerMoveInfo>,
-    /// Compact signature of the last structural membership snapshot published.
-    last_pub_sig: Option<PubSig>,
-    /// Monotonic time of the last periodic progress snapshot publication.
-    last_pub_tick: Nanos,
     /// Partition default promise for commands from capable clients that leave
     /// the promise bit clear.
     default_promise: Promise,
-    /// Last replicated-memory snapshot published to `inbox`.
-    published_memory: MemoryStats,
-    /// Number of entries in `Replica::incarnation_changes()` already logged and counted.
-    logged_incarnations: usize,
-    /// Last committed incarnation boundary list published to `inbox`.
-    last_committed_boundaries: Vec<(u32, Lsn, u64)>,
     /// Optional lightweight handle to this partition's background archive worker.
     archive: Option<Arc<ArchivePartHandle>>,
     /// Optional per-partition disk checkpoint transfer handle.
@@ -9280,9 +10875,6 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             out,
             tick_every,
             next_tick: started.saturating_add(tick_every),
-            asked: None,
-            retry_at: None,
-            want_core_wait: None,
             peers: self.peers,
             dones: self.dones,
             snap_dones: VecDeque::new(),
@@ -9298,22 +10890,21 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             fence: FenceSide::default(),
             tables: go.tables.map(|t| *t),
             sink_lead: go.sink_lead,
-            note_calls: 0,
-            last_unnoted: 0,
             swept: self.swept,
             last_commit,
             last_commit_at: started,
-            driver: DriverState::new(durable_epoch, self.send_queue, self.send_batch),
+            driver: DriverState::new(
+                durable_epoch,
+                started,
+                last_committed_boundaries,
+                self.send_queue,
+                self.send_batch,
+            ),
             cluster_id: self.cluster_id,
             address_book: self.address_book,
             published_node: self.published_node,
             learner_move,
-            last_pub_sig: None,
-            last_pub_tick: started,
             default_promise,
-            published_memory: MemoryStats::default(),
-            logged_incarnations: 0,
-            last_committed_boundaries,
             archive: go.archive,
             transfer: self.transfer,
             gossip: self.gossip,
@@ -9608,19 +11199,16 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
 }
 
 /// Builds the [`RefusalCode::NotLeader`] refusal for an unheld or retired
-/// partition slot, preferring the durable retired successor [`GroupRecord`]'s
-/// committed client addresses whenever gossip does not hold a strictly newer
-/// epoch.
-fn unheld_slot_refusal(
+/// partition slot from a durable retired [`GroupRecord`] and the current
+/// gossip refusal, preferring the retired successor record whenever gossip
+/// does not hold a strictly newer epoch.
+#[doc(hidden)]
+pub fn retired_refusal_with_gossip(
     partition: PartitionId,
-    retired: Option<&GroupArea>,
-    gossip: &GroupGossip,
+    retired_record: &GroupRecord,
+    gossip_refusal: Refusal,
 ) -> Refusal {
-    let gossip_refusal = gossip.refusal_for_unheld(partition);
-    let Some(area) = retired else {
-        return gossip_refusal;
-    };
-    let retired_epoch = u64::from(area.record.epoch);
+    let retired_epoch = u64::from(retired_record.epoch);
     if gossip_refusal
         .route
         .as_deref()
@@ -9629,7 +11217,7 @@ fn unheld_slot_refusal(
     {
         return gossip_refusal;
     }
-    let record = &area.record;
+    let record = retired_record;
     let same_epoch_gossip = gossip_refusal
         .route
         .as_deref()
@@ -9673,6 +11261,18 @@ fn unheld_slot_refusal(
     Refusal::not_leader(leader, "this node retired from the partition")
         .with_partition(partition)
         .with_route(route)
+}
+
+fn unheld_slot_refusal(
+    partition: PartitionId,
+    retired: Option<&GroupArea>,
+    gossip: &GroupGossip,
+) -> Refusal {
+    let gossip_refusal = gossip.refusal_for_unheld(partition);
+    match retired {
+        Some(area) => retired_refusal_with_gossip(partition, &area.record, gossip_refusal),
+        None => gossip_refusal,
+    }
 }
 
 /// Drives a partition slot's thread across alternating active [`GroupPart`]
@@ -10117,176 +11717,45 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
     }
 
-    fn build_active_members(&self) -> ActiveMembers {
-        let info = self.replica.members();
-        let leader = self.replica.leader();
-        let leader_admin = leader.and_then(|node| {
-            info.record
-                .members
-                .address_of(node, AddressUse::Admin)
-                .map(str::to_string)
-        });
-        let learner_move = if info.role == MemberRole::Learner {
-            self.learner_move
-        } else {
-            None
+    fn build_active_members(&mut self) -> ActiveMembers {
+        let sink = PartStepSink {
+            id: self.id,
+            shared: &self.shared,
+            inbox: &self.inbox,
+            links: &*self.links,
+            address_book: &self.address_book,
+            published_node: &self.published_node,
+            sink_lead: &self.sink_lead,
+            archive: &self.archive,
+            transfer: &self.transfer,
+            last_commit: &mut self.last_commit,
+            last_commit_at: &mut self.last_commit_at,
+            learner_move: &mut self.learner_move,
+            prev_pub_sig: self.driver.last_pub_sig,
         };
-        ActiveMembers {
-            info,
-            durable_epoch: self.driver.durable_epoch,
-            consensus_role: self.replica.role(),
-            view: self.replica.view(),
-            leader,
-            leader_admin,
-            learner_move,
-            commit: self.replica.commit().0,
-            readable: self.replica.readable().0,
-            held: self.replica.held().0,
-            addresses: self.published_node.own_addresses(),
-            views_live: true,
-            skipped_views: Vec::new(),
-            sinks_live: true,
-        }
+        self.driver.build_active_members(&self.replica, &sink)
     }
 
     fn publish_members(&mut self, force: bool) {
-        let commit = self.replica.commit().0;
-        let readable = self.replica.readable().0;
-        let held = self.replica.held().0;
-        self.published_node
-            .set_positions(self.id, commit, readable, held);
-        self.inbox
-            .set_without_primary_since_ns(self.replica.without_primary_since());
         let now = self.now();
-        let metrics_tick = now.saturating_sub(self.last_pub_tick) >= self.tick_every.max(MIN_TICK);
-        let info_preview = if force {
-            Some(self.build_active_members())
-        } else {
-            // Fast path: avoid allocating MembersInfo on hot command turns when
-            // no membership transition, role change, or pending change exists.
-            let has_active_change = self
-                .last_pub_sig
-                .is_some_and(|s| s.has_pending || s.has_open_entry);
-            let tick_due = has_active_change && metrics_tick;
-            let quick_changed = self.last_pub_sig.is_none_or(|prev| {
-                prev.epoch != self.replica.epoch()
-                    || prev.durable_epoch != self.driver.durable_epoch
-                    || prev.durable_log_view != self.replica.durable_log_view()
-                    || prev.settling
-                        != (self.replica.is_crossing() || self.replica.is_loading_open_entry())
-                    || prev.stint != self.replica.stint()
-                    || prev.member_role != self.replica.member_role()
-                    || prev.consensus_role != self.replica.role()
-                    || prev.view != self.replica.view()
-                    || prev.leader != self.replica.leader()
-                    || prev.has_learner_move != self.learner_move.is_some()
-            });
-            if quick_changed || tick_due {
-                Some(self.build_active_members())
-            } else {
-                None
-            }
+        let prev_pub_sig = self.driver.last_pub_sig;
+        let mut sink = PartStepSink {
+            id: self.id,
+            shared: &self.shared,
+            inbox: &self.inbox,
+            links: &*self.links,
+            address_book: &self.address_book,
+            published_node: &self.published_node,
+            sink_lead: &self.sink_lead,
+            archive: &self.archive,
+            transfer: &self.transfer,
+            last_commit: &mut self.last_commit,
+            last_commit_at: &mut self.last_commit_at,
+            learner_move: &mut self.learner_move,
+            prev_pub_sig,
         };
-        let update_metrics = info_preview.is_some() || metrics_tick;
-        if let Some(active) = info_preview {
-            let sig = PubSig {
-                epoch: active.info.record.epoch,
-                durable_epoch: active.durable_epoch,
-                durable_log_view: active.info.durable_log_view,
-                settling: active.info.settling,
-                stint: active.info.stint,
-                member_role: active.info.role,
-                consensus_role: active.consensus_role,
-                view: active.view,
-                leader: active.leader,
-                has_pending: active.info.pending.is_some(),
-                pending_handed_out: active.info.pending.as_ref().is_some_and(|p| p.handed_out),
-                pending_holding: active.info.pending.as_ref().is_some_and(|p| p.holding),
-                has_open_entry: active.info.open_entry.is_some(),
-                has_learner_move: active.learner_move.is_some(),
-                wait_reason: active.info.wait_reason,
-            };
-            let mut prev_pub_sig = self.last_pub_sig;
-            self.last_pub_sig = Some(sig);
-            if let Some(prev) = prev_pub_sig.take()
-                && self.shared.event_sink.is_some()
-            {
-                let role_str = role_name(active.consensus_role);
-                let leader = active.leader.map(u64::from);
-                if prev.view != active.view {
-                    self.shared.emit_event(
-                        EventLevel::Info,
-                        Some(self.id),
-                        EventKind::ViewChanged {
-                            epoch: active.info.record.epoch,
-                            old_view: prev.view,
-                            new_view: active.view,
-                            role: role_str,
-                            leader,
-                        },
-                    );
-                }
-                if prev.consensus_role != active.consensus_role {
-                    self.shared.emit_event(
-                        EventLevel::Info,
-                        Some(self.id),
-                        EventKind::RoleChanged {
-                            epoch: active.info.record.epoch,
-                            view: active.view,
-                            old_role: role_name(prev.consensus_role),
-                            new_role: role_str,
-                            leader,
-                        },
-                    );
-                }
-                if prev.epoch != active.info.record.epoch
-                    || prev.durable_epoch != active.durable_epoch
-                {
-                    self.shared.emit_event(
-                        EventLevel::Info,
-                        Some(self.id),
-                        EventKind::EpochChanged {
-                            old_epoch: prev.epoch,
-                            new_epoch: active.info.record.epoch,
-                            durable_epoch: active.durable_epoch.unwrap_or(0),
-                            view: active.view,
-                            role: role_str,
-                            leader,
-                        },
-                    );
-                }
-            }
-            self.last_pub_tick = now;
-            self.published_node
-                .set_slot(self.id, PartitionSlotState::Active(Box::new(active)));
-        }
-        if update_metrics {
-            self.last_pub_tick = now;
-            let role = match self.replica.role() {
-                Role::Primary => "primary",
-                Role::Backup => "backup",
-                Role::ViewChange => "view_change",
-                Role::Recovering => "recovering",
-                Role::Stopped => "stopped",
-            };
-            let replica_lag_records = if self.replica.role() == Role::Primary {
-                0
-            } else {
-                self.replica.primary_commit_hint().0.saturating_sub(held)
-            };
-            let mut raw_acks = Vec::new();
-            self.replica.member_acks(&mut raw_acks);
-            let member_acks = raw_acks.into_iter().map(|(n, l)| (n, l.0)).collect();
-            self.inbox.set_metrics(Some(GroupPartitionMetrics {
-                partition: self.id,
-                role,
-                view: self.replica.view(),
-                commit_lsn: commit,
-                held_lsn: held,
-                replica_lag_records,
-                member_acks,
-            }));
-        }
+        self.driver
+            .publish_members(&self.replica, now, self.tick_every, force, &mut sink);
     }
 
     /// Processes control requests arriving while a replica is mounted: refuses
@@ -10731,8 +12200,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             let now = self.shared.clock.wall();
             wait = wait.min(Duration::from_nanos(at.0.saturating_sub(now.0)));
         }
-        if let Some(at) = self.retry_at {
-            wait = wait.min(at.saturating_duration_since(Instant::now()));
+        if let Some(at) = self.driver.retry_at {
+            wait = wait.min(Duration::from_nanos(at.saturating_sub(now_mono)));
         }
         if self.catch_up.as_ref().is_some_and(|f| !f.is_empty()) {
             wait = wait.min(self.shared.cfg.follower_idle);
@@ -10847,30 +12316,31 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// Delivers any pending durable snapshot note to [`Replica::note_time`]
     /// and updates the published status when a note ran or `unnoted_base` moved.
     fn apply_notes(&mut self) {
-        let mut changed = false;
-        if let Some(note) = self.inbox.take_note() {
-            self.replica.snapshot_saved(note.lsn);
-            self.replica
-                .note_time(note.lsn, note.time, &note.incarnations);
-            self.replica.restore_read_only_fence(
-                note.read_only_fence.0,
-                note.read_only_fence.1,
-                &mut self.out,
-            );
-            self.publish_fence();
-            self.note_calls += 1;
-            changed = true;
-        }
-        let unnoted = self.replica.counters().unnoted_base;
-        if changed || unnoted != self.last_unnoted {
-            self.last_unnoted = unnoted;
-            self.inbox.publish_note(GroupTimeNote {
-                noted: self.replica.noted_time(),
-                base_incarnation: self.replica.base_incarnation(),
-                unnoted_base: unnoted,
-                calls: self.note_calls,
-            });
-        }
+        let note = self.inbox.take_note();
+        let engine_fence = self.member.engine().map(|e| e.read_only_fence().stats());
+        let prev_pub_sig = self.driver.last_pub_sig;
+        let mut sink = PartStepSink {
+            id: self.id,
+            shared: &self.shared,
+            inbox: &self.inbox,
+            links: &*self.links,
+            address_book: &self.address_book,
+            published_node: &self.published_node,
+            sink_lead: &self.sink_lead,
+            archive: &self.archive,
+            transfer: &self.transfer,
+            last_commit: &mut self.last_commit,
+            last_commit_at: &mut self.last_commit_at,
+            learner_move: &mut self.learner_move,
+            prev_pub_sig,
+        };
+        self.driver.apply_notes(
+            &mut self.replica,
+            &mut self.out,
+            note,
+            engine_fence,
+            &mut sink,
+        );
     }
 
     /// Reads the peer links' negotiated protocol versions and forwards any
@@ -10880,31 +12350,27 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             .sync_peer_versions_and_caps(&mut self.replica, &*self.links, &mut self.out);
     }
 
-    fn sync_incarnations(&mut self) {
-        let list = self.replica.incarnation_changes();
-        if list.len() <= self.logged_incarnations {
-            return;
-        }
-        self.inbox
-            .record_incarnation_changes(&list[self.logged_incarnations..]);
-        self.logged_incarnations = list.len();
-    }
-
     /// Publishes replicated-memory statistics when memory acknowledgements are
     /// configured, exposed, in a nonzero incarnation, or explicitly forced.
     fn publish_memory(&mut self, now: Nanos, force: bool) {
-        if !force
-            && !self.replica.config().memory_acks.is_on()
-            && !self.replica.exposed()
-            && self.replica.incarnation() == 0
-        {
-            return;
-        }
-        let stats = self.replica.memory_stats(now);
-        if stats != self.published_memory {
-            self.published_memory = stats;
-            self.inbox.publish_memory_stats(stats);
-        }
+        let prev_pub_sig = self.driver.last_pub_sig;
+        let mut sink = PartStepSink {
+            id: self.id,
+            shared: &self.shared,
+            inbox: &self.inbox,
+            links: &*self.links,
+            address_book: &self.address_book,
+            published_node: &self.published_node,
+            sink_lead: &self.sink_lead,
+            archive: &self.archive,
+            transfer: &self.transfer,
+            last_commit: &mut self.last_commit,
+            last_commit_at: &mut self.last_commit_at,
+            learner_move: &mut self.learner_move,
+            prev_pub_sig,
+        };
+        self.driver
+            .publish_memory(&mut self.replica, now, force, &mut sink);
     }
 
     /// One round of work. Returns whether there was any.
@@ -10937,13 +12403,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             worked = true;
         }
         while let Some((done, _)) = self.dones.pop_front() {
-            let prev_active_wv = self.replica.active_wire_ver();
-            self.driver.note_disk_done(&done);
-            self.replica.disk_done(now, done, &mut self.out);
-            if self.replica.active_wire_ver() != prev_active_wv {
-                self.links
-                    .set_local_wire_caps(Some(self.replica.wire_caps()));
-            }
+            self.driver
+                .handle_disk_done(&mut self.replica, &mut self.out, now, done, &*self.links);
             self.after();
             worked = true;
         }
@@ -10993,27 +12454,38 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 let _ = xfer.check_pacing_time(now);
             }
         }
-        if self.retry_at.is_some_and(|at| Instant::now() >= at) {
-            self.retry_at = None;
+        if self.driver.take_due_retry(now) {
             self.after();
         }
         self.keep(now);
-        if let Some((since, prev_pos)) = self.want_core_wait {
-            let pos = self.local_standby_pos();
-            let copying_ready = self
-                .retry_at
-                .is_none()
-                .then(|| self.member.wants_core(&self.replica))
-                .flatten()
-                .is_some_and(|at| self.inbox.is_duplicating_or_ready_to_copy(at));
-            if pos > prev_pos || copying_ready {
-                self.want_core_wait = Some((now, pos));
-            } else if now.saturating_sub(since) >= self.replica.config().transfer_timeout_in_force()
-                && self.replica.give_up_leadership(now, &mut self.out)
-            {
-                self.after();
-                worked = true;
-            }
+        let stepped_down = {
+            let prev_pub_sig = self.driver.last_pub_sig;
+            let sink = PartStepSink {
+                id: self.id,
+                shared: &self.shared,
+                inbox: &self.inbox,
+                links: &*self.links,
+                address_book: &self.address_book,
+                published_node: &self.published_node,
+                sink_lead: &self.sink_lead,
+                archive: &self.archive,
+                transfer: &self.transfer,
+                last_commit: &mut self.last_commit,
+                last_commit_at: &mut self.last_commit_at,
+                learner_move: &mut self.learner_move,
+                prev_pub_sig,
+            };
+            self.driver.step_want_core_wait(
+                &mut self.replica,
+                &self.member,
+                &mut self.out,
+                now,
+                &sink,
+            )
+        };
+        if stepped_down {
+            self.after();
+            worked = true;
         }
         // Read again for the requests: a query that a primary answers under
         // its backups' leases is answered as of this time, so the margin
@@ -11346,25 +12818,26 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
     }
 
-    fn publish_fence(&self) {
-        let rep = self.replica.read_only_fence();
-        let mut stats = rep.stats();
-        if let Some(eng) = self.member.engine() {
-            let es = eng.read_only_fence().stats();
-            stats = ReadOnlyFenceStats {
-                blocked_client_commands: stats
-                    .blocked_client_commands
-                    .saturating_add(es.blocked_client_commands),
-                blocked_namespace_mutations: stats
-                    .blocked_namespace_mutations
-                    .saturating_add(es.blocked_namespace_mutations),
-                blocked_timer_commits: stats
-                    .blocked_timer_commits
-                    .saturating_add(es.blocked_timer_commits),
-            };
-        }
-        let combined = ReadOnlyFence::from_parts(rep.current_epoch(), rep.is_fenced(), stats);
-        self.shared.parts[self.id as usize].fence.publish(&combined);
+    fn publish_fence(&mut self) {
+        let engine_fence = self.member.engine().map(|e| e.read_only_fence().stats());
+        let prev_pub_sig = self.driver.last_pub_sig;
+        let mut sink = PartStepSink {
+            id: self.id,
+            shared: &self.shared,
+            inbox: &self.inbox,
+            links: &*self.links,
+            address_book: &self.address_book,
+            published_node: &self.published_node,
+            sink_lead: &self.sink_lead,
+            archive: &self.archive,
+            transfer: &self.transfer,
+            last_commit: &mut self.last_commit,
+            last_commit_at: &mut self.last_commit_at,
+            learner_move: &mut self.learner_move,
+            prev_pub_sig,
+        };
+        self.driver
+            .publish_fence(&self.replica, engine_fence, &mut sink);
     }
 
     fn take_fence_writes(&mut self) -> bool {
@@ -11435,13 +12908,6 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         bump(&part.disk_done, self.dones.len() as u64);
     }
 
-    fn local_standby_pos(&self) -> Lsn {
-        self.inbox
-            .standby_applied()
-            .max(self.inbox.installed())
-            .max(self.inbox.newest())
-    }
-
     /// Has the log released behind the standby's snapshots: the replica
     /// learns of the newest, durable, which it can send a peer, and releases
     /// what the one before it, the views and the sinks no longer need, as
@@ -11473,18 +12939,21 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let release_allowed = !self.shared.release_hold.is_held();
         let archive = &self.archive;
         let transfer = &self.transfer;
+        let prev_pub_sig = self.driver.last_pub_sig;
         let mut sink = PartStepSink {
             id: self.id,
             shared: &self.shared,
             inbox: &self.inbox,
             links: &*self.links,
             address_book: &self.address_book,
+            published_node: &self.published_node,
             sink_lead: &self.sink_lead,
             archive,
             transfer,
             last_commit: &mut self.last_commit,
             last_commit_at: &mut self.last_commit_at,
             learner_move: &mut self.learner_move,
+            prev_pub_sig,
         };
         self.driver.keep_replica(
             &mut self.replica,
@@ -11560,18 +13029,21 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.step_erasure_gate();
         let now = self.now();
         let mut disk = DiskQueueSink(&self.disk);
+        let prev_pub_sig = self.driver.last_pub_sig;
         let mut sink = PartStepSink {
             id: self.id,
             shared: &self.shared,
             inbox: &self.inbox,
             links: &*self.links,
             address_book: &self.address_book,
+            published_node: &self.published_node,
             sink_lead: &self.sink_lead,
             archive: &self.archive,
             transfer: &self.transfer,
             last_commit: &mut self.last_commit,
             last_commit_at: &mut self.last_commit_at,
             learner_move: &mut self.learner_move,
+            prev_pub_sig,
         };
         let summary = self.driver.after(
             &mut self.replica,
@@ -11742,66 +13214,35 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             };
             arch.note_meta(role, self.archive_ctx(), self.archive_peers());
         }
-        if self.replica.incarnation() > 0 || !self.last_committed_boundaries.is_empty() {
-            let mut changed = false;
-            for entry in self.replica.committed_boundaries() {
-                match self
-                    .last_committed_boundaries
-                    .iter_mut()
-                    .find(|(j, _, _)| *j == entry.0)
-                {
-                    Some(existing) if *existing == entry => {}
-                    Some(existing) => {
-                        *existing = entry;
-                        changed = true;
-                    }
-                    None => {
-                        self.last_committed_boundaries.push(entry);
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                self.last_committed_boundaries.sort_by_key(|&(j, _, _)| j);
-                self.inbox
-                    .publish_boundaries(self.last_committed_boundaries.clone());
-                if let Some(follower) = self.shared.parts[self.id as usize].catch_up.follower.get()
-                {
-                    follower.unpark();
-                }
-            }
-        }
-        let is_primary = self.replica.role() == Role::Primary;
-        let me = &self.shared.parts[self.id as usize];
-        if me.leads.load(Ordering::Relaxed) != is_primary {
-            me.leads.store(is_primary, Ordering::Release);
-        }
-        self.sync_incarnations();
-        self.publish_members(summary.publish_force);
-        self.publish_memory(self.now(), summary.publish_force);
+        let prev_pub_sig = self.driver.last_pub_sig;
+        let mut sink = PartStepSink {
+            id: self.id,
+            shared: &self.shared,
+            inbox: &self.inbox,
+            links: &*self.links,
+            address_book: &self.address_book,
+            published_node: &self.published_node,
+            sink_lead: &self.sink_lead,
+            archive: &self.archive,
+            transfer: &self.transfer,
+            last_commit: &mut self.last_commit,
+            last_commit_at: &mut self.last_commit_at,
+            learner_move: &mut self.learner_move,
+            prev_pub_sig,
+        };
+        self.driver.finish_after(
+            &mut self.replica,
+            &self.member,
+            now,
+            self.tick_every,
+            summary.publish_force,
+            &mut sink,
+        );
         if self.member.engine().is_none() {
             self.catch_up = None;
             if let Some(tables) = &mut self.tables {
                 tables.on_leave(&mut self.member);
             }
-        }
-        if let Some(at) = self.member.wants_core(&self.replica) {
-            let pos = self.local_standby_pos();
-            match self.want_core_wait {
-                Some((_, prev_pos)) if pos > prev_pos => {
-                    self.want_core_wait = Some((now, pos));
-                }
-                None => {
-                    self.want_core_wait = Some((now, pos));
-                }
-                Some(_) => {}
-            }
-            self.want_core(at);
-        } else if self.want_core_wait.is_some() || self.asked.is_some() || self.retry_at.is_some() {
-            self.want_core_wait = None;
-            self.asked = None;
-            self.retry_at = None;
-            self.inbox.cancel_ask();
         }
     }
 
@@ -11826,82 +13267,77 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             .collect()
     }
 
-    /// The replica is the primary and ready for an engine built at `at`:
-    /// asks the follower thread for a copy of the standby there.
-    fn want_core(&mut self, at: Lsn) {
-        if self.asked == Some(at) || self.retry_at.is_some() {
-            return;
-        }
-        self.asked = Some(at);
-        self.inbox.ask(at);
-        if let Some(follower) = self.shared.parts[self.id as usize].catch_up.follower.get() {
-            follower.unpark();
-        }
-    }
-
     /// The follower answered: builds the engine from the copy, if the
     /// replica still wants one there.
-    fn copied(&mut self, copied: Copied<A>) {
-        if self.asked == Some(copied.at) {
-            self.asked = None;
+    fn copied(&mut self, copied: StandbyCopied<A>) {
+        let wants_copied = self.member.wants_core(&self.replica) == Some(copied.at);
+        if wants_copied
+            && !matches!(copied.outcome, StandbyCopyOutcome::Failed(_))
+            && (!matches!(copied.outcome, StandbyCopyOutcome::None)
+                || self.shared.app.tables().is_empty())
+            && let (Some(tables), Some(engine)) = (&mut self.tables, self.member.engine_mut())
+        {
+            tables.retire_from(engine);
         }
-        if self.member.wants_core(&self.replica) != Some(copied.at) {
-            return;
-        }
-        let core = match copied.outcome {
-            CopyOutcome::Core(core) => *core,
-            CopyOutcome::None => {
-                if !self.shared.app.tables().is_empty() {
-                    // An application with tables starts only from a copy of
-                    // its standby at the head.
-                    self.retry_at = Some(Instant::now() + BUILD_RETRY);
-                    return;
+        let now = self.now();
+        let hooks = (self.clone_hooks)(&self.hooks);
+        let shared = self.shared.clone();
+        let id = self.id;
+        let prev_pub_sig = self.driver.last_pub_sig;
+        let mut sink = PartStepSink {
+            id: self.id,
+            shared: &self.shared,
+            inbox: &self.inbox,
+            links: &*self.links,
+            address_book: &self.address_book,
+            published_node: &self.published_node,
+            sink_lead: &self.sink_lead,
+            archive: &self.archive,
+            transfer: &self.transfer,
+            last_commit: &mut self.last_commit,
+            last_commit_at: &mut self.last_commit_at,
+            learner_move: &mut self.learner_move,
+            prev_pub_sig,
+        };
+        let outcome = self.driver.promote_copied(
+            &self.replica,
+            &mut self.member,
+            copied,
+            now,
+            hooks,
+            || {
+                if !shared.app.tables().is_empty() {
+                    return None;
                 }
-                let cfg = &self.shared.cfg.engine;
-                let mut c = Core::new(
-                    self.shared.app.clone(),
-                    self.id,
-                    cfg.idem_entries,
-                    cfg.idem_bytes,
-                )
-                .with_partition_rule(self.shared.placement.rule())
-                .with_idem_legacy_max_records(cfg.effective_idem_legacy_max_records());
-                if let Some(tw_cfg) = self.shared.disk_timer_wheel {
+                let cfg = &shared.cfg.engine;
+                let mut c = Core::new(shared.app.clone(), id, cfg.idem_entries, cfg.idem_bytes)
+                    .with_partition_rule(shared.placement.rule())
+                    .with_idem_legacy_max_records(cfg.effective_idem_legacy_max_records());
+                if let Some(tw_cfg) = shared.disk_timer_wheel {
                     let factory = crate::runtime::build_timer_store_factory(
-                        self.shared.aux_root_dir.clone(),
-                        self.shared.clock.clone(),
-                        self.id,
+                        shared.aux_root_dir.clone(),
+                        shared.clock.clone(),
+                        id,
                         tw_cfg,
                     );
                     let _ = c.set_disk_timer_wheel_factory(factory);
                 }
-                if let Some(idem_cfg) = self.shared.ttl_idempotency {
+                if let Some(idem_cfg) = shared.ttl_idempotency {
                     let factory = crate::runtime::build_idem_store_factory(
-                        self.shared.aux_root_dir.clone(),
-                        self.shared.clock.clone(),
-                        self.id,
+                        shared.aux_root_dir.clone(),
+                        shared.clock.clone(),
+                        id,
                         idem_cfg,
                     );
                     let _ = c.set_ttl_idempotency_factory(factory);
                 }
-                c
-            }
-            CopyOutcome::Failed(why) => {
-                panic!("the engine could not be built from its standby: {why}");
-            }
-        };
-        if let (Some(tables), Some(engine)) = (&mut self.tables, self.member.engine_mut()) {
-            tables.retire_from(engine);
-        }
-        let had_engine = self.member.engine().is_some();
-        let hooks = (self.clone_hooks)(&self.hooks);
-        match self.member.promote(&self.replica, core, hooks) {
-            Ok(true) => {
-                self.want_core_wait = None;
-                self.inbox.cancel_ask();
-                if let (Some(ver), Some(engine)) =
-                    (copied.disk_version.clone(), self.member.engine_mut())
-                {
+                Some(c)
+            },
+            &mut sink,
+        );
+        match outcome {
+            PromoteOutcome::Promoted { disk_version } => {
+                if let (Some(ver), Some(engine)) = (disk_version, self.member.engine_mut()) {
                     let dyn_ver: Arc<dyn StateVersion> = ver;
                     if let Some(old) = engine.take_version(dyn_ver)
                         && let Some(tables) = &mut self.tables
@@ -11920,32 +13356,28 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     CatchUpFollower::new(readers).with_partition_rule(self.shared.placement.rule()),
                 );
                 if self.tables.is_some() {
-                    // Take the copy's initial version before this turn's
-                    // intake so the first command can read directly from memory.
                     self.after();
                 }
                 self.publish();
             }
-            Ok(false) => {
-                if had_engine {
-                    if let (Some(ver), Some(engine)) =
-                        (copied.disk_version.clone(), self.member.engine_mut())
+            PromoteOutcome::KeptExisting { disk_version } => {
+                if let (Some(ver), Some(engine)) = (disk_version, self.member.engine_mut()) {
+                    let dyn_ver: Arc<dyn StateVersion> = ver;
+                    if let Some(old) = engine.take_version(dyn_ver)
+                        && let Some(tables) = &mut self.tables
                     {
-                        let dyn_ver: Arc<dyn StateVersion> = ver;
-                        if let Some(old) = engine.take_version(dyn_ver)
-                            && let Some(tables) = &mut self.tables
-                        {
-                            tables.retire(old);
-                        }
-                    }
-                    if self.tables.is_some() {
-                        self.after();
-                        self.publish();
+                        tables.retire(old);
                     }
                 }
+                if self.tables.is_some() {
+                    self.after();
+                    self.publish();
+                }
             }
-            // A batch it replays is damaged and being repaired, for one.
-            Err(_) => self.retry_at = Some(Instant::now() + BUILD_RETRY),
+            PromoteOutcome::Retry | PromoteOutcome::Ignored => {}
+            PromoteOutcome::Failed(why) => {
+                panic!("the engine could not be built from its standby: {why}");
+            }
         }
     }
 
@@ -12649,7 +14081,11 @@ fn seed(me: u16, partition: PartitionId) -> u64 {
     now ^ (u64::from(me) << 48) ^ (u64::from(partition) << 16) ^ 0x5bd1_e995
 }
 
-fn scan_boot_fence_records(
+/// Scans committed and prepared records in `base.next()..=replica.readable()`
+/// via `open` so `replica.read_only_fence` and `pending_fences` reflect on-disk
+/// fence records immediately after boot.
+#[doc(hidden)]
+pub fn boot_scan_replica_records(
     replica: &mut Replica,
     open: &OpenReader,
     base: Lsn,
@@ -12685,6 +14121,15 @@ fn scan_boot_fence_records(
             }
         }
     }
+}
+
+fn scan_boot_fence_records(
+    replica: &mut Replica,
+    open: &OpenReader,
+    base: Lsn,
+    out: &mut Vec<Output>,
+) {
+    boot_scan_replica_records(replica, open, base, out);
 }
 
 /// What the builder hands over to start a runtime as a replica of a group.
@@ -13506,28 +14951,69 @@ struct BuiltLiveFollowers<A: App> {
     erasure_gate: Option<crate::erasure::RuntimeErasureGate>,
 }
 
-struct ActiveBoot {
-    store: ReplicaLogStore,
-    boot: Boot,
-    boot_incarnations: Vec<FoundIncarnation>,
-    snapshots: Option<Arc<dyn Dir>>,
-    has_batches: bool,
-    initial_batches: u64,
-    durable_epoch: Option<u32>,
-    learner_move: Option<LearnerMoveInfo>,
-    boot_area: Option<GroupArea>,
+/// Active store opened by [`boot_partition_store`].
+#[doc(hidden)]
+pub struct ActiveBoot {
+    /// Opened replica log store.
+    pub store: ReplicaLogStore,
+    /// Boot metadata passed to `Replica::new_with_incarnations`.
+    pub boot: Boot,
+    /// Incarnation-marked batches found above `base`.
+    pub boot_incarnations: Vec<FoundIncarnation>,
+    /// Snapshot directory attached when snapshots are enabled.
+    pub snapshots: Option<Arc<dyn Dir>>,
+    /// Whether any batch was found on disk.
+    pub has_batches: bool,
+    /// Number of batches found on disk at boot.
+    pub initial_batches: u64,
+    /// Durable membership epoch recorded in the superblock.
+    pub durable_epoch: Option<u32>,
+    /// Durable learner move metadata when booting as a learner.
+    pub learner_move: Option<LearnerMoveInfo>,
+    /// Decoded superblock group area, if present.
+    pub boot_area: Option<GroupArea>,
 }
 
-enum BootedStore {
+/// Outcome of [`boot_partition_store`].
+#[doc(hidden)]
+pub enum BootedStore {
+    /// Active partition store ready to start.
     Active(Box<ActiveBoot>),
-    Retired { area: GroupArea, forgotten: bool },
+    /// Partition superblock marks this replica as retired.
+    Retired {
+        /// Durable retired group area.
+        area: GroupArea,
+        /// Whether log and snapshot directories are already empty.
+        forgotten: bool,
+    },
 }
 
 /// Formats (when permitted and unformatted) and boots a partition's replica
 /// log store ([`BatchStore`] or [`SegmentStore`]), auto-detecting existing
 /// directories from their superblock and identifying superblocks whose group
 /// area marks the replica as `Retired` without starting its threads.
-fn boot_partition_store(
+#[doc(hidden)]
+pub fn boot_partition_store(
+    partition: PartitionId,
+    group: &GroupConfig,
+    dirs: &crate::storage::ReplicaDirs,
+    snapshot_every: u64,
+    may_format: bool,
+    use_disk_state: bool,
+) -> Result<BootedStore, RuntimeError> {
+    let tally = Arc::new(AtomicDiskStats::default());
+    boot_partition_store_counted(
+        partition,
+        group,
+        dirs,
+        snapshot_every,
+        may_format,
+        use_disk_state,
+        &tally,
+    )
+}
+
+fn boot_partition_store_counted(
     partition: PartitionId,
     group: &GroupConfig,
     dirs: &crate::storage::ReplicaDirs,
@@ -13671,10 +15157,14 @@ fn boot_partition_store(
                 shape
             }
             None => {
-                // The size is checked before a secret is drawn and recorded.
-                group.segment_shape(partition, &*log_dir, LogSecret::PUBLIC)?;
-                let secret = group.segment_secret_at_start(partition, dirs)?;
-                group.segment_shape(partition, &*log_dir, secret)?
+                if let Some(shape) = group.segment.shape_override {
+                    shape
+                } else {
+                    // The size is checked before a secret is drawn and recorded.
+                    group.segment_shape(partition, &*log_dir, LogSecret::PUBLIC)?;
+                    let secret = group.segment_secret_at_start(partition, dirs)?;
+                    group.segment_shape(partition, &*log_dir, secret)?
+                }
             }
         };
         let seg_cfg = group.segment_config();
@@ -14630,7 +16120,7 @@ impl<A: App> GroupControl<A> {
             Some((inbox, _)) => inbox.disk_tally(),
             None => Arc::new(AtomicDiskStats::default()),
         };
-        let active = match boot_partition_store(
+        let active = match boot_partition_store_counted(
             partition,
             &self.group,
             &dirs,
@@ -17871,7 +19361,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             // the readers of the log and the standby run on other threads, so
             // they stay off the partition's pinned processor.
             let tally = Arc::new(AtomicDiskStats::default());
-            let active_boot = match boot_partition_store(
+            let active_boot = match boot_partition_store_counted(
                 partition,
                 eff_group,
                 &dirs,
@@ -18147,9 +19637,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                                 // The replica did what its start asked for as it was
                                 // made: its first tick is one interval later.
                                 next_tick: started.saturating_add(tick_every),
-                                asked: None,
-                                retry_at: None,
-                                want_core_wait: None,
                                 peers: VecDeque::new(),
                                 dones: VecDeque::new(),
                                 snap_dones: VecDeque::new(),
@@ -18165,22 +19652,21 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                                 fence: FenceSide::default(),
                                 tables: tables.map(|t| *t),
                                 sink_lead,
-                                note_calls: 0,
-                                last_unnoted: 0,
                                 swept,
                                 last_commit,
                                 last_commit_at: started,
-                                driver: DriverState::new(durable_epoch, Vec::new(), Vec::new()),
+                                driver: DriverState::new(
+                                    durable_epoch,
+                                    started,
+                                    last_committed_boundaries,
+                                    Vec::new(),
+                                    Vec::new(),
+                                ),
                                 cluster_id,
                                 address_book: address_book_for_part,
                                 published_node: published_for_part,
                                 learner_move,
-                                last_pub_sig: None,
-                                last_pub_tick: started,
                                 default_promise,
-                                published_memory: MemoryStats::default(),
-                                logged_incarnations: 0,
-                                last_committed_boundaries,
                                 archive,
                                 transfer,
                                 gossip,
@@ -18789,7 +20275,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let seeded_own_entries: Vec<PlacementEntry> = own_boot_entries
         .iter()
         .filter_map(|(p, record, view, leader)| {
-            record_to_placement_entry(*p, record, *view, *leader, &address_book, &published_node)
+            record_to_placement_entry_for(
+                *p,
+                record,
+                *view,
+                *leader,
+                &address_book,
+                &published_node,
+            )
         })
         .collect();
     let gossip = GroupGossip::open(
@@ -19248,9 +20741,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     // The replica did what its start asked for as it was made: its
                     // first tick is one interval later.
                     next_tick: u.started.saturating_add(u.tick_every),
-                    asked: None,
-                    retry_at: None,
-                    want_core_wait: None,
                     peers: VecDeque::new(),
                     dones: VecDeque::new(),
                     snap_dones: VecDeque::new(),
@@ -19266,22 +20756,21 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     fence: FenceSide::default(),
                     tables: part_tables,
                     sink_lead,
-                    note_calls: 0,
-                    last_unnoted: 0,
                     swept,
                     last_commit,
                     last_commit_at: u.started,
-                    driver: DriverState::new(u.durable_epoch, Vec::new(), Vec::new()),
+                    driver: DriverState::new(
+                        u.durable_epoch,
+                        u.started,
+                        last_committed_boundaries,
+                        Vec::new(),
+                        Vec::new(),
+                    ),
                     cluster_id: group.cluster_id,
                     address_book: address_book.clone(),
                     published_node: published_node.clone(),
                     learner_move: u.learner_move,
-                    last_pub_sig: None,
-                    last_pub_tick: u.started,
                     default_promise: group.default_promise,
-                    published_memory: MemoryStats::default(),
-                    logged_incarnations: 0,
-                    last_committed_boundaries,
                     archive,
                     transfer,
                     gossip: gossip.clone(),
@@ -19454,6 +20943,389 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     Ok(runtime)
 }
 
+/// Shared result of syncing a group standby against committed incarnation
+/// boundaries.
+pub(crate) struct StandbyBoundaryOutcome {
+    pub(crate) changed: bool,
+    pub(crate) discards: usize,
+    pub(crate) new_newest: Lsn,
+    pub(crate) need_peer: bool,
+    pub(crate) note: Option<SnapshotNote>,
+}
+
+/// Shared result of restarting a group standby after a peer snapshot install.
+pub(crate) struct StandbyInstallOutcome {
+    pub(crate) started: bool,
+    #[allow(dead_code)]
+    pub(crate) new_newest: Lsn,
+    pub(crate) need_peer: bool,
+    pub(crate) note: Option<SnapshotNote>,
+}
+
+pub(crate) fn standby_note_of<A: App>(lsn: Lsn, standby: &Standby<A>) -> Option<SnapshotNote> {
+    if lsn == Lsn::ZERO {
+        return None;
+    }
+    let core = standby.core();
+    let rof = core.read_only_fence();
+    Some(SnapshotNote {
+        lsn,
+        time: core.at(),
+        incarnations: core.incarnations().to_vec(),
+        read_only_fence: (rof.current_epoch(), rof.is_fenced()),
+    })
+}
+
+pub(crate) fn standby_sync_boundaries_shared<A: App>(
+    start: &StandbyStart<A>,
+    standby_slot: &mut Option<Standby<A>>,
+    chosen: &[(u32, Lsn, u64)],
+    restarted: &mut Lsn,
+    restart_failed: &mut Lsn,
+    before_restart: impl FnOnce(),
+) -> Result<StandbyBoundaryOutcome, EngineError> {
+    if chosen.is_empty() {
+        return Ok(StandbyBoundaryOutcome {
+            changed: false,
+            discards: 0,
+            new_newest: Lsn::ZERO,
+            need_peer: false,
+            note: None,
+        });
+    }
+    let pruned = start.prune_stale_snapshots(chosen)?;
+    let mem_refusal = standby_slot
+        .as_mut()
+        .and_then(|standby| standby.discard_if_past_boundary(chosen));
+    if pruned.is_empty() && mem_refusal.is_none() {
+        return Ok(StandbyBoundaryOutcome {
+            changed: false,
+            discards: 0,
+            new_newest: Lsn::ZERO,
+            need_peer: false,
+            note: None,
+        });
+    }
+    let discards = if pruned.is_empty() { 1 } else { pruned.len() };
+    before_restart();
+    let base = Lsn(start.first().0.saturating_sub(1));
+    let standby = start.restart(standby_slot)?;
+    let new_newest = standby.newest();
+    let need_peer = base > Lsn::ZERO && new_newest < base;
+    let note = standby_note_of(new_newest, &standby);
+    *restarted = (*restarted).min(new_newest);
+    *restart_failed = (*restart_failed).min(new_newest);
+    *standby_slot = Some(standby);
+    Ok(StandbyBoundaryOutcome {
+        changed: true,
+        discards,
+        new_newest,
+        need_peer,
+        note,
+    })
+}
+
+pub(crate) fn standby_sync_installed_shared<A: App>(
+    start: &StandbyStart<A>,
+    standby_slot: &mut Option<Standby<A>>,
+    installed: Lsn,
+    restarted: &mut Lsn,
+    restart_failed: &mut Lsn,
+) -> Result<StandbyInstallOutcome, EngineError> {
+    if installed <= *restarted {
+        return Ok(StandbyInstallOutcome {
+            started: false,
+            new_newest: Lsn::ZERO,
+            need_peer: false,
+            note: None,
+        });
+    }
+    let standby = start.restart(standby_slot)?;
+    let base = Lsn(start.first().0.saturating_sub(1));
+    let new_newest = standby.newest();
+    let (need_peer, note) = if new_newest > Lsn::ZERO && new_newest >= base {
+        let note = standby_note_of(new_newest, &standby);
+        *restarted = installed;
+        (false, note)
+    } else if base > Lsn::ZERO && new_newest < base {
+        *restarted = Lsn::ZERO;
+        *restart_failed = Lsn::ZERO;
+        (true, None)
+    } else {
+        *restarted = installed;
+        (false, None)
+    };
+    *standby_slot = Some(standby);
+    Ok(StandbyInstallOutcome {
+        started: true,
+        new_newest,
+        need_peer,
+        note,
+    })
+}
+
+pub(crate) fn standby_answer_copy_shared<A: App>(
+    standby: Option<&mut Standby<A>>,
+    has_tables: bool,
+    at: Lsn,
+    chosen_boundaries: &[(u32, Lsn, u64)],
+    max_steps: usize,
+    mut on_duplicating: impl FnMut(bool),
+    mut on_tables_version: impl FnMut(Arc<dyn StateVersion>),
+) -> (Option<StandbyCopyOutcome<A>>, bool) {
+    let mut moved = false;
+    let outcome = match standby {
+        None if has_tables => StandbyCopyOutcome::Failed(
+            "the standby of an application with tables is no longer running".to_string(),
+        ),
+        None => StandbyCopyOutcome::None,
+        Some(standby) => {
+            if !chosen_boundaries.is_empty()
+                && standby
+                    .core()
+                    .check_snapshot_against(chosen_boundaries)
+                    .is_err()
+            {
+                return (None, false);
+            }
+            for _ in 0..max_steps {
+                if standby.core().applied() >= at {
+                    break;
+                }
+                if standby.is_poisoned() {
+                    return (None, moved);
+                }
+                match standby.step() {
+                    Ok(true) => moved = true,
+                    Ok(false) | Err(_) => break,
+                }
+            }
+            let applied = standby.core().applied();
+            if applied < at {
+                return (None, moved);
+            }
+            if applied == at {
+                struct Guard<F: FnMut(bool)>(F);
+                impl<F: FnMut(bool)> Drop for Guard<F> {
+                    fn drop(&mut self) {
+                        (self.0)(false);
+                    }
+                }
+                on_duplicating(true);
+                let _dup_guard = Guard(on_duplicating);
+                match standby.core().duplicate() {
+                    Ok(Some(core)) => {
+                        if let Some(version) = core.tables_version() {
+                            on_tables_version(version);
+                        }
+                        StandbyCopyOutcome::Core(Box::new(core))
+                    }
+                    Ok(None) if has_tables => StandbyCopyOutcome::Failed(
+                        "an application with tables must support snapshots so its standby can \
+                         be copied at the head"
+                            .to_string(),
+                    ),
+                    Ok(None) => StandbyCopyOutcome::None,
+                    Err(e) if has_tables => StandbyCopyOutcome::Failed(e.to_string()),
+                    Err(_) => StandbyCopyOutcome::None,
+                }
+            } else {
+                StandbyCopyOutcome::None
+            }
+        }
+    };
+    (Some(outcome), moved)
+}
+
+/// Shared group standby wrapper driven identically by deterministic simulation
+/// and sharing its boundary, install, and copy logic with live `PartFollowers`
+/// and `answer_copy`.
+#[doc(hidden)]
+pub struct GroupStandby<A: App> {
+    start: StandbyStart<A>,
+    standby: Option<Standby<A>>,
+    restarted: Lsn,
+    restart_failed: Lsn,
+    boundaries_gen: u64,
+    has_tables: bool,
+}
+
+impl<A: App> GroupStandby<A> {
+    /// Opens a group standby from the newest intact snapshot in `snapshots` (or
+    /// an empty core when absent).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        app: Arc<A>,
+        partition: PartitionId,
+        partition_rule: PartitionRule,
+        engine_cfg: &EngineConfig,
+        every: u64,
+        snapshots: Arc<dyn Dir>,
+        keep: usize,
+        open: OpenReader,
+        point: ReadPoint,
+    ) -> Result<Self, EngineError> {
+        let has_tables = !app.tables().is_empty();
+        let start = StandbyStart {
+            app,
+            partition,
+            partition_rule,
+            idem_entries: engine_cfg.idem_entries,
+            idem_bytes: engine_cfg.idem_bytes,
+            idem_legacy_max_records: engine_cfg.effective_idem_legacy_max_records(),
+            every,
+            snapshots,
+            snapshots_path: None,
+            stop_on_erased_fact: false,
+            erasure_floor: Arc::new(AtomicU64::new(0)),
+            keep,
+            open,
+            point,
+            timer_factory: None,
+            idem_factory: None,
+        };
+        let standby = start.start()?;
+        Ok(Self {
+            start,
+            standby: Some(standby),
+            restarted: Lsn::ZERO,
+            restart_failed: Lsn::ZERO,
+            boundaries_gen: 0,
+            has_tables,
+        })
+    }
+
+    /// Borrows the underlying standby replica, if active.
+    pub fn standby(&self) -> Option<&Standby<A>> {
+        self.standby.as_ref()
+    }
+
+    /// Borrows the standby's application [`Core`], if active.
+    pub fn core(&self) -> Option<&Core<A>> {
+        self.standby.as_ref().map(Standby::core)
+    }
+
+    /// Latest position applied by the standby.
+    pub fn applied(&self) -> Lsn {
+        self.standby
+            .as_ref()
+            .map_or(Lsn::ZERO, |s| s.core().applied())
+    }
+
+    /// Newest durable snapshot LSN held by the standby.
+    pub fn newest(&self) -> Lsn {
+        self.standby.as_ref().map_or(Lsn::ZERO, Standby::newest)
+    }
+
+    /// Builds a [`SnapshotNote`] for the standby's current newest snapshot, if
+    /// above zero.
+    pub fn initial_note(&self) -> Option<SnapshotNote> {
+        self.standby
+            .as_ref()
+            .and_then(|s| standby_note_of(s.newest(), s))
+    }
+
+    /// Releases obsolete snapshots up to `upto`.
+    pub fn release(&mut self, upto: Lsn) -> Result<(), EngineError> {
+        if let Some(standby) = &mut self.standby {
+            standby.release(upto)?;
+        }
+        Ok(())
+    }
+
+    /// Syncs the standby and on-disk snapshots against committed incarnation
+    /// boundaries, returning `(changed, need_peer, optional SnapshotNote)`.
+    pub fn sync_boundaries(
+        &mut self,
+        chosen: &[(u32, Lsn, u64)],
+        generation: u64,
+    ) -> Result<(bool, bool, Option<SnapshotNote>), EngineError> {
+        if generation == self.boundaries_gen {
+            return Ok((false, false, None));
+        }
+        let res = standby_sync_boundaries_shared(
+            &self.start,
+            &mut self.standby,
+            chosen,
+            &mut self.restarted,
+            &mut self.restart_failed,
+            || {},
+        )?;
+        self.boundaries_gen = generation;
+        Ok((res.changed, res.need_peer, res.note))
+    }
+
+    /// Restarts the standby from a freshly installed peer snapshot when
+    /// `installed > self.restarted`.
+    pub fn sync_installed(
+        &mut self,
+        installed: Lsn,
+    ) -> Result<(bool, bool, Option<SnapshotNote>), EngineError> {
+        let res = standby_sync_installed_shared(
+            &self.start,
+            &mut self.standby,
+            installed,
+            &mut self.restarted,
+            &mut self.restart_failed,
+        )?;
+        Ok((res.started, res.need_peer, res.note))
+    }
+
+    /// Steps the standby up to `max_steps` records, returning
+    /// `(saved_new_snapshot, optional SnapshotNote, need_peer_snapshot)`.
+    pub fn step_batch(
+        &mut self,
+        max_steps: usize,
+    ) -> Result<(bool, Option<SnapshotNote>, bool), EngineError> {
+        let base = Lsn(self.start.first().0.saturating_sub(1));
+        if self.applied() < base {
+            return Ok((false, None, true));
+        }
+        let Some(standby) = &mut self.standby else {
+            return Ok((false, None, false));
+        };
+        let prev_newest = standby.newest();
+        for _ in 0..max_steps {
+            match standby.step() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        let new_newest = standby.newest();
+        if new_newest > prev_newest {
+            let note = standby_note_of(new_newest, standby);
+            Ok((true, note, false))
+        } else {
+            Ok((false, None, false))
+        }
+    }
+
+    /// Answers a primary's standby copy request at `at` using the shared
+    /// `answer_copy` implementation.
+    pub fn answer_copy(
+        &mut self,
+        at: Lsn,
+        chosen_boundaries: &[(u32, Lsn, u64)],
+        max_steps: usize,
+    ) -> Option<StandbyCopied<A>> {
+        let (outcome, _) = standby_answer_copy_shared(
+            self.standby.as_mut(),
+            self.has_tables,
+            at,
+            chosen_boundaries,
+            max_steps,
+            |_| {},
+            |_| {},
+        );
+        outcome.map(|outcome| StandbyCopied {
+            at,
+            outcome,
+            disk_version: None,
+        })
+    }
+}
+
 /// The follower thread's side of the copy of the standby a partition of a
 /// group asks for when it is to build its engine: once the standby has
 /// applied up to where the partition asked, hands it a copy. Returns
@@ -19528,87 +21400,38 @@ pub(crate) fn answer_copy<A: App>(
                         tables.slot_or_note_disk(ver.clone());
                     }
                     disk_version = Some(ver);
-                    CopyOutcome::Core(Box::new(core))
+                    StandbyCopyOutcome::Core(Box::new(core))
                 }
-                Err(why) => CopyOutcome::Failed(why),
+                Err(why) => StandbyCopyOutcome::Failed(why),
             }
         } else {
-            CopyOutcome::None
+            StandbyCopyOutcome::None
         }
     } else {
-        match standby {
-            None if has_tables => CopyOutcome::Failed(
-                "the standby of an application with tables is no longer running".to_string(),
-            ),
-            None => CopyOutcome::None,
-            Some(standby) => {
-                if inbox.boundaries_gen() > 0 {
-                    let chosen = inbox.boundaries();
-                    if !chosen.is_empty() && standby.core().check_snapshot_against(&chosen).is_err()
-                    {
-                        // Wait for the follower's boundary sync to discard and rebuild the
-                        // stale standby rather than handing a pre-boundary copy to a primary.
-                        return false;
-                    }
+        let chosen = if inbox.boundaries_gen() > 0 {
+            inbox.boundaries()
+        } else {
+            Vec::new()
+        };
+        let mut tables_slot = tables;
+        match standby_answer_copy_shared(
+            standby,
+            has_tables,
+            at,
+            &chosen,
+            COPY_STEPS,
+            |active| inbox.duplicating_core.store(active, Ordering::Release),
+            |version| {
+                if let Some(t) = tables_slot.as_deref_mut() {
+                    t.slot_or_note(version);
                 }
-                for _ in 0..COPY_STEPS {
-                    if standby.core().applied() >= at {
-                        break;
-                    }
-                    if standby.is_poisoned() {
-                        // Never copied. The follower's own round gives it up.
-                        return moved;
-                    }
-                    match standby.step() {
-                        Ok(true) => moved = true,
-                        // A failure is noted, and tried again, by the
-                        // follower's own round.
-                        Ok(false) | Err(_) => break,
-                    }
-                }
-                let applied = standby.core().applied();
-                if applied < at {
-                    // The rest is read in the next round.
-                    return moved;
-                }
-                if applied == at {
-                    struct DuplicatingGuard<'a, A: App>(&'a GroupInbox<A>);
-                    impl<A: App> Drop for DuplicatingGuard<'_, A> {
-                        fn drop(&mut self) {
-                            self.0.duplicating_core.store(false, Ordering::Release);
-                        }
-                    }
-                    inbox.duplicating_core.store(true, Ordering::Release);
-                    let _dup_guard = DuplicatingGuard(inbox);
-                    match standby.core().duplicate() {
-                        Ok(Some(core)) => {
-                            // Duplicating published the standby's store at `at`
-                            // and cleared its dirty flag: place that version in
-                            // the loader's slot before waking the partition so
-                            // the engine's first loads never read below R.
-                            if let (Some(tables), Some(version)) = (tables, core.tables_version()) {
-                                tables.slot_or_note(version);
-                            }
-                            CopyOutcome::Core(Box::new(core))
-                        }
-                        Ok(None) if has_tables => CopyOutcome::Failed(
-                            "an application with tables must support snapshots so its standby can \
-                             be copied at the head"
-                                .to_string(),
-                        ),
-                        Ok(None) => CopyOutcome::None,
-                        Err(e) if has_tables => CopyOutcome::Failed(e.to_string()),
-                        Err(_) => CopyOutcome::None,
-                    }
-                } else {
-                    // Asked for before the standby got where it is: the
-                    // partition has asked again since, or will not want it.
-                    CopyOutcome::None
-                }
-            }
+            },
+        ) {
+            (Some(outcome), _) => outcome,
+            (None, did_move) => return did_move,
         }
     };
-    inbox.answer(Copied {
+    inbox.answer(StandbyCopied {
         at,
         outcome,
         disk_version,
@@ -20261,9 +22084,9 @@ mod tests {
 
         assert!(inbox.take_answer().is_none());
         inbox.ask(Lsn(3));
-        inbox.answer(Copied {
+        inbox.answer(StandbyCopied {
             at: Lsn(3),
-            outcome: CopyOutcome::None,
+            outcome: StandbyCopyOutcome::None,
             disk_version: None,
         });
         assert!(inbox.has_any());
@@ -21697,7 +23520,7 @@ mod tests {
         format: bool,
         tally: &Arc<AtomicDiskStats>,
     ) -> ActiveBoot {
-        match boot_partition_store(0, group, dirs, 0, format, false, tally).unwrap() {
+        match boot_partition_store_counted(0, group, dirs, 0, format, false, tally).unwrap() {
             BootedStore::Active(active) => *active,
             BootedStore::Retired { .. } => panic!("the replica is retired"),
         }
@@ -22089,7 +23912,7 @@ mod tests {
                 ReadPoint::new(),
                 open,
             );
-            let mut state = DriverState::new(Some(0), Vec::new(), Vec::new());
+            let mut state = DriverState::new(Some(0), 0, Vec::new(), Vec::new(), Vec::new());
             let links = CountingLinks::default();
             let mut disk = NoopDisk;
             let mut sink = NoopSink;

@@ -1,0 +1,41 @@
+{
+  "request": {
+    "headers": [
+      {"name": ":method", "value": "GET"},
+      {"name": ":path", "value": "/healthz"}
+    ]
+  },
+  "response": {
+    "headers": [
+      {"name": ":status", "value": "200"}
+    ]
+  },
+  "body": [123, 34, 115, 116, 97, 116, 117, 115, 34, 58, 34, 111, 107, 34, 125]
+}
+{
+  "request": {
+    "headers": [
+      {"name": ":method", "value": "HEAD"},
+      {"name": ":path", "value": "/q/balance?key=alpha"}
+    ]
+  },
+  "response": {
+    "headers": [
+      {"name": ":status", "value": "200"}
+    ]
+  }
+}
+{
+  "request": {
+    "headers": [
+      {"name": ":method", "value": "GET"},
+      {"name": ":path", "value": "/missing"}
+    ]
+  },
+  "response": {
+    "headers": [
+      {"name": ":status", "value": "404"}
+    ],
+    "body": [110, 111]
+  }
+}

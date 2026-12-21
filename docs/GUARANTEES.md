@@ -647,10 +647,26 @@ runs one node, as before, and nothing in this section applies to it.
 - **A write or a sync that fails is not tried again.** The replica stops, as
   a single node does (D41), and the group goes on without it (D350). When
   it starts again on the same machine, what that write left may be in the
-  page cache and not on the disk. A replica's log in segments writes the
-  frames after its last mark again and syncs them before it reports any of
-  them durable (D601), as the single-node log does for its last batch
-  (D34).
+  page cache and not on the disk, so every store settles in-doubt directory
+  and tail mutations before reporting state or releasing anything behind
+  it (D816). A batch store and a segment store's park record in-doubt
+  renames in a two-copy `doubt.mark` (`park/doubt.mark` for the park,
+  using a bulk sentinel for bulk staging or overflowed recovery) and
+  re-copy marked entries—and the batch store's tail through a fresh
+  `spare.part` inode, marking it if the start's own directory sync
+  fails—before clearing the mark after a succeeding directory sync. The
+  segment store recreates an empty `park/` directory before syncing `log/`
+  so a doomed directory entry cannot vanish on a later crash, cleans up
+  the target of a failed `begin_rename` (`.rpool` to `.rseg`) when its
+  directory sync fails, and sweeps resurrected empty or all-zero `.rseg`
+  files across sequence gaps while preserving a contiguous prepared spare.
+  The superblock is written under `superblock.unsynced` (D516), and both
+  `FileSnapshotStore::save` and replica snapshot installation
+  (`SnapInstall`) bracket the rename with `snap-<lsn>.unsynced` (D521) so
+  an in-doubt snapshot is rewritten under a fresh inode before it is held
+  or released behind. A replica's log in segments also writes the frames
+  after its last mark again and syncs them before it reports any of them
+  durable (D601), as the single-node log does for its last batch (D34).
 
 ### Releasing the log, and snapshots between replicas
 

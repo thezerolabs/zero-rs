@@ -1060,15 +1060,23 @@ impl<A: App> Shared<A> {
 /// Gate that pauses log release across all follower threads while one or more
 /// [`ReleaseHold`] guards are alive, waiting for any in-flight release to
 /// finish before handing out a hold.
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct ReleaseGate {
+pub struct ReleaseGate {
     holds: AtomicUsize,
     active: Mutex<usize>,
     done: std::sync::Condvar,
 }
 
 impl ReleaseGate {
-    pub(crate) fn acquire(gate: Arc<ReleaseGate>) -> ReleaseHold {
+    /// Creates a new unlocked release gate.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Acquires a [`ReleaseHold`] guard, waiting for any in-flight release to
+    /// finish before returning.
+    pub fn acquire(gate: Arc<ReleaseGate>) -> ReleaseHold {
         gate.holds.fetch_add(1, Ordering::AcqRel);
         let mut active = gate
             .active
@@ -1084,7 +1092,8 @@ impl ReleaseGate {
         ReleaseHold { gate }
     }
 
-    pub(crate) fn is_held(&self) -> bool {
+    /// Returns whether at least one [`ReleaseHold`] guard is currently held.
+    pub fn is_held(&self) -> bool {
         self.holds.load(Ordering::Acquire) > 0
     }
 

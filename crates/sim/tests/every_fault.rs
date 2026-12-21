@@ -446,10 +446,10 @@ fn group(seed: u64, replicas: u16) -> ClusterConfig {
 
 /// The faults of the disks of the replicas that may be damaged, at most f
 /// of them, on top of the group's: writes torn by blocks of 4 KiB;
-/// resizes, creations, renamings, removals and reads that fail, and a disk
-/// that fills up; and, where the logs are kept whole (`kept`), bits that
-/// rot. A replica whose disk refuses a call stops and starts again, and
-/// the group goes on without it meanwhile.
+/// resizes, creations, renamings, removals, directory syncs and reads that
+/// fail, and a disk that fills up; and, where the logs are kept whole
+/// (`kept`), bits that rot. A replica whose disk refuses a call stops and
+/// starts again, and the group goes on without it meanwhile.
 ///
 /// Out of the default set (DX16023, DX16506):
 ///
@@ -462,17 +462,6 @@ fn group(seed: u64, replicas: u16) -> ClusterConfig {
 ///   under them on at most f replicas. `ZR_SIM_ALSO` and `ZR_SIM_ONLY` put
 ///   them on the disks of the damaged replicas of every seed, also where
 ///   logs are released.
-/// - `dir_sync_fail`: a replica whose directory sync failed and whose
-///   process then starts again with the cache as it was acts on changes to
-///   the directory that the failed sync left in doubt, and a later crash
-///   of the machine keeps some of them and not others. With
-///   `ZR_SIM_ONLY=dir_sync_fail,crash_keep_cache`, 13 seeds of 2,000 of
-///   three and 13 of 1,000 of five broke a rule: in all but one a keeper
-///   found a log that starts after the newest snapshot on its disk, most
-///   of them where logs are kept whole, and in one the log of a replica,
-///   where a batch does not follow the one before it, did not heal.
-///   `ZR_SIM_ONLY=dir_sync_fail` broke none in 3,000 seeds of three and
-///   2,000 of five.
 /// - `released`: where logs are released behind snapshots, nothing rots.
 ///   Rot can take a snapshot, and a replica that released its log and
 ///   finds no snapshot whole has nothing to start from and does not ask a
@@ -494,7 +483,7 @@ fn faults_of_a_damaged_replica(kept: bool, base: Faults) -> Faults {
         remove_fail: when("remove_fail", true, (1, 200)),
         read_fail: when("read_fail", true, (1, 400)),
         full: when("full", true, (1, 2000)),
-        dir_sync_fail: when("dir_sync_fail", false, (1, 200)),
+        dir_sync_fail: when("dir_sync_fail", true, (1, 200)),
         ..base
     }
 }

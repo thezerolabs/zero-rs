@@ -1,13 +1,14 @@
 //! Deterministic simulation adapter driving the shipped `crates/runtime`
-//! member driver (`MemberDriver`) and per-partition blob hub
+//! member driver (`MemberDriver`), phased disk queue/worker (`ReplicaDiskQueue`
+//! / `ReplicaDiskWorker`), store boot/format (`boot_partition_store` /
+//! `format_partition_with_area` / `boot_scan_replica_records`), release gate
+//! (`ReleaseGate`), group standby (`GroupStandby`), and per-partition blob hub
 //! (`PartitionBlobHub`) over [`SimNet`], [`SimDisk`], and [`SimClock`].
 //!
-//! Unlike the standalone protocol harness in the parent module, every node
-//! here runs the exact shipped `group.rs` driver step loop: FIFO disk-report
-//! pairing, peer-version negotiation, gathered [`PeerLinks::send_batch`]
-//! sending, snapshot retention and `replay_low_water` floor propagation,
-//! membership/retirement output dispatch, stateless retired-node notices
-//! (`send_retired_peer_notice`), and `PartitionBlobHub` control routing.
+//! A seeded discrete-event scheduler interleaves node restarts, `ReleaseHold`
+//! expiry, network deliveries (with seeded jitter), disk worker phases, disk
+//! report delivery delays (`0..=80us`), standby copy/step turns, and
+//! `MemberDriver` turns/ticks.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -21,39 +22,47 @@ use zr_blob::{BlobConfig as StoreBlobConfig, FileBlobStore, verify_blobs};
 use zr_cluster::{
     AddressUse, AreaMark, BlobBody, BlobConfig as CopierBlobConfig, BlobCopier, BlobDone,
     BlobMembers, BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead,
-    BlobStat as ClusterBlobStat, BlobWholeQuestion, Bounded, ChangeAccepted, ChangeError, Config,
-    DEFAULT_CHANGE_HOLD, DiskDone, DiskOp, GroupArea, GroupRecord, MAX_REPLICAS,
-    Member as ClusterMember, MemberChange, MemberRole, Members, Message, OpenReader, ReadOnlyFence,
-    ReadPoint, Replica, Role, TransferError, TransferStatus, Versions, draw_stint,
+    BlobStat as ClusterBlobStat, BlobWholeQuestion, Body, Bounded, ChangeAccepted, ChangeError,
+    ChangeKind, Config, DEFAULT_CHANGE_HOLD, DiskDone, EntryBody, GroupArea, GroupRecord,
+    IncarnationChange, MAX_REPLICAS, Member as ClusterMember, MemberChange, MemberRole, Members,
+    MemoryStats, Message, OpenReader, QueryMode, ReadOnlyFence, ReadPoint, Replica, Role,
+    TransferError, TransferStatus, Versions, draw_stint,
 };
+use zr_core::record::RecordView;
 use zr_core::{
-    App, BlobRef, BlobStat, BlobStore, IdemKey, Lsn, Nanos, Refusal, RefusalCode, StoreError,
-    Timestamp,
+    App, BlobRef, BlobStat, BlobStore, IdemKey, Lsn, Nanos, PartitionRule, Refusal, RefusalCode,
+    RoutingSeed, StoreError, Timestamp,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, Caller, Core, EngineConfig, Follower, Member, Outcome,
-    Replica as Standby, SharedBlobStore, Wanted,
+    SharedBlobStore, Wanted,
 };
 use zr_io::{Clock, Faults, SimClock, SimDisk};
 use zr_runtime::{
-    Inbound, MemberDiskSink, MemberDriver, MemberStepSink, PartitionBlobHub, PartitionBlobOutputs,
-    PartitionBlobStartInput, PeerLinks, apply_partition_blob_start, send_retired_peer_notice,
+    ActiveMembers, BootedStore, GroupConfig, GroupPartitionMetrics, GroupStandby, GroupTimeNote,
+    Inbound, MemberDriver, MemberStepSink, PartitionBlobHub, PartitionBlobOutputs,
+    PartitionBlobStartInput, PeerLinks, ReleaseGate, ReleaseHold, ReplicaDirs, ReplicaDiskQueue,
+    ReplicaDiskStep, ReplicaDiskTrace, ReplicaDiskWorker, SnapshotNote, apply_partition_blob_start,
+    boot_partition_store, boot_scan_replica_records, format_partition_with_area,
+    send_retired_peer_notice,
 };
+use zr_store::segments::{PartKind, segment_file, segment_of};
 use zr_testkit::Ledger;
 use zr_testkit::inbox::{Command as InboxCommand, Inbox, Query as InboxQuery};
 use zr_testkit::ledger::{Command as LedgerCommand, Query as LedgerQuery};
-use zr_wal::SuperblockState;
-use zr_wal::batch::check_replica_batch_mark;
+use zr_wal::batch::{
+    BatchMark, batch_records, check_replica_batch_mark, decode_replica_batch_header_mark,
+};
 
 use super::blobs::{BlobChunkDamage, BlobWorldConfig, CLUSTER_BLOB_DIR};
-use super::history::{ClusterRule, ClusterViolation};
+use super::history::{ClusterRule, ClusterViolation, expected_change_result};
 use super::store::{
-    CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, Held, LogStore, ReplicaStore, batches_on,
+    CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, Held, LogStore, batch_of, batches_on,
+    frames_on, parts_on,
 };
 use super::{ClusterConfig, MS, PARTITION, SIM_CLUSTER};
 use crate::history::Rule;
 use crate::net::{NetFaults, SimNet};
-use crate::snapshots::SnapshotFiles;
 
 /// Default bounded peer inbox capacity matching the runtime's bounded queue.
 const DEFAULT_PEER_INBOX_CAP: usize = 4096;
@@ -63,6 +72,29 @@ const DEFAULT_DISK_QUEUE_CAP: usize = 256;
 const WALL_BASE_NS: u64 = 1_700_000_000_000 * MS;
 /// First wire tag belonging to [`BlobMessage`] frames (`64..=72`).
 const BLOB_TAG_MIN: u8 = 64;
+/// Upper bound on simulated disk report delivery delay (`80us`).
+const DISK_REPORT_MAX_DELAY_NS: Nanos = 80_000;
+/// Number of snapshots retained by each simulated standby.
+const KEEP_SNAPSHOTS: usize = 2;
+
+/// Extra chaos counters tracked separately from the frozen
+/// [`ShippedClusterReport`] value struct.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShippedChaosStats {
+    /// Simultaneous majority (or all-node) crashes injected.
+    pub majority_crashes: u64,
+    /// Two-sided network partitions injected.
+    pub two_sided_partitions: u64,
+    /// Transient write/sync/dir-sync faults injected on faulty slots.
+    pub disk_faults_injected: u64,
+    /// `ReleaseHold` guards acquired and audited for log-file safety.
+    pub release_holds: u64,
+    /// `1` when this seed ran on `LogStore::Segments` / `SegmentsWith`.
+    pub segment_seeds: u64,
+    /// `1` when this seed ran on `LogStore::Batches`.
+    pub batch_seeds: u64,
+}
 
 /// Configuration for a [`ShippedClusterWorld`] simulation.
 #[derive(Clone, Debug)]
@@ -90,24 +122,52 @@ pub struct ShippedClusterConfig {
     pub snapshot_every: u64,
     /// Bounded peer inbox depth on `MemberDriver`.
     pub peer_inbox_cap: usize,
-    /// Bounded FIFO disk queue depth on `SimDiskSink`.
+    /// Bounded FIFO disk queue depth on `ReplicaDiskQueue`.
     pub disk_queue_cap: usize,
     /// Optional consensus configuration hook applied to every node.
     pub tune: fn(&mut Config),
 }
 
+fn default_store_for_seed(seed: u64) -> LogStore {
+    if std::env::var_os("ZR_SIM_STORE").is_some() {
+        LogStore::from_env(seed)
+    } else if seed.is_multiple_of(2) {
+        LogStore::Batches
+    } else {
+        LogStore::segments(seed)
+    }
+}
+
 impl ShippedClusterConfig {
-    /// Builds a default addressed 3-replica (plus `spares`) configuration using
-    /// `LogStore::from_env(seed)` and mild network/disk faults.
+    /// Builds a default addressed configuration alternating `LogStore::Batches`
+    /// (even seeds) and `LogStore::segments(seed)` (odd seeds) when
+    /// `ZR_SIM_STORE` is unset, varying `Faults` and `NetFaults` per seed.
     pub fn new(seed: u64, replicas: u16, spares: &[u16]) -> Self {
         let mut rng = Rng::new(seed ^ 0x51a9_d1a7_c0de_0001);
+        let net_drop_den = rng.range(40, 120);
+        let net_dup_den = rng.range(60, 200);
+        let net_hold_den = rng.range(15, 40);
+        let max_hold_ms = rng.range(10, 40);
+        let net = NetFaults {
+            latency: (50_000, rng.range(1_000_000, 3_000_000)),
+            drop: (1, net_drop_den),
+            duplicate: (1, net_dup_den),
+            hold: (1, net_hold_den),
+            max_hold: max_hold_ms * MS,
+        };
+        let disk = Faults {
+            crash_keep: (1, rng.range(2, 5)),
+            crash_tear: (1, rng.range(2, 5)),
+            crash_scramble: (1, rng.range(2, 4)),
+            ..Faults::default()
+        };
         Self {
             seed,
             replicas,
             spares: spares.to_vec(),
-            store: LogStore::from_env(seed),
-            net: NetFaults::default(),
-            disk: Faults::default(),
+            store: default_store_for_seed(seed),
+            net,
+            disk,
             disk_latency: (10_000, 150_000),
             max_drift_ppm: 50_000,
             max_offset: 2_000 * MS,
@@ -149,6 +209,13 @@ fn default_tune(cfg: &mut Config) {
     cfg.scrub_interval = 10 * MS;
 }
 
+fn lease_tune(cfg: &mut Config) {
+    default_tune(cfg);
+    cfg.query_mode = QueryMode::Lease;
+    cfg.lease_duration = 120 * MS;
+    cfg.max_clock_drift = 20 * MS;
+}
+
 /// Fault and workload schedule for [`run_shipped_cluster`] and
 /// [`run_shipped_blobs`].
 #[derive(Clone, Debug)]
@@ -180,14 +247,14 @@ pub struct ShippedClusterPlan {
 
 impl Default for ShippedClusterPlan {
     fn default() -> Self {
-        Self::chaos(180)
+        Self::chaos(240)
     }
 }
 
 impl ShippedClusterPlan {
     /// Balanced chaos plan exercising crashes, partitions, torn writes, batch
-    /// corruption, membership changes (`Add`/`Replace`/`Remove`), and leadership
-    /// transfers through the shipped driver.
+    /// and segment corruption, membership changes (`Add`/`Replace`/`Remove`),
+    /// and leadership transfers through the shipped driver.
     pub fn chaos(steps: u64) -> Self {
         Self {
             steps,
@@ -200,7 +267,7 @@ impl ShippedClusterPlan {
             change_chance: (1, 16),
             transfer_chance: (1, 28),
             blob_chunk_damage_chance: (1, 16),
-            settle_budget: 20_000 * MS,
+            settle_budget: 25_000 * MS,
         }
     }
 }
@@ -365,48 +432,6 @@ impl PeerLinks for SimPeerLinks {
     }
 }
 
-/// [`MemberDiskSink`] adapter feeding [`ReplicaStore`] on [`SimDisk`] in strict
-/// FIFO order with bounded queue capacity.
-struct SimDiskSink<'a> {
-    store: &'a mut ReplicaStore,
-    now: Nanos,
-    cap: usize,
-    in_flight: &'a mut VecDeque<Option<u64>>,
-    overflowed: &'a mut bool,
-    disk_ops: &'a mut u64,
-}
-
-impl MemberDiskSink for SimDiskSink<'_> {
-    fn give(&mut self, op: DiskOp) -> Option<bool> {
-        self.give_with_wire_versions(op, None)
-    }
-
-    fn give_with_wire_versions(
-        &mut self,
-        op: DiskOp,
-        wire_versions: Option<zr_wal::SuperblockWireVersions>,
-    ) -> Option<bool> {
-        if *self.overflowed || self.store.stopped() {
-            return None;
-        }
-        if self.in_flight.len() >= self.cap {
-            *self.overflowed = true;
-            return None;
-        }
-        let write_first = match &op {
-            DiskOp::Append { first, .. }
-            | DiskOp::Replace { first, .. }
-            | DiskOp::Overwrite { first, .. } => Some(*first),
-            _ => None,
-        };
-        self.in_flight.push_back(write_first);
-        *self.disk_ops += 1;
-        self.store
-            .give_with_wire_versions(op, wire_versions, self.now);
-        Some(false)
-    }
-}
-
 /// Recorded events emitted by [`MemberDriver`] during one step, applied to
 /// world invariants and [`PartitionBlobHub`] immediately after each turn.
 #[derive(Default)]
@@ -421,17 +446,31 @@ struct StepEvents {
     blob_questions: Vec<Option<BlobWholeQuestion>>,
     replay_low_water: Option<Lsn>,
     sends_sent: u64,
+    disk_given: u64,
+    boundaries: Option<Vec<(u32, Lsn, u64)>>,
+    incarnation_changes: Vec<IncarnationChange>,
+    leads: Option<bool>,
+    time_note: Option<GroupTimeNote>,
+    read_only_fence: Option<ReadOnlyFence>,
+    active_members: Option<ActiveMembers>,
+    metrics: Option<GroupPartitionMetrics>,
+    memory_stats: Option<MemoryStats>,
+    asked_core: Option<Lsn>,
+    canceled_ask_core: bool,
+    engine_left: bool,
 }
 
 struct SimStepSink {
     wants_blobs: bool,
+    local_standby_pos: Lsn,
     events: StepEvents,
 }
 
 impl SimStepSink {
-    fn new(wants_blobs: bool) -> Self {
+    fn new(wants_blobs: bool, local_standby_pos: Lsn) -> Self {
         Self {
             wants_blobs,
+            local_standby_pos,
             events: StepEvents::default(),
         }
     }
@@ -440,6 +479,10 @@ impl SimStepSink {
 impl MemberStepSink for SimStepSink {
     fn wants_blob_sync(&self) -> bool {
         self.wants_blobs
+    }
+
+    fn on_disk_given(&mut self, _woke: bool) {
+        self.events.disk_given += 1;
     }
 
     fn on_sends_flushed(&mut self, sent: u64, _unsent: u64) {
@@ -492,6 +535,54 @@ impl MemberStepSink for SimStepSink {
     fn on_replay_low_water(&mut self, lsn: Lsn) {
         self.events.replay_low_water = Some(lsn);
     }
+
+    fn local_standby_pos(&self) -> Lsn {
+        self.local_standby_pos
+    }
+
+    fn on_ask_core(&mut self, at: Lsn) {
+        self.events.asked_core = Some(at);
+    }
+
+    fn on_cancel_ask_core(&mut self) {
+        self.events.canceled_ask_core = true;
+    }
+
+    fn on_engine_left(&mut self) {
+        self.events.engine_left = true;
+    }
+
+    fn on_time_note(&mut self, note: GroupTimeNote) {
+        self.events.time_note = Some(note);
+    }
+
+    fn on_read_only_fence(&mut self, fence: ReadOnlyFence) {
+        self.events.read_only_fence = Some(fence);
+    }
+
+    fn on_boundaries(&mut self, boundaries: Vec<(u32, Lsn, u64)>) {
+        self.events.boundaries = Some(boundaries);
+    }
+
+    fn on_incarnation_changes(&mut self, changes: &[IncarnationChange]) {
+        self.events.incarnation_changes.extend_from_slice(changes);
+    }
+
+    fn on_leads(&mut self, is_primary: bool) {
+        self.events.leads = Some(is_primary);
+    }
+
+    fn on_active_members(&mut self, active: ActiveMembers) {
+        self.events.active_members = Some(active);
+    }
+
+    fn on_metrics(&mut self, metrics: GroupPartitionMetrics) {
+        self.events.metrics = Some(metrics);
+    }
+
+    fn on_memory_stats(&mut self, stats: MemoryStats) {
+        self.events.memory_stats = Some(stats);
+    }
 }
 
 /// Per-node blob subsystem wired directly to shipped [`PartitionBlobHub`].
@@ -509,23 +600,50 @@ struct NodeBlobs<A: App> {
     swept: Timestamp,
 }
 
+/// Relied superblock state for `ClusterRule::NoOlderVote` and
+/// `ClusterRule::SuperblockKept`.
+#[derive(Copy, Clone, Debug)]
+struct ReliedSb {
+    generation: u64,
+    epoch: u32,
+    view: u64,
+    voted_view: u64,
+    recovering: bool,
+}
+
 /// Running replica state on one node slot.
 struct RunningNode<A: App> {
     driver: MemberDriver<A, u64, ()>,
-    store: ReplicaStore,
+    disk_queue: ReplicaDiskQueue,
+    worker: ReplicaDiskWorker,
     open: OpenReader,
-    standby: Standby<A>,
-    snapshots: SnapshotFiles,
-    in_flight_disk: VecDeque<Option<u64>>,
-    disk_overflowed: bool,
+    standby: GroupStandby<A>,
     blobs: Option<NodeBlobs<A>>,
     last_installed: Lsn,
-    restarted_installed: Lsn,
-    installed_seen: u64,
     last_replay_floor_keep: Nanos,
     last_commit_seen: u64,
     last_record_captured: u64,
     last_drained_epoch: u32,
+    boundaries: Vec<(u32, Lsn, u64)>,
+    boundaries_gen: u64,
+    need_peer_snapshot: bool,
+    /// Discrete event timestamps (global simulated clock).
+    disk_due: Option<Nanos>,
+    disk_reports: VecDeque<(Nanos, DiskDone)>,
+    standby_due: Nanos,
+    driver_due: Nanos,
+    blob_due: Nanos,
+    plant_early_disk_ack: bool,
+    plant_ignore_release_hold: bool,
+}
+
+impl<A: App> RunningNode<A> {
+    fn local_standby_pos(&self) -> Lsn {
+        self.standby
+            .applied()
+            .max(self.last_installed)
+            .max(self.standby.newest())
+    }
 }
 
 /// State of one node in the simulated pool.
@@ -542,12 +660,40 @@ struct NodeSlot<A: App> {
     formatted: bool,
     /// When a crashed node is scheduled to restart (if down).
     restart_at: Option<Nanos>,
+    /// Earliest time this node may restart (used to respect `QueryMode::Lease`).
+    earliest_restart: Nanos,
+    /// Superblock / Cut / OneEntry oracle state across restarts.
+    sb_relied: Option<ReliedSb>,
+    sb_damaged: bool,
+    last_durable_epoch: Option<u32>,
+    r4_write_in_flight: Option<u32>,
+    cut_off: BTreeSet<u64>,
+    in_doubt: BTreeSet<u64>,
+    on_disk: BTreeSet<u64>,
+    plant_early_disk_ack: bool,
+    plant_ignore_release_hold: bool,
 }
 
 impl<A: App> NodeSlot<A> {
     fn is_up(&self) -> bool {
         self.running.is_some()
     }
+}
+
+/// Snapshot of protected log files captured when a `ReleaseHold` is acquired.
+struct HeldFilesSnapshot {
+    files_by_slot: BTreeMap<usize, (u64, BTreeSet<String>)>,
+    cut_or_removed_slots: BTreeSet<usize>,
+}
+
+/// Recorded superblock observation for R9 checking (`ClusterRule::Members`).
+#[derive(Copy, Clone, Debug)]
+struct ObservedSb {
+    node_id: u16,
+    epoch: u32,
+    recovering: bool,
+    commit: u64,
+    base: u64,
 }
 
 /// Tracked in-flight client request for end-to-end outcome verification.
@@ -580,6 +726,8 @@ struct CompletedQuery {
     key: Vec<u8>,
     position: Lsn,
     got: Option<u64>,
+    invoked_seq: u64,
+    answered_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -591,7 +739,6 @@ enum ReqKind {
     LedgerQuery {
         key: Vec<u8>,
         min_lsn: Lsn,
-        #[allow(dead_code, reason = "kept for linearizability diagnostics")]
         invoked_seq: u64,
     },
     InboxDeliver {
@@ -614,7 +761,8 @@ struct PendingUpload {
 struct PendingLoad;
 
 /// Deterministic simulated cluster driving the shipped `crates/runtime`
-/// `MemberDriver` and `PartitionBlobHub` over [`SimNet`], [`SimDisk`], and
+/// `MemberDriver`, `ReplicaDiskQueue`, `ReplicaDiskWorker`, `GroupStandby`,
+/// `ReleaseGate`, and `PartitionBlobHub` over [`SimNet`], [`SimDisk`], and
 /// [`SimClock`].
 pub struct ShippedClusterWorld<A: App> {
     app: Arc<A>,
@@ -626,7 +774,7 @@ pub struct ShippedClusterWorld<A: App> {
     nodes: Vec<NodeSlot<A>>,
     node_to_slot: BTreeMap<u16, usize>,
     faulty_slots: BTreeSet<usize>,
-    /// Slots on which batch corruption has been injected during this run.
+    /// Slots on which batch/segment corruption has been injected during this run.
     corrupted_slots: BTreeSet<usize>,
     /// Global committed `(lsn -> chain_hash)` agreement oracle.
     committed_hashes: BTreeMap<u64, u64>,
@@ -648,6 +796,19 @@ pub struct ShippedClusterWorld<A: App> {
     primaries: BTreeMap<(u32, u64), u16>,
     /// Global `epoch -> GroupRecord` agreement oracle.
     epoch_records: BTreeMap<u32, GroupRecord>,
+    /// Authorized membership changes keyed by `(target_epoch, kind)` for `Invented`.
+    allowed_changes: BTreeMap<u32, Vec<(ChangeKind, MemberChange)>>,
+    /// `(node_id, epoch)` R4 entries already entered across restarts (`OneEntry`).
+    r4_entries_seen: BTreeSet<(u16, u32)>,
+    /// Observed superblocks for R9 checking (`ClusterRule::Members`).
+    observed_superblocks: Vec<ObservedSb>,
+    /// Cumulative `replica.counters().anomalies` saved before crash/retire.
+    accumulated_anomalies: u64,
+    /// Active `ReleaseHold` guard and protected files snapshot, if any.
+    release_gate: Arc<ReleaseGate>,
+    active_release_hold: Option<(ReleaseHold, Nanos, HeldFilesSnapshot)>,
+    /// Scheduled auto-heal time for the active partition, if any.
+    partition_heal_at: Option<Nanos>,
     /// Per-idempotency-key lifecycle tracking for exact ledger replay.
     tracked_deposits: BTreeMap<u128, TrackedDeposit>,
     /// Highest position among drained `Outcome::Accepted` acknowledgements.
@@ -681,6 +842,7 @@ pub struct ShippedClusterWorld<A: App> {
     blob_chunk_damage_chance: (u64, u64),
     blob_chunk_damage_mode: BlobChunkDamage,
     report: ShippedClusterReport,
+    chaos: ShippedChaosStats,
 }
 
 impl ShippedClusterWorld<Ledger> {
@@ -819,6 +981,25 @@ impl ShippedClusterWorld<Ledger> {
         }
 
         let mut errs: Vec<(ClusterRule, String)> = Vec::new();
+        // Full real-time monotonicity across completed queries.
+        for (i, q1) in self.completed_queries.iter().enumerate() {
+            for q2 in &self.completed_queries[i + 1..] {
+                if q2.invoked_seq > q1.answered_seq && q2.position < q1.position {
+                    errs.push((
+                        ClusterRule::Linearizable,
+                        format!(
+                            "query {} (invoked={}, pos={}) preceded query {} (answered={}, pos={})",
+                            q2.token,
+                            q2.invoked_seq,
+                            q2.position,
+                            q1.token,
+                            q1.answered_seq,
+                            q1.position
+                        ),
+                    ));
+                }
+            }
+        }
         let mut queries_by_pos: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for (idx, q) in self.completed_queries.iter().enumerate() {
             if q.position.0 > settled_head.0 {
@@ -1024,8 +1205,9 @@ impl ShippedClusterWorld<Ledger> {
             let node_id = self.nodes[slot].node_id;
             if let Some(running) = self.nodes[slot].running.as_ref()
                 && running.driver.replica().member_role() == MemberRole::Member
+                && let Some(standby_core) = running.standby.core()
             {
-                let state = running.standby.core().state();
+                let state = standby_core.state();
                 for (key, &want) in &expected_balances {
                     let got = state.balance(key);
                     if got != want {
@@ -1340,12 +1522,15 @@ impl ShippedClusterWorld<Inbox> {
             if running.driver.replica().member_role() != MemberRole::Member {
                 continue;
             }
-            for blobs in running.standby.core().state().mailboxes.values() {
+            let Some(core) = running.standby.core() else {
+                continue;
+            };
+            for blobs in core.state().mailboxes.values() {
                 for b in blobs {
                     committed_refs.insert((b.hash, b.len));
                 }
             }
-            let mb = &running.standby.core().state().mailboxes;
+            let mb = &core.state().mailboxes;
             match &reference_mailboxes {
                 None => reference_mailboxes = Some(mb.clone()),
                 Some(ref_mb) if ref_mb != mb => {
@@ -1365,8 +1550,8 @@ impl ShippedClusterWorld<Inbox> {
             let node_id = self.nodes[slot].node_id;
             if let Some(running) = self.nodes[slot].running.as_ref()
                 && running.driver.replica().member_role() == MemberRole::Member
+                && let Some(core) = running.standby.core()
             {
-                // Verify on-disk blob store structural integrity.
                 let dir = self.nodes[slot].disk.dir(CLUSTER_BLOB_DIR);
                 match verify_blobs(&*dir, false) {
                     Ok(report) => {
@@ -1387,8 +1572,7 @@ impl ShippedClusterWorld<Inbox> {
                         ));
                     }
                 }
-                // Verify Inbox standby state contains every delivered blob.
-                let state = running.standby.core().state();
+                let state = core.state();
                 for (mailbox, want_blobs) in &expected_mailboxes {
                     let got_set: BTreeSet<([u8; 32], u64)> = state
                         .mailboxes
@@ -1408,7 +1592,6 @@ impl ShippedClusterWorld<Inbox> {
                         }
                     }
                 }
-                // Verify every committed blob body is held intact in this member's blob store.
                 if let Some(blobs) = running.blobs.as_ref() {
                     if !blobs.hub.all_active_whole() {
                         errs.push((
@@ -1523,7 +1706,8 @@ impl<A: App> ShippedClusterWorld<A> {
             .get(slot)?
             .running
             .as_ref()
-            .map(|r| r.standby.core().state())
+            .and_then(|r| r.standby.core())
+            .map(Core::state)
     }
 
     /// Returns `slot`'s committed [`ReadOnlyFence`] state, if running.
@@ -1559,21 +1743,219 @@ impl<A: App> ShippedClusterWorld<A> {
         res
     }
 
+    /// Enables or disables the planted early-disk-ack defect on `slot`'s
+    /// shipped [`ReplicaDiskWorker`].
+    #[doc(hidden)]
+    pub fn set_plant_early_disk_ack(&mut self, slot: usize, on: bool) {
+        if let Some(node) = self.nodes.get_mut(slot) {
+            node.plant_early_disk_ack = on;
+            if let Some(running) = node.running.as_mut() {
+                running.plant_early_disk_ack = on;
+                running.worker.set_plant_early_ack(on);
+            }
+        }
+    }
+
+    /// Enables or disables the planted `ReleaseHold`-bypass defect on `slot`'s
+    /// shipped [`ReplicaDiskWorker`].
+    #[doc(hidden)]
+    pub fn set_plant_ignore_release_hold(&mut self, slot: usize, on: bool) {
+        if let Some(node) = self.nodes.get_mut(slot) {
+            node.plant_ignore_release_hold = on;
+            if let Some(running) = node.running.as_mut() {
+                running.plant_ignore_release_hold = on;
+                running.worker.set_plant_ignore_release_hold(on);
+            }
+        }
+    }
+
+    /// Acquires a [`ReleaseHold`] against the shared runtime [`ReleaseGate`].
+    #[doc(hidden)]
+    pub fn acquire_release_hold(&self) -> ReleaseHold {
+        ReleaseGate::acquire(self.release_gate.clone())
+    }
+
+    /// Acquires an audited [`ReleaseHold`] tracked by `active_release_hold` so
+    /// [`Self::drop_release_hold_audited`] checks that no protected log file was
+    /// removed while the hold was active.
+    #[doc(hidden)]
+    pub fn acquire_release_hold_audited(&mut self) -> bool {
+        self.acquire_release_hold_with_deadline(u64::MAX)
+    }
+
+    /// Audits the active [`ReleaseHold`] snapshot (emitting
+    /// [`ClusterRule::Durability`] if a protected file vanished) and drops the
+    /// hold, waking any deferred disk releases.
+    #[doc(hidden)]
+    pub fn drop_release_hold_audited(&mut self) {
+        if self.active_release_hold.is_some() {
+            self.drop_release_hold_and_wake();
+        }
+    }
+
+    /// Returns extra chaos counters collected during this run.
+    #[doc(hidden)]
+    pub fn chaos_stats(&self) -> ShippedChaosStats {
+        self.chaos.clone()
+    }
+
     /// Crashes `slot` (dropping all in-memory state and unsynced writes) and
     /// immediately boots it again from its [`SimDisk`].
     pub fn restart_node(&mut self, slot: usize) {
         if slot >= self.nodes.len() {
             return;
         }
+        self.record_node_anomalies(slot);
         if self.nodes[slot].running.is_some() {
             self.nodes[slot].links.stop();
             self.nodes[slot].running = None;
+            self.drop_pending_for_slot(slot);
             self.nodes[slot].disk.crash();
+            if let Some((_, _, ref mut snap)) = self.active_release_hold {
+                snap.cut_or_removed_slots.insert(slot);
+            }
             self.net.drop_in_flight_for(slot as u16);
             self.report.crashes += 1;
         }
         self.nodes[slot].restart_at = None;
         self.boot_node(slot, true);
+    }
+
+    /// Crashes every active member simultaneously, restarts them all, settles
+    /// the group, and checks [`ClusterRule::Durability`].
+    #[doc(hidden)]
+    pub fn crash_all_and_restart(&mut self) {
+        let min_delay = self.min_restart_delay();
+        let active: Vec<usize> = self
+            .active_record()
+            .map(|rec| {
+                rec.members
+                    .iter()
+                    .filter_map(|m| self.slot_of(m.node))
+                    .collect()
+            })
+            .unwrap_or_else(|| (0..self.nodes.len()).collect());
+        if active.is_empty() {
+            return;
+        }
+        for &slot in &active {
+            if self.nodes[slot].is_up() {
+                self.crash(slot, min_delay);
+            }
+        }
+        self.chaos.majority_crashes += 1;
+        if min_delay > 0 {
+            self.advance(min_delay);
+        }
+        for &slot in &active {
+            if self.nodes[slot].formatted
+                && self.nodes[slot].running.is_none()
+                && self.nodes[slot].retired.is_none()
+            {
+                self.nodes[slot].restart_at = None;
+                self.boot_node(slot, true);
+            }
+        }
+        if !self.settle(15_000 * MS) {
+            let why = self
+                .settle_blocker()
+                .unwrap_or_else(|| "unknown".to_string());
+            self.broke(
+                ClusterRule::Liveness,
+                format!("cluster did not settle after crash_all_and_restart ({why})"),
+            );
+            return;
+        }
+        self.verify_durability_after_full_restart(&active);
+    }
+
+    fn verify_durability_after_full_restart(&mut self, active: &[usize]) {
+        let mut errs = Vec::new();
+        for &slot in active {
+            let node_id = self.nodes[slot].node_id;
+            let Some(running) = self.nodes[slot].running.as_ref() else {
+                continue;
+            };
+            let r = running.driver.replica();
+            let base = r.base().0;
+            let head = r.head().0;
+            for (&lsn, &hash) in &self.committed_hashes {
+                if lsn <= base {
+                    continue;
+                }
+                if lsn > head {
+                    errs.push(format!(
+                        "node {node_id} head {head} lost committed lsn {lsn} after full power loss"
+                    ));
+                    break;
+                }
+                if let Some(got) = r.chain_hash_at(Lsn(lsn))
+                    && got != hash
+                {
+                    errs.push(format!(
+                        "node {node_id} lsn {lsn} hash {got:#x} != committed {hash:#x} after full power loss"
+                    ));
+                }
+            }
+            for (&idem, td) in &self.tracked_deposits {
+                if let Some(acc) = &td.accepted
+                    && acc.lsn.0 > base
+                    && acc.lsn.0 > head
+                {
+                    errs.push(format!(
+                        "node {node_id} lost accepted deposit idem={idem} at {} after full power loss",
+                        acc.lsn
+                    ));
+                }
+            }
+        }
+        for detail in errs {
+            self.broke(ClusterRule::Durability, detail);
+        }
+    }
+
+    fn group_config_for(&self, node_id: u16) -> GroupConfig {
+        let mut gcfg = GroupConfig::new(SIM_CLUSTER, node_id, self.cfg.replicas, RoutingSeed::NONE);
+        match self.cfg.store {
+            LogStore::Batches => {
+                gcfg = gcfg.with_batch_files();
+            }
+            LogStore::Segments(shape) | LogStore::SegmentsWith { shape, .. } => {
+                let (reuse, group) = self.cfg.store.segment_options().unwrap_or((0, false));
+                gcfg = gcfg
+                    .with_segment_shape(shape)
+                    .with_reuse_segments(reuse)
+                    .with_group_appends(group)
+                    .with_data_sync_writes(true);
+            }
+        }
+        gcfg
+    }
+
+    fn replica_dirs_for(disk: &SimDisk) -> ReplicaDirs {
+        ReplicaDirs {
+            log: disk.dir(CLUSTER_LOG_DIR),
+            meta: disk.dir(CLUSTER_META_DIR),
+            snapshots: Some(disk.dir(CLUSTER_SNAP_DIR)),
+            keep_snapshots: KEEP_SNAPSHOTS,
+        }
+    }
+
+    fn min_restart_delay(&self) -> Nanos {
+        let probe = self.replica_config(0);
+        if probe.query_mode == QueryMode::Lease {
+            probe.lease_duration.saturating_add(10 * MS)
+        } else {
+            0
+        }
+    }
+
+    fn record_node_anomalies(&mut self, slot: usize) {
+        if let Some(running) = self.nodes.get(slot).and_then(|n| n.running.as_ref()) {
+            self.accumulated_anomalies = self
+                .accumulated_anomalies
+                .saturating_add(running.driver.replica().counters().anomalies);
+        }
     }
 
     fn new_inner(
@@ -1603,6 +1985,13 @@ impl<A: App> ShippedClusterWorld<A> {
         .unwrap_or_else(|_| Members::formation(cfg.replicas.max(1)).expect("valid formation"));
         let formation_record = GroupRecord::formation(formation_members);
 
+        let mut chaos = ShippedChaosStats::default();
+        if cfg.store.shape().is_some() {
+            chaos.segment_seeds = 1;
+        } else {
+            chaos.batch_seeds = 1;
+        }
+
         let mut nodes = Vec::with_capacity(pool_len);
         for (slot, &node_id) in node_ids.iter().enumerate() {
             let offset = if cfg.max_offset > 0 {
@@ -1621,17 +2010,6 @@ impl<A: App> ShippedClusterWorld<A> {
             disk.set_faults(cfg.disk.clone());
             let links = SimPeerLinks::new(max_node);
             let is_initial = slot < usize::from(cfg.replicas);
-            if is_initial {
-                let area = GroupArea {
-                    role: MemberRole::Member,
-                    mark: AreaMark::None,
-                    node: node_id,
-                    stint: 0,
-                    record: formation_record.clone(),
-                };
-                let sb = fresh_superblock(SIM_CLUSTER, PARTITION);
-                let _ = ReplicaStore::format_with_area(&disk, cfg.store, &sb, &area.to_arc());
-            }
             nodes.push(NodeSlot {
                 node_id,
                 disk,
@@ -1642,6 +2020,16 @@ impl<A: App> ShippedClusterWorld<A> {
                 retired: None,
                 formatted: is_initial,
                 restart_at: None,
+                earliest_restart: 0,
+                sb_relied: None,
+                sb_damaged: false,
+                last_durable_epoch: None,
+                r4_write_in_flight: None,
+                cut_off: BTreeSet::new(),
+                in_doubt: BTreeSet::new(),
+                on_disk: BTreeSet::new(),
+                plant_early_disk_ack: false,
+                plant_ignore_release_hold: false,
             });
         }
 
@@ -1675,13 +2063,20 @@ impl<A: App> ShippedClusterWorld<A> {
             corrupted_slots: BTreeSet::new(),
             committed_hashes: BTreeMap::new(),
             committed_records: BTreeMap::new(),
-            durable_active_record: formation_record,
+            durable_active_record: formation_record.clone(),
             durable_held: BTreeMap::new(),
             durable_bases: BTreeMap::new(),
             committed_batches: BTreeMap::new(),
             quorum_violated: BTreeSet::new(),
             primaries: BTreeMap::new(),
             epoch_records,
+            allowed_changes: BTreeMap::new(),
+            r4_entries_seen: BTreeSet::new(),
+            observed_superblocks: Vec::new(),
+            accumulated_anomalies: 0,
+            release_gate: ReleaseGate::new(),
+            active_release_hold: None,
+            partition_heal_at: None,
             tracked_deposits: BTreeMap::new(),
             max_accepted_lsn: Lsn::ZERO,
             next_event_seq: 0,
@@ -1701,9 +2096,26 @@ impl<A: App> ShippedClusterWorld<A> {
             blob_chunk_damage_chance: (0, 1),
             blob_chunk_damage_mode: BlobChunkDamage::Mixed,
             report,
+            chaos,
         };
         let initial_count = usize::from(world.cfg.replicas);
         for slot in 0..initial_count {
+            let node_id = world.nodes[slot].node_id;
+            let area = GroupArea {
+                role: MemberRole::Member,
+                mark: AreaMark::None,
+                node: node_id,
+                stint: 0,
+                record: formation_record.clone(),
+            };
+            let gcfg = world.group_config_for(node_id);
+            let dirs = Self::replica_dirs_for(&world.nodes[slot].disk);
+            if let Err(err) = format_partition_with_area(PARTITION, &gcfg, &dirs, &area) {
+                world.broke(
+                    ClusterRule::Boot,
+                    format!("node {node_id} format_partition_with_area failed: {err}"),
+                );
+            }
             world.boot_node(slot, false);
         }
         world
@@ -1859,48 +2271,81 @@ impl<A: App> ShippedClusterWorld<A> {
         c
     }
 
+    fn disk_phase_latency(&mut self) -> Nanos {
+        let lo = self.cfg.disk_latency.0.max(1);
+        let hi = self.cfg.disk_latency.1.max(lo);
+        self.rng.range(lo, hi)
+    }
+
     fn boot_node(&mut self, slot: usize, is_restart: bool) {
         if !self.nodes[slot].formatted {
             return;
         }
         let node_id = self.nodes[slot].node_id;
-        let store_seed = self.rng.next_u64();
         let copier_seed = self.rng.next_u64();
         let disk = self.nodes[slot].disk.clone();
         let clock_now = self.nodes[slot].clock.now();
-        let (store, boot, _boot_stats) =
-            match ReplicaStore::boot(&disk, self.cfg.store, store_seed, self.cfg.disk_latency) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.broke(
-                        ClusterRule::Boot,
-                        format!("node {node_id} store boot failed: {err}"),
-                    );
+        let gcfg = self.group_config_for(node_id);
+        let dirs = Self::replica_dirs_for(&disk);
+        let snap_dir = disk.dir(CLUSTER_SNAP_DIR);
+        let log_dir = dirs.log.clone();
+
+        let active = match boot_partition_store(
+            PARTITION,
+            &gcfg,
+            &dirs,
+            self.cfg.snapshot_every,
+            false,
+            false,
+        ) {
+            Ok(BootedStore::Active(active)) => *active,
+            Ok(BootedStore::Retired { area, .. }) => {
+                self.nodes[slot].retired = Some(area);
+                self.nodes[slot].running = None;
+                self.drop_pending_for_slot(slot);
+                return;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("simulated write failure")
+                    || msg.contains("simulated sync failure")
+                    || msg.contains("simulated directory sync failure")
+                {
+                    self.nodes[slot].running = None;
+                    self.drop_pending_for_slot(slot);
+                    self.nodes[slot].restart_at =
+                        Some(self.now.saturating_add(self.min_restart_delay()));
                     return;
                 }
-            };
-        let boot_incarnations = store.boot_incarnations().to_vec();
-        let durable_epoch = boot
-            .area
-            .as_deref()
-            .and_then(|bytes| GroupArea::decode(bytes).ok())
-            .map(|a| a.record.epoch)
-            .or_else(|| boot.superblock.as_ref().map(|_| 0));
-        if let Some(bytes) = boot.area.as_deref()
-            && let Ok(area) = GroupArea::decode(bytes)
-            && area.role == MemberRole::Retired
-        {
-            self.nodes[slot].retired = Some(area);
-            self.nodes[slot].running = None;
-            self.drop_pending_for_slot(slot);
-            return;
-        }
+                self.broke(
+                    ClusterRule::Boot,
+                    format!("node {node_id} boot_partition_store failed: {err}"),
+                );
+                return;
+            }
+        };
+
+        let got_gen = active.store.superblock_generation();
+        let boot_sb = active.boot.superblock;
+        let boot_area = active.boot_area.clone();
+        let boot_batches_firsts: BTreeSet<u64> =
+            active.boot.batches.iter().map(|b| b.first).collect();
+        let has_batches = active.has_batches;
+        let durable_epoch = active.durable_epoch;
+        let open = active.store.raw_opener(log_dir);
+        let mut worker =
+            ReplicaDiskWorker::new(active.store, boot_area.as_ref().map(GroupArea::to_arc));
+        worker.set_track_oracle(true);
+        worker.prepare_spare();
+        worker.set_plant_early_ack(self.nodes[slot].plant_early_disk_ack);
+        worker.set_plant_ignore_release_hold(self.nodes[slot].plant_ignore_release_hold);
+
         let rcfg = self.replica_config(node_id);
         let mut out = Vec::new();
         let mut replica = match Replica::new_with_incarnations(
             rcfg,
-            boot,
-            &boot_incarnations,
+            active.boot,
+            &active.boot_incarnations,
             clock_now,
             &mut out,
         ) {
@@ -1913,67 +2358,164 @@ impl<A: App> ShippedClusterWorld<A> {
                 return;
             }
         };
-        let mut has_batches = false;
-        for (first, frame_res) in disk.undisturbed(|| batches_on(&disk, self.cfg.store)) {
-            has_batches = true;
-            if first > replica.base().0
-                && first <= replica.head().0
-                && let Ok(frame) = frame_res
-            {
-                replica.note_boot_batch(first, &frame, &mut out);
+        let base = replica.base();
+        let point = ReadPoint::new();
+        point.set_first(base.next());
+        point.set(replica.readable());
+        boot_scan_replica_records(&mut replica, &open, base, &mut out);
+
+        // Audit `TrustedLog`, `SuperblockKept`, `NoOlderVote`, `OneEntry`, `Cut`.
+        let s = disk.stats();
+        let meta = disk.stats_in(CLUSTER_META_DIR);
+        let lied = s.lost_writes + s.misdirected_writes + s.failed_dir_syncs > 0;
+        let damaged = self.nodes[slot].sb_damaged || meta.rotted_bits > 0 || s.lost_dirs > 0;
+        let untrusted = boot_sb.is_none() || replica.counters().distrusted_logs > 0;
+        if replica.counters().distrusted_logs > 0 {
+            if !lied {
+                self.broke(
+                    ClusterRule::TrustedLog,
+                    format!("node {node_id} distrusted its log at boot with zero disk lies"),
+                );
+            }
+            self.nodes[slot].sb_relied = None;
+        }
+        let boot_epoch = boot_area.as_ref().map_or(0, |a| a.record.epoch);
+        let in_flight_r4 = self.nodes[slot].r4_write_in_flight.take();
+        match boot_sb {
+            None => {
+                if got_gen == 0
+                    && let Some(relied) = self.nodes[slot].sb_relied
+                    && !damaged
+                    && !lied
+                {
+                    self.broke(
+                        ClusterRule::SuperblockKept,
+                        format!(
+                            "node {node_id} lost superblock trust after generation {} without damage or disk lie",
+                            relied.generation
+                        ),
+                    );
+                }
+                self.nodes[slot].sb_relied = None;
+                self.nodes[slot].last_durable_epoch = None;
+            }
+            Some(_) if untrusted => {
+                self.nodes[slot].sb_relied = None;
+                self.nodes[slot].last_durable_epoch = None;
+            }
+            Some(sb) => {
+                let mut no_older_vote_msg: Vec<String> = Vec::new();
+                if let Some(relied) = self.nodes[slot].sb_relied.as_mut() {
+                    if !lied {
+                        let newer_recovery =
+                            !relied.recovering && sb.recovering && got_gen > relied.generation;
+                        if !newer_recovery && (boot_epoch, sb.view) < (relied.epoch, relied.view) {
+                            no_older_vote_msg.push(format!(
+                                "node {node_id} opened epoch {boot_epoch} view {} < relied epoch {} view {}",
+                                sb.view, relied.epoch, relied.view
+                            ));
+                        }
+                        if !newer_recovery
+                            && (boot_epoch, sb.voted_view) < (relied.epoch, relied.voted_view)
+                        {
+                            no_older_vote_msg.push(format!(
+                                "node {node_id} opened epoch {boot_epoch} voted_view {} < relied epoch {} voted_view {}",
+                                sb.voted_view, relied.epoch, relied.voted_view
+                            ));
+                        }
+                        if relied.recovering && !sb.recovering && got_gen <= relied.generation {
+                            no_older_vote_msg.push(format!(
+                                "node {node_id} cleared recovering flag at gen {got_gen} <= relied {}",
+                                relied.generation
+                            ));
+                        }
+                    }
+                    if relied.recovering && sb.recovering && got_gen > relied.generation {
+                        relied.generation = got_gen;
+                    }
+                }
+                for msg in no_older_vote_msg {
+                    self.broke(ClusterRule::NoOlderVote, msg);
+                }
+                let prev_epoch = self.nodes[slot].last_durable_epoch;
+                self.observed_superblocks.push(ObservedSb {
+                    node_id,
+                    epoch: boot_epoch,
+                    recovering: sb.recovering,
+                    commit: sb.commit_lsn.0,
+                    base: sb.base.0,
+                });
+                if let Some(area) = &boot_area
+                    && area.role == MemberRole::Member
+                    && !sb.recovering
+                    && area.record.epoch > 0
+                    && area.mark == AreaMark::None
+                    && prev_epoch.is_none_or(|prev| prev < area.record.epoch)
+                    && in_flight_r4 == Some(area.record.epoch)
+                    && !self.r4_entries_seen.insert((node_id, area.record.epoch))
+                {
+                    self.broke(
+                        ClusterRule::OneEntry,
+                        format!(
+                            "node {node_id} entered epoch {} via R4 adoption more than once",
+                            area.record.epoch
+                        ),
+                    );
+                }
+                self.nodes[slot].last_durable_epoch = Some(boot_epoch);
             }
         }
+        let lied_cut = s.lost_writes + s.misdirected_writes > 0;
+        if !self.nodes[slot].cut_off.is_empty()
+            && !lied_cut
+            && let Some(&back) = boot_batches_firsts
+                .iter()
+                .find(|first| self.nodes[slot].cut_off.contains(first))
+        {
+            self.broke(
+                ClusterRule::Cut,
+                format!("node {node_id} resurrected cut batch {back} with no write since"),
+            );
+        }
+        self.nodes[slot].on_disk = boot_batches_firsts;
+        let doubt = std::mem::take(&mut self.nodes[slot].in_doubt);
+        if !lied_cut {
+            let gone: Vec<u64> = doubt
+                .into_iter()
+                .filter(|at| !self.nodes[slot].on_disk.contains(at))
+                .collect();
+            self.nodes[slot].cut_off.extend(gone);
+        }
 
-        let open = store.opener();
-        let point = ReadPoint::new();
-        point.set_first(replica.base().next());
-        point.set(replica.readable());
-
-        let snapshots = SnapshotFiles::new(disk.clone(), CLUSTER_SNAP_DIR.to_string());
-        let mut snap_store = match snapshots.open() {
-            Ok(s) => s,
-            Err(err) => {
-                self.broke(
-                    ClusterRule::Boot,
-                    format!("node {node_id} snapshot store open failed: {err}"),
-                );
-                return;
-            }
-        };
-        let reader = match open() {
-            Ok(r) => Box::new(Bounded::new(r, point.clone())),
-            Err(err) => {
-                self.broke(
-                    ClusterRule::Boot,
-                    format!("node {node_id} reader open failed: {err}"),
-                );
-                return;
-            }
-        };
         let engine_cfg = EngineConfig {
             partition: PARTITION,
             ..EngineConfig::default()
         };
-        let mut core = Core::new(
+        let standby = match GroupStandby::open(
             Arc::clone(&self.app),
             PARTITION,
-            engine_cfg.idem_entries,
-            engine_cfg.idem_bytes,
-        );
-        if let Ok(Some((lsn, bytes))) = snap_store.latest()
-            && let Ok(restored) = Core::restore(
-                Arc::clone(&self.app),
-                PARTITION,
-                engine_cfg.idem_entries,
-                engine_cfg.idem_bytes,
-                lsn,
-                &bytes,
-            )
-        {
-            core = restored;
-        }
-        let standby = Standby::new(core, reader, snap_store, self.cfg.snapshot_every);
+            PartitionRule::WholeKey,
+            &engine_cfg,
+            self.cfg.snapshot_every,
+            snap_dir,
+            KEEP_SNAPSHOTS,
+            open.clone(),
+            point.clone(),
+        ) {
+            Ok(sb) => sb,
+            Err(err) => {
+                self.broke(
+                    ClusterRule::Engine(Rule::Fallback),
+                    format!("node {node_id} GroupStandby::open failed: {err}"),
+                );
+                return;
+            }
+        };
         let newest = standby.newest();
+        if base > Lsn::ZERO && newest == Lsn::ZERO {
+            // Normal only when peer snapshot is needed; ensure `need_peer_snapshot` is set.
+        }
+        let initial_note = standby.initial_note();
         let member = Member::new(engine_cfg, point.clone(), open.clone());
 
         let mut init_blob_out = PartitionBlobOutputs::default();
@@ -2158,6 +2700,7 @@ impl<A: App> ShippedClusterWorld<A> {
             .flatten()
             .filter(|&h| h != 0);
         let boot_record = replica.group_record().clone();
+        let boot_boundaries = replica.committed_boundaries();
         let last_commit_seen = replica.commit().0;
         let last_record_captured = boot_base;
         let tick_every = (replica.config().heartbeat / 2).max(5 * MS);
@@ -2170,67 +2713,97 @@ impl<A: App> ShippedClusterWorld<A> {
             durable_epoch,
             self.cfg.peer_inbox_cap,
         );
-        if standby.core().applied() > Lsn::ZERO {
-            driver.note_time(
-                standby.core().applied(),
-                standby.core().at(),
-                standby.core().incarnations(),
-            );
+        let wants_blobs = self.blob_cfg.is_some();
+        if let Some(note) = initial_note {
+            let mut note_sink = SimStepSink::new(wants_blobs, standby.applied());
+            driver.apply_note(note, &mut note_sink);
         }
-        let initial_installed = driver.replica().counters().installed;
+        let disk_queue = ReplicaDiskQueue::new(self.cfg.disk_queue_cap);
+        let init_standby_due = self.now.saturating_add(self.rng.range(200_000, 1_500_000));
+        let init_driver_due = self.now.saturating_add(self.rng.range(100_000, 1_000_000));
+        let init_blob_due = self.now.saturating_add(self.rng.range(200_000, 2_000_000));
+        let plant_early = self.nodes[slot].plant_early_disk_ack;
+        let plant_ignore = self.nodes[slot].plant_ignore_release_hold;
+        let need_peer_snapshot = standby.applied() < base;
         self.nodes[slot].links.reset_for_restart();
         self.nodes[slot].running = Some(RunningNode {
             driver,
-            store,
+            disk_queue,
+            worker,
             open,
             standby,
-            snapshots,
-            in_flight_disk: VecDeque::new(),
-            disk_overflowed: false,
             blobs,
             last_installed: Lsn::ZERO,
-            restarted_installed: Lsn::ZERO,
-            installed_seen: initial_installed,
             last_replay_floor_keep: clock_now,
             last_commit_seen,
             last_record_captured,
             last_drained_epoch: boot_record.epoch,
+            boundaries: boot_boundaries,
+            boundaries_gen: 0,
+            need_peer_snapshot,
+            disk_due: None,
+            disk_reports: VecDeque::new(),
+            standby_due: init_standby_due,
+            driver_due: init_driver_due,
+            blob_due: init_blob_due,
+            plant_early_disk_ack: plant_early,
+            plant_ignore_release_hold: plant_ignore,
         });
         if let Some(bh) = boot_base_hash {
             self.note_base(node_id, boot_stint, boot_base, bh);
         }
-        self.drain_store_durability(slot);
+        let initial_held = self.nodes[slot]
+            .running
+            .as_mut()
+            .map(|r| r.worker.store_mut().take_held())
+            .unwrap_or_default();
+        for h in initial_held {
+            self.note_held(node_id, boot_stint, h);
+        }
         self.advance_durable_active_record(boot_record);
         if is_restart {
             self.report.restarts += 1;
         }
-        // Run shipped boot pass (GroupPart::serve startup sequence).
-        let wants_blobs = self.blob_cfg.is_some();
-        let mut sink = SimStepSink::new(wants_blobs);
+        let mut sink = SimStepSink::new(
+            wants_blobs,
+            self.nodes[slot]
+                .running
+                .as_ref()
+                .map_or(Lsn::ZERO, RunningNode::local_standby_pos),
+        );
+        if let Some(node) = self.nodes.get_mut(slot)
+            && let Some(running) = node.running.as_mut()
         {
-            let node = &mut self.nodes[slot];
-            let disk_cap = self.cfg.disk_queue_cap;
-            if let Some(running) = node.running.as_mut() {
-                let mut disk_sink = SimDiskSink {
-                    store: &mut running.store,
-                    now: node.clock.now(),
-                    cap: disk_cap,
-                    in_flight: &mut running.in_flight_disk,
-                    overflowed: &mut running.disk_overflowed,
-                    disk_ops: &mut self.report.disk_ops,
-                };
-                running
-                    .driver
-                    .start(&node.clock, &node.links, &mut disk_sink, &mut sink);
-            }
+            running
+                .driver
+                .start(&node.clock, &node.links, &mut running.disk_queue, &mut sink);
         }
-        self.drain_store_durability(slot);
+        self.wake_disk_if_pending(slot);
         self.finish_node_events(slot, sink.events);
         if !init_blob_out.copier_outputs.is_empty()
             || !init_blob_out.epoch_notices.is_empty()
             || !init_blob_out.whole_reports.is_empty()
         {
             self.dispatch_blob_outputs(slot, &mut init_blob_out);
+        }
+    }
+
+    fn wake_disk_if_pending(&mut self, slot: usize) {
+        let should_wake = self
+            .nodes
+            .get(slot)
+            .and_then(|n| n.running.as_ref())
+            .is_some_and(|r| {
+                r.disk_due.is_none()
+                    && (r.worker.is_busy()
+                        || r.disk_queue.has_work()
+                        || (r.worker.has_deferred_release() && !self.release_gate.is_held()))
+            });
+        if should_wake {
+            let lat = self.disk_phase_latency();
+            if let Some(running) = self.nodes[slot].running.as_mut() {
+                running.disk_due = Some(self.now.saturating_add(lat));
+            }
         }
     }
 
@@ -2306,6 +2879,54 @@ impl<A: App> ShippedClusterWorld<A> {
             .count()
     }
 
+    fn check_own_write_up_to(&mut self, slot: usize, upto: u64, context: &str) {
+        let Some((node_id, stint, base, checks)) = self
+            .nodes
+            .get(slot)
+            .and_then(|n| n.running.as_ref())
+            .map(|r| {
+                let rep = r.driver.replica();
+                let base = rep.base().0;
+                let checks: Vec<(u64, u64, u64)> = rep
+                    .batches()
+                    .filter(|b| b.first.0 > base && b.first.0 <= upto)
+                    .filter_map(|b| b.hash.map(|h| (b.first.0, b.last.0, h)))
+                    .collect();
+                (self.nodes[slot].node_id, rep.stint(), base, checks)
+            })
+        else {
+            return;
+        };
+        let key = (node_id, stint);
+        let has_base_covering = |last: u64| {
+            self.durable_bases
+                .get(&key)
+                .is_some_and(|&(b, _)| b >= last)
+                || base >= last
+        };
+        let mut bad = Vec::new();
+        for (first, last, hash) in checks {
+            if has_base_covering(last) {
+                continue;
+            }
+            let held_ok = self
+                .durable_held
+                .get(&key)
+                .is_some_and(|h| h.get(&first) == Some(&hash));
+            if !held_ok {
+                bad.push((first, last, hash));
+            }
+        }
+        for (first, last, hash) in bad {
+            self.broke(
+                ClusterRule::OwnWrite,
+                format!(
+                    "node {node_id} {context} up to {upto} before batch {first}..={last} ({hash:#x}) became durable"
+                ),
+            );
+        }
+    }
+
     fn check_committed_quorum(&mut self, first: u64, last: u64, hash: u64, reporter: u16) {
         self.committed_batches.entry(last).or_insert((first, hash));
         let epoch = self.durable_active_record.epoch;
@@ -2349,86 +2970,224 @@ impl<A: App> ShippedClusterWorld<A> {
         }
     }
 
-    fn drain_store_durability(&mut self, slot: usize) {
+    fn apply_disk_trace(&mut self, slot: usize, trace: &mut ReplicaDiskTrace) {
         let node_id = self.nodes[slot].node_id;
-        let extracted = self.nodes[slot].running.as_mut().map(|r| {
-            let stint = r.driver.replica().stint();
-            let held = r.store.take_held();
-            let sb = r.store.take_sb_answered();
-            let area = if sb.is_some() && r.store.last_sb_wrote_area() {
-                r.store
-                    .superblock_area()
-                    .and_then(|bytes| GroupArea::decode(bytes).ok())
-            } else {
-                None
-            };
-            (stint, held, sb, area)
-        });
-        let Some((stint, held, sb, area)) = extracted else {
-            return;
+        let stint = match self.nodes[slot].running.as_ref() {
+            Some(r) => r.driver.replica().stint(),
+            None => return,
         };
-        for h in held {
+        for h in trace.held.drain(..) {
             self.note_held(node_id, stint, h);
         }
-        if let Some((state, _gen)) = sb
-            && state.base.0 > 0
-            && state.base_chain_hash != 0
-        {
-            self.note_base(node_id, stint, state.base.0, state.base_chain_hash);
+        for (first, last) in trace.wrote_ranges.drain(..) {
+            self.nodes[slot]
+                .cut_off
+                .retain(|&at| !(first..=last).contains(&at));
         }
-        if let Some(area) = area {
-            self.advance_durable_active_record(area.record);
+        for (after, ok) in trace.cuts.drain(..) {
+            if let Some((_, _, ref mut snap)) = self.active_release_hold {
+                snap.cut_or_removed_slots.insert(slot);
+            }
+            if ok {
+                let gone: Vec<u64> = self.nodes[slot]
+                    .on_disk
+                    .iter()
+                    .copied()
+                    .filter(|&at| at > after)
+                    .collect();
+                self.nodes[slot].cut_off.extend(gone);
+                self.nodes[slot].on_disk.retain(|&at| at <= after);
+            } else if self.cfg.store == LogStore::Batches {
+                let maybe: Vec<u64> = self.nodes[slot]
+                    .on_disk
+                    .iter()
+                    .copied()
+                    .filter(|&at| at > after)
+                    .collect();
+                self.nodes[slot].in_doubt.extend(maybe);
+            }
+        }
+        for (first, last, ok) in trace.removes.drain(..) {
+            if let Some((_, _, ref mut snap)) = self.active_release_hold {
+                snap.cut_or_removed_slots.insert(slot);
+            }
+            if ok {
+                let gone: Vec<u64> = self.nodes[slot]
+                    .on_disk
+                    .iter()
+                    .copied()
+                    .filter(|&at| (first..=last).contains(&at))
+                    .collect();
+                self.nodes[slot].cut_off.extend(gone);
+                self.nodes[slot]
+                    .on_disk
+                    .retain(|&at| !(first..=last).contains(&at));
+            } else if self.cfg.store == LogStore::Batches {
+                let maybe: Vec<u64> = self.nodes[slot]
+                    .on_disk
+                    .iter()
+                    .copied()
+                    .filter(|&at| (first..=last).contains(&at))
+                    .collect();
+                self.nodes[slot].in_doubt.extend(maybe);
+            }
+        }
+        if let Some((state, generation, wrote_area)) = trace.sb_answered.take() {
+            let area = trace
+                .sb_area
+                .take()
+                .and_then(|bytes| GroupArea::decode(&bytes).ok());
+            let epoch = area.as_ref().map_or_else(
+                || self.nodes[slot].last_durable_epoch.unwrap_or(0),
+                |a| a.record.epoch,
+            );
+            let prev = self.nodes[slot].sb_relied;
+            if prev.is_none_or(|p| generation >= p.generation) {
+                self.nodes[slot].sb_relied = Some(ReliedSb {
+                    generation,
+                    epoch,
+                    view: state.view,
+                    voted_view: state.voted_view,
+                    recovering: state.recovering,
+                });
+            }
+            if state.base.0 > 0 && state.base_chain_hash != 0 {
+                self.note_base(node_id, stint, state.base.0, state.base_chain_hash);
+            }
+            if wrote_area && let Some(area) = area {
+                let prev_ep = self.nodes[slot].last_durable_epoch;
+                if area.role == MemberRole::Member
+                    && area.record.epoch > 0
+                    && area.mark == AreaMark::None
+                    && prev_ep.is_some_and(|p| p < area.record.epoch)
+                {
+                    self.nodes[slot].r4_write_in_flight = Some(area.record.epoch);
+                    if !self.r4_entries_seen.insert((node_id, area.record.epoch)) {
+                        self.broke(
+                            ClusterRule::OneEntry,
+                            format!(
+                                "node {node_id} wrote R4 adoption for epoch {} more than once",
+                                area.record.epoch
+                            ),
+                        );
+                    }
+                }
+                self.nodes[slot].last_durable_epoch = Some(area.record.epoch);
+                self.advance_durable_active_record(area.record);
+            }
+        }
+        if !trace.completed.is_empty() {
+            let mut prev_due = self.nodes[slot]
+                .running
+                .as_ref()
+                .and_then(|r| r.disk_reports.back().map(|(d, _)| *d))
+                .unwrap_or(self.now);
+            let reports: Vec<DiskDone> = std::mem::take(&mut trace.completed);
+            for done in reports {
+                let jitter = self.rng.below(DISK_REPORT_MAX_DELAY_NS.saturating_add(1));
+                let due = self.now.saturating_add(jitter).max(prev_due);
+                prev_due = due;
+                if let Some(running) = self.nodes[slot].running.as_mut() {
+                    running.disk_reports.push_back((due, done));
+                }
+            }
         }
     }
 
     fn drive_node_after(&mut self, slot: usize) {
         let wants_blobs = self.blob_cfg.is_some();
-        let mut sink = SimStepSink::new(wants_blobs);
+        let standby_pos = self.nodes[slot]
+            .running
+            .as_ref()
+            .map_or(Lsn::ZERO, RunningNode::local_standby_pos);
+        let mut sink = SimStepSink::new(wants_blobs, standby_pos);
         {
             let node = &mut self.nodes[slot];
             let Some(running) = node.running.as_mut() else {
                 return;
             };
-            let mut disk_sink = SimDiskSink {
-                store: &mut running.store,
-                now: node.clock.now(),
-                cap: self.cfg.disk_queue_cap,
-                in_flight: &mut running.in_flight_disk,
-                overflowed: &mut running.disk_overflowed,
-                disk_ops: &mut self.report.disk_ops,
-            };
             running
                 .driver
-                .after(&node.clock, &node.links, &mut disk_sink, &mut sink);
+                .after(&node.clock, &node.links, &mut running.disk_queue, &mut sink);
         }
-        self.drain_store_durability(slot);
+        self.wake_disk_if_pending(slot);
         self.finish_node_events(slot, sink.events);
     }
 
     fn finish_node_events(&mut self, slot: usize, mut events: StepEvents) {
         self.report.messages_sent += events.sends_sent;
+        self.report.disk_ops += events.disk_given;
         self.flush_links_to_net(slot);
 
         let node_id = self.nodes[slot].node_id;
         let clock_now = self.nodes[slot].clock.now();
 
-        // Check `OnePrimary` and `Counted` on every role transition.
+        if let Some(boundaries) = events.boundaries.take()
+            && let Some(running) = self.nodes[slot].running.as_mut()
+        {
+            running.boundaries = boundaries;
+            running.boundaries_gen = running.boundaries_gen.saturating_add(1);
+        }
+
+        // Check `DiskModeUnchanged` on current replica state.
+        if let Some(running) = self.nodes[slot].running.as_ref() {
+            let r = running.driver.replica();
+            if !r.config().memory_acks.is_on() && r.commit_mem() > r.commit() {
+                self.broke(
+                    ClusterRule::DiskModeUnchanged,
+                    format!(
+                        "node {node_id} with memory_acks off had commit_mem {} > commit {}",
+                        r.commit_mem(),
+                        r.commit()
+                    ),
+                );
+            }
+        }
+
+        // Check `OnePrimary` and full `Counted` on every role transition.
         for (epoch, view, role) in events.roles {
             if view > self.report.max_view {
                 self.report.max_view = view;
             }
-            if role == Role::Primary {
-                if let Some(running) = self.nodes[slot].running.as_ref() {
-                    let r = running.driver.replica();
-                    if r.member_role() != MemberRole::Member {
-                        self.broke(
-                            ClusterRule::Counted,
-                            format!(
-                                "non-member node {node_id} reported Primary at ({epoch}, {view})"
-                            ),
-                        );
+            let counted_role = self.nodes[slot].running.as_ref().map(|running| {
+                let r = running.driver.replica();
+                (r.member_role(), r.stint())
+            });
+            if let Some((member_role, stint)) = counted_role {
+                if matches!(role, Role::Primary | Role::ViewChange)
+                    && member_role != MemberRole::Member
+                {
+                    self.broke(
+                        ClusterRule::Counted,
+                        format!(
+                            "non-member node {node_id} ({member_role:?}) reported {role:?} at ({epoch}, {view})"
+                        ),
+                    );
+                }
+                if role == Role::Primary {
+                    let counted_primary_err = self.epoch_records.get(&epoch).and_then(|rec| {
+                        let expected_node = rec.members.primary_of(view);
+                        if expected_node != node_id {
+                            return Some(format!(
+                                "node {node_id} reported Primary at ({epoch}, {view}), epoch record assigns node {expected_node}"
+                            ));
+                        }
+                        if let Some(m) = rec.members.iter().find(|m| m.node == node_id)
+                            && m.stint != stint
+                        {
+                            return Some(format!(
+                                "node {node_id} stint {stint} != listed stint {} at epoch {epoch}",
+                                m.stint
+                            ));
+                        }
+                        None
+                    });
+                    if let Some(msg) = counted_primary_err {
+                        self.broke(ClusterRule::Counted, msg);
                     }
                 }
+            }
+            if role == Role::Primary {
                 match self.primaries.get(&(epoch, view)).copied() {
                     Some(prev) if prev != node_id => {
                         self.broke(
@@ -2445,10 +3204,16 @@ impl<A: App> ShippedClusterWorld<A> {
             }
         }
 
-        // Check `Agreement` and `QuorumHeld` on every commit notification, and
-        // capture newly committed record bytes before log release prunes them.
+        // Check `Agreement`, `OwnWrite` (primary self-count), and `QuorumHeld`.
         for lsn in events.commits {
             self.report.commits += 1;
+            let is_primary = self.nodes[slot]
+                .running
+                .as_ref()
+                .is_some_and(|r| r.driver.replica().role() == Role::Primary);
+            if is_primary {
+                self.check_own_write_up_to(slot, lsn.0, "committed");
+            }
             let disk = self.nodes[slot].disk.clone();
             let commit_info = self.nodes[slot].running.as_mut().map(|r| {
                 let rep = r.driver.replica();
@@ -2556,8 +3321,6 @@ impl<A: App> ShippedClusterWorld<A> {
 
         // Check `Members` agreement and forward to shipped `PartitionBlobHub`.
         let mut blob_out = PartitionBlobOutputs::default();
-        // If stepping down out of Primary, apply role loss to the blob hub
-        // before processing any member or proposed-set updates.
         let mut remaining_blob_roles = Vec::with_capacity(events.blob_roles.len());
         for (role, fence_view, loading_open_entry) in events.blob_roles {
             if role != Role::Primary {
@@ -2668,11 +3431,11 @@ impl<A: App> ShippedClusterWorld<A> {
             self.dispatch_blob_outputs(slot, &mut blob_out);
         }
 
-        // Drain member outcomes and verify committed-record `NotLeader` routes.
         self.drain_member_outcomes(slot);
 
         // Handle autonomous retirement emitted by shipped `MemberDriver`.
         if let Some(area) = events.retired {
+            self.record_node_anomalies(slot);
             let mut retire_out = PartitionBlobOutputs::default();
             if let Some(running) = self.nodes[slot].running.as_mut()
                 && let Some(blobs) = running.blobs.as_mut()
@@ -2693,18 +3456,56 @@ impl<A: App> ShippedClusterWorld<A> {
             return;
         }
 
-        // Promote engine when primary's standby reaches head (matching GroupPart::want_core).
-        self.maybe_step_standby_and_promote(slot);
+        // Wake standby soon if primary requested a core copy.
+        if events.asked_core.is_some()
+            && let Some(running) = self.nodes[slot].running.as_mut()
+        {
+            running.standby_due = running.standby_due.min(self.now.saturating_add(50_000));
+        }
     }
 
     fn flush_links_to_net(&mut self, from_slot: usize) {
         let frames = self.nodes[from_slot].links.drain_outbox();
         let from_u16 = from_slot as u16;
+        let mem_on = self.nodes[from_slot]
+            .running
+            .as_ref()
+            .is_some_and(|r| r.driver.replica().config().memory_acks.is_on());
+        let mut own_write_checks = Vec::new();
+        let mut mode_errs = Vec::new();
         for (to_node, version, bytes) in frames {
+            if bytes.first().is_some_and(|&tag| tag < BLOB_TAG_MIN)
+                && let Ok(msg) = Message::decode_at(version, &bytes)
+            {
+                match &msg.body {
+                    Body::Prepare { want, .. } if !mem_on && *want > 0 => {
+                        mode_errs.push(format!(
+                            "node {} with memory_acks off sent Prepare with want={want}",
+                            self.nodes[from_slot].node_id
+                        ));
+                    }
+                    Body::PrepareOk { head, memory, .. } => {
+                        if !mem_on && *memory > *head {
+                            mode_errs.push(format!(
+                                "node {} with memory_acks off sent PrepareOk memory={memory} > head={head}",
+                                self.nodes[from_slot].node_id
+                            ));
+                        }
+                        own_write_checks.push(*head);
+                    }
+                    _ => {}
+                }
+            }
             if let Some(&to_slot) = self.node_to_slot.get(&to_node) {
                 self.net
                     .send(self.now, from_u16, to_slot as u16, version, bytes);
             }
+        }
+        for detail in mode_errs {
+            self.broke(ClusterRule::DiskModeUnchanged, detail);
+        }
+        for head in own_write_checks {
+            self.check_own_write_up_to(from_slot, head, "sent PrepareOk");
         }
     }
 
@@ -2755,6 +3556,13 @@ impl<A: App> ShippedClusterWorld<A> {
                             ClusterRule::Engine(Rule::Early),
                             format!(
                                 "node {} accepted token {token} at {} ahead of commit {commit_now}",
+                                self.nodes[slot].node_id, position.lsn
+                            ),
+                        );
+                        self.broke(
+                            ClusterRule::NothingPastDurable,
+                            format!(
+                                "node {} acknowledged command token {token} at {} past durable {commit_now}",
                                 self.nodes[slot].node_id, position.lsn
                             ),
                         );
@@ -2813,8 +3621,14 @@ impl<A: App> ShippedClusterWorld<A> {
                     }
                 }
                 Outcome::Answer { position, answer } => {
+                    self.next_event_seq = self.next_event_seq.saturating_add(1);
+                    let answered_seq = self.next_event_seq;
                     if let Some(req) = &req
-                        && let ReqKind::LedgerQuery { key, min_lsn, .. } = &req.kind
+                        && let ReqKind::LedgerQuery {
+                            key,
+                            min_lsn,
+                            invoked_seq,
+                        } = &req.kind
                     {
                         let mut pos_lsn = position.lsn;
                         if self.plant_stale_query && *min_lsn > Lsn::ZERO {
@@ -2826,6 +3640,13 @@ impl<A: App> ShippedClusterWorld<A> {
                                 ClusterRule::Engine(Rule::Early),
                                 format!(
                                     "node {} answered query {token} at {pos_lsn} ahead of commit {commit_now}",
+                                    self.nodes[slot].node_id
+                                ),
+                            );
+                            self.broke(
+                                ClusterRule::NothingPastDurable,
+                                format!(
+                                    "node {} answered query {token} at {pos_lsn} past durable {commit_now}",
                                     self.nodes[slot].node_id
                                 ),
                             );
@@ -2847,6 +3668,8 @@ impl<A: App> ShippedClusterWorld<A> {
                             key: key.clone(),
                             position: pos_lsn,
                             got,
+                            invoked_seq: *invoked_seq,
+                            answered_seq,
                         });
                     }
                 }
@@ -3009,86 +3832,90 @@ impl<A: App> ShippedClusterWorld<A> {
         self.report.not_leader_routed += 1;
     }
 
-    fn maybe_step_standby_and_promote(&mut self, slot: usize) {
-        let mut need_after = false;
+    fn step_disk_worker(&mut self, slot: usize) {
+        let mut trace = ReplicaDiskTrace::default();
+        let meta = self.nodes[slot].disk.dir(CLUSTER_META_DIR);
+        let step = {
+            let Some(running) = self.nodes[slot].running.as_mut() else {
+                return;
+            };
+            running.worker.step_with_queue(
+                &mut running.disk_queue,
+                &self.release_gate,
+                Some(&*meta),
+                &mut trace,
+            )
+        };
+        self.apply_disk_trace(slot, &mut trace);
+        let lat = match step {
+            ReplicaDiskStep::Idle => None,
+            ReplicaDiskStep::Waiting => Some(self.rng.range(20_000, 150_000)),
+            ReplicaDiskStep::Progress | ReplicaDiskStep::Done => Some(self.disk_phase_latency()),
+        };
+        if let Some(running) = self.nodes[slot].running.as_mut() {
+            running.disk_due = lat.map(|d| self.now.saturating_add(d));
+        }
+        if lat.is_none() {
+            self.wake_disk_if_pending(slot);
+        }
+    }
+
+    fn step_standby_and_promote(&mut self, slot: usize) {
+        let wants_blobs = self.blob_cfg.is_some();
         let mut saved_snapshot = false;
-        let mut need_peer_snapshot = false;
+        let mut need_after = false;
+        let mut notes: Vec<SnapshotNote> = Vec::new();
         let mut pin_lsn: Option<Lsn> = None;
         let mut new_wanted = Vec::new();
         let mut sync_pins = Vec::new();
-        let engine_cfg = EngineConfig {
-            partition: PARTITION,
-            ..EngineConfig::default()
-        };
+        let mut copied_err: Option<String> = None;
+        let mut copied_events: Option<StepEvents> = None;
         let pin_slack = self.blob_cfg.as_ref().map_or(0, |bc| bc.pin_slack);
         {
             let node = &mut self.nodes[slot];
             let Some(running) = node.running.as_mut() else {
                 return;
             };
-            let base = running.driver.replica().base();
-            let rep_snapshot = running.driver.replica().snapshot();
-            let applied = running.standby.core().applied();
-            let needs_snap_flag = running.driver.replica().needs_snapshot();
-            // If a peer snapshot was installed (even if the standby had already
-            // folded past that LSN without saving a snapshot) or log base moved
-            // past the standby, re-open local snapshots, restore `Standby`, and
-            // deliver `note_time`.
-            let installed_count = running.driver.replica().counters().installed;
-            let new_install = installed_count > running.installed_seen
-                || running.last_installed > running.restarted_installed;
-            if !needs_snap_flag
-                && (applied < base
-                    || new_install
-                    || rep_snapshot > applied
-                    || rep_snapshot > running.standby.newest())
-                && let Ok(mut snap_store) = running.snapshots.open()
-                && let Ok(Some((lsn, bytes))) = snap_store.latest()
-                && lsn >= base
-                && (lsn > applied || new_install || lsn > running.standby.newest())
-                && let Ok(core) = Core::restore(
-                    Arc::clone(&self.app),
-                    PARTITION,
-                    engine_cfg.idem_entries,
-                    engine_cfg.idem_bytes,
-                    lsn,
-                    &bytes,
-                )
-                && let Ok(r) = (running.open)()
+            let installed = running.last_installed;
+            if let Ok((started, need_peer, note)) = running.standby.sync_installed(installed) {
+                if started {
+                    running.need_peer_snapshot = need_peer;
+                }
+                if let Some(n) = note {
+                    notes.push(n);
+                    need_after = true;
+                }
+            }
+            if running.boundaries_gen > 0
+                && let Ok((changed, need_peer, note)) = running
+                    .standby
+                    .sync_boundaries(&running.boundaries, running.boundaries_gen)
+                && changed
             {
-                let point = running.driver.member().point().clone();
-                let reader = Box::new(Bounded::new(r, point));
-                running.standby = Standby::new(core, reader, snap_store, self.cfg.snapshot_every);
-                running.installed_seen = installed_count;
-                running.restarted_installed = running.last_installed;
-                let c = running.standby.core();
-                let f = c.read_only_fence().clone();
-                running
-                    .driver
-                    .note_time(c.applied(), c.at(), c.incarnations());
-                let (rep, rep_out) = running.driver.replica_and_out_mut();
-                rep.restore_read_only_fence(f.current_epoch(), f.is_fenced(), rep_out);
-                need_after = true;
-            }
-            if running.standby.core().applied() < base {
-                need_peer_snapshot = true;
-            } else {
-                let prev_newest = running.standby.newest();
-                for _ in 0..32 {
-                    match running.standby.step() {
-                        Ok(true) => {}
-                        Ok(false) | Err(_) => break,
-                    }
+                running.need_peer_snapshot = need_peer;
+                if let Some(n) = note {
+                    notes.push(n);
+                    need_after = true;
                 }
-                if running.standby.newest() > prev_newest {
+            }
+            if !notes.is_empty() {
+                let mut note_sink = SimStepSink::new(wants_blobs, running.local_standby_pos());
+                for note in notes.drain(..) {
+                    running.driver.apply_note(note, &mut note_sink);
+                }
+            }
+            if let Ok((saved, note, need_peer)) = running.standby.step_batch(32) {
+                running.need_peer_snapshot = need_peer;
+                if saved {
                     saved_snapshot = true;
-                    let core = running.standby.core();
-                    running
-                        .driver
-                        .note_time(core.applied(), core.at(), core.incarnations());
                 }
-                let _ = running.standby.release(Lsn(u64::MAX));
+                if let Some(n) = note {
+                    let mut note_sink = SimStepSink::new(wants_blobs, running.local_standby_pos());
+                    running.driver.apply_note(n, &mut note_sink);
+                }
             }
+            let _ = running.standby.release(Lsn(u64::MAX));
+
             if let Some(blobs) = running.blobs.as_mut() {
                 let mut rebuild_pf = false;
                 if let Some(pf) = blobs.pin_follower.as_mut() {
@@ -3128,24 +3955,43 @@ impl<A: App> ShippedClusterWorld<A> {
                 blobs.wanted.drain_unsubmitted(&mut new_wanted);
                 sync_pins.extend(blobs.wanted.take_pending_sync());
             }
-            // Promote primary engine once standby matches replica head.
-            let wants = running.driver.member().wants_core(running.driver.replica());
-            if let Some(head) = wants
-                && running.standby.core().applied() == head
-                && let Ok(dup) = running.standby.core().duplicate()
+
+            if let Some(at) = running.driver.asked_core()
+                && let Some(copied) = running.standby.answer_copy(at, &running.boundaries, 16)
             {
-                let core = dup
-                    .unwrap_or_else(|| Core::new(Arc::clone(&self.app), PARTITION, 4096, 1 << 20));
-                let (replica, member, _out) = running.driver.parts_mut();
-                if matches!(member.promote(replica, core, ()), Ok(true)) {
-                    need_after = true;
+                let app = Arc::clone(&self.app);
+                let mut sink = SimStepSink::new(wants_blobs, running.local_standby_pos());
+                let res = running.driver.copied(
+                    &node.clock,
+                    copied,
+                    (),
+                    || Some(Core::new(app, PARTITION, 4096, 1 << 20)),
+                    &node.links,
+                    &mut running.disk_queue,
+                    &mut sink,
+                );
+                if let Err(why) = res {
+                    copied_err = Some(why);
                 }
+                copied_events = Some(sink.events);
             }
+        }
+        if let Some(why) = copied_err {
+            self.broke(
+                ClusterRule::Engine(Rule::Fallback),
+                format!(
+                    "node {} standby copy failed: {why}",
+                    self.nodes[slot].node_id
+                ),
+            );
+        }
+        if let Some(ev) = copied_events {
+            self.wake_disk_if_pending(slot);
+            self.finish_node_events(slot, ev);
         }
         if saved_snapshot {
             self.report.snapshots_saved += 1;
         }
-        // Forward blob pins, pending wholeness syncs, and newly wanted blobs.
         if pin_lsn.is_some() || !new_wanted.is_empty() || !sync_pins.is_empty() {
             let mut out = PartitionBlobOutputs::default();
             let clock_now = self.nodes[slot].clock.now();
@@ -3183,43 +4029,43 @@ impl<A: App> ShippedClusterWorld<A> {
                 self.dispatch_blob_outputs(slot, &mut out);
             }
         }
-        // Run shipped `MemberDriver::keep` periodically, on snapshot save, or
-        // once per tick when a peer replacement snapshot is needed.
+        let need_peer = self.nodes[slot]
+            .running
+            .as_ref()
+            .is_some_and(|r| r.need_peer_snapshot);
         let do_keep = saved_snapshot
             || self.nodes[slot].running.as_ref().is_some_and(|r| {
                 let now = self.nodes[slot].clock.now();
                 now >= r.last_replay_floor_keep + 20 * MS
-                    || (need_peer_snapshot && now > r.last_replay_floor_keep)
+                    || (need_peer && now > r.last_replay_floor_keep)
             });
         if do_keep {
-            let wants_blobs = self.blob_cfg.is_some();
-            let mut sink = SimStepSink::new(wants_blobs);
+            let standby_pos = self.nodes[slot]
+                .running
+                .as_ref()
+                .map_or(Lsn::ZERO, RunningNode::local_standby_pos);
+            let mut sink = SimStepSink::new(wants_blobs, standby_pos);
+            let gate_held = self.release_gate.is_held();
             {
                 let node = &mut self.nodes[slot];
                 if let Some(running) = node.running.as_mut() {
+                    let release_allowed =
+                        (!gate_held || running.plant_ignore_release_hold) && !need_peer;
                     running.last_replay_floor_keep = node.clock.now();
                     let newest = running.standby.newest();
-                    let mut disk_sink = SimDiskSink {
-                        store: &mut running.store,
-                        now: node.clock.now(),
-                        cap: self.cfg.disk_queue_cap,
-                        in_flight: &mut running.in_flight_disk,
-                        overflowed: &mut running.disk_overflowed,
-                        disk_ops: &mut self.report.disk_ops,
-                    };
                     running.driver.keep(
                         &node.clock,
                         newest,
                         None,
-                        need_peer_snapshot,
-                        !need_peer_snapshot,
+                        need_peer,
+                        release_allowed,
                         &node.links,
-                        &mut disk_sink,
+                        &mut running.disk_queue,
                         &mut sink,
                     );
                 }
             }
-            self.drain_store_durability(slot);
+            self.wake_disk_if_pending(slot);
             self.finish_node_events(slot, sink.events);
         }
         if need_after {
@@ -3547,22 +4393,168 @@ impl<A: App> ShippedClusterWorld<A> {
         }
     }
 
-    /// Advances global simulated time by `dt`, processing every scheduled disk
-    /// completion, network delivery, node restart, shipped `MemberDriver::step`,
-    /// and `PartitionBlobHub` tick in deterministic timestamp order.
+    fn audit_release_hold_snapshot(&mut self) {
+        let Some((_, _, ref snap)) = self.active_release_hold else {
+            return;
+        };
+        let mut errs = Vec::new();
+        for (&slot, &(_commit_floor, ref names)) in &snap.files_by_slot {
+            if snap.cut_or_removed_slots.contains(&slot) {
+                continue;
+            }
+            let now_names: BTreeSet<String> = self.nodes[slot]
+                .disk
+                .current_names(CLUSTER_LOG_DIR)
+                .into_iter()
+                .collect();
+            for name in names {
+                if !now_names.contains(name) {
+                    errs.push(format!(
+                        "protected log file {name} on node {} removed while ReleaseHold was active",
+                        self.nodes[slot].node_id
+                    ));
+                }
+            }
+        }
+        for detail in errs {
+            self.broke(ClusterRule::Durability, detail);
+        }
+    }
+
+    fn acquire_release_hold_with_deadline(&mut self, until: Nanos) -> bool {
+        if self.active_release_hold.is_some() {
+            return false;
+        }
+        if self
+            .nodes
+            .iter()
+            .any(|n| n.running.as_ref().is_some_and(|r| r.worker.is_releasing()))
+        {
+            return false;
+        }
+        let hold = ReleaseGate::acquire(self.release_gate.clone());
+        let mut files_by_slot = BTreeMap::new();
+        for (slot, node) in self.nodes.iter().enumerate() {
+            if let Some(running) = node.running.as_ref() {
+                let commit_floor = running.driver.replica().commit().0;
+                let committed_seqs: BTreeSet<u64> = match self.cfg.store {
+                    LogStore::Batches => BTreeSet::new(),
+                    LogStore::Segments(_) | LogStore::SegmentsWith { .. } => running
+                        .worker
+                        .store()
+                        .committed_segment_seqs(commit_floor)
+                        .into_iter()
+                        .collect(),
+                };
+                let files: BTreeSet<String> = node
+                    .disk
+                    .current_names(CLUSTER_LOG_DIR)
+                    .into_iter()
+                    .filter(|name| match self.cfg.store {
+                        LogStore::Batches => batch_of(name).is_some_and(|f| f <= commit_floor),
+                        LogStore::Segments(_) | LogStore::SegmentsWith { .. } => {
+                            segment_of(name).is_some_and(|seq| committed_seqs.contains(&seq))
+                        }
+                    })
+                    .collect();
+                files_by_slot.insert(slot, (commit_floor, files));
+            }
+        }
+        self.active_release_hold = Some((
+            hold,
+            until,
+            HeldFilesSnapshot {
+                files_by_slot,
+                cut_or_removed_slots: BTreeSet::new(),
+            },
+        ));
+        self.chaos.release_holds += 1;
+        true
+    }
+
+    fn begin_random_release_hold(&mut self) {
+        let until = self.now.saturating_add(self.rng.range(40 * MS, 180 * MS));
+        let _ = self.acquire_release_hold_with_deadline(until);
+    }
+
+    fn drop_release_hold_and_wake(&mut self) {
+        self.audit_release_hold_snapshot();
+        self.active_release_hold = None;
+        for slot in 0..self.nodes.len() {
+            self.wake_disk_if_pending(slot);
+        }
+    }
+
+    fn advance_clocks_to(&mut self, next: Nanos) {
+        let step = next.saturating_sub(self.now);
+        self.now = next;
+        if step == 0 {
+            return;
+        }
+        for node in &mut self.nodes {
+            let scaled = scale_clock(step, node.drift_ppm);
+            node.clock.advance(scaled);
+        }
+    }
+
+    fn earliest_event(&self, end: Nanos) -> Nanos {
+        let mut next = end;
+        if let Some(heal_at) = self.partition_heal_at {
+            next = next.min(heal_at);
+        }
+        if let Some((_, until, _)) = &self.active_release_hold {
+            next = next.min(*until);
+        }
+        if let Some(net_due) = self.net.next_due() {
+            next = next.min(net_due);
+        }
+        for node in &self.nodes {
+            if let Some(at) = node.restart_at {
+                next = next.min(at);
+            }
+            if let Some(running) = node.running.as_ref() {
+                if let Some(d) = running.disk_due {
+                    next = next.min(d);
+                }
+                if let Some(&(r_due, _)) = running.disk_reports.front() {
+                    next = next.min(r_due);
+                }
+                next = next.min(running.standby_due);
+                next = next.min(running.driver_due);
+                if running.blobs.is_some() {
+                    next = next.min(running.blob_due);
+                }
+            }
+        }
+        next.max(self.now)
+    }
+
+    /// Advances global simulated time by `dt` using a seeded discrete-event
+    /// scheduler interleaving restarts, release-hold expiry, partition heals,
+    /// network deliveries, disk worker phases, delayed disk reports, standby
+    /// copy/step turns, `MemberDriver` turns/ticks, and `PartitionBlobHub`.
     pub fn advance(&mut self, dt: Nanos) {
         let end = self.now.saturating_add(dt);
-        let slice = 5 * MS;
         while self.now < end {
-            let next = self.now.saturating_add(slice).min(end);
-            let step = next - self.now;
-            self.now = next;
-            for node in &mut self.nodes {
-                let scaled = scale_clock(step, node.drift_ppm);
-                node.clock.advance(scaled);
+            let next = self.earliest_event(end);
+            self.advance_clocks_to(next);
+
+            // 1. Heal partition if scheduled hold elapsed.
+            if self.partition_heal_at.is_some_and(|at| self.now >= at) {
+                self.partition_heal_at = None;
+                self.net.heal();
             }
 
-            // 1. Restart any crashed nodes whose restart timer elapsed.
+            // 2. Audit and drop expired `ReleaseHold`.
+            if self
+                .active_release_hold
+                .as_ref()
+                .is_some_and(|(_, until, _)| self.now >= *until)
+            {
+                self.drop_release_hold_and_wake();
+            }
+
+            // 3. Restart any crashed nodes whose restart timer elapsed.
             for slot in 0..self.nodes.len() {
                 if self.nodes[slot].restart_at.is_some_and(|at| self.now >= at) {
                     self.nodes[slot].restart_at = None;
@@ -3570,7 +4562,7 @@ impl<A: App> ShippedClusterWorld<A> {
                 }
             }
 
-            // 2. Deliver every due network frame from SimNet.
+            // 4. Deliver every due network frame from SimNet.
             while let Some((_from, to_slot, version, bytes)) = self.net.take_due(self.now) {
                 self.report.messages_delivered += 1;
                 let slot = usize::from(to_slot);
@@ -3589,6 +4581,8 @@ impl<A: App> ShippedClusterWorld<A> {
                             && let Some(blobs) = running.blobs.as_mut()
                         {
                             blobs.hub.deliver_peer(clock_now, msg, &mut out);
+                            running.blob_due =
+                                running.blob_due.min(self.now.saturating_add(50_000));
                         } else if let Some(area) = self.nodes[slot].retired.as_ref()
                             && let Some(notice) =
                                 zr_cluster::retired_blob_notice(SIM_CLUSTER, PARTITION, area, &msg)
@@ -3608,6 +4602,9 @@ impl<A: App> ShippedClusterWorld<A> {
                     Ok(msg) => {
                         if let Some(running) = self.nodes[slot].running.as_mut() {
                             let _ = running.driver.push_peer(version, msg);
+                            let jitter = self.rng.range(10_000, 120_000);
+                            running.driver_due =
+                                running.driver_due.min(self.now.saturating_add(jitter));
                         } else if let Some(area) = self.nodes[slot].retired.clone() {
                             let _ = send_retired_peer_notice(
                                 &self.nodes[slot].links,
@@ -3631,94 +4628,167 @@ impl<A: App> ShippedClusterWorld<A> {
                 }
             }
 
-            // 3. Advance every running node's SimDisk ReplicaStore and shipped MemberDriver.
-            for slot in 0..self.nodes.len() {
+            // 5. Run due per-node disk phases, delayed disk reports, driver turns,
+            // standby turns, and blob turns in seeded slot order.
+            let count = self.nodes.len();
+            let start_slot = self.rng.below(count.max(1) as u64) as usize;
+            for offset in 0..count {
+                let slot = (start_slot + offset) % count;
                 if self.nodes[slot].running.is_none() {
                     continue;
                 }
-                let clock_now = self.nodes[slot].clock.now();
-                let mut completed = Vec::new();
-                loop {
-                    let next_done = self.nodes[slot]
-                        .running
-                        .as_mut()
-                        .and_then(|r| r.store.advance(clock_now));
-                    let Some(done) = next_done else {
-                        break;
-                    };
-                    if let Some(running) = self.nodes[slot].running.as_mut() {
-                        if matches!(done, DiskDone::Failed) {
-                            running.in_flight_disk.clear();
-                        } else {
-                            running.in_flight_disk.pop_front();
-                        }
-                    }
-                    self.drain_store_durability(slot);
-                    completed.push(done);
+                let disk_ready = self.nodes[slot]
+                    .running
+                    .as_ref()
+                    .and_then(|r| r.disk_due)
+                    .is_some_and(|due| self.now >= due);
+                if disk_ready {
+                    self.step_disk_worker(slot);
                 }
-                if let Some(running) = self.nodes[slot].running.as_mut() {
-                    for done in completed {
+                let mut delivered_any_disk = false;
+                while self.nodes[slot]
+                    .running
+                    .as_ref()
+                    .and_then(|r| r.disk_reports.front())
+                    .is_some_and(|(due, _)| self.now >= *due)
+                {
+                    if let Some(running) = self.nodes[slot].running.as_mut()
+                        && let Some((_, done)) = running.disk_reports.pop_front()
+                    {
                         running.driver.push_disk_done(done);
+                        delivered_any_disk = true;
+                    }
+                }
+                if delivered_any_disk && let Some(running) = self.nodes[slot].running.as_mut() {
+                    let jitter = self.rng.range(5_000, 80_000);
+                    running.driver_due = running.driver_due.min(self.now.saturating_add(jitter));
+                }
+
+                let driver_ready = self.nodes[slot]
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| self.now >= r.driver_due);
+                if driver_ready {
+                    let wants_blobs = self.blob_cfg.is_some();
+                    let standby_pos = self.nodes[slot]
+                        .running
+                        .as_ref()
+                        .map_or(Lsn::ZERO, RunningNode::local_standby_pos);
+                    let mut sink = SimStepSink::new(wants_blobs, standby_pos);
+                    let stepped = {
+                        let node = &mut self.nodes[slot];
+                        let Some(running) = node.running.as_mut() else {
+                            continue;
+                        };
+                        let tick_gap = self.rng.range(1_000_000, 5_000_000);
+                        let next_tick_at = running.driver.next_tick();
+                        let next_due = self.now.saturating_add(tick_gap);
+                        running.driver_due = if next_tick_at > node.clock.now() {
+                            next_due.min(
+                                self.now
+                                    .saturating_add((next_tick_at - node.clock.now()).max(1)),
+                            )
+                        } else {
+                            self.now.saturating_add(500_000)
+                        };
+                        running.driver.step(
+                            &node.clock,
+                            &node.links,
+                            &mut running.disk_queue,
+                            &mut sink,
+                        )
+                    };
+                    self.wake_disk_if_pending(slot);
+                    if stepped
+                        || !sink.events.commits.is_empty()
+                        || sink.events.retired.is_some()
+                        || sink.events.sends_sent > 0
+                        || sink.events.disk_given > 0
+                    {
+                        self.finish_node_events(slot, sink.events);
+                    }
+                    if let Some(running) = self.nodes[slot].running.as_ref()
+                        && !running.disk_queue.is_overflowed_or_halted()
+                        && !running.worker.store().stopped()
+                    {
+                        let pipeline_len = running.disk_queue.len()
+                            + running.worker.in_flight_len()
+                            + running.worker.carry_len()
+                            + running.disk_reports.len();
+                        if running.driver.pending_disk_len() != pipeline_len {
+                            self.broke(
+                                ClusterRule::OwnWrite,
+                                format!(
+                                    "node {} FIFO disk pairing drifted: driver pending={} vs pipeline={} (q={} w={} c={} r={})",
+                                    self.nodes[slot].node_id,
+                                    running.driver.pending_disk_len(),
+                                    pipeline_len,
+                                    running.disk_queue.len(),
+                                    running.worker.in_flight_len(),
+                                    running.worker.carry_len(),
+                                    running.disk_reports.len(),
+                                ),
+                            );
+                        }
                     }
                 }
 
-                let wants_blobs = self.blob_cfg.is_some();
-                let mut sink = SimStepSink::new(wants_blobs);
-                let stepped = {
-                    let node = &mut self.nodes[slot];
-                    let Some(running) = node.running.as_mut() else {
-                        continue;
-                    };
-                    let mut disk_sink = SimDiskSink {
-                        store: &mut running.store,
-                        now: node.clock.now(),
-                        cap: self.cfg.disk_queue_cap,
-                        in_flight: &mut running.in_flight_disk,
-                        overflowed: &mut running.disk_overflowed,
-                        disk_ops: &mut self.report.disk_ops,
-                    };
-                    running
-                        .driver
-                        .step(&node.clock, &node.links, &mut disk_sink, &mut sink)
-                };
-                self.drain_store_durability(slot);
-                if stepped || !sink.events.commits.is_empty() || sink.events.retired.is_some() {
-                    self.finish_node_events(slot, sink.events);
-                } else {
-                    self.maybe_step_standby_and_promote(slot);
+                let standby_ready = self.nodes[slot]
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| self.now >= r.standby_due);
+                if standby_ready {
+                    let gap = self.rng.range(2_000_000, 7_000_000);
+                    if let Some(running) = self.nodes[slot].running.as_mut() {
+                        running.standby_due = self.now.saturating_add(gap);
+                    }
+                    self.step_standby_and_promote(slot);
                 }
-                if let Some(running) = self.nodes[slot].running.as_ref()
-                    && !running.disk_overflowed
-                    && !running.store.stopped()
-                    && running.driver.pending_disk_len() != running.in_flight_disk.len()
-                {
-                    self.broke(
-                        ClusterRule::OwnWrite,
-                        format!(
-                            "node {} FIFO disk pairing drifted: driver pending={} vs store in_flight={}",
-                            self.nodes[slot].node_id,
-                            running.driver.pending_disk_len(),
-                            running.in_flight_disk.len()
-                        ),
-                    );
+
+                let blob_ready = self.nodes[slot]
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| r.blobs.is_some() && self.now >= r.blob_due);
+                if blob_ready {
+                    let gap = self.rng.range(2_000_000, 6_000_000);
+                    if let Some(running) = self.nodes[slot].running.as_mut() {
+                        running.blob_due = self.now.saturating_add(gap);
+                    }
+                    self.run_node_blobs(slot);
                 }
-                self.run_node_blobs(slot);
+
+                // Restart a node whose replica stopped after an injected disk fault.
+                let disk_stopped = self.nodes[slot].running.as_ref().is_some_and(|r| {
+                    r.worker.store().stopped() || r.driver.replica().role() == Role::Stopped
+                });
+                if disk_stopped && self.nodes[slot].restart_at.is_none() {
+                    let delay = self.min_restart_delay().max(80 * MS);
+                    self.crash(slot, delay);
+                }
             }
         }
     }
 
     /// Crashes `slot` (dropping all in-memory state and unsynced writes on its
-    /// [`SimDisk`]) and schedules restart after `restart_delay`.
+    /// [`SimDisk`]) and schedules restart after `restart_delay` (respecting
+    /// `QueryMode::Lease` minimum downtime).
     pub fn crash(&mut self, slot: usize, restart_delay: Nanos) {
         if slot >= self.nodes.len() || self.nodes[slot].running.is_none() {
             return;
         }
+        self.record_node_anomalies(slot);
+        let delay = restart_delay.max(self.min_restart_delay());
         self.nodes[slot].links.stop();
         self.nodes[slot].running = None;
         self.drop_pending_for_slot(slot);
         self.nodes[slot].disk.crash();
+        if let Some((_, _, ref mut snap)) = self.active_release_hold {
+            snap.cut_or_removed_slots.insert(slot);
+        }
         self.net.drop_in_flight_for(slot as u16);
-        self.nodes[slot].restart_at = Some(self.now.saturating_add(restart_delay));
+        let at = self.now.saturating_add(delay);
+        self.nodes[slot].restart_at = Some(at);
+        self.nodes[slot].earliest_restart = at;
         self.report.crashes += 1;
     }
 
@@ -3745,45 +4815,184 @@ impl<A: App> ShippedClusterWorld<A> {
         }
     }
 
+    /// Injects one of five network partition modes (isolate, two-sided
+    /// partition, one-way cut, deaf node, or mute node) held for a duration in
+    /// `hold_range`.
+    #[doc(hidden)]
+    pub fn partition_random(&mut self, hold_range: (Nanos, Nanos)) {
+        let n = self.nodes.len();
+        if n < 2 {
+            return;
+        }
+        self.net.heal();
+        let mode = self.rng.below(5);
+        match mode {
+            // 0: isolate a single node
+            0 => {
+                let victim = self.rng.below(n as u64) as usize;
+                self.isolate(victim, true);
+            }
+            // 1: two-sided partition dividing the pool into two non-empty sides
+            1 => {
+                let mut left = BTreeSet::new();
+                for s in 0..n {
+                    if self.rng.below(2) == 0 {
+                        left.insert(s);
+                    }
+                }
+                if left.is_empty() {
+                    left.insert(self.rng.below(n as u64) as usize);
+                } else if left.len() == n {
+                    let drop_s = self.rng.below(n as u64) as usize;
+                    left.remove(&drop_s);
+                }
+                for a in 0..n {
+                    for b in 0..n {
+                        if left.contains(&a) != left.contains(&b) {
+                            self.net.set_cut(a as u16, b as u16, true);
+                        }
+                    }
+                }
+                self.report.partitions += 1;
+                self.chaos.two_sided_partitions += 1;
+            }
+            // 2: one-way cut
+            2 => {
+                let a = self.rng.below(n as u64) as usize;
+                let mut b = self.rng.below((n - 1) as u64) as usize;
+                if b >= a {
+                    b += 1;
+                }
+                self.net.set_cut(a as u16, b as u16, true);
+                self.report.partitions += 1;
+            }
+            // 3: deaf node (inbound cut)
+            3 => {
+                let victim = self.rng.below(n as u64) as usize;
+                for other in 0..n {
+                    if other != victim {
+                        self.net.set_cut(other as u16, victim as u16, true);
+                    }
+                }
+                self.report.partitions += 1;
+            }
+            // 4: mute node (outbound cut)
+            _ => {
+                let victim = self.rng.below(n as u64) as usize;
+                for other in 0..n {
+                    if other != victim {
+                        self.net.set_cut(victim as u16, other as u16, true);
+                    }
+                }
+                self.report.partitions += 1;
+            }
+        }
+        let lo = hold_range.0.max(1);
+        let hi = hold_range.1.max(lo);
+        self.partition_heal_at = Some(self.now.saturating_add(self.rng.range(lo, hi)));
+    }
+
     /// Heals every network partition.
     pub fn heal_links(&mut self) {
+        self.partition_heal_at = None;
         self.net.heal();
     }
 
-    /// Corrupts one byte of a batch on `slot`'s [`SimDisk`] (only called on
-    /// faulty slots within the `f` fault budget).
+    /// Injects one transient write, sync, or directory-sync error on `slot`'s
+    /// log directory.
+    fn fail_disk_random(&mut self, slot: usize) {
+        if slot >= self.nodes.len() {
+            return;
+        }
+        match self.rng.below(3) {
+            0 => self.nodes[slot]
+                .disk
+                .fail_next_writes_in(CLUSTER_LOG_DIR, 1),
+            1 => self.nodes[slot].disk.fail_next_syncs_in(CLUSTER_LOG_DIR, 1),
+            _ => self.nodes[slot]
+                .disk
+                .fail_next_dir_syncs_in(CLUSTER_LOG_DIR, 1),
+        }
+        self.chaos.disk_faults_injected += 1;
+    }
+
+    /// Corrupts one byte of a durable batch file or segment frame/mark on
+    /// `slot`'s [`SimDisk`] (only called on faulty slots within the `f` fault
+    /// budget).
     pub fn corrupt_random_batch(&mut self, slot: usize) -> bool {
-        if slot >= self.nodes.len() || self.cfg.store != LogStore::Batches {
+        if slot >= self.nodes.len() {
             return false;
         }
         let disk = self.nodes[slot].disk.clone();
-        let files = disk.durable_names(CLUSTER_LOG_DIR);
-        let batch_names: Vec<String> = files
-            .into_iter()
-            .filter(|name| super::store::batch_of(name).is_some())
-            .collect();
-        if batch_names.is_empty() {
-            return false;
+        match self.cfg.store {
+            LogStore::Batches => {
+                let files = disk.durable_names(CLUSTER_LOG_DIR);
+                let batch_names: Vec<String> = files
+                    .into_iter()
+                    .filter(|name| batch_of(name).is_some())
+                    .collect();
+                if batch_names.is_empty() {
+                    return false;
+                }
+                let pick = &batch_names[self.rng.below(batch_names.len() as u64) as usize];
+                let Some(bytes) = disk.read_file(CLUSTER_LOG_DIR, pick) else {
+                    return false;
+                };
+                if bytes.is_empty() {
+                    return false;
+                }
+                let off = self.rng.below(bytes.len() as u64);
+                let damaged = disk.corrupt(CLUSTER_LOG_DIR, pick, off, 0x3c);
+                if damaged {
+                    self.corrupted_slots.insert(slot);
+                }
+                damaged
+            }
+            LogStore::Segments(shape) | LogStore::SegmentsWith { shape, .. } => {
+                let parts = disk.undisturbed(|| parts_on(&disk, shape));
+                let mut targets: Vec<(u64, u64, u64)> = Vec::new();
+                for (seq, list) in parts {
+                    for p in list {
+                        if p.len > 0
+                            && matches!(
+                                p.kind,
+                                PartKind::Mark
+                                    | PartKind::HeaderCopy { .. }
+                                    | PartKind::FrameHeader { .. }
+                                    | PartKind::Body { .. }
+                            )
+                        {
+                            targets.push((seq, p.at, p.len));
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    let frames = disk.undisturbed(|| frames_on(&disk, shape));
+                    for f in frames {
+                        if f.end > f.at {
+                            targets.push((f.seq, f.at, f.end - f.at));
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    return false;
+                }
+                let (seq, at, len) = targets[self.rng.below(targets.len() as u64) as usize];
+                let off = at.saturating_add(self.rng.below(len));
+                let damaged = disk.corrupt(CLUSTER_LOG_DIR, &segment_file(seq), off, 0x3c);
+                if damaged {
+                    self.corrupted_slots.insert(slot);
+                }
+                damaged
+            }
         }
-        let pick = &batch_names[self.rng.below(batch_names.len() as u64) as usize];
-        let Some(bytes) = disk.read_file(CLUSTER_LOG_DIR, pick) else {
-            return false;
-        };
-        if bytes.is_empty() {
-            return false;
-        }
-        let off = self.rng.below(bytes.len() as u64);
-        let damaged = disk.corrupt(CLUSTER_LOG_DIR, pick, off, 0x3c);
-        if damaged {
-            self.corrupted_slots.insert(slot);
-        }
-        damaged
     }
 
     fn cleanup_failed_learner(&mut self, node_id: u16) {
         let Some(&slot) = self.node_to_slot.get(&node_id) else {
             return;
         };
+        self.record_node_anomalies(slot);
         self.nodes[slot].links.stop();
         self.nodes[slot].running = None;
         self.drop_pending_for_slot(slot);
@@ -3817,12 +5026,10 @@ impl<A: App> ShippedClusterWorld<A> {
             return Err("node is already a member");
         }
         let stint = draw_stint(&mut self.rng);
-        let first_view = record.first_view;
         let area = GroupArea::new_learner(node_id, stint, record)?;
-        let mut sb = fresh_superblock(SIM_CLUSTER, PARTITION);
-        sb.view = first_view;
-        sb.voted_view = first_view;
-        ReplicaStore::format_with_area(&self.nodes[slot].disk, self.cfg.store, &sb, &area.to_arc())
+        let gcfg = self.group_config_for(node_id);
+        let dirs = Self::replica_dirs_for(&self.nodes[slot].disk);
+        format_partition_with_area(PARTITION, &gcfg, &dirs, &area)
             .map_err(|_| "failed to format learner superblock")?;
         self.nodes[slot].formatted = true;
         self.nodes[slot].retired = None;
@@ -3836,15 +5043,31 @@ impl<A: App> ShippedClusterWorld<A> {
             .primary()
             .ok_or(ChangeError::NotPrimary { leader: None })?;
         let clock_now = self.nodes[primary].clock.now();
-        let res = {
+        let (res, next_epoch) = {
             let running = self.nodes[primary]
                 .running
                 .as_mut()
                 .ok_or(ChangeError::NotPrimary { leader: None })?;
             let (replica, out) = running.driver.replica_and_out_mut();
-            replica.change(clock_now, change, DEFAULT_CHANGE_HOLD, out)
+            let next_epoch = replica.group_record().epoch.saturating_add(1);
+            (
+                replica.change(clock_now, change.clone(), DEFAULT_CHANGE_HOLD, out),
+                next_epoch,
+            )
         };
-        if res.is_ok() {
+        if matches!(res, Ok(ChangeAccepted::UnderWay)) {
+            let kind = match &change {
+                MemberChange::Add(_) => ChangeKind::Add,
+                MemberChange::Remove { .. } => ChangeKind::Remove,
+                MemberChange::Replace { .. } => ChangeKind::Replace,
+                MemberChange::NewAddress { .. } => ChangeKind::NewAddress,
+            };
+            self.allowed_changes
+                .entry(next_epoch)
+                .or_default()
+                .push((kind, change));
+            self.drive_node_after(primary);
+        } else if matches!(res, Ok(ChangeAccepted::Done)) {
             self.drive_node_after(primary);
         }
         res
@@ -3897,35 +5120,58 @@ impl<A: App> ShippedClusterWorld<A> {
         false
     }
 
-    /// Stops all fault injection, restarts all down formatted nodes, heals all
-    /// network cuts, and advances until all active voting members agree on
-    /// `(epoch, commit, head, chain_hash)` and standbys/blobs catch up.
+    /// Stops all fault injection, drops any active release hold, restarts all
+    /// down formatted nodes, heals all network cuts, and advances until all
+    /// active voting members agree on `(epoch, commit, head, chain_hash)` and
+    /// standbys/blobs catch up.
     pub fn settle(&mut self, within: Nanos) -> bool {
         self.net.set_faults(NetFaults {
             latency: (200_000, 500_000),
             ..NetFaults::none()
         });
-        self.net.heal();
+        self.heal_links();
+        if self.active_release_hold.is_some() {
+            self.drop_release_hold_and_wake();
+        }
         self.blob_chunk_damage_chance = (0, 1);
+        let mut max_earliest = self.now;
         for slot in 0..self.nodes.len() {
             self.nodes[slot].disk.set_faults(calm_disk_faults());
-            let stopped = self.nodes[slot]
-                .running
-                .as_ref()
-                .is_some_and(|r| r.driver.replica().role() == Role::Stopped);
+            self.nodes[slot]
+                .disk
+                .fail_next_writes_in(CLUSTER_LOG_DIR, 0);
+            self.nodes[slot].disk.fail_next_syncs_in(CLUSTER_LOG_DIR, 0);
+            self.nodes[slot]
+                .disk
+                .fail_next_dir_syncs_in(CLUSTER_LOG_DIR, 0);
+            let stopped = self.nodes[slot].running.as_ref().is_some_and(|r| {
+                r.driver.replica().role() == Role::Stopped || r.worker.store().stopped()
+            });
             if stopped {
+                self.record_node_anomalies(slot);
                 self.nodes[slot].running = None;
                 self.drop_pending_for_slot(slot);
+                self.nodes[slot].earliest_restart =
+                    self.now.saturating_add(self.min_restart_delay());
             }
             if self.nodes[slot].formatted
                 && self.nodes[slot].running.is_none()
                 && self.nodes[slot].retired.is_none()
             {
-                self.nodes[slot].restart_at = None;
-                self.boot_node(slot, true);
+                let er = self.nodes[slot].earliest_restart;
+                if er > self.now {
+                    self.nodes[slot].restart_at = Some(er);
+                    max_earliest = max_earliest.max(er);
+                } else {
+                    self.nodes[slot].restart_at = None;
+                    self.boot_node(slot, true);
+                }
             }
         }
-        let deadline = self.now.saturating_add(within);
+        let deadline = self
+            .now
+            .saturating_add(within)
+            .max(max_earliest.saturating_add(within));
         while self.now < deadline {
             self.advance(25 * MS);
             if self.is_settled() {
@@ -3994,11 +5240,11 @@ impl<A: App> ShippedClusterWorld<A> {
                     r.readable()
                 ));
             }
-            if running.standby.core().applied() != r.commit() {
+            if running.standby.applied() != r.commit() {
                 return Some(format!(
                     "node {} standby applied={} != commit={}",
                     m.node,
-                    running.standby.core().applied(),
+                    running.standby.applied(),
                     r.commit()
                 ));
             }
@@ -4066,7 +5312,6 @@ impl<A: App> ShippedClusterWorld<A> {
                     }
                 }
             }
-            // Wait until scrub repair has healed every retained on-disk batch.
             let base = r.base().0;
             let on_disk = self.nodes[slot]
                 .disk
@@ -4090,6 +5335,9 @@ impl<A: App> ShippedClusterWorld<A> {
     }
 
     fn check_common(&mut self) {
+        if self.active_release_hold.is_some() {
+            self.drop_release_hold_and_wake();
+        }
         let Some(rec) = self.active_record() else {
             self.broke(
                 ClusterRule::Liveness,
@@ -4100,6 +5348,7 @@ impl<A: App> ShippedClusterWorld<A> {
         let mut settled_head = Lsn::ZERO;
         let mut settled_hash = 0u64;
         let mut agreed_batches: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut total_anomalies = self.accumulated_anomalies;
 
         for m in rec.members.iter() {
             let Some(&slot) = self.node_to_slot.get(&m.node) else {
@@ -4109,10 +5358,16 @@ impl<A: App> ShippedClusterWorld<A> {
                 );
                 continue;
             };
-            let Some((anomalies, epoch, head, commit, readable, commit_hash, base)) =
+            let Some((anomalies, epoch, head, commit, readable, commit_hash, base, eng_stopped)) =
                 self.nodes[slot].running.as_ref().map(|running| {
                     let r = running.driver.replica();
                     let commit = r.commit();
+                    let eng_stopped = !running.worker.store().stopped()
+                        && running
+                            .driver
+                            .member()
+                            .engine()
+                            .is_some_and(|e| e.is_stopped());
                     (
                         r.counters().anomalies,
                         r.epoch(),
@@ -4121,6 +5376,7 @@ impl<A: App> ShippedClusterWorld<A> {
                         r.readable(),
                         r.chain_hash_at(commit).unwrap_or(0),
                         r.base().0,
+                        eng_stopped,
                     )
                 })
             else {
@@ -4130,10 +5386,14 @@ impl<A: App> ShippedClusterWorld<A> {
                 );
                 continue;
             };
-            if anomalies > 0 {
+            total_anomalies = total_anomalies.saturating_add(anomalies);
+            if eng_stopped {
                 self.broke(
-                    ClusterRule::Anomaly,
-                    format!("node {} recorded {anomalies} protocol anomalies", m.node),
+                    ClusterRule::Engine(Rule::Stopped),
+                    format!(
+                        "node {} primary engine stopped while disk store stayed healthy",
+                        m.node
+                    ),
                 );
             }
             if epoch != rec.epoch {
@@ -4157,8 +5417,6 @@ impl<A: App> ShippedClusterWorld<A> {
             settled_head = commit;
             settled_hash = commit_hash;
 
-            // Check on-disk log recovery and byte-for-byte agreement for all
-            // retained batches (`first > r.base()`), skipping released batches.
             let on_disk = self.nodes[slot]
                 .disk
                 .undisturbed(|| batches_on(&self.nodes[slot].disk, self.cfg.store));
@@ -4208,6 +5466,104 @@ impl<A: App> ShippedClusterWorld<A> {
                 }
             }
         }
+        if total_anomalies > 0 {
+            self.broke(
+                ClusterRule::Anomaly,
+                format!("group accumulated {total_anomalies} protocol anomalies"),
+            );
+        }
+
+        // Check `Stretch`, `Members` (R9), and `Invented` membership changes
+        // over the agreed retained settled log.
+        let mut min_view = 0u64;
+        let mut group_entries: Vec<(u64, u32)> = Vec::new();
+        for (&first, bytes) in &agreed_batches {
+            if let Ok((hdr, mark)) = decode_replica_batch_header_mark(bytes) {
+                if hdr.view < min_view {
+                    self.broke(
+                        ClusterRule::Stretch,
+                        format!(
+                            "settled batch at {first} has view {} below preceding entry first_view {min_view}",
+                            hdr.view
+                        ),
+                    );
+                }
+                if mark == BatchMark::Group
+                    && let Some(raw_rec) = batch_records(bytes).next()
+                    && let Ok(rv) = RecordView::parse(raw_rec)
+                    && let Some(body_bytes) = rv.body
+                    && let Ok(entry) = EntryBody::decode(body_bytes)
+                {
+                    if entry.first_view <= hdr.view {
+                        self.broke(
+                            ClusterRule::Stretch,
+                            format!(
+                                "group entry at {first} names first_view {} <= batch view {}",
+                                entry.first_view, hdr.view
+                            ),
+                        );
+                    }
+                    min_view = min_view.max(entry.first_view);
+                    group_entries.push((first, entry.epoch));
+                    if let Some(allowed) = self.allowed_changes.get(&entry.epoch) {
+                        let prev_ep = entry.epoch.saturating_sub(1);
+                        let matched = if let Some(prev_rec) = self.epoch_records.get(&prev_ep) {
+                            allowed.iter().any(|(kind, change)| {
+                                expected_change_result(&prev_rec.members, change).is_some_and(
+                                    |(ek, em)| {
+                                        ek == *kind && ek == entry.kind && em == entry.members
+                                    },
+                                )
+                            })
+                        } else {
+                            true
+                        };
+                        if !matched {
+                            self.broke(
+                                    ClusterRule::Invented,
+                                    format!(
+                                        "settled group entry epoch {} ({:?}) does not match any proposed change",
+                                        entry.epoch, entry.kind
+                                    ),
+                                );
+                        }
+                    } else {
+                        self.broke(
+                            ClusterRule::Invented,
+                            format!(
+                                "settled group entry epoch {} at {first} had no authorized change",
+                                entry.epoch
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        for sb in self.observed_superblocks.clone() {
+            for &(entry_first, entry_epoch) in &group_entries {
+                if sb.epoch < entry_epoch {
+                    if !sb.recovering && sb.commit >= entry_first {
+                        self.broke(
+                            ClusterRule::Members,
+                            format!(
+                                "node {} superblock epoch {} committed {}>={entry_first} past uncovered epoch {entry_epoch}",
+                                sb.node_id, sb.epoch, sb.commit
+                            ),
+                        );
+                    }
+                    if sb.base >= entry_first {
+                        self.broke(
+                            ClusterRule::Members,
+                            format!(
+                                "node {} superblock epoch {} anchored base {}>={entry_first} past uncovered epoch {entry_epoch}",
+                                sb.node_id, sb.epoch, sb.base
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
         let base_checks: Vec<((u16, u64), (u64, u64))> =
             self.durable_bases.iter().map(|(&k, &v)| (k, v)).collect();
         for ((node_id, _stint), (b, bh)) in base_checks {
@@ -4245,7 +5601,6 @@ impl<A: App> ShippedClusterWorld<A> {
         let Some(primary) = self.primary() else {
             return;
         };
-        // Avoid overlapping changes while one is already in flight.
         if self.nodes[primary].running.as_ref().is_some_and(|r| {
             let info = r.driver.replica().members();
             info.pending.is_some() || info.open_entry.is_some()
@@ -4256,7 +5611,6 @@ impl<A: App> ShippedClusterWorld<A> {
         let spare = self.available_spare();
         let action = self.rng.below(3);
         match action {
-            // Add a spare when below 5 members.
             0 if len < 5 && spare.is_some() => {
                 if let Some(new_node) = spare
                     && let Ok(member) = self.join_learner(new_node)
@@ -4265,7 +5619,6 @@ impl<A: App> ShippedClusterWorld<A> {
                     self.cleanup_failed_learner(new_node);
                 }
             }
-            // Replace a non-sole member with a spare.
             1 if len >= 3 && spare.is_some() => {
                 if let Some(new_node) = spare {
                     let pick = self.rng.below(len as u64) as usize;
@@ -4283,8 +5636,6 @@ impl<A: App> ShippedClusterWorld<A> {
                     }
                 }
             }
-            // Remove a member when group size > 3, keeping remaining damaged
-            // members within the post-shrink `f = (len - 2) / 2` fault budget.
             2 if len > 3 => {
                 let new_f = (len - 2) / 2;
                 let safe_candidates: Vec<(u16, u64)> = rec
@@ -4317,30 +5668,78 @@ impl<A: App> ShippedClusterWorld<A> {
     }
 }
 
+impl ShippedClusterWorld<Ledger> {
+    /// Drives a complete chaos simulation in `query_mode` and returns
+    /// `(report, [majority_crashes, two_sided_partitions, release_holds, disk_faults_injected])`.
+    #[doc(hidden)]
+    pub fn run_mode_chaos(
+        seed: u64,
+        plan: &ShippedClusterPlan,
+        query_mode: QueryMode,
+    ) -> (ShippedClusterReport, [u64; 4]) {
+        let (report, stats) = run_shipped_cluster_mode(seed, plan, query_mode);
+        (
+            report,
+            [
+                stats.majority_crashes,
+                stats.two_sided_partitions,
+                stats.release_holds,
+                stats.disk_faults_injected,
+            ],
+        )
+    }
+}
+
+impl ShippedClusterWorld<Inbox> {
+    /// Drives a complete blob chaos simulation and returns
+    /// `(report, [majority_crashes, two_sided_partitions])`.
+    #[doc(hidden)]
+    pub fn run_blobs_chaos(
+        seed: u64,
+        plan: &ShippedClusterPlan,
+    ) -> (ShippedClusterReport, [u64; 2]) {
+        let (report, stats) = run_shipped_blobs_detailed(seed, plan);
+        (report, [stats.majority_crashes, stats.two_sided_partitions])
+    }
+}
+
 /// Drives a complete deterministic chaos simulation of the shipped `group.rs`
-/// member driver serving [`Ledger`] across crashes, network partitions, torn
-/// writes, batch damage, snapshots, leadership transfers, and online membership
-/// changes (`Add` / `Replace` / `Remove`).
+/// member driver serving [`Ledger`] under [`QueryMode::Quorum`].
 pub fn run_shipped_cluster(seed: u64, plan: &ShippedClusterPlan) -> ShippedClusterReport {
-    let cfg = ShippedClusterConfig::new(seed, 3, &[3, 4, 5]);
+    run_shipped_cluster_mode(seed, plan, QueryMode::Quorum).0
+}
+
+/// Drives a complete deterministic chaos simulation of the shipped runtime
+/// glue serving [`Ledger`] in `query_mode` (`Quorum` or `Lease`), returning
+/// both the frozen [`ShippedClusterReport`] and [`ShippedChaosStats`].
+#[doc(hidden)]
+pub fn run_shipped_cluster_mode(
+    seed: u64,
+    plan: &ShippedClusterPlan,
+    query_mode: QueryMode,
+) -> (ShippedClusterReport, ShippedChaosStats) {
+    let mut cfg = ShippedClusterConfig::new(seed, 3, &[3, 4, 5]);
+    if query_mode == QueryMode::Lease {
+        cfg.tune = lease_tune;
+    }
     let mut world = ShippedClusterWorld::new_ledger(cfg);
     let keys: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
     let mut next_idem = 1u128;
+    let majority_crash_chance = (1u64, 45u64);
+    let fail_disk_chance = (1u64, 40u64);
+    let release_hold_chance = (1u64, 30u64);
 
-    // Let initial primary establish before chaos begins.
     world.advance(120 * MS);
 
     for step in 0..plan.steps {
         world.report.steps = step + 1;
 
-        // Offer an idempotent deposit (sometimes hitting a backup to test NotLeader RefusalRoute!).
         if world.chance(plan.write_chance) {
             let active_slots: Vec<usize> = (0..world.node_count())
                 .filter(|&s| world.nodes[s].is_up())
                 .collect();
             if !active_slots.is_empty() {
                 let target = if world.rng.below(4) == 0 {
-                    // Deliberately send 25% of writes to a random up node (often a backup!).
                     active_slots[world.rng.below(active_slots.len() as u64) as usize]
                 } else {
                     world.primary().unwrap_or(active_slots[0])
@@ -4353,7 +5752,6 @@ pub fn run_shipped_cluster(seed: u64, plan: &ShippedClusterPlan) -> ShippedClust
             }
         }
 
-        // Offer a balance query.
         if world.chance(plan.query_chance)
             && let Some(primary) = world.primary()
         {
@@ -4361,8 +5759,27 @@ pub fn run_shipped_cluster(seed: u64, plan: &ShippedClusterPlan) -> ShippedClust
             let _ = world.submit_balance_query(primary, key);
         }
 
-        // Crash at most one node while keeping a quorum of the active list up.
-        if world.chance(plan.crash_chance)
+        if world.chance(majority_crash_chance)
+            && let Some(rec) = world.active_record()
+        {
+            let mut up_members: Vec<usize> = rec
+                .members
+                .iter()
+                .filter_map(|m| world.slot_of(m.node))
+                .filter(|&s| world.nodes[s].is_up())
+                .collect();
+            let q = rec.members.quorum();
+            if up_members.len() >= q {
+                let count = world.rng.range(q as u64, up_members.len() as u64) as usize;
+                for _ in 0..count {
+                    let pick = world.rng.below(up_members.len() as u64) as usize;
+                    let victim = up_members.swap_remove(pick);
+                    let delay = world.rng.range(130 * MS, 280 * MS);
+                    world.crash(victim, delay);
+                }
+                world.chaos.majority_crashes += 1;
+            }
+        } else if world.chance(plan.crash_chance)
             && let Some(rec) = world.active_record()
         {
             let up_members: Vec<usize> = rec
@@ -4371,24 +5788,25 @@ pub fn run_shipped_cluster(seed: u64, plan: &ShippedClusterPlan) -> ShippedClust
                 .filter_map(|m| world.slot_of(m.node))
                 .filter(|&s| world.nodes[s].is_up())
                 .collect();
-            if up_members.len() > rec.members.quorum() {
+            if !up_members.is_empty() {
                 let victim = up_members[world.rng.below(up_members.len() as u64) as usize];
-                let delay = world.rng.range(80 * MS, 260 * MS);
+                let delay = world.rng.range(130 * MS, 280 * MS);
                 world.crash(victim, delay);
             }
         }
 
-        // Inject or heal network partitions.
         if world.chance(plan.partition_chance) {
             if world.net.partitioned() {
                 world.heal_links();
             } else {
-                let victim = world.rng.below(world.node_count() as u64) as usize;
-                world.isolate(victim, true);
+                world.partition_random((120 * MS, 420 * MS));
             }
         }
 
-        // Corrupt a batch on an active member within the live `f = (n - 1) / 2` fault budget.
+        if world.chance(release_hold_chance) {
+            world.begin_random_release_hold();
+        }
+
         if world.chance(plan.corrupt_chance)
             && let Some(rec) = world.active_record()
         {
@@ -4428,12 +5846,29 @@ pub fn run_shipped_cluster(seed: u64, plan: &ShippedClusterPlan) -> ShippedClust
             }
         }
 
-        // Drive membership changes (`Add` / `Replace` / `Remove`).
+        if world.chance(fail_disk_chance)
+            && let Some(rec) = world.active_record()
+        {
+            let live_f = rec.members.len().saturating_sub(1) / 2;
+            if live_f > 0 {
+                let candidates: Vec<usize> = rec
+                    .members
+                    .iter()
+                    .filter_map(|m| world.slot_of(m.node))
+                    .filter(|s| world.faulty_slots.contains(s) && world.nodes[*s].is_up())
+                    .take(live_f)
+                    .collect();
+                if !candidates.is_empty() {
+                    let victim = candidates[world.rng.below(candidates.len() as u64) as usize];
+                    world.fail_disk_random(victim);
+                }
+            }
+        }
+
         if world.chance(plan.change_chance) {
             world.try_random_change();
         }
 
-        // Drive leadership transfers.
         if world.chance(plan.transfer_chance)
             && let Some(rec) = world.active_record()
             && let Some(primary) = world.primary()
@@ -4465,15 +5900,28 @@ pub fn run_shipped_cluster(seed: u64, plan: &ShippedClusterPlan) -> ShippedClust
                 plan.settle_budget / MS
             ),
         );
+    } else {
+        world.crash_all_and_restart();
     }
-    world.check_ledger()
+    let report = world.check_ledger();
+    (report, world.chaos_stats())
 }
 
 /// Drives a complete deterministic acceptance run of replicated blobs across
 /// online membership changes (`Add`, `Replace`, `Remove`), crashes, partitions,
-/// and wire chunk corruption through the shipped `group.rs` `MemberDriver`
-/// and shipped `blob.rs` `PartitionBlobHub`.
+/// and wire chunk corruption through the shipped runtime glue and
+/// `PartitionBlobHub`.
 pub fn run_shipped_blobs(seed: u64, plan: &ShippedClusterPlan) -> ShippedClusterReport {
+    run_shipped_blobs_detailed(seed, plan).0
+}
+
+/// Detailed variant of [`run_shipped_blobs`] also returning
+/// [`ShippedChaosStats`].
+#[doc(hidden)]
+pub fn run_shipped_blobs_detailed(
+    seed: u64,
+    plan: &ShippedClusterPlan,
+) -> (ShippedClusterReport, ShippedChaosStats) {
     let mut cfg = ShippedClusterConfig::new(seed, 3, &[3, 4, 5]);
     cfg.snapshot_every = u64::MAX;
     let blob_cfg = BlobWorldConfig {
@@ -4494,13 +5942,13 @@ pub fn run_shipped_blobs(seed: u64, plan: &ShippedClusterPlan) -> ShippedCluster
     let mut next_idem = 1u128;
     let mut inflight_uploads: Vec<(u64, &[u8])> = Vec::new();
     let mut delivered_blobs: Vec<BlobRef> = Vec::new();
+    let majority_crash_chance = (1u64, 50u64);
 
     world.advance(120 * MS);
 
     for step in 0..plan.steps {
         world.report.steps = step + 1;
 
-        // Harvest completed uploads and commit them to the Inbox app.
         let mut still = Vec::new();
         for (up_id, mbox) in inflight_uploads.drain(..) {
             match world.take_blob_stored(up_id) {
@@ -4518,7 +5966,6 @@ pub fn run_shipped_blobs(seed: u64, plan: &ShippedClusterPlan) -> ShippedCluster
         }
         inflight_uploads = still;
 
-        // Upload a fresh multi-chunk blob on the primary.
         if inflight_uploads.len() < 4
             && world.chance(plan.write_chance)
             && let Some(primary) = world.primary()
@@ -4532,7 +5979,6 @@ pub fn run_shipped_blobs(seed: u64, plan: &ShippedClusterPlan) -> ShippedCluster
             }
         }
 
-        // Cross-node blob load check from a random running member.
         if !delivered_blobs.is_empty() && world.chance(plan.query_chance) {
             let up_slots: Vec<usize> = (0..world.node_count())
                 .filter(|&s| world.nodes[s].is_up())
@@ -4544,8 +5990,27 @@ pub fn run_shipped_blobs(seed: u64, plan: &ShippedClusterPlan) -> ShippedCluster
             }
         }
 
-        // Inject crashes (preserving quorum), partitions, and membership changes.
-        if world.chance(plan.crash_chance)
+        if world.chance(majority_crash_chance)
+            && let Some(rec) = world.active_record()
+        {
+            let mut up_members: Vec<usize> = rec
+                .members
+                .iter()
+                .filter_map(|m| world.slot_of(m.node))
+                .filter(|&s| world.nodes[s].is_up())
+                .collect();
+            let q = rec.members.quorum();
+            if up_members.len() >= q {
+                let count = world.rng.range(q as u64, up_members.len() as u64) as usize;
+                for _ in 0..count {
+                    let pick = world.rng.below(up_members.len() as u64) as usize;
+                    let victim = up_members.swap_remove(pick);
+                    let delay = world.rng.range(100 * MS, 240 * MS);
+                    world.crash(victim, delay);
+                }
+                world.chaos.majority_crashes += 1;
+            }
+        } else if world.chance(plan.crash_chance)
             && let Some(rec) = world.active_record()
         {
             let up_members: Vec<usize> = rec
@@ -4554,7 +6019,7 @@ pub fn run_shipped_blobs(seed: u64, plan: &ShippedClusterPlan) -> ShippedCluster
                 .filter_map(|m| world.slot_of(m.node))
                 .filter(|&s| world.nodes[s].is_up())
                 .collect();
-            if up_members.len() > rec.members.quorum() {
+            if !up_members.is_empty() {
                 let victim = up_members[world.rng.below(up_members.len() as u64) as usize];
                 let delay = world.rng.range(80 * MS, 240 * MS);
                 world.crash(victim, delay);
@@ -4565,8 +6030,7 @@ pub fn run_shipped_blobs(seed: u64, plan: &ShippedClusterPlan) -> ShippedCluster
             if world.net.partitioned() {
                 world.heal_links();
             } else {
-                let victim = world.rng.below(world.node_count() as u64) as usize;
-                world.isolate(victim, true);
+                world.partition_random((120 * MS, 420 * MS));
             }
         }
 
@@ -4588,8 +6052,11 @@ pub fn run_shipped_blobs(seed: u64, plan: &ShippedClusterPlan) -> ShippedCluster
                 plan.settle_budget / MS
             ),
         );
+    } else {
+        world.crash_all_and_restart();
     }
-    world.check_blobs()
+    let report = world.check_blobs();
+    (report, world.chaos_stats())
 }
 
 fn make_blob_body(tag: u8, len: usize) -> Bytes {
@@ -4598,25 +6065,6 @@ fn make_blob_body(tag: u8, len: usize) -> Bytes {
         out.push(tag.wrapping_add((i as u8).wrapping_mul(29)) ^ ((i >> 8) as u8));
     }
     Bytes::from(out)
-}
-
-fn fresh_superblock(cluster_id: u64, partition: u32) -> SuperblockState {
-    SuperblockState {
-        cluster_id,
-        partition,
-        view: 0,
-        voted_view: 0,
-        commit_lsn: Lsn::ZERO,
-        commit_chain_hash: 0,
-        base: Lsn::ZERO,
-        base_chain_hash: 0,
-        recovering: false,
-        exposed: false,
-        q_rec: 0,
-        incarnation: 0,
-        incarnation_at: 0,
-        read_only_fence: Default::default(),
-    }
 }
 
 fn scale_clock(dt: Nanos, drift_ppm: i64) -> Nanos {

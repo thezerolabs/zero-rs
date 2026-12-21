@@ -3252,6 +3252,17 @@ impl SimDisk {
             .unwrap_or_default()
     }
 
+    /// The names currently visible in a directory before any future crash or
+    /// directory sync.
+    #[doc(hidden)]
+    pub fn current_names(&self, dir: &str) -> Vec<String> {
+        self.lock()
+            .dirs
+            .get(dir)
+            .map(|d| d.current.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Starts keeping where writes go over durable data, for a test that
     /// must tell one such write from another: from now on, every write
     /// that leaves out or changes a byte that is not zero in a sector
@@ -3609,6 +3620,26 @@ impl Dir for SimDir {
             path,
             writes_in_flight: self.writes_in_flight,
         })))
+    }
+
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        let path = format!("{}/{}", self.path, name);
+        let mut d = self.disk.lock();
+        d.dir_at(&self.path)?;
+        let Some(child) = d.dirs.get(&path) else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        if d.under(&path).len() != 1 || !child.current.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+        }
+        let was_fresh = child.unsynced && !child.doomed;
+        d.dirs.remove(&path);
+        if was_fresh {
+            let parent = d.dir_at(&self.path)?;
+            parent.fresh = parent.fresh.saturating_sub(1);
+        }
+        Ok(())
     }
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {

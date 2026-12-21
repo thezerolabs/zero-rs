@@ -1,0 +1,17 @@
+protocol: jmap
+date: 2026-12-21T07:04:53Z
+commit: a97c3f90
+tool: curl 8.2.1-DEV, python3 3.12.3
+result: passed 12, failed 0
+pass: curl: GET /.well-known/jmap
+pass: curl: POST /jmap/api Core/echo
+pass: python: GET /.well-known/jmap and /jmap/session
+pass: python: HEAD, 405 allow headers, and 404
+pass: python: Core/echo and createdIds echoing
+pass: python: Balance/* commands, queries, and #amount resultOf
+pass: python: invalidResultReference and clashing # argument
+pass: python: overdrawn rejection, unknownMethod, invalidArguments batch continuation
+pass: python: Idempotency-Key deduplicates JMAP commands
+pass: python: 400 problem details (notJSON, notRequest, unknownCapability, limit)
+pass: python: body over maxSizeRequest returns 413
+pass: python: /jmap/upload and /jmap/download blob round-trip

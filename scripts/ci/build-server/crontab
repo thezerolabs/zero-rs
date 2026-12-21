@@ -10,6 +10,6 @@ ZR_EXPECT_URING=1
 MAILTO=""
 
 # Every five minutes: the gate, for each watched branch whose tip it has not checked yet.
-*/5 * * * *  . "$HOME/.cargo/env" && "$ZR_CI_REPO/scripts/ci/build-server/run.sh" gate
+*/5 * * * *  . "$HOME/.cargo/env" && PATH="$HOME/.local/bin:$PATH" "$ZR_CI_REPO/scripts/ci/build-server/run.sh" gate
 # At half past one every night: the long checks, on the tip of the first watched branch.
-30 1 * * *   . "$HOME/.cargo/env" && "$ZR_CI_REPO/scripts/ci/build-server/run.sh" nightly
+30 1 * * *   . "$HOME/.cargo/env" && PATH="$HOME/.local/bin:$PATH" "$ZR_CI_REPO/scripts/ci/build-server/run.sh" nightly

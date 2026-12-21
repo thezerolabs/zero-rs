@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zero_rs_client::ctl::{NO_NODE, verify_node_number};
+use zero_rs_client::move_state::{
+    self, CombineMoveParams, ObservedActiveSlot, ObservedLearnerMove, ObservedMemberAddr,
+    ObservedMemberEntry, ObservedPendingChange, ObservedSlotSnapshot,
+};
 use zr_core::placement::{
     Change, JoinAnswer, Learner, Lists, MAX_PARTITIONS, Marks, MemberState, Move, MoveStep,
     NodeEntry, NodeId, Plan, PlanStop, Step, Stop, Wait, join as check_learner_join,
@@ -3107,56 +3111,10 @@ struct MoveSummary {
     forget_pending: bool,
 }
 
-fn sharing_graph_parts(lists: &Lists, change: Option<(u32, u16, u16)>) -> usize {
-    let mut nodes = BTreeSet::new();
-    for p in 0..lists.partitions() {
-        for &n in lists.members(p) {
-            nodes.insert(n);
-        }
-    }
-    if let Some((_, _, to)) = change {
-        nodes.insert(to);
-    }
-    let place: BTreeMap<u16, usize> = nodes.iter().enumerate().map(|(i, &n)| (n, i)).collect();
-    let n = place.len();
-    let mut parent: Vec<usize> = (0..n).collect();
-    let mut holds = vec![false; n];
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
-    for p in 0..lists.partitions() {
-        let mut first = None;
-        for &node in lists.members(p) {
-            let eff = match change {
-                Some((q, from, to)) if q == p && node == from => to,
-                _ => node,
-            };
-            let Some(&idx) = place.get(&eff) else {
-                continue;
-            };
-            holds[idx] = true;
-            match first {
-                None => first = Some(idx),
-                Some(f) => {
-                    let (a, b) = (find(&mut parent, f), find(&mut parent, idx));
-                    parent[a] = b;
-                }
-            }
-        }
-    }
-    (0..n)
-        .filter(|&i| holds[i] && find(&mut parent, i) == i)
-        .count()
-}
-
-fn parse_pending_change(pending: &JsonVal) -> Option<(Change, bool)> {
+fn parse_pending_change(pending: &JsonVal) -> Option<ObservedPendingChange> {
     let ch = pending.get("change")?;
     let handed_out = pending.bool_field("handed_out").unwrap_or(false);
-    let parsed = match ch.str_field("kind")? {
+    let change = match ch.str_field("kind")? {
         "add" => {
             let m = ch.get("member")?;
             Change::Add {
@@ -3177,66 +3135,115 @@ fn parse_pending_change(pending: &JsonVal) -> Option<(Change, bool)> {
         }
         _ => return None,
     };
-    Some((parsed, handed_out))
+    Some(ObservedPendingChange { change, handed_out })
 }
 
-fn parse_open_entry_change(open_entry: &JsonVal, current: &[(NodeId, u64)]) -> Option<Change> {
+fn parse_open_entry_proposed(open_entry: &JsonVal) -> Option<Vec<(NodeId, u64)>> {
     let proposed_arr = open_entry.get("proposed")?.as_arr()?;
     let mut proposed = Vec::with_capacity(proposed_arr.len());
     for item in proposed_arr {
         proposed.push((item.u16_field("node")?, item.u64_field("stint")?));
     }
-    let removed: Vec<(NodeId, u64)> = current
-        .iter()
-        .copied()
-        .filter(|m| !proposed.contains(m))
-        .collect();
-    let added: Vec<(NodeId, u64)> = proposed
-        .iter()
-        .copied()
-        .filter(|m| !current.contains(m))
-        .collect();
-    match (removed.as_slice(), added.as_slice()) {
-        (&[from], &[to]) => Some(Change::Replace { from, to }),
-        (&[], &[added_member]) => Some(Change::Add {
-            node: added_member.0,
-            stint: added_member.1,
+    Some(proposed)
+}
+
+fn parse_observed_members(rec: &JsonVal) -> Option<Vec<ObservedMemberEntry>> {
+    let arr = rec.get("members")?.as_arr()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let node = item.u16_field("node")?;
+        let stint = item.u64_field("stint")?;
+        let addresses = item
+            .get("addresses")
+            .map(parse_addresses_val)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| ObservedMemberAddr {
+                use_kind: a.use_kind,
+                address: a.address,
+            })
+            .collect();
+        out.push(ObservedMemberEntry {
+            node,
+            stint,
+            addresses,
+        });
+    }
+    Some(out)
+}
+
+fn parse_learner_move_json(val: &JsonVal) -> Option<ObservedLearnerMove> {
+    if let Some(rep) = val.get("replace") {
+        return Some(ObservedLearnerMove::Replace {
+            node: rep.u16_field("node")?,
+            stint: rep.u64_field("stint")?,
+        });
+    }
+    if val.get("add").is_some()
+        || matches!(val, JsonVal::Str(s) if s == "add")
+        || val.str_field("kind") == Some("add")
+    {
+        return Some(ObservedLearnerMove::Add);
+    }
+    None
+}
+
+fn slot_snapshot_from_json(snap: &JsonVal) -> Option<ObservedSlotSnapshot> {
+    match snap.str_field("state")? {
+        "empty" => Some(ObservedSlotSnapshot::Empty),
+        "retired" => Some(ObservedSlotSnapshot::Retired {
+            stint: snap.u64_field("stint"),
+            forgotten: snap.bool_field("forgotten") == Some(true),
         }),
-        (&[removed_member], &[]) => Some(Change::Remove {
-            node: removed_member.0,
-            stint: removed_member.1,
-        }),
-        (&[], &[]) => None,
-        // Multi-member open entry: report a non-Replace foreign change so it
-        // never falsely matches a single-member Replace move.
-        (_, [first_added, ..]) => Some(Change::Add {
-            node: first_added.0,
-            stint: first_added.1,
-        }),
-        ([first_removed, ..], _) => Some(Change::Remove {
-            node: first_removed.0,
-            stint: first_removed.1,
-        }),
+        "active" => {
+            let role = snap.str_field("role");
+            let skipped_views = snap
+                .get("skipped_views")
+                .and_then(JsonVal::as_arr)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| match item {
+                            JsonVal::Str(v) => Some(v.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                });
+            Some(ObservedSlotSnapshot::Active(Box::new(ObservedActiveSlot {
+                partition: snap.u32_field("partition"),
+                cluster: snap.u64_field("cluster"),
+                node: snap.u16_field("node"),
+                is_member: role == Some("member"),
+                is_learner: role == Some("learner"),
+                is_primary_consensus: snap.str_field("consensus_role") == Some("primary"),
+                stint: snap.u64_field("stint"),
+                leader: snap.u16_field("leader"),
+                leader_admin: snap.str_field("leader_admin").map(str::to_string),
+                epoch: snap.u32_field("epoch"),
+                durable_epoch: snap.u32_field("durable_epoch"),
+                view: snap.u64_field("view"),
+                durable_log_view: snap.u64_field("durable_log_view"),
+                settling: snap.bool_field("settling"),
+                commit: snap.u64_field("commit").unwrap_or(0),
+                held: snap.u64_field("held").unwrap_or(0),
+                wait_reason: snap.str_field("wait_reason").map(str::to_string),
+                learner_move: snap.get("learner_move").and_then(parse_learner_move_json),
+                views_live: snap.bool_field("views_live"),
+                sinks_live: snap.bool_field("sinks_live"),
+                skipped_views,
+                record: snap.get("record").and_then(parse_observed_members),
+                pending: snap.get("pending").and_then(parse_pending_change),
+                open_entry_proposed: snap.get("open_entry").and_then(parse_open_entry_proposed),
+            })))
+        }
+        _ => None,
     }
 }
 
 fn parse_learner_from_snap(snap: &JsonVal) -> Option<Learner> {
-    if snap.str_field("state") != Some("active") || snap.str_field("role") != Some("learner") {
-        return None;
-    }
-    let stint = snap.u64_field("stint")?;
-    let record = snap
-        .get("learner_move")
-        .and_then(|lm| lm.get("replace"))
-        .and_then(|rep| Some((rep.u16_field("node")?, rep.u64_field("stint")?)));
-    Some(Learner::new(stint, record))
-}
-
-fn learner_is_caught_up(lsnap: &JsonVal, psnap: &JsonVal) -> bool {
-    let primary_commit = psnap.u64_field("commit").unwrap_or(0);
-    let held = lsnap.u64_field("held").unwrap_or(0);
-    let wait_none = lsnap.str_field("wait_reason").is_none();
-    wait_none && (primary_commit == 0 || (held > 0 && held.saturating_add(64) >= primary_commit))
+    slot_snapshot_from_json(snap)
+        .as_ref()
+        .and_then(ObservedSlotSnapshot::as_active)
+        .and_then(ObservedActiveSlot::learner)
 }
 
 fn learner_views_and_sinks_live(
@@ -3244,27 +3251,20 @@ fn learner_views_and_sinks_live(
     params: &MoveParams,
     rebuilt: &BTreeSet<String>,
 ) -> Result<bool, String> {
-    let pending_views = !params.views.iter().all(|v| rebuilt.contains(v));
-    let views_live = lsnap.bool_field("views_live");
-    let sinks_live = lsnap.bool_field("sinks_live");
-    let skipped = lsnap.get("skipped_views").and_then(JsonVal::as_arr);
-    if views_live.is_none() || sinks_live.is_none() || skipped.is_none() {
-        if !params.yes && params.views.is_empty() {
-            return Err(format!(
-                "target node {} did not report view and sink liveness (views_live, skipped_views, \
-                 sinks_live) on /admin/members/{}; upgrade the node or pass --views / --yes",
-                params.to, params.partition
-            ));
-        }
-        let v_ok = views_live.unwrap_or(true);
-        let s_ok = sinks_live.unwrap_or(true);
-        let sk_ok = skipped.is_none_or(<[JsonVal]>::is_empty);
-        return Ok(v_ok && s_ok && sk_ok && !pending_views);
-    }
-    Ok(views_live == Some(true)
-        && sinks_live == Some(true)
-        && skipped.is_some_and(<[JsonVal]>::is_empty)
-        && !pending_views)
+    let parsed = slot_snapshot_from_json(lsnap);
+    let default_slot = ObservedActiveSlot::default();
+    let slot = parsed
+        .as_ref()
+        .and_then(ObservedSlotSnapshot::as_active)
+        .unwrap_or(&default_slot);
+    move_state::learner_views_and_sinks_live(
+        slot,
+        params.partition,
+        params.to,
+        params.yes,
+        &params.views,
+        rebuilt,
+    )
 }
 
 fn stop_reason_text(stop: &Stop, partition: u32, from: u16, to: u16) -> String {
@@ -3310,36 +3310,10 @@ fn choose_transfer_target(
     members: &[MemberEntry],
     placement: Option<&PlacementReport>,
 ) -> Option<u16> {
-    let staying: Vec<u16> = members
-        .iter()
-        .map(|m| m.node)
-        .filter(|&n| n != from)
-        .collect();
-    if staying.is_empty() {
-        return None;
-    }
-    if let Some(report) = placement
-        && let Ok((mut lists, mut marks, _)) = report.build_lists_and_marks()
-    {
-        let _ = lists.set(partition, staying.clone());
-        let (ver, ctr, archive_full) = marks.get(from).map_or((1, 1, false), |e| {
-            (
-                e.version().saturating_add(1),
-                e.counter().saturating_add(1),
-                e.archive_full(),
-            )
-        });
-        if let Ok(draining) = NodeEntry::new(from, ver, ctr, true, true, Vec::new()) {
-            marks.insert(draining.with_archive_full(archive_full));
-        }
-        let chosen = preferred_leaders(cluster_id, &lists, &marks);
-        if let Some(t) = chosen.get(partition)
-            && staying.contains(&t)
-        {
-            return Some(t);
-        }
-    }
-    staying.into_iter().min()
+    let member_ids: Vec<NodeId> = members.iter().map(|m| m.node).collect();
+    let built = placement.and_then(|report| report.build_lists_and_marks().ok());
+    let lists_and_marks = built.as_ref().map(|(lists, marks, _)| (lists, marks));
+    move_state::choose_transfer_target(cluster_id, partition, from, &member_ids, lists_and_marks)
 }
 
 fn drop_learner_body(partition: u32, to_stint: u64, from: u16, from_stint: u64) -> String {
@@ -3369,31 +3343,16 @@ fn durable_members_for_epoch(
     psnap: &JsonVal,
     deadline: Instant,
 ) -> Vec<u16> {
-    let matches_snap = |snap: &JsonVal, m: &MemberEntry| -> bool {
-        if snap.u32_field("partition") != Some(partition) {
-            return false;
-        }
-        if let Some(ec) = expected_cluster
-            && snap.u64_field("cluster") != Some(ec)
-        {
-            return false;
-        }
-        if snap.u16_field("node") != Some(m.node) {
-            return false;
-        }
-        if snap.str_field("state") != Some("active") || snap.str_field("role") != Some("member") {
-            return false;
-        }
-        if snap.u64_field("stint") != Some(m.stint) {
-            return false;
-        }
-        snap.u32_field("durable_epoch")
-            .is_some_and(|de| de >= required_epoch)
-    };
-
-    let mut durable = Vec::new();
+    let mut member_snaps = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let mut observed_members = Vec::with_capacity(members.len());
+    let psnap_obs = slot_snapshot_from_json(psnap);
     for m in members {
+        observed_members.push(ObservedMemberEntry {
+            node: m.node,
+            stint: m.stint,
+            addresses: Vec::new(),
+        });
         if !seen.insert(m.node) {
             continue;
         }
@@ -3406,87 +3365,22 @@ fn durable_members_for_epoch(
                 break;
             }
             if let Ok(msnap) = client.get_members(ma, partition, deadline)
-                && matches_snap(&msnap, m)
+                && let Some(obs) = slot_snapshot_from_json(&msnap)
             {
-                durable.push(m.node);
+                member_snaps.insert(m.node, obs);
             }
-        } else if matches_snap(psnap, m) {
-            durable.push(m.node);
+        } else if let Some(obs) = psnap_obs.as_ref() {
+            member_snaps.insert(m.node, obs.clone());
         }
     }
-    durable
-}
-
-#[allow(clippy::too_many_arguments)]
-fn durable_view_members(
-    client: &HttpClient,
-    partition: u32,
-    expected_cluster: Option<u64>,
-    required_epoch: u32,
-    required_view: u64,
-    members: &[MemberEntry],
-    admin_map: &BTreeMap<u16, String>,
-    psnap: &JsonVal,
-    deadline: Instant,
-) -> Vec<u16> {
-    let matches_snap = |snap: &JsonVal, m: &MemberEntry| -> bool {
-        if snap.u32_field("partition") != Some(partition) {
-            return false;
-        }
-        if let Some(ec) = expected_cluster
-            && snap.u64_field("cluster") != Some(ec)
-        {
-            return false;
-        }
-        if snap.u16_field("node") != Some(m.node) {
-            return false;
-        }
-        if snap.str_field("state") != Some("active") || snap.str_field("role") != Some("member") {
-            return false;
-        }
-        if snap.u64_field("stint") != Some(m.stint) {
-            return false;
-        }
-        if snap.u32_field("epoch") != Some(required_epoch)
-            || snap.u32_field("durable_epoch") != Some(required_epoch)
-        {
-            return false;
-        }
-        if snap.bool_field("settling") != Some(false) {
-            return false;
-        }
-        snap.u64_field("view") == Some(required_view)
-            && snap.u64_field("durable_log_view") == Some(required_view)
-    };
-
-    let psnap_node = psnap.u16_field("node");
-    let mut attested = Vec::new();
-    let mut seen = BTreeSet::new();
-    for m in members {
-        if !seen.insert(m.node) {
-            continue;
-        }
-        if psnap_node == Some(m.node) {
-            if matches_snap(psnap, m) {
-                attested.push(m.node);
-            }
-            continue;
-        }
-        let m_admin = m
-            .addr("admin")
-            .or_else(|| admin_map.get(&m.node).map(String::as_str));
-        if let Some(ma) = m_admin {
-            if Instant::now() >= deadline {
-                break;
-            }
-            if let Ok(msnap) = client.get_members(ma, partition, deadline)
-                && matches_snap(&msnap, m)
-            {
-                attested.push(m.node);
-            }
-        }
-    }
-    attested
+    move_state::durable_members_for_epoch(
+        partition,
+        expected_cluster,
+        required_epoch,
+        &observed_members,
+        &member_snaps,
+        None,
+    )
 }
 
 fn execute_move(
@@ -3599,8 +3493,7 @@ fn execute_move(
         .as_ref()
         .and_then(|rep| rep.build_lists_and_marks().ok())
         .is_some_and(|(lists, _, _)| {
-            sharing_graph_parts(&lists, Some((params.partition, params.from, params.to)))
-                > sharing_graph_parts(&lists, None)
+            move_state::move_cuts_sharing_graph(&lists, params.partition, params.from, params.to)
         });
 
     let mut move_step = MoveStep::new(params.partition, params.from, from_stint, params.to)
@@ -3633,20 +3526,6 @@ fn execute_move(
         if let Some(ta) = to_admin.as_deref() {
             match client.get_members(ta, params.partition, deadline) {
                 Ok(lsnap) => {
-                    // Never combine a stale-epoch primary/seed snapshot with a
-                    // newer-epoch target snapshot (e.g., target already promoted
-                    // from learner to member between the two reads); advance to
-                    // the newer snapshot so `MoveStep` does not re-issue `join`.
-                    if lsnap.get("record").is_some()
-                        && lsnap.u32_field("epoch").unwrap_or(0)
-                            > psnap.u32_field("epoch").unwrap_or(0)
-                    {
-                        p_addr = lsnap
-                            .str_field("leader_admin")
-                            .map(str::to_string)
-                            .unwrap_or_else(|| ta.to_string());
-                        psnap = lsnap.clone();
-                    }
                     lsnap_out = Some(lsnap);
                 }
                 Err(err) if is_deadline_timeout(&err, deadline) => return Err(err),
@@ -3664,6 +3543,41 @@ fn execute_move(
                     // 404 (not held on target yet / already dropped) leaves `ms.learner == None`.
                 }
             }
+        }
+        let primary_obs = slot_snapshot_from_json(&psnap);
+        let target_obs = lsnap_out.as_ref().and_then(slot_snapshot_from_json);
+        let fallback_empty = ObservedSlotSnapshot::Empty;
+        let p_obs = primary_obs.as_ref().unwrap_or(&fallback_empty);
+        let combine_params = CombineMoveParams {
+            partition: params.partition,
+            expected_cluster: Some(cluster_id).filter(|&c| c != 0),
+            from: params.from,
+            from_stint,
+            to: params.to,
+            cuts_graph,
+            cancel: params.cancel,
+            yes: params.yes,
+            requested_views: &params.views,
+            rebuilt_views: rebuilt,
+        };
+        let empty_snaps = BTreeMap::new();
+        let prelim = move_state::combine_move_snapshots(
+            &combine_params,
+            p_obs,
+            target_obs.as_ref(),
+            &empty_snaps,
+            None,
+        );
+        if let Some(ref pre) = prelim
+            && pre.promoted_target
+            && let Some(ta) = to_admin.as_deref()
+            && let Some(lsnap) = lsnap_out.as_ref()
+        {
+            p_addr = pre
+                .primary_leader_admin
+                .clone()
+                .unwrap_or_else(|| ta.to_string());
+            psnap = lsnap.clone();
         }
         *cur_primary = p_addr;
         let rec = psnap.get("record").ok_or_else(|| {
@@ -3684,98 +3598,100 @@ fn execute_move(
         {
             *cur_from_admin = Some(a.to_string());
         }
-        let mut ms = MemberState::default();
-        ms.members = members.iter().map(|m| (m.node, m.stint)).collect();
-        let is_primary_snap = psnap.str_field("state") == Some("active")
-            && psnap.str_field("consensus_role") == Some("primary")
-            && psnap.u16_field("node").is_some()
-            && psnap.u16_field("leader") == psnap.u16_field("node");
-        ms.leader = if is_primary_snap {
-            psnap.u16_field("leader")
+        let pre = prelim.ok_or_else(|| {
+            (
+                EXIT_REFUSED,
+                format!(
+                    "partition {} is not active on {}",
+                    params.partition, cur_primary
+                ),
+            )
+        })?;
+        let eff_snap_opt = if pre.promoted_target {
+            target_obs.as_ref()
         } else {
-            None
+            primary_obs.as_ref()
         };
-        ms.leader_settling = !is_primary_snap || psnap.bool_field("settling") != Some(false);
-        ms.cuts_graph = cuts_graph;
-        if let Some(pending) = psnap.get("pending")
-            && let Some((ch, handed)) = parse_pending_change(pending)
-        {
-            ms.change = Some(ch);
-            ms.handed_out = handed;
-        } else if let Some(open_entry) = psnap.get("open_entry")
-            && let Some(ch) = parse_open_entry_change(open_entry, &ms.members)
-        {
-            ms.change = Some(ch);
-            ms.handed_out = true;
-        }
-        if let Some(lsnap) = lsnap_out.as_ref()
-            && let Some(learner) = parse_learner_from_snap(lsnap)
-        {
-            ms.caught_up = learner_is_caught_up(lsnap, &psnap);
-            ms.views_live = learner_views_and_sinks_live(lsnap, params, rebuilt).unwrap_or(false);
-            ms.learner = Some(learner);
-        }
+        let eff_obs = eff_snap_opt.and_then(ObservedSlotSnapshot::as_active);
+        let eff_node = eff_obs.and_then(|a| a.node);
+        let need_view_durable = (params.cancel || pre.state.change.is_some())
+            && !pre.state.leader_settling
+            && pre.state.learner.is_some()
+            && pre.state.members.contains(&(params.from, from_stint))
+            && eff_obs.is_some_and(|a| a.epoch.is_some() && a.view.is_some());
 
-        // Before dropping a learner while `from` is still a member (on cancel
-        // or timed-out `give_up`), verify a durable majority of `members` has
-        // anchored the settled primary's view in its superblock.
-        if (params.cancel || ms.change.is_some())
-            && is_primary_snap
-            && !ms.leader_settling
-            && ms.learner.is_some()
-            && ms.members.contains(&(params.from, from_stint))
-            && let (Some(ep), Some(view)) = (psnap.u32_field("epoch"), psnap.u64_field("view"))
-        {
-            ms.view_durable = durable_view_members(
-                client,
-                params.partition,
-                Some(cluster_id).filter(|&c| c != 0),
-                ep,
-                view,
-                &members,
-                &admin_map,
-                &psnap,
-                deadline,
-            );
-        }
-
-        // If `from` is no longer in `members` and `to` is in `members`, check
-        // durable epoch across new members and forgotten status on `from`.
-        let committed = !ms.members.contains(&(params.from, from_stint))
-            && ms.members.iter().any(|&(n, _)| n == params.to);
-        if committed {
-            let ep = psnap.u32_field("epoch").unwrap_or(0);
-            ms.durable = durable_members_for_epoch(
-                client,
-                params.partition,
-                Some(cluster_id).filter(|&c| c != 0),
-                ep,
-                &members,
-                &admin_map,
-                params.to,
-                to_admin.as_deref(),
-                &psnap,
-                deadline,
-            );
+        let mut member_snaps = BTreeMap::new();
+        let mut from_obs = None;
+        if need_view_durable {
+            let mut seen = BTreeSet::new();
+            for m in &members {
+                if !seen.insert(m.node) || eff_node == Some(m.node) {
+                    continue;
+                }
+                let m_admin = m
+                    .addr("admin")
+                    .or_else(|| admin_map.get(&m.node).map(String::as_str));
+                if let Some(ma) = m_admin {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if let Ok(msnap) = client.get_members(ma, params.partition, deadline)
+                        && let Some(obs) = slot_snapshot_from_json(&msnap)
+                    {
+                        member_snaps.insert(m.node, obs);
+                    }
+                }
+            }
+        } else if pre.committed {
+            let mut seen = BTreeSet::new();
+            for m in &members {
+                if !seen.insert(m.node) {
+                    continue;
+                }
+                let m_admin = m
+                    .addr("admin")
+                    .or_else(|| admin_map.get(&m.node).map(String::as_str))
+                    .or(if m.node == params.to {
+                        to_admin.as_deref()
+                    } else {
+                        None
+                    });
+                if let Some(ma) = m_admin {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if let Ok(msnap) = client.get_members(ma, params.partition, deadline)
+                        && let Some(obs) = slot_snapshot_from_json(&msnap)
+                    {
+                        member_snaps.insert(m.node, obs);
+                    }
+                } else if let Some(obs) = eff_snap_opt {
+                    member_snaps.insert(m.node, obs.clone());
+                }
+            }
             if let Some(fa) = cur_from_admin.as_deref()
                 && let Ok(fsnap) = client.get_members(fa, params.partition, deadline)
             {
-                ms.forgotten = match fsnap.str_field("state") {
-                    Some("empty") => true,
-                    Some("retired") => {
-                        fsnap.bool_field("forgotten") == Some(true)
-                            || fsnap.u64_field("stint").is_some_and(|s| s != from_stint)
-                    }
-                    Some("active") => fsnap.u64_field("stint").is_some_and(|s| s != from_stint),
-                    _ => false,
-                };
+                from_obs = slot_snapshot_from_json(&fsnap);
             }
         }
+        let combined = if need_view_durable || pre.committed {
+            move_state::combine_move_snapshots(
+                &combine_params,
+                p_obs,
+                target_obs.as_ref(),
+                &member_snaps,
+                from_obs.as_ref(),
+            )
+            .unwrap_or(pre)
+        } else {
+            pre
+        };
         Ok(ObservedMove {
             psnap,
             members,
             lsnap: lsnap_out,
-            state: ms,
+            state: combined.state,
         })
     };
 
@@ -4098,7 +4014,17 @@ fn execute_move(
                 let mut caught_up_now = false;
                 if let Some(ta) = to_admin.as_deref() {
                     match client.get_members(ta, params.partition, deadline) {
-                        Ok(lsnap) if learner_is_caught_up(&lsnap, &psnap) => {
+                        Ok(lsnap)
+                            if slot_snapshot_from_json(&lsnap)
+                                .as_ref()
+                                .and_then(ObservedSlotSnapshot::as_active)
+                                .zip(
+                                    slot_snapshot_from_json(&psnap)
+                                        .as_ref()
+                                        .and_then(ObservedSlotSnapshot::as_active),
+                                )
+                                .is_some_and(|(l, p)| move_state::learner_is_caught_up(l, p)) =>
+                        {
                             caught_up_now = true;
                         }
                         Err(err) if is_deadline_timeout(&err, deadline) => {

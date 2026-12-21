@@ -10,6 +10,7 @@
 mod common;
 
 use common::{each, one_seed, soak_seeds, soak_steps};
+use zero_rs_sim::NetFaults;
 use zero_rs_sim::fleet::{
     FLEET_CLUSTER, FleetConfig, FleetDefect, FleetFailure, FleetPlan, FleetReport, FleetRule,
     FleetWorld, WrongEntryKind, run_fleet,
@@ -21,6 +22,7 @@ use zr_core::placement::{
 };
 use zr_core::{Lsn, Nanos, RefusalCode};
 use zr_io::Faults;
+use zr_runtime::PartitionSlotState;
 
 const MS: Nanos = 1_000_000;
 const SETTLE: Nanos = 30_000 * MS;
@@ -365,7 +367,7 @@ fn directed_whole_fleet_restart_with_poisoned_hints_and_review_sequences() {
     wait_moves_done(&mut world, SETTLE);
     world.settle(SETTLE).expect("seq 4 healed");
 
-    // Sequence 5: wrong entry written ONLY into a non-holder's `table.hint`,
+    // Sequence 5: wrong entry written ONLY into a non-holder's `fleet.hints`,
     // followed by a whole-fleet restart keeping all hint files.
     let non3 = non_member_of(&world, 3);
     world.flush_all_hints();
@@ -1126,6 +1128,366 @@ fn negative_rule_agreement_catches_truncated_committed_tail() {
     let err = world
         .check()
         .expect_err("truncated committed tail must fail check");
+    assert!(
+        err.breaks(FleetRule::Agreement),
+        "expected FleetRule::Agreement, got: {err}"
+    );
+}
+
+#[test]
+fn directed_move_options_keep_and_keep_learner_and_d380_view_rebuild() {
+    // Part A: `keep = true` stops after durable commit without forgetting `from`.
+    let mut world = FleetWorld::new(FleetConfig::calm(86_000_001, 7, 7, 3));
+    wait_primaries(&mut world, 5_000 * MS);
+    assert!(world.client_increment(0, 0, 10).is_some());
+    world.settle(SETTLE).expect("initial settle");
+    assert!(world.client_increment(1, 0, 15).is_some());
+    world.settle(SETTLE).expect("second write settle");
+
+    let from0 = world.active_record(0).members.node(0);
+    let to0 = non_member_of(&world, 0);
+    assert!(
+        world
+            .start_move_with_options(0, from0, to0, true, false, false)
+            .is_some()
+    );
+    wait_moves_done(&mut world, SETTLE);
+    world.advance(100 * MS);
+    match world.node_published(from0, 0).map(|pm| &pm.state) {
+        Some(PartitionSlotState::Retired { forgotten, .. }) => {
+            assert!(!forgotten, "keep=true must not auto-forget retired source");
+        }
+        Some(PartitionSlotState::Active(a)) => {
+            assert_eq!(
+                a.info.role,
+                zr_cluster::MemberRole::Retired,
+                "keep=true must leave source retired rather than forgotten"
+            );
+        }
+        other => panic!("expected unforgotten retired source on keep=true, got {other:?}"),
+    }
+    world.settle(SETTLE).expect("settle after keep=true move");
+
+    // Part B: `keep_learner = true` preserves the learner when `from` is removed
+    // by another move (`Ends::FromGone`).
+    assert!(world.client_increment(2, 1, 5).is_some());
+    world.settle(SETTLE).expect("partition 1 write settle");
+    let from1 = world.active_record(1).members.node(0);
+    let non1: Vec<u16> = (0..7)
+        .filter(|&n| !world.active_record(1).members.contains_node(n))
+        .collect();
+    let (to1_keep, to1_other) = (non1[0], non1[1]);
+    // Cut inbound peer links into `to1_keep` before starting `m_keep` so
+    // `m_keep` stays in CatchUp (never registering `Replace`) while `m_other`
+    // replaces `from1 -> to1_other`.
+    for m in 0..7u16 {
+        if m != to1_keep {
+            world.cut(m, to1_keep, true);
+        }
+    }
+    assert!(
+        world
+            .start_move_with_options(1, from1, to1_keep, false, true, false)
+            .is_some()
+    );
+    let join_deadline = world.now() + 2_000 * MS;
+    while world.now() < join_deadline && !world.node_holds(to1_keep, 1) {
+        world.advance(MS);
+    }
+    assert!(world.node_holds(to1_keep, 1), "learner must join to1_keep");
+    world.advance(40 * MS);
+    assert!(
+        world
+            .start_move_with_options(1, from1, to1_other, false, false, true)
+            .is_some()
+    );
+    wait_moves_done(&mut world, SETTLE);
+    assert!(
+        world.node_holds(to1_keep, 1),
+        "keep_learner=true must preserve learner after Ends::FromGone"
+    );
+    assert!(!world.active_record(1).members.contains_node(to1_keep));
+    world.heal_links();
+    world
+        .settle(SETTLE)
+        .expect("orphan learner swept on settle");
+
+    // Part C: D380 log compaction triggers `view_skipped = true` on a fresh
+    // learner, and `MoveAction::ViewsAndSinks` rebuilds it via async
+    // `AdminCommand::RebuildView`.
+    for step in 0..5 {
+        assert!(world.client_increment(step % 3, 2, 10).is_some());
+        world.settle(SETTLE).expect("compact write committed");
+    }
+    let members2: Vec<u16> = world
+        .active_record(2)
+        .members
+        .iter()
+        .map(|m| m.node)
+        .collect();
+    let mut compacted = 0usize;
+    for m in members2 {
+        if world.compact_partition_log(m, 2) {
+            compacted += 1;
+        }
+    }
+    assert!(
+        compacted >= 1,
+        "expected at least one member log to compact"
+    );
+    world.advance(60 * MS);
+
+    let from2 = world.active_record(2).members.node(0);
+    let to2 = non_member_of(&world, 2);
+    assert!(world.start_move(2, from2, to2).is_some());
+    wait_moves_done(&mut world, SETTLE);
+    assert!(
+        !world.node_view_skipped(to2, 2),
+        "D380 view rebuild must clear view_skipped before completing move"
+    );
+    assert!(world.client_increment(0, 2, 7).is_some());
+    world.settle(SETTLE).expect("post-rebuild settle");
+    let report = held(world.check());
+    assert_eq!(report.committed_sum, 87);
+    assert_eq!(report.expected_sum, 87);
+}
+
+#[test]
+fn directed_operator_add_remove_and_new_address_under_async_snapshots() {
+    let mut cfg = FleetConfig::calm(86_000_002, 5, 8, 3);
+    cfg.client_count = 5;
+    let mut world = FleetWorld::new(cfg);
+    wait_primaries(&mut world, 5_000 * MS);
+    assert!(world.client_increment(0, 0, 12).is_some());
+    world.settle(SETTLE).expect("initial settle");
+
+    // 1. AddMember (3 -> 4 members).
+    let added = non_member_of(&world, 0);
+    assert!(world.start_add_member(0, added).is_some());
+    wait_moves_done(&mut world, SETTLE);
+    world.settle(SETTLE).expect("settle after AddMember");
+    assert_eq!(world.active_record(0).members.len(), 4);
+    assert!(world.active_record(0).members.contains_node(added));
+
+    // 2. RemoveMember (4 -> 3 members, forgetting the removed node).
+    let victim = world.active_record(0).members.node(0);
+    assert!(world.start_remove_member(0, victim).is_some());
+    wait_moves_done(&mut world, SETTLE);
+    world.settle(SETTLE).expect("settle after RemoveMember");
+    assert_eq!(world.active_record(0).members.len(), 3);
+    assert!(!world.active_record(0).members.contains_node(victim));
+    assert!(world.node_has_tombstone(victim, 0));
+
+    // 3. RotateAddress (`MemberChange::NewAddress`) across every partition
+    //    holding `rot_node` so all share the next generation and dialing the
+    //    old rotated-away client address fails strictly.
+    let rot_node = world.active_record(0).members.node(0);
+    let old_client = world.node_client_addr(rot_node);
+    let old_admin = world.node_admin_addr(rot_node);
+    let holding_parts: Vec<u32> = (0..8)
+        .filter(|&p| world.active_record(p).members.contains_node(rot_node))
+        .collect();
+    assert!(!holding_parts.is_empty());
+    for p in holding_parts {
+        assert!(world.start_rotate_address(p, rot_node).is_some());
+    }
+    wait_moves_done(&mut world, SETTLE);
+    assert_eq!(world.node_addr_gen(rot_node), 1);
+    assert_ne!(world.node_client_addr(rot_node), old_client);
+    assert_ne!(world.node_admin_addr(rot_node), old_admin);
+
+    // Dialing the rotated-away client address alone must fail strictly.
+    let mut stale_routes = Routes::new(8, vec![old_client]);
+    let stale_probe = world.probe_with_routes(&mut stale_routes, 0, false);
+    assert_eq!(stale_probe.reached, None);
+
+    // Dialing the rotated node's new address reaches primary in <= 1 hop.
+    let primary0 = world.primary_node(0).expect("primary exists");
+    let fresh_probe = world.probe_client_route(rot_node, 0, false);
+    assert_eq!(fresh_probe.reached, Some(primary0));
+    assert!(fresh_probe.hops <= 1);
+
+    world.settle(SETTLE).expect("settle after RotateAddress");
+    let report = held(world.check());
+    assert_eq!(report.committed_sum, 12);
+    assert_eq!(report.expected_sum, 12);
+}
+
+#[test]
+fn directed_stale_primary_and_newer_target_snapshot_race_under_crashes_and_cuts() {
+    let mut cfg = FleetConfig::five_by_eight(86_000_003);
+    cfg.net = NetFaults::default();
+    let mut world = FleetWorld::new(cfg);
+    wait_primaries(&mut world, 5_000 * MS);
+
+    for step in 0..8 {
+        let _ = world.client_increment(step % 3, (step % 4) as u32, 3);
+        if step == 1 {
+            let from = world.active_record(0).members.node(0);
+            let to = non_member_of(&world, 0);
+            let _ = world.start_move(0, from, to);
+        }
+        if step == 2 {
+            let spare = non_member_of(&world, 1);
+            let _ = world.start_add_member(1, spare);
+        }
+        if step == 3 {
+            if let Some(lead) = world.primary_node(0) {
+                world.crash_node(lead);
+                world.restart_node_after(lead, 60 * MS);
+            }
+            world.cut(0, 1, true);
+        }
+        if step == 5 {
+            world.heal_links();
+            if world.active_record(1).members.len() > 3 {
+                let victim = world.active_record(1).members.node(0);
+                let _ = world.start_remove_member(1, victim);
+            }
+        }
+        world.advance(50 * MS);
+    }
+
+    world.settle(SETTLE).expect("race scenario settles");
+    let report = held(world.check());
+    assert_eq!(report.committed_sum, report.expected_sum);
+    assert!(report.client_max_hops_seen <= MAX_HOPS);
+}
+
+#[test]
+fn negative_combine_accepts_stale_view_snapshot_wipes_committed_member() {
+    // Part 1: prove `FleetDefect::CombineAcceptsStaleViewSnapshot` bypasses the
+    // durable-view quorum guard through the full async `admin_wire` operator
+    // pipeline and causes `DropPartition` to wipe the learner.
+    let mut world = FleetWorld::new(FleetConfig::calm(86_000_004, 5, 8, 3));
+    wait_primaries(&mut world, 5_000 * MS);
+    world.settle(SETTLE).expect("initial settle");
+
+    let prim0 = world.primary_node(0).expect("primary for p=0");
+    let others: Vec<u16> = world
+        .active_record(0)
+        .members
+        .iter()
+        .map(|m| m.node)
+        .filter(|&n| n != prim0)
+        .collect();
+    let (b1, b2) = (others[0], others[1]);
+    let target = non_member_of(&world, 0);
+
+    // Join `target` as learner for `prim0 -> target`, keeping it un-registered
+    // while `b1, b2` move to a higher view and `prim0` stays at view 0.
+    let m = world.start_move(0, prim0, target).expect("start move");
+    let join_deadline = world.now() + 2_000 * MS;
+    while world.now() < join_deadline && !world.node_holds(target, 0) {
+        world.advance(10 * MS);
+    }
+    assert!(world.node_holds(target, 0), "learner must join target");
+    // Isolate `prim0` so it stays at view 0 while `b1, b2` elect a new primary
+    // in view >= 1; also keep `target` isolated so `m` waits in CatchUp/Views.
+    world.isolate_node(target, true);
+    world.cut(prim0, b1, true);
+    world.cut(b1, prim0, true);
+    world.cut(prim0, b2, true);
+    world.cut(b2, prim0, true);
+    let view_deadline = world.now() + 3_000 * MS;
+    let mut new_prim = None;
+    while world.now() < view_deadline {
+        if let Some(p) = world.primary_node(0)
+            && p != prim0
+        {
+            new_prim = Some(p);
+            break;
+        }
+        world.advance(20 * MS);
+    }
+    let new_prim = new_prim.expect("majority [b1, b2] must elect new primary");
+    // Advance commit on `[b1, b2]` while `target` is isolated so `m` cannot
+    // register `Replace` before `down_member` crashes.
+    assert!(world.client_increment(0, 0, 1).is_some());
+    world.advance(60 * MS);
+    let down_member = if new_prim == b1 { b2 } else { b1 };
+    world.crash_node(down_member);
+    assert!(world.cancel_move(m));
+
+    // Without the defect, only `new_prim` holds the current view (1 < quorum 2),
+    // so `MoveStep::cancel` refuses to drop `target`.
+    world.advance(40 * MS);
+    assert!(
+        world.node_holds(target, 0),
+        "healthy combine_move_snapshots must refuse to drop learner on stale member view"
+    );
+
+    // With `CombineAcceptsStaleViewSnapshot`, stale-view `prim0` is falsely
+    // counted alongside `new_prim`, dispatching `DropPartition` to wipe `target`.
+    world.set_defect(FleetDefect::CombineAcceptsStaleViewSnapshot);
+    let drop_deadline = world.now() + 120 * MS;
+    while world.now() < drop_deadline && world.node_holds(target, 0) {
+        world.advance(5 * MS);
+    }
+    assert!(
+        !world.node_holds(target, 0),
+        "CombineAcceptsStaleViewSnapshot must trigger DropPartition on stale view"
+    );
+
+    // Part 2: verify `FleetWorld::check()` independently catches `DropPartition`
+    // wiping an active committed member `(node, stint)` to `Empty`.
+    let mut world2 = FleetWorld::new(FleetConfig::calm(86_000_005, 5, 8, 3));
+    wait_primaries(&mut world2, 5_000 * MS);
+    world2.settle(SETTLE).expect("initial settle");
+
+    let prim2 = world2.primary_node(0).expect("primary for p=0");
+    let backup2 = world2
+        .active_record(0)
+        .members
+        .iter()
+        .map(|m| m.node)
+        .find(|&n| n != prim2)
+        .expect("backup exists");
+    let backup2_stint = world2.active_record(0).members.stint(
+        world2
+            .active_record(0)
+            .members
+            .position_of_node(backup2)
+            .expect("pos"),
+    );
+    let target2 = non_member_of(&world2, 0);
+    assert!(world2.start_move(0, backup2, target2).is_some());
+    let join_deadline2 = world2.now() + 2_000 * MS;
+    while world2.now() < join_deadline2 && !world2.node_holds(target2, 0) {
+        world2.advance(10 * MS);
+    }
+    assert!(world2.node_holds(target2, 0));
+    // Wait until `target2` has caught up and `HandOut` fires (polling at 10 us,
+    // below `NetFaults::none()`'s 50 us minimum wire latency) so we cut off
+    // `target2` before `Prepare` of the marked entry arrives; `{prim2, other}`
+    // then commit epoch 1 containing `target2` while `target2` stays a local
+    // `Learner` with `can_drop_partition() == Ok(())`.
+    let reg_deadline2 = world2.now() + 2_000 * MS;
+    while world2.now() < reg_deadline2
+        && !world2
+            .node_published(prim2, 0)
+            .and_then(|p| p.active())
+            .is_some_and(|a| {
+                a.info.open_entry.is_some() || a.info.pending.as_ref().is_some_and(|p| p.handed_out)
+            })
+        && world2.active_record(0).epoch == 0
+    {
+        world2.advance(10_000);
+    }
+    world2.isolate_node(target2, true);
+    let commit_deadline2 = world2.now() + 5_000 * MS;
+    while world2.now() < commit_deadline2 && world2.active_record(0).epoch == 0 {
+        world2.advance(20 * MS);
+    }
+    assert_eq!(world2.active_record(0).epoch, 1);
+    assert!(world2.active_record(0).members.contains_node(target2));
+    assert!(
+        world2.try_drop_learner(0, target2, backup2, backup2_stint),
+        "isolated learner lacking marked entry can be wiped by DropPartition"
+    );
+    let err = world2
+        .check()
+        .expect_err("wiping a committed active member via DropPartition must fail check");
     assert!(
         err.breaks(FleetRule::Agreement),
         "expected FleetRule::Agreement, got: {err}"

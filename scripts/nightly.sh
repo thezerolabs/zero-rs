@@ -33,6 +33,11 @@
 #   NIGHTLY_STATE_SEEDS     the seeds of the DiskStore differential crash-recovery suite
 #                           (default 2000)
 #   NIGHTLY_DISK_STORE_SEEDS the seeds of each DiskStore simulation test (default 500)
+#   NIGHTLY_DRIVER_SEEDS    the seeds of the shipped cluster driver simulation test
+#                           (default 2000)
+#   NIGHTLY_DRIVER_STEPS    the steps each driver seed takes (default 300)
+#   NIGHTLY_MULTIPROCESS_ROUNDS  the chaos and membership rounds of scripts/multiprocess.sh
+#                           (default 6)
 #
 # The membership step runs the chaos plans with online membership changes at
 # NIGHTLY_CLUSTER_SEEDS each (issue #229). The segments step runs the group plans on
@@ -59,7 +64,8 @@
 # built into a directory of their own (target/loom), apart from every other build. The step upgrade
 # needs the tag v0.2.0 in the repository's git and every crate of the tag's Cargo.lock in cargo's
 # cache: it builds 0.2.0 offline (crates/zero-rs/tests/fixtures/0.2.0/make.sh), and fails if a crate
-# is missing.
+# is missing. The step multiprocess likewise needs the tag v0.3.1 in git and every crate of
+# v0.3.1's Cargo.lock in cargo's cache.
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${NIGHTLY_LOGS:-$root/target/nightly}"
@@ -74,6 +80,9 @@ hops_requests="${NIGHTLY_HOPS_REQUESTS:-1000}"
 fault_seeds="${NIGHTLY_FAULT_SEEDS:-2000}"
 state_seeds="${NIGHTLY_STATE_SEEDS:-2000}"
 disk_store_seeds="${NIGHTLY_DISK_STORE_SEEDS:-500}"
+driver_seeds="${NIGHTLY_DRIVER_SEEDS:-2000}"
+driver_steps="${NIGHTLY_DRIVER_STEPS:-300}"
+multiprocess_rounds="${NIGHTLY_MULTIPROCESS_ROUNDS:-6}"
 day_of_year="$(date -u +%j | sed 's/^0*//')"
 fault_skip=$((${day_of_year:-0} * fault_seeds))
 
@@ -89,6 +98,7 @@ cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --tes
 served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test served -- --nocapture
 membership  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster_membership -- --nocapture
 segments ZR_SIM_STORE=segments ZR_SIM_SEEDS="$cluster_seeds" ZR_SIM_SEG_REUSE=4 ZR_SIM_SEG_GROUP=1 cargo test -p zero-rs-sim --release --test cluster --test cluster_membership -- --nocapture
+driver   ZR_SIM_SEEDS="$driver_seeds" ZR_SIM_STEPS="$driver_steps" cargo test -p zero-rs-sim --release --test cluster_shipped_driver -- --nocapture
 faults   ZR_SIM_SEEDS="$fault_seeds" ZR_SIM_SKIP="$fault_skip" cargo test -p zero-rs-sim --release --test every_fault --test writes_in_flight --test failing_calls -- --nocapture
 damage   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster_transfer_and_damage -- --nocapture
 state    ZR_SIM_SEEDS="$state_seeds" cargo test -p zero-rs-state --release --test state_store_diff -- --nocapture
@@ -98,10 +108,10 @@ hops     ZR_GROUP_HOPS_REQUESTS="$hops_requests" cargo test -p zero-rs-server --
 conformance  scripts/conformance/run.sh selftest && CONFORMANCE_REQUIRE="${NIGHTLY_CONFORMANCE_REQUIRE:-all}" scripts/conformance/run.sh
 connections  scripts/connections.sh
 upgrade  rm -rf target/nightly/upgrade/tag && mkdir -p target/nightly/upgrade/tag && git archive v0.2.0 | tar -x -C target/nightly/upgrade/tag && sh crates/zero-rs/tests/fixtures/0.2.0/make.sh against target/nightly/upgrade/tag target/nightly/upgrade .
+multiprocess  NIGHTLY_MULTIPROCESS_ROUNDS="$multiprocess_rounds" scripts/multiprocess.sh
 EOF
 }
-# Steps that wait for what they would run. Each becomes a line above once it is in the repository:
-#   the tests of nodes of two versions in one group
+# Steps that wait for what they would run: none now.
 # The dependency audit (cargo deny check) and public API baseline check (scripts/api-check.py)
 # are not here: they are the deny and api steps of the gate.
 
@@ -156,7 +166,7 @@ run() {
     echo "nightly: $1: FAILED with exit $code, ${took}s"
     failed="$failed $1"
   fi
-  grep -E '^fuzz: |^conformance: |^connections: |^test result: | seeds of [0-9]+ steps|^test .* FAILED$|panicked at|^error' "$log" |
+  grep -E '^fuzz: |^conformance: |^connections: |^multiprocess: |^test result: | seeds of [0-9]+ steps|^test .* FAILED$|panicked at|^error' "$log" |
     head -n 60
   if [ "$code" -ne 0 ]; then
     # The test harness gives back what a failed test printed between `---- <name> stdout ----`

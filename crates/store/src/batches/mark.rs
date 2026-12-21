@@ -16,6 +16,10 @@ pub(crate) const MARK: &str = "doubt.mark";
 /// Maximum batch first positions stored in one copy of the doubt mark.
 pub(crate) const MARK_CAP: usize = 62;
 
+/// Sentinel stored in `doubt.mark` when bulk staging or an overflowed boot
+/// recovery leaves more than [`MARK_CAP`] entries potentially in doubt.
+pub(crate) const BULK_MARK: u64 = 0;
+
 const MAGIC: [u8; 8] = *b"zr-doubt";
 const VERSION: u16 = 1;
 const HEADER_LEN: usize = 16;
@@ -241,6 +245,20 @@ impl DoubtMark {
                 "the doubt mark is full",
             ));
         }
+        write_mark(dir, &next)?;
+        self.set = next;
+        self.existed = true;
+        Ok(())
+    }
+
+    /// Writes [`BULK_MARK`] alone to `doubt.mark` in the cache without syncing
+    /// when it is not already present, marking every entry in the directory as
+    /// potentially in doubt.
+    pub(crate) fn add_bulk(&mut self, dir: &dyn Dir) -> io::Result<()> {
+        if self.set.contains(&BULK_MARK) {
+            return Ok(());
+        }
+        let next = BTreeSet::from([BULK_MARK]);
         write_mark(dir, &next)?;
         self.set = next;
         self.existed = true;

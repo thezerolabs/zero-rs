@@ -1,0 +1,3 @@
+0 method=GET path=/healthz req_len=- status=200 body_len=15 body_sha256_16=a29ee2b15c494311
+1 method=HEAD path=/q/balance?key=alpha req_len=- status=200 body_len=0 body_sha256_16=e3b0c44298fc1c14
+2 method=GET path=/missing req_len=- status=404 body_len=2 body_sha256_16=9390298f3fb0c5b1

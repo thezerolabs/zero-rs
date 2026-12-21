@@ -119,6 +119,16 @@ pub trait Dir: Send + Sync + 'static {
         ))
     }
 
+    /// Removes the empty subdirectory `name` from this directory.
+    #[doc(hidden)]
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this directory cannot remove subdirectories",
+        ))
+    }
+
     /// Starts creating a file of `len` zero bytes that is durable, name and
     /// content, by the time the returned handle reports success. The work
     /// happens away from the caller's thread where the backend can manage it.
@@ -133,7 +143,13 @@ pub trait Dir: Send + Sync + 'static {
     /// The default runs [`Dir::rename`] and [`Dir::sync`] on the caller's
     /// thread and returns the outcome ready.
     fn begin_rename(&self, from: &str, to: &str) -> Box<dyn Pending> {
-        let result = self.rename(from, to).and_then(|()| self.sync());
+        let result = self.rename(from, to).and_then(|()| {
+            if let Err(e) = self.sync() {
+                let _ = self.remove(to);
+                return Err(e);
+            }
+            Ok(())
+        });
         Box::new(Ready(Some(result)))
     }
 

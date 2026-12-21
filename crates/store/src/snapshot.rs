@@ -197,7 +197,7 @@ fn temp_name(lsn: u64) -> String {
     format!("snap-{lsn:020}.tmp")
 }
 
-fn mark_name(lsn: u64) -> String {
+pub(crate) fn mark_name(lsn: u64) -> String {
     format!("snap-{lsn:020}.unsynced")
 }
 
@@ -466,6 +466,11 @@ impl FileSnapshotStore {
     /// The name of the file that holds the snapshot taken at `lsn`.
     pub fn file_name(lsn: Lsn) -> String {
         snapshot_name(lsn.0)
+    }
+
+    /// The name of the doubt mark for the snapshot taken at `lsn`.
+    pub(crate) fn mark_name(lsn: Lsn) -> String {
+        mark_name(lsn.0)
     }
 
     /// Every snapshot in `dir` that reads back intact, oldest first, each

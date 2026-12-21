@@ -3,8 +3,9 @@
 Two scripts hold everything that is checked:
 
 - `scripts/gate.sh`: what every commit has to pass. The lock files, the format, the lints, the
-  tests, the documentation build, the check of the fuzz workspace and the audit of the
-  dependencies with cargo-deny.
+  tests, the documentation build, the check of the fuzz workspace, the audit of the
+  dependencies with cargo-deny, the compilation of the loom models, and the end-to-end
+  `interop` step (`scripts/interop.sh`) across all 10 protocol surfaces.
 - `scripts/nightly.sh`: the long checks. Miri, the models of the two queues under loom, every
   fuzz target for a fixed time on the corpus kept from earlier runs, the soak of one node, and
   the chaos runs of a replicated group.
@@ -39,7 +40,10 @@ To turn it on, on the server, as the user that builds:
    looks for and never installs; and for the long checks the pinned nightly with Miri and
    rust-src and cargo-fuzz (the heads of `scripts/miri.sh` and `scripts/fuzz.sh` give the
    commands). The `deny` step of the gate needs cargo-deny (`cargo install --locked cargo-deny`),
-   and the network, to fetch the advisory database.
+   and the network, to fetch the advisory database. The `interop` step runs `scripts/interop.sh`
+   and never skips: it needs OpenSSL, `curl` (with HTTP/2, MQTT, and at least one HTTP/3 client
+   among HTTP/3-enabled `curl`, `quiche-client`, or `aioquic` in `$HOME/.local/conformance`),
+   Python 3, and Node (with built-in `http2`, `WebSocket`, and `fetch`).
 2. Clone the repository into a directory that nothing else uses, for example `/srv/ci/zero-rs`.
    The clone's `origin` must be reachable without a password.
 3. Copy `build-server/crontab`, set `ZR_CI_REPO` and `ZR_CI_BRANCHES` in the copy, and set

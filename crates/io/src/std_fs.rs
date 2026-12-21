@@ -688,9 +688,13 @@ impl StdDir {
                     PrepareTask::Zero { path, len } => {
                         prepare(&path, &dir, len, mode, flush.as_deref())
                     }
-                    PrepareTask::Rename { from, to } => {
-                        fs::rename(&from, &to).and_then(|()| sync_dir(&dir, mode))
-                    }
+                    PrepareTask::Rename { from, to } => fs::rename(&from, &to).and_then(|()| {
+                        if let Err(e) = sync_dir(&dir, mode) {
+                            let _ = fs::remove_file(&to);
+                            return Err(e);
+                        }
+                        Ok(())
+                    }),
                 };
                 let _ = job.done.send(outcome);
             }
@@ -1058,6 +1062,11 @@ impl Dir for StdDir {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        fs::remove_dir(self.path.join(name))
     }
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {

@@ -30,15 +30,18 @@ Each supported line names the tests that check it. Where a conformance
 script checks the same case with a tool from outside the project, the line
 names the script too, and the Supported heading of a protocol says what its
 script runs and what its last result is. The scripts are in
-`scripts/conformance/` (`http2.sh`, `http3.sh`, `websocket.sh`, `mqtt.sh`
-and `smtp.sh`). `scripts/conformance/run.sh` builds the sample server,
-starts it on free loopback ports and runs them, all or those named, and the
-nightly step `conformance` of `scripts/nightly.sh` runs it. A script whose
-tool is not installed prints a `skipped` line and does not fail the run
-(unless `CONFORMANCE_REQUIRE` names it). The last result of each protocol is
-kept in `scripts/conformance/results/<protocol>.txt`, with its date and
-commit. HTTP/1.1 and JMAP have no script. The crate documentation of each
-binding has the full rules.
+`scripts/conformance/` (`http1.sh`, `http2.sh`, `http3.sh`, `websocket.sh`,
+`mqtt.sh`, `smtp.sh` and `jmap.sh`). `scripts/conformance/run.sh` builds the
+sample server, starts it on free loopback ports and runs them, all or those
+named, and the nightly step `conformance` of `scripts/nightly.sh` runs it. A
+script whose tool is not installed prints a `skipped` line and does not fail
+the run (unless `CONFORMANCE_REQUIRE` names it). The last result of each
+protocol is kept in `scripts/conformance/results/<protocol>.txt`, with its
+date and commit. In addition, the gate step `interop` runs `scripts/interop.sh`
+against one live `zr-ledger` across all 10 protocol surfaces (`tls`, `http1`,
+`http2`, `http3`, `websocket`, `sse`, `mqtt`, `jmap`, `smtp` and `native`)
+with third-party clients and never skips missing tools. The crate
+documentation of each binding has the full rules.
 
 ## HTTP/1.1
 
@@ -48,9 +51,15 @@ binding (see "The web binding").
 
 ### Supported
 
-HTTP/1.1 has no conformance script. Its lines are checked by the tests they
-name. The WebSocket upgrade over HTTP/1.1 is also run by the script of the
-web binding.
+HTTP/1.1 has `scripts/conformance/http1.sh` (using `curl --http1.1` and
+Python `http.client`/raw sockets for keep-alive reuse, pipelining, HTTP/1.0
+framing, chunked extensions and trailers, `Expect: 100-continue`, bare LF
+rules, RFC 9112 framing refusals, `CONNECT` 501, bad version 505, idempotency,
+`zr-position`/`after=`, blobs and SSE with `Last-Event-ID`). The gate's
+`interop` step (`scripts/interop.sh http1`) also exercises cleartext and HTTPS
+HTTP/1.1 with `curl` and Python `http.client`. The WebSocket upgrade over
+HTTP/1.1 is also run by the script of the web binding. The last recorded
+result is in `scripts/conformance/results/http1.txt`.
 
 | What | Checked by |
 |---|---|
@@ -119,8 +128,11 @@ The script is `scripts/conformance/http2.sh`. It runs h2spec twice against
 the sample server: over TLS on the HTTPS listener, and over cleartext by
 prior knowledge on the plain HTTP listener. The one case it expects to fail
 over cleartext, 3.5/2 (see `D140`), counts as neither passed nor failed. The
-last result is in `scripts/conformance/results/http2.txt`: skipped, because
-h2spec is not installed yet. The nightly step runs the script once it is.
+last result is in `scripts/conformance/results/http2.txt`. The gate's
+`interop` step (`scripts/interop.sh http2`) also runs `curl --http2`
+(including a 24 KiB `memo` crossing the 16 KiB frame boundary and `--parallel`),
+`curl --http2-prior-knowledge`, and Node `node:http2` 8-stream concurrent
+multiplexing over TLS and `h2c`.
 
 | What | Checked by |
 |---|---|
@@ -191,12 +203,18 @@ QPACK (RFC 9204) in `zero_rs_h3::qpack`.
 ### Supported
 
 The script is `scripts/conformance/http3.sh`. With each client from outside
-the project that it finds (curl built with HTTP/3, aioquic's
-`http3_client.py`, quiche-client) it sends three requests over HTTP/3 to the
-sample server: `GET /healthz`, a command and a query. With one client it
-says so in its line (the aim is two). The last result is in
-`scripts/conformance/results/http3.txt`: skipped, because none of the three
-is installed yet. The nightly step runs the script once one is.
+the project that it finds (curl built with HTTP/3, `quiche-client` parsed by
+`scripts/conformance/quiche_dump.py`, and `aioquic` driving `H3Connection`
+directly), it runs a widened HTTP/3 matrix against the sample server:
+`GET /healthz`, empty-body `POST /c/touch`, sequential deposits, an 8 KiB
+`POST /c/memo`, `GET /q/balance`, `404`/`400`/`405`/`422`,
+`GET /.well-known/jmap`, custom headers (`zr-key`, `Idempotency-Key`,
+`zr-position` + `after=`), `HEAD /q/balance`, `POST /jmap/api` (`Core/echo`),
+and concurrent multi-URL streams in one QUIC connection. With one client it
+says so in its line (the aim is two). The gate's `interop` step
+(`scripts/interop.sh http3`) runs every available HTTP/3 stack and fails if
+none is found. The last recorded result is in
+`scripts/conformance/results/http3.txt`.
 
 | What | Checked by |
 |---|---|
@@ -281,13 +299,14 @@ HTTP/1.1, HTTP/2 and HTTP/3.
 
 The script, for the WebSocket, is `scripts/conformance/websocket.sh`. It
 runs the Autobahn test suite (`wstest`, in its fuzzing-client mode) against
-`/ws` on the plain HTTP listener of the sample server, so over HTTP/1.1
-only. The sample server's `/ws` is not an echo, so the script runs the
-cases of the suite that need no echo. The last result is in
-`scripts/conformance/results/websocket.txt`: skipped, because `wstest` is
-not installed yet. The nightly step runs the script once it is. The other
-lines of this table are checked by the tests they name; the first is also
-run over HTTP/3 by `scripts/conformance/http3.sh`.
+`/echo` on the plain HTTP listener of the sample server. The gate's `interop`
+step (`scripts/interop.sh websocket`) also drives Node's built-in `WebSocket`
+over `ws://` and `wss://` against `/echo` and `/ws` (`zr.v3`), and
+`scripts/interop.sh sse` checks server-sent events (including `Last-Event-ID`
+WAL catch-up and `406`) with `curl -N`, Python `http.client` and Node `fetch`.
+The last recorded result is in `scripts/conformance/results/websocket.txt`.
+The other lines of this table are checked by the tests they name and over
+HTTP/1.1 and HTTP/3 by `scripts/conformance/http1.sh` and `http3.sh`.
 
 | What | Checked by |
 |---|---|
@@ -409,12 +428,11 @@ the Eclipse Paho interoperability suite (`client_test.py`) against the MQTT
 listener of the sample server. The suite expects a general broker, so
 `scripts/conformance/mqtt-expected-failures.txt` lists the cases that fail
 by design (wildcards, wills, retained messages and the like); such a case
-counts as neither passed nor failed, and the list was written without the
-tool and is to be corrected on its first run. No line below is checked by
-name by the script. The last result is in
-`scripts/conformance/results/mqtt.txt`: skipped, because the Paho suite is
-not installed yet (`CONFORMANCE_PAHO_TESTING` names its folder). The nightly
-step runs the script once it is.
+counts as neither passed nor failed. The gate's `interop` step
+(`scripts/interop.sh mqtt`) also exercises `curl mqtt://` (`PUBLISH`,
+idempotent `PUBLISH`, and race-free `SUBSCRIBE` with `s/ping` signals) and
+runs the Paho suite when present. The last recorded result is in
+`scripts/conformance/results/mqtt.txt`.
 
 | What | How | Checked by |
 |---|---|---|
@@ -517,13 +535,14 @@ deliver or queue anything itself.
 
 The script is `scripts/conformance/smtp.sh`. It runs a client from outside
 the project, Python's `smtplib`, against the plain listener of the sample
-server and its SMTPS listener. Its last result is in
-`scripts/conformance/results/smtp.txt`: 20 cases passed and none failed, on
-2 December 2026 (python3 3.12.3); the file lists them. The sample server
-refuses a message after the end of its data, so the script checks the reply
-codes of a message sent and not the reply to an accepted one. The lines
-whose rows name the script are those whose cases the script checks by name;
-the others are checked by the tests.
+server, its SMTPS listener, and `--mail-accept` (with `--mail-http`). The
+gate's `interop` step (`scripts/interop.sh smtp`) checks the same three
+listeners (`STARTTLS` and `AUTH` gating, `SMTP_SSL` `AUTH PLAIN`, and mail
+mode `535`/`235` auth, dot-stuffed `250` delivery, unstuffed blob readback,
+and `550` closed mailbox). The last recorded result is in
+`scripts/conformance/results/smtp.txt`. The lines whose rows name the script
+are those whose cases the script checks by name; the others are checked by
+the tests.
 
 | What | How | Checked by |
 |---|---|---|
@@ -580,8 +599,16 @@ application's.
 
 ### Supported
 
-JMAP has no conformance script. Its lines are checked by the tests they
-name.
+The script is `scripts/conformance/jmap.sh`. It runs `curl` and Python
+`urllib.request`/`http.client` against `/.well-known/jmap`, `/jmap/session`,
+`/jmap/api` (`Core/echo`, `Balance/*`, valid and invalid `#` result
+references, `overdrawn` rejection, `unknownMethod`/`invalidArguments` batch
+continuation, `Idempotency-Key` deduplication, `createdIds`, `400` problem
+details for `notJSON`, `notRequest`, `unknownCapability` and `limit`, and
+`413`), and `/jmap/upload` + `/jmap/download` blob round-trips. The gate's
+`interop` step (`scripts/interop.sh jmap`) runs the core JMAP checks on every
+gate run. The last recorded result is in
+`scripts/conformance/results/jmap.txt`.
 
 | What | How | Checked by |
 |---|---|---|

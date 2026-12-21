@@ -823,3 +823,136 @@ fn a_lying_sync_while_copying_a_headerless_last_batch_never_revives_a_stale_spar
         }
     }
 }
+
+#[test]
+fn a_failed_snap_install_directory_sync_marks_the_snapshot_in_doubt() {
+    use zero_rs_store::FileSnapshotStore;
+    use zr_core::SnapshotStore;
+
+    const SNAP: &str = "snap";
+    const SNAP_LSN: u64 = 40;
+    let payload: Vec<u8> = (0..2000u32).map(|k| k.wrapping_mul(13) as u8).collect();
+    let source = SimDisk::new(5000, SimClock::new(0));
+    let mut src_snaps = FileSnapshotStore::open(source.dir(SNAP), 2).unwrap();
+    src_snaps.save(Lsn(SNAP_LSN), &payload).unwrap();
+    drop(src_snaps);
+    let snap_name = FileSnapshotStore::file_name(Lsn(SNAP_LSN));
+    let raw = source.read_file(SNAP, &snap_name).unwrap();
+    let raw_len = raw.len() as u64;
+
+    let mut forgotten = 0u64;
+    for seed in 0..seeds() {
+        let disk = SimDisk::new(5100 + seed, SimClock::new(0));
+        BatchStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap();
+        let (mut store, _, _) = start(&disk).unwrap();
+        store.keep_snapshots(disk.dir(SNAP)).unwrap();
+        for (k, chunk) in raw.chunks(500).enumerate() {
+            let done = store.run(DiskOp::SnapWrite {
+                offset: k as u64 * 500,
+                bytes: Bytes::copy_from_slice(chunk),
+            });
+            assert_eq!(done, DiskDone::Done, "seed {seed}: snap write {k}");
+        }
+        disk.fail_next_dir_syncs_in(SNAP, 8);
+        let done = store.run(DiskOp::SnapInstall {
+            lsn: SNAP_LSN,
+            len: raw_len,
+        });
+        disk.fail_next_dir_syncs_in(SNAP, 0);
+        drop(store);
+        assert_eq!(done, DiskDone::Failed, "seed {seed}: install must fail");
+        let lost = !disk.durable_names(SNAP).contains(&snap_name);
+        forgotten += u64::from(lost);
+
+        disk.crash_process();
+        let mut snaps = FileSnapshotStore::open(disk.dir(SNAP), 2).unwrap();
+        assert_eq!(
+            snaps.in_doubt(),
+            vec![Lsn(SNAP_LSN)],
+            "seed {seed}: installed snapshot must be marked in doubt"
+        );
+        assert!(
+            snaps.held().is_empty(),
+            "seed {seed}: in-doubt snapshot must not be held before rewrite"
+        );
+        assert_eq!(
+            snaps.latest().unwrap(),
+            Some((Lsn(SNAP_LSN), payload.clone())),
+            "seed {seed}: latest must rewrite and return the in-doubt snapshot"
+        );
+        drop(snaps);
+
+        lose_crash(&disk);
+        let mut after_crash = FileSnapshotStore::open(disk.dir(SNAP), 2).unwrap();
+        assert_eq!(
+            after_crash.held(),
+            vec![Lsn(SNAP_LSN)],
+            "seed {seed}: snapshot must survive crash after latest rewrite"
+        );
+        assert!(
+            after_crash.in_doubt().is_empty(),
+            "seed {seed}: mark must be cleared after latest rewrite"
+        );
+        assert_eq!(
+            after_crash.latest().unwrap(),
+            Some((Lsn(SNAP_LSN), payload.clone())),
+            "seed {seed}: snapshot bytes must match after crash"
+        );
+    }
+    assert!(
+        forgotten > 0,
+        "no seed forgot the installed snapshot rename before rewrite"
+    );
+}
+
+#[test]
+fn a_boot_sync_failure_after_copy_into_spare_keeps_the_last_batch_durable() {
+    const COUNT: u64 = 5;
+    let all = frames(COUNT, 100);
+    let expected: Vec<(u64, bool)> = (1..=COUNT).map(|f| (f, true)).collect();
+    let mut discarded = 0u64;
+    for seed in 0..seeds() {
+        let disk = SimDisk::new(5600 + seed, SimClock::new(0));
+        BatchStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap();
+        let (mut store, _, _) = start(&disk).unwrap();
+        for (idx, f) in all.iter().enumerate() {
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: (idx + 1) as u64,
+                    frame: f.clone(),
+                }),
+                DiskDone::Done,
+                "seed {seed}: batch {}",
+                idx + 1
+            );
+        }
+        drop(store);
+
+        // Fail Boot #1's directory sync after `copy_into_spare` renames the tail.
+        disk.fail_next_dir_syncs_in(LOG, 1);
+        let boot1 = start(&disk);
+        disk.fail_next_dir_syncs_in(LOG, 0);
+        assert!(boot1.is_err(), "seed {seed}: boot #1 must fail on dir sync");
+        discarded += u64::from(disk.stats_in(LOG).lost_dirs > 0);
+
+        disk.crash_process();
+        let (store2, after_death, stats2) = start(&disk).expect("boot #2 succeeds");
+        drop(store2);
+        assert_eq!(firsts(&after_death), expected, "seed {seed}: boot #2");
+        assert!(
+            stats2.in_doubt >= 1,
+            "seed {seed}: boot #2 must recopy the tail batch marked by boot #1"
+        );
+
+        lose_crash(&disk);
+        let (_, after_crash, _) = start(&disk).expect("boot after crash succeeds");
+        assert_eq!(
+            after_crash.batches, after_death.batches,
+            "seed {seed}: tail batch must survive crash after boot #2"
+        );
+    }
+    assert!(
+        discarded > 0,
+        "no seed discarded directory ops during boot #1's failed dir sync"
+    );
+}

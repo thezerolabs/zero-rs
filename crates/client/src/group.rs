@@ -813,6 +813,204 @@ pub struct GroupClient {
     seed_cluster_mismatch: Option<String>,
 }
 
+/// Builds a placement [`Entry`] from raw member tuples and an optional leader
+/// address, filtering candidate `USE_CLIENT` addresses with `addr_allowed`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_entry_with(
+    routes: &Routes,
+    fallback_nodes: &[SocketAddr],
+    partition: PartitionId,
+    count: u64,
+    epoch: u64,
+    view: Option<u64>,
+    leader: Option<NodeId>,
+    leader_addr: Option<&str>,
+    raw_members: &[(NodeId, &str)],
+    allow_node_index_fallback: bool,
+    mut addr_allowed: impl FnMut(SocketAddr, Option<NodeId>) -> bool,
+) -> Option<Entry> {
+    if partition >= MAX_PARTITIONS {
+        return None;
+    }
+    let parsed_leader_addr = leader_addr.and_then(parse_routable_addr);
+    let mut members: Vec<Member> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &(node, addr_text) in raw_members {
+        if node == u16::MAX || !seen.insert(node) {
+            continue;
+        }
+        if members.len() >= MAX_MEMBERS {
+            break;
+        }
+        let client_addr = parse_routable_addr(addr_text)
+            .or_else(|| {
+                (Some(node) == leader)
+                    .then_some(parsed_leader_addr)
+                    .flatten()
+            })
+            .or_else(|| routes.address(node).and_then(parse_routable_addr))
+            .filter(|&a| addr_allowed(a, Some(node)));
+        let address = match client_addr {
+            Some(a) => Address::new(USE_CLIENT, &a.to_string()).ok()?,
+            None => Address::new(USE_PEER, PLACEHOLDER_ADDR).ok()?,
+        };
+        members.push(Member::new(node, 0, vec![address]).ok()?);
+    }
+    if members.is_empty()
+        && let Some(l) = leader
+        && l != u16::MAX
+    {
+        let fallback_addr = parsed_leader_addr
+            .or_else(|| routes.address(l).and_then(parse_routable_addr))
+            .or_else(|| {
+                allow_node_index_fallback
+                    .then(|| fallback_nodes.get(usize::from(l)).copied())
+                    .flatten()
+                    .filter(|&a| is_routable_redirect(a))
+            })
+            .filter(|&a| addr_allowed(a, Some(l)));
+        if let Some(a) = fallback_addr
+            && let Ok(address) = Address::new(USE_CLIENT, &a.to_string())
+            && let Ok(member) = Member::new(l, 0, vec![address])
+        {
+            members.push(member);
+        }
+    }
+    if members.is_empty() {
+        return None;
+    }
+    let entry_leader = leader.filter(|&l| members.iter().any(|m| m.node() == l));
+    let entry_view = view.filter(|&v| v != u64::MAX && entry_leader.is_some());
+    Entry::new(partition, count, epoch, entry_view, entry_leader, members).ok()
+}
+
+pub(crate) fn decode_refusal_route_entry_with(
+    routes: &Routes,
+    partition: PartitionId,
+    refusal: &Refusal,
+    fallback_nodes: &[SocketAddr],
+    addr_allowed: impl FnMut(SocketAddr, Option<NodeId>) -> bool,
+) -> Option<Entry> {
+    let route = refusal.route.as_deref();
+    let raw_members: Vec<(NodeId, &str)> = route
+        .map(|r| {
+            r.members
+                .iter()
+                .map(|(n, a)| (*n, a.as_str()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let leader_addr = route.and_then(|r| r.address.as_deref());
+    let epoch = route.and_then(|r| r.epoch).unwrap_or(0);
+    let view = route.and_then(|r| r.view);
+    let count = route.map_or(0, |r| r.count);
+    let allow_index = raw_members.is_empty();
+    build_entry_with(
+        routes,
+        fallback_nodes,
+        partition,
+        count,
+        epoch,
+        view,
+        refusal.leader,
+        leader_addr,
+        &raw_members,
+        allow_index,
+        addr_allowed,
+    )
+}
+
+/// Decodes a `NotLeader` [`Refusal`]'s `RefusalRoute` TLV fields into a
+/// placement [`Entry`] suitable for [`Routes::refused`].
+#[doc(hidden)]
+pub fn decode_refusal_route_entry(
+    routes: &Routes,
+    partition: PartitionId,
+    refusal: &Refusal,
+    fallback_nodes: &[SocketAddr],
+) -> Option<Entry> {
+    decode_refusal_route_entry_with(routes, partition, refusal, fallback_nodes, |_, _| true)
+}
+
+pub(crate) struct AppliedRefusal {
+    pub(crate) entry: Option<Entry>,
+    pub(crate) accepted: bool,
+    pub(crate) preferred: Option<NodeId>,
+    pub(crate) applied: bool,
+}
+
+pub(crate) fn apply_refusal_entry_to_routes(
+    routes: &mut Routes,
+    partition: PartitionId,
+    from_node: NodeId,
+    current_addr: &str,
+    entry: Option<Entry>,
+    own: bool,
+) -> AppliedRefusal {
+    let prev_fresher_leader = routes.route(partition).and_then(|r| {
+        let e = entry.as_ref()?;
+        let incoming_rank = (e.count(), e.epoch(), e.view());
+        let existing_rank = (r.count(), r.epoch(), r.view());
+        let own_override = own && !r.own() && r.failed();
+        let existing_wins =
+            existing_rank > incoming_rank || (r.own() && !own && existing_rank == incoming_rank);
+        if !own_override
+            && !r.failed()
+            && !r.stale()
+            && existing_wins
+            && r.leader().is_some_and(|l| l != from_node)
+        {
+            r.leader()
+        } else {
+            None
+        }
+    });
+    if entry.is_none() && routes.route(partition).is_none() {
+        return AppliedRefusal {
+            entry: None,
+            accepted: false,
+            preferred: None,
+            applied: false,
+        };
+    }
+    let hop_node = routes.refused(partition, from_node, current_addr, entry.as_ref(), own);
+    let accepted = entry.as_ref().is_some_and(|e| {
+        routes
+            .route(partition)
+            .is_some_and(|r| route_matches_entry(r, e, own))
+    });
+    let preferred = prev_fresher_leader
+        .filter(|&l| {
+            routes
+                .route(partition)
+                .is_some_and(|r| !r.failed() && r.leader() == Some(l))
+        })
+        .or(hop_node);
+    AppliedRefusal {
+        entry,
+        accepted,
+        preferred,
+        applied: true,
+    }
+}
+
+/// Decodes a `NotLeader` [`Refusal`]'s `RefusalRoute` TLV fields and applies
+/// the resulting [`Entry`] to `routes`, returning the preferred next [`NodeId`]
+/// to try while keeping a fresher live non-failed leader when one exists.
+#[doc(hidden)]
+pub fn apply_refusal_to_routes(
+    routes: &mut Routes,
+    partition: PartitionId,
+    from_node: NodeId,
+    current_addr: &str,
+    refusal: &Refusal,
+    fallback_nodes: &[SocketAddr],
+) -> Option<NodeId> {
+    let own = refusal.route.as_deref().is_some_and(|r| r.own);
+    let entry = decode_refusal_route_entry(routes, partition, refusal, fallback_nodes);
+    apply_refusal_entry_to_routes(routes, partition, from_node, current_addr, entry, own).preferred
+}
+
 impl GroupClient {
     /// A client of the group whose nodes listen at `nodes`, in the order of
     /// their replica numbers (or any subset of a fleet as seeds). It connects
@@ -1792,85 +1990,28 @@ impl GroupClient {
         raw_members: &[(NodeId, &str)],
         allow_node_index_fallback: bool,
     ) -> Option<Entry> {
-        if partition >= MAX_PARTITIONS {
-            return None;
-        }
-        let parsed_leader_addr = leader_addr.and_then(parse_routable_addr);
-        let mut members: Vec<Member> = Vec::new();
-        let mut seen = BTreeSet::new();
-        for &(node, addr_text) in raw_members {
-            if node == u16::MAX || !seen.insert(node) {
-                continue;
-            }
-            if members.len() >= MAX_MEMBERS {
-                break;
-            }
-            let client_addr = parse_routable_addr(addr_text)
-                .or_else(|| {
-                    (Some(node) == leader)
-                        .then_some(parsed_leader_addr)
-                        .flatten()
-                })
-                .or_else(|| self.routes.address(node).and_then(parse_routable_addr))
-                .filter(|&a| self.route_addr_allowed(a, Some(node)));
-            let address = match client_addr {
-                Some(a) => Address::new(USE_CLIENT, &a.to_string()).ok()?,
-                None => Address::new(USE_PEER, PLACEHOLDER_ADDR).ok()?,
-            };
-            members.push(Member::new(node, 0, vec![address]).ok()?);
-        }
-        if members.is_empty()
-            && let Some(l) = leader
-            && l != u16::MAX
-        {
-            let fallback_addr = parsed_leader_addr
-                .or_else(|| self.routes.address(l).and_then(parse_routable_addr))
-                .or_else(|| {
-                    allow_node_index_fallback
-                        .then(|| self.nodes.get(usize::from(l)).copied())
-                        .flatten()
-                        .filter(|&a| is_routable_redirect(a))
-                })
-                .filter(|&a| self.route_addr_allowed(a, Some(l)));
-            if let Some(a) = fallback_addr
-                && let Ok(address) = Address::new(USE_CLIENT, &a.to_string())
-                && let Ok(member) = Member::new(l, 0, vec![address])
-            {
-                members.push(member);
-            }
-        }
-        if members.is_empty() {
-            return None;
-        }
-        let entry_leader = leader.filter(|&l| members.iter().any(|m| m.node() == l));
-        let entry_view = view.filter(|&v| v != u64::MAX && entry_leader.is_some());
-        Entry::new(partition, count, epoch, entry_view, entry_leader, members).ok()
-    }
-
-    fn entry_from_refusal(&self, partition: PartitionId, refusal: &Refusal) -> Option<Entry> {
-        let route = refusal.route.as_deref();
-        let raw_members: Vec<(NodeId, &str)> = route
-            .map(|r| {
-                r.members
-                    .iter()
-                    .map(|(n, a)| (*n, a.as_str()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let leader_addr = route.and_then(|r| r.address.as_deref());
-        let epoch = route.and_then(|r| r.epoch).unwrap_or(0);
-        let view = route.and_then(|r| r.view);
-        let count = route.map_or(0, |r| r.count);
-        let allow_index = raw_members.is_empty();
-        self.build_entry(
+        build_entry_with(
+            &self.routes,
+            &self.nodes,
             partition,
             count,
             epoch,
             view,
-            refusal.leader,
+            leader,
             leader_addr,
-            &raw_members,
-            allow_index,
+            raw_members,
+            allow_node_index_fallback,
+            |addr, node| self.route_addr_allowed(addr, node),
+        )
+    }
+
+    fn entry_from_refusal(&self, partition: PartitionId, refusal: &Refusal) -> Option<Entry> {
+        decode_refusal_route_entry_with(
+            &self.routes,
+            partition,
+            refusal,
+            &self.nodes,
+            |addr, node| self.route_addr_allowed(addr, node),
         )
     }
 
@@ -1958,40 +2099,23 @@ impl GroupClient {
                         || self.route_partitions.len() < MAX_ROUTE_PARTITIONS)
                 {
                     let entry = self.entry_from_refusal(p, refusal);
-                    let prev_fresher_leader = self.routes.route(p).and_then(|r| {
-                        let e = entry.as_ref()?;
-                        let incoming_rank = (e.count(), e.epoch(), e.view());
-                        let existing_rank = (r.count(), r.epoch(), r.view());
-                        let own_override = own && !r.own() && r.failed();
-                        let existing_wins = existing_rank > incoming_rank
-                            || (r.own() && !own && existing_rank == incoming_rank);
-                        if !own_override
-                            && !r.failed()
-                            && !r.stale()
-                            && existing_wins
-                            && r.leader().is_some_and(|l| l != from_node)
-                        {
-                            r.leader()
-                        } else {
-                            None
-                        }
-                    });
-                    if entry.is_some() || self.routes.route(p).is_some() {
-                        let addr_text = current_addr.map_or_else(String::new, |a| a.to_string());
-                        let hop_node =
-                            self.routes
-                                .refused(p, from_node, &addr_text, entry.as_ref(), own);
-                        if let Some(ref e) = entry {
-                            let accepted = self
-                                .routes
-                                .route(p)
-                                .is_some_and(|r| route_matches_entry(r, e, own));
+                    let addr_text = current_addr.map_or_else(String::new, |a| a.to_string());
+                    let applied = apply_refusal_entry_to_routes(
+                        &mut self.routes,
+                        p,
+                        from_node,
+                        &addr_text,
+                        entry,
+                        own,
+                    );
+                    if applied.applied {
+                        if let Some(ref e) = applied.entry {
                             for m in e.members() {
                                 if let Some(addr_str) = m.address(USE_CLIENT)
                                     && let Some(addr) = parse_routable_addr(addr_str)
                                 {
                                     let overwrite = own
-                                        && accepted
+                                        && applied.accepted
                                         && self.routes.address(m.node()) == Some(addr_str);
                                     self.record_node_addr(m.node(), addr, overwrite);
                                 }
@@ -2001,18 +2125,12 @@ impl GroupClient {
                             self.route_partitions.insert(p);
                             self.partition_targets.remove(&p);
                         }
-                        let preferred = prev_fresher_leader
-                            .filter(|&l| {
-                                self.routes
-                                    .route(p)
-                                    .is_some_and(|r| !r.failed() && r.leader() == Some(l))
-                            })
-                            .or(hop_node);
                         let allow_index = refusal
                             .route
                             .as_deref()
                             .is_none_or(|rt| rt.members.is_empty());
-                        let mut target = preferred
+                        let mut target = applied
+                            .preferred
                             .and_then(|n| self.resolve_node_target(n, refusal, allow_index))
                             .filter(|&t| target_addr(&self.nodes, t) != current_addr);
                         if target.is_none() && self.routes.route(p).is_some() {
