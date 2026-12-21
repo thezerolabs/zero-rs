@@ -450,6 +450,8 @@ pub struct SimStats {
     pub torn_blocks: u64,
     /// Reads that failed.
     pub failed_reads: u64,
+    /// Reads that failed because the target range is persistently unreadable.
+    pub persistent_read_errors: u64,
     /// Bits that flipped under a read ([`Faults::rot`]).
     pub rotted_bits: u64,
     /// Reads past the cache ([`File::read_direct`]).
@@ -714,6 +716,14 @@ struct FileState {
     /// or handed an earlier life, if any of it was not zero. A byte that is
     /// still the one held then is not one the writer put there.
     inherited: Option<Vec<u8>>,
+    /// Sorted, merged durable byte ranges that fail reads persistently.
+    unreadable_durable: Vec<Range<u64>>,
+    /// Sorted, merged cached byte ranges that fail reads persistently.
+    unreadable_current: Vec<Range<u64>>,
+    /// Sorted, merged durable byte ranges damaged by injected disk faults.
+    damaged_ranges: Vec<Range<u64>>,
+    /// Sorted, merged cached byte ranges damaged by injected disk faults.
+    current_damaged_ranges: Vec<Range<u64>>,
 }
 
 enum DirOp {
@@ -853,6 +863,71 @@ struct Disk {
     /// The writes a test aimed to be lost or put astray
     /// ([`SimDisk::lose_writes_in`]).
     aims: direct::Aims,
+    /// Probability `(times, out_of)` of injecting a persistent unreadable
+    /// sector on durable reads and machine crashes. Zero draws no RNG.
+    latent_read_fail: (u64, u64),
+}
+
+fn add_range(ranges: &mut Vec<Range<u64>>, range: Range<u64>) {
+    if range.start >= range.end {
+        return;
+    }
+    let first = ranges.partition_point(|r| r.end < range.start);
+    let last = ranges.partition_point(|r| r.start <= range.end);
+    if first == last {
+        ranges.insert(first, range);
+        return;
+    }
+    let merged = Range {
+        start: ranges[first].start.min(range.start),
+        end: ranges[last - 1].end.max(range.end),
+    };
+    ranges.splice(first..last, std::iter::once(merged));
+}
+
+fn sub_range(ranges: &mut Vec<Range<u64>>, range: Range<u64>) {
+    if range.start >= range.end || ranges.is_empty() {
+        return;
+    }
+    let mut i = ranges.partition_point(|r| r.end <= range.start);
+    while i < ranges.len() && ranges[i].start < range.end {
+        let cur = ranges[i].clone();
+        if cur.start < range.start && cur.end > range.end {
+            ranges[i].end = range.start;
+            ranges.insert(i + 1, range.end..cur.end);
+            break;
+        } else if cur.start < range.start {
+            ranges[i].end = range.start;
+            i += 1;
+        } else if cur.end > range.end {
+            ranges[i].start = range.end;
+            break;
+        } else {
+            ranges.remove(i);
+        }
+    }
+}
+
+fn clip_ranges(ranges: &mut Vec<Range<u64>>, len: u64) {
+    ranges.retain_mut(|r| {
+        if r.start >= len {
+            return false;
+        }
+        r.end = r.end.min(len);
+        true
+    });
+}
+
+fn overlaps_range(ranges: &[Range<u64>], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false;
+    }
+    let i = ranges.partition_point(|r| r.end <= start);
+    i < ranges.len() && ranges[i].start < end
+}
+
+fn persistent_read_error() -> io::Error {
+    io::Error::other("simulated persistent read error")
 }
 
 fn apply(content: &mut Vec<u8>, pend: &Pend) {
@@ -952,10 +1027,31 @@ impl Disk {
 
     /// Settles a change whose fate is unknown: kept, lost or torn. `held`
     /// is what the file held from before its name, if anything.
-    fn gamble(&mut self, durable: &mut Vec<u8>, held: Option<&[u8]>, pend: &Pend) {
+    fn gamble(
+        &mut self,
+        dir: &str,
+        durable: &mut Vec<u8>,
+        held: Option<&[u8]>,
+        unreadable: &mut Vec<Range<u64>>,
+        damaged: &mut Vec<Range<u64>>,
+        pend: &Pend,
+    ) {
         let (kn, kd) = self.faults.crash_keep;
         if self.rng.chance(kn, kd) {
             apply(durable, pend);
+            match pend {
+                Pend::Write { offset, data } if !data.is_empty() => {
+                    sub_range(
+                        unreadable,
+                        *offset..offset.saturating_add(data.len() as u64),
+                    );
+                }
+                Pend::SetLen(len) => {
+                    clip_ranges(unreadable, *len);
+                    clip_ranges(damaged, *len);
+                }
+                _ => {}
+            }
             return;
         }
         let (tn, td) = self.faults.crash_tear;
@@ -975,7 +1071,7 @@ impl Disk {
                 }
                 let (bn, bd) = self.faults.crash_tear_block;
                 if bn > 0 && self.rng.chance(bn, bd) {
-                    self.tear_blocks(durable, start, data);
+                    self.tear_blocks(dir, durable, unreadable, damaged, start, data);
                     return;
                 }
                 let (sn, sd) = self.faults.crash_scramble;
@@ -992,12 +1088,17 @@ impl Disk {
                     let shared = held(sector_start, at) || held(upto, sector_end);
                     if self.rng.chance(1, 2) {
                         write_into(durable, at, &data[at - start..upto - start]);
+                        sub_range(unreadable, (at as u64)..(upto as u64));
                     } else if shared && sn > 0 && self.rng.chance(sn, sd) {
                         let to = sector_end.min(durable.len().max(end));
                         let mut noise = vec![0u8; to - sector_start];
                         self.rng.fill(&mut noise);
                         write_into(durable, sector_start, &noise);
                         self.stats.scrambled_sectors += 1;
+                        if let Some(d) = self.dirs.get_mut(dir) {
+                            d.stats.scrambled_sectors += 1;
+                        }
+                        add_range(damaged, (sector_start as u64)..(to as u64));
                     }
                     at = upto;
                 }
@@ -1008,14 +1109,26 @@ impl Disk {
     /// Tears a write of `data` at `start` in physical blocks of 4 KiB: each
     /// block it touches gets its new bytes, keeps its old ones, or is left
     /// as noise from end to end, with whatever else it held.
-    fn tear_blocks(&mut self, durable: &mut Vec<u8>, start: usize, data: &[u8]) {
+    fn tear_blocks(
+        &mut self,
+        dir: &str,
+        durable: &mut Vec<u8>,
+        unreadable: &mut Vec<Range<u64>>,
+        damaged: &mut Vec<Range<u64>>,
+        start: usize,
+        data: &[u8],
+    ) {
+        let prev_durable_len = durable.len();
         let end = start + data.len();
         let mut at = start;
         while at < end {
             let block = at / BLOCK * BLOCK;
             let upto = (block + BLOCK).min(end);
             match self.rng.below(3) {
-                0 => write_into(durable, at, &data[at - start..upto - start]),
+                0 => {
+                    write_into(durable, at, &data[at - start..upto - start]);
+                    sub_range(unreadable, (at as u64)..(upto as u64));
+                }
                 1 => {}
                 _ => {
                     // No further than the file reaches, or would have
@@ -1025,6 +1138,21 @@ impl Disk {
                     self.rng.fill(&mut noise);
                     write_into(durable, block, &noise);
                     self.stats.torn_blocks += 1;
+                    if let Some(d) = self.dirs.get_mut(dir) {
+                        d.stats.torn_blocks += 1;
+                    }
+                    // Record only prior durable bytes outside the unsynced write.
+                    let prior_end = to.min(prev_durable_len);
+                    if block < prior_end {
+                        let left_end = at.min(prior_end);
+                        if block < left_end {
+                            add_range(damaged, (block as u64)..(left_end as u64));
+                        }
+                        let right_start = upto.max(block);
+                        if right_start < prior_end {
+                            add_range(damaged, (right_start as u64)..(prior_end as u64));
+                        }
+                    }
                 }
             }
             at = upto;
@@ -1056,14 +1184,41 @@ impl Disk {
                     _ => Fate::Written,
                 };
                 match (fate, &p) {
-                    (Fate::Astray(to), Pend::Write { data, .. }) => {
+                    (Fate::Astray(to), Pend::Write { offset, data }) => {
                         write_into(&mut f.durable, to, data);
+                        if !data.is_empty() {
+                            let len = data.len() as u64;
+                            add_range(&mut f.damaged_ranges, *offset..offset.saturating_add(len));
+                            add_range(
+                                &mut f.damaged_ranges,
+                                (to as u64)..(to as u64).saturating_add(len),
+                            );
+                        }
                         astray += 1;
                     }
-                    (Fate::Written, _) | (Fate::Astray(_), Pend::SetLen(_)) => {
+                    (Fate::Written, Pend::Write { offset, data }) => {
                         apply(&mut f.durable, &p);
+                        if !data.is_empty() {
+                            let span = *offset..offset.saturating_add(data.len() as u64);
+                            sub_range(&mut f.unreadable_durable, span.clone());
+                            sub_range(&mut f.damaged_ranges, span);
+                        }
                     }
-                    (Fate::Lost, _) => lost += 1,
+                    (Fate::Written, Pend::SetLen(len)) | (Fate::Astray(_), Pend::SetLen(len)) => {
+                        apply(&mut f.durable, &p);
+                        clip_ranges(&mut f.unreadable_durable, *len);
+                        clip_ranges(&mut f.damaged_ranges, *len);
+                    }
+                    (Fate::Lost, Pend::Write { offset, data }) => {
+                        if !data.is_empty() {
+                            add_range(
+                                &mut f.damaged_ranges,
+                                *offset..offset.saturating_add(data.len() as u64),
+                            );
+                        }
+                        lost += 1;
+                    }
+                    (Fate::Lost, Pend::SetLen(_)) => lost += 1,
                 }
                 if let Pend::Write { data, .. } = p {
                     keep_spare(&mut self.spare, data);
@@ -1146,14 +1301,26 @@ impl Disk {
         if record_wb_err {
             f.wb_err = f.wb_err.saturating_add(1);
         }
+        let dir = f.dir.clone();
         let mut durable = std::mem::take(&mut f.durable);
         let held = f.inherited.take();
+        let mut unreadable = std::mem::take(&mut f.unreadable_durable);
+        let mut damaged = std::mem::take(&mut f.damaged_ranges);
         for p in items.iter() {
-            self.gamble(&mut durable, held.as_deref(), p);
+            self.gamble(
+                &dir,
+                &mut durable,
+                held.as_deref(),
+                &mut unreadable,
+                &mut damaged,
+                p,
+            );
         }
         if let Some(f) = self.files.get_mut(&id) {
             f.durable = durable;
             f.inherited = held;
+            f.unreadable_durable = unreadable;
+            f.damaged_ranges = damaged;
         }
         for p in items.drain(..) {
             if let Pend::Write { data, .. } = p {
@@ -1491,6 +1658,18 @@ impl Disk {
             for (got_there, p) in std::mem::take(&mut f.handed) {
                 if got_there < upto {
                     apply(&mut f.durable, &p);
+                    match &p {
+                        Pend::Write { offset, data } if !data.is_empty() => {
+                            let span = *offset..offset.saturating_add(data.len() as u64);
+                            sub_range(&mut f.unreadable_durable, span.clone());
+                            sub_range(&mut f.damaged_ranges, span);
+                        }
+                        Pend::SetLen(len) => {
+                            clip_ranges(&mut f.unreadable_durable, *len);
+                            clip_ranges(&mut f.damaged_ranges, *len);
+                        }
+                        _ => {}
+                    }
                     if let Pend::Write { data, .. } = p {
                         keep_spare(&mut self.spare, data);
                     }
@@ -1519,15 +1698,27 @@ impl Disk {
         self.flush.last = 0;
         for id in self.holding() {
             let f = self.files.get_mut(&id).expect("listed");
+            let dir = f.dir.clone();
             let handed = std::mem::take(&mut f.handed);
             let mut durable = std::mem::take(&mut f.durable);
             let held = f.inherited.take();
+            let mut unreadable = std::mem::take(&mut f.unreadable_durable);
+            let mut damaged = std::mem::take(&mut f.damaged_ranges);
             for (_, p) in &handed {
-                self.gamble(&mut durable, held.as_deref(), p);
+                self.gamble(
+                    &dir,
+                    &mut durable,
+                    held.as_deref(),
+                    &mut unreadable,
+                    &mut damaged,
+                    p,
+                );
             }
             let f = self.files.get_mut(&id).expect("listed");
             f.durable = durable;
             f.inherited = held;
+            f.unreadable_durable = unreadable;
+            f.damaged_ranges = damaged;
         }
         for id in waiting {
             self.finish(id, Err(FLUSH_FAILED.to_string()));
@@ -1770,6 +1961,79 @@ impl Disk {
         hangs
     }
 
+    /// Picks one durable sector overlapping `[start, end)` and marks it
+    /// persistently unreadable on both durable and current views.
+    fn inject_latent_sector(rng: &mut Rng, f: &mut FileState, start: u64, end: u64) -> bool {
+        let dur_len = f.durable.len() as u64;
+        let clamped_end = end.min(dur_len);
+        if start >= clamped_end {
+            return false;
+        }
+        let sector = SECTOR as u64;
+        let first_sec = start / sector * sector;
+        let last_sec = (clamped_end - 1) / sector * sector;
+        let count = (last_sec - first_sec) / sector + 1;
+        let sec = first_sec + rng.below(count) * sector;
+        let sec_end = (sec + sector).min(dur_len);
+        add_range(&mut f.unreadable_durable, sec..sec_end);
+        add_range(
+            &mut f.unreadable_current,
+            sec..sec_end.min(f.current.len() as u64),
+        );
+        true
+    }
+
+    /// Checks whether a read of `[start, end)` on `id` hits a persistently
+    /// unreadable range (or triggers latent read-error injection when enabled).
+    /// Draws nothing from the RNG while `latent_read_fail.0 == 0`.
+    fn persistent_read_fails(&mut self, id: u64, start: u64, end: u64, direct: bool) -> bool {
+        if self.undisturbed > 0 || start >= end {
+            return false;
+        }
+        let hit = {
+            let Some(f) = self.files.get(&id) else {
+                return false;
+            };
+            let ranges = if direct {
+                &f.unreadable_durable
+            } else {
+                &f.unreadable_current
+            };
+            overlaps_range(ranges, start, end)
+        };
+        let fail = if hit {
+            true
+        } else {
+            let (n, d) = self.latent_read_fail;
+            if n > 0 {
+                let dur_end = self
+                    .files
+                    .get(&id)
+                    .map_or(0, |f| end.min(f.durable.len() as u64));
+                if start < dur_end && self.rng.chance(n, d) {
+                    if let Some(f) = self.files.get_mut(&id) {
+                        Self::inject_latent_sector(&mut self.rng, f, start, dur_end)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if fail {
+            self.stats.failed_reads += 1;
+            self.stats.persistent_read_errors += 1;
+            if let Some(d) = self.dir_of(id) {
+                d.stats.failed_reads += 1;
+                d.stats.persistent_read_errors += 1;
+            }
+        }
+        fail
+    }
+
     /// Whether a per-range aimed read failure triggers for `id` starting at `offset`.
     /// Never draws from the RNG, so seeds without aimed range failures are unchanged.
     fn read_range_fails(&mut self, id: u64, offset: u64) -> bool {
@@ -1873,9 +2137,13 @@ impl Disk {
         }
         let at = start + self.rng.below(read as u64) as usize;
         let mask = 1u8 << self.rng.below(8);
+        let bit_range = (at as u64)..(at as u64 + 1);
         f.current[at] ^= mask;
+        add_range(&mut f.current_damaged_ranges, bit_range.clone());
+        let mut hit_durable = false;
         if let Some(byte) = f.durable.get_mut(at) {
             *byte ^= mask;
+            hit_durable = true;
         }
         let on_their_way = f.handed.iter_mut().map(|(_, p)| p).chain(&mut f.pending);
         for p in on_their_way {
@@ -1885,7 +2153,11 @@ impl Disk {
                     .and_then(|i| data.get_mut(i))
             {
                 *byte ^= mask;
+                hit_durable = true;
             }
+        }
+        if hit_durable {
+            add_range(&mut f.damaged_ranges, bit_range);
         }
         self.stats.rotted_bits += 1;
         if let Some(d) = self.dir_of(id) {
@@ -1926,6 +2198,11 @@ impl Disk {
             return Ok(0);
         }
         self.stall();
+        if self.undisturbed == 0
+            && self.persistent_read_fails(id, start as u64, (start + there) as u64, false)
+        {
+            return Err(persistent_read_error());
+        }
         if (!more && self.read_range_fails(id, offset)) || self.read_fails(id, more) {
             return Err(injected("read"));
         }
@@ -2119,6 +2396,11 @@ impl Disk {
         {
             let now = self.clock.now();
             write_into(&mut f.current, offset as usize, &data[..take]);
+            if take > 0 {
+                let span = offset..offset.saturating_add(take as u64);
+                sub_range(&mut f.unreadable_current, span.clone());
+                sub_range(&mut f.current_damaged_ranges, span);
+            }
             let mut copy = self.spare.pop().unwrap_or_default();
             copy.extend_from_slice(&data[..take]);
             f.pending.push(Pend::Write { offset, data: copy });
@@ -2273,10 +2555,11 @@ impl Disk {
     }
 
     /// Settles the changes to the directory at `path` since its last sync:
-    /// each is kept, and made durable, or forgotten.
-    fn settle_names(&mut self, path: &str) {
+    /// each is kept, and made durable, or forgotten. Returns how many dirty
+    /// name operations were discarded.
+    fn settle_names(&mut self, path: &str) -> u64 {
         let Some(dir) = self.dirs.get_mut(path) else {
-            return;
+            return 0;
         };
         let ops = std::mem::take(&mut dir.ops);
         // Each change survives on its own, with odds from none to all that
@@ -2287,17 +2570,20 @@ impl Disk {
         let odds = if ops.is_empty() { 0 } else { self.rng.below(5) };
         let mut forgotten: std::collections::HashSet<String> = Default::default();
         let mut kept = Vec::new();
+        let mut discarded = 0u64;
         for op in ops {
             if op.names().all(|n| !forgotten.contains(n)) && self.rng.chance(odds, 4) {
                 kept.push(op);
             } else {
                 forgotten.extend(op.names().map(str::to_string));
+                discarded += 1;
             }
         }
         let dir = self.dirs.get_mut(path).expect("looked up above");
         for op in kept {
             op.apply(&mut dir.durable);
         }
+        discarded
     }
 
     /// Finishes the single-slot (`K = 1`) asynchronous operation of `id` if its
@@ -2374,17 +2660,38 @@ impl Disk {
             f.ops.clear();
             f.cursors.clear();
             f.pending_meta.clear();
+            let dir = f.dir.clone();
             let handed = std::mem::take(&mut f.handed);
             let pending = std::mem::take(&mut f.pending);
             let mut durable = std::mem::take(&mut f.durable);
             let held = f.inherited.take();
+            let mut unreadable = std::mem::take(&mut f.unreadable_durable);
+            let mut damaged = std::mem::take(&mut f.damaged_ranges);
             for p in handed.iter().map(|(_, p)| p).chain(&pending) {
-                self.gamble(&mut durable, held.as_deref(), p);
+                self.gamble(
+                    &dir,
+                    &mut durable,
+                    held.as_deref(),
+                    &mut unreadable,
+                    &mut damaged,
+                    p,
+                );
             }
+            let (ln, ld) = self.latent_read_fail;
+            let latent_hit =
+                ln > 0 && self.undisturbed == 0 && !durable.is_empty() && self.rng.chance(ln, ld);
             if let Some(f) = self.files.get_mut(id) {
                 f.current = durable.clone();
                 f.durable = durable;
                 f.inherited = held;
+                f.unreadable_durable = unreadable;
+                f.unreadable_current = f.unreadable_durable.clone();
+                if latent_hit {
+                    let dur_len = f.durable.len() as u64;
+                    Self::inject_latent_sector(&mut self.rng, f, 0, dur_len);
+                }
+                f.current_damaged_ranges = damaged.clone();
+                f.damaged_ranges = damaged;
             }
         }
         let names: Vec<String> = self.dirs.keys().cloned().collect();
@@ -2446,6 +2753,7 @@ impl SimDisk {
                 undisturbed: 0,
                 rewrites: None,
                 aims: direct::Aims::default(),
+                latent_read_fail: (0, 1),
             })),
         }
     }
@@ -2853,6 +3161,87 @@ impl SimDisk {
         true
     }
 
+    /// Marks `range` of file `name` in `dir` as persistently unreadable until
+    /// overwritten durably (or truncated/removed). Returns `false` if the file
+    /// does not exist, `range` is empty, or `range.start` is past the end.
+    pub fn fail_reads_persistently(&self, dir: &str, name: &str, range: Range<u64>) -> bool {
+        if range.start >= range.end {
+            return false;
+        }
+        let mut d = self.lock();
+        let Some(id) = d.dirs.get(dir).and_then(|x| x.current.get(name)).copied() else {
+            return false;
+        };
+        let Some(f) = d.files.get_mut(&id) else {
+            return false;
+        };
+        let cur_len = f.current.len() as u64;
+        let dur_len = f.durable.len() as u64;
+        if range.start >= cur_len.max(dur_len) {
+            return false;
+        }
+        add_range(
+            &mut f.unreadable_current,
+            range.start..range.end.min(cur_len),
+        );
+        add_range(
+            &mut f.unreadable_durable,
+            range.start..range.end.min(dur_len),
+        );
+        true
+    }
+
+    /// Returns the sorted, merged byte ranges of file `name` in `dir` that are
+    /// currently persistently unreadable.
+    pub fn unreadable_ranges(&self, dir: &str, name: &str) -> Vec<Range<u64>> {
+        let d = self.lock();
+        let Some(id) = d.dirs.get(dir).and_then(|x| x.current.get(name)).copied() else {
+            return Vec::new();
+        };
+        d.files
+            .get(&id)
+            .map(|f| f.unreadable_current.clone())
+            .unwrap_or_default()
+    }
+
+    /// Configures the probability `(times, out_of)` of injecting a persistent
+    /// unreadable sector on durable reads and machine crashes. While `rate.0 == 0`,
+    /// no random choices are drawn. Existing unreadable ranges are unaffected by
+    /// changes to this rate or to [`Faults`].
+    pub fn set_latent_read_fail(&self, rate: (u64, u64)) {
+        self.lock().latent_read_fail = rate;
+    }
+
+    /// Returns the sorted, merged byte ranges of file `name` in `dir` where the
+    /// disk injected corruption into durable bytes.
+    pub fn damaged_ranges(&self, dir: &str, name: &str) -> Vec<Range<u64>> {
+        let d = self.lock();
+        let Some(id) = d.dirs.get(dir).and_then(|x| x.current.get(name)).copied() else {
+            return Vec::new();
+        };
+        d.files
+            .get(&id)
+            .map(|f| f.damaged_ranges.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns whether any live file in `dir` has disk-injected damaged bytes
+    /// (durable or cached), or whether `stats_in(dir).lost_dirs > 0`.
+    pub fn has_file_damage_in(&self, dir: &str) -> bool {
+        let d = self.lock();
+        let Some(dir_state) = d.dirs.get(dir) else {
+            return false;
+        };
+        if dir_state.stats.lost_dirs > 0 {
+            return true;
+        }
+        dir_state.current.values().any(|id| {
+            d.files.get(id).is_some_and(|f| {
+                !f.damaged_ranges.is_empty() || !f.current_damaged_ranges.is_empty()
+            })
+        })
+    }
+
     /// The names in a directory as they would be after a crash right now,
     /// if every unsynced directory change were forgotten.
     pub fn durable_names(&self, dir: &str) -> Vec<String> {
@@ -2907,7 +3296,12 @@ impl SimDir {
         if d.call_fails(&self.path, Call::DirSync) {
             // The changes it covered are in doubt from now on, and no later
             // sync brings back one that is forgotten here.
-            d.settle_names(&self.path);
+            let discarded = d.settle_names(&self.path);
+            if discarded > 0
+                && let Some(dir) = d.dirs.get_mut(&self.path)
+            {
+                dir.stats.lost_dirs += discarded;
+            }
             d.settle_fresh(&self.path, false);
             return Err(injected(Call::DirSync.name()));
         }
@@ -3545,6 +3939,8 @@ impl File for SimFile {
         let now = d.clock.now();
         let f = d.files.get_mut(&self.id).expect("checked by live");
         f.current.resize(len as usize, 0);
+        clip_ranges(&mut f.unreadable_current, len);
+        clip_ranges(&mut f.current_damaged_ranges, len);
         f.pending.push(Pend::SetLen(len));
         f.pending_meta.push((now, 0));
         d.resized(self.id, was);
@@ -6614,5 +7010,283 @@ mod tests {
             assert_eq!(disk.stats().hung_write_syncs, hung);
             assert_eq!(disk.hung(), 0, "each went with its handle");
         }
+    }
+
+    #[test]
+    fn persistent_unreadable_ranges_persist_across_crashes_and_heal_on_durable_overwrite() {
+        let (disk, _) = disk(42);
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        f.write_at(0, &[1u8; 4 * SECTOR]).unwrap();
+        f.sync().unwrap();
+        dir.sync().unwrap();
+
+        // Inject two adjacent/overlapping ranges -> sorted and merged.
+        assert!(disk.fail_reads_persistently("p", "a", 512..1024));
+        assert!(disk.fail_reads_persistently("p", "a", 1024..1536));
+        assert!(!disk.fail_reads_persistently("p", "missing", 0..512));
+        assert!(!disk.fail_reads_persistently("p", "a", 100..100));
+        assert!(!disk.fail_reads_persistently("p", "a", 9000..9500));
+        assert_eq!(disk.unreadable_ranges("p", "a"), vec![512..1536]);
+
+        let mut buf = [0u8; 512];
+        // Non-overlapping read succeeds.
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 512);
+        assert_eq!(f.read_direct(0, &mut buf).unwrap(), 512);
+        // Overlapping cached and direct reads fail persistently.
+        let err = f.read_at(512, &mut buf).unwrap_err();
+        assert!(err.to_string().contains("persistent read error"), "{err}");
+        let err = f.read_direct(1024, &mut buf).unwrap_err();
+        assert!(err.to_string().contains("persistent read error"), "{err}");
+        assert_eq!(disk.stats().persistent_read_errors, 2);
+        assert_eq!(disk.stats().failed_reads, 2);
+        assert_eq!(disk.stats_in("p").persistent_read_errors, 2);
+        assert_eq!(disk.stats_in("p").failed_reads, 2);
+
+        // Undisturbed bypasses persistent read errors.
+        disk.undisturbed(|| {
+            assert_eq!(f.read_at(512, &mut buf).unwrap(), 512);
+        });
+
+        // Unsynced write heals current view only; losing crash gamble restores it.
+        f.write_at(512, &[2u8; 512]).unwrap();
+        assert_eq!(disk.unreadable_ranges("p", "a"), vec![1024..1536]);
+        assert_eq!(f.read_at(512, &mut buf).unwrap(), 512);
+        assert!(f.read_direct(512, &mut buf).is_err());
+
+        // Process crash preserves both current and durable unreadable ranges.
+        disk.crash_process();
+        assert_eq!(disk.unreadable_ranges("p", "a"), vec![1024..1536]);
+        let f = disk.dir("p").open("a").unwrap();
+        assert_eq!(f.read_at(512, &mut buf).unwrap(), 512);
+        assert!(f.read_direct(512, &mut buf).is_err());
+
+        // Machine crash where unsynced write is lost restores 512..1536.
+        disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        });
+        disk.crash();
+        assert_eq!(disk.unreadable_ranges("p", "a"), vec![512..1536]);
+
+        // Durable overwrite heals only the written sub-range; truncate clips the rest.
+        let mut f = disk.dir("p").open("a").unwrap();
+        f.write_at(512, &[3u8; 512]).unwrap();
+        f.sync().unwrap();
+        assert_eq!(disk.unreadable_ranges("p", "a"), vec![1024..1536]);
+        f.set_len(1200).unwrap();
+        f.sync().unwrap();
+        assert_eq!(disk.unreadable_ranges("p", "a"), vec![1024..1200]);
+        disk.crash();
+        assert_eq!(disk.unreadable_ranges("p", "a"), vec![1024..1200]);
+
+        // Remove drops unreadable ranges cleanly.
+        disk.dir("p").remove("a").unwrap();
+        disk.dir("p").sync().unwrap();
+        assert!(disk.unreadable_ranges("p", "a").is_empty());
+    }
+
+    #[test]
+    fn latent_read_fail_draws_no_rng_when_disabled_and_persists_across_fault_changes() {
+        let (one, _) = disk(77);
+        let (two, _) = disk(77);
+        two.set_latent_read_fail((0, 1));
+        for d in [&one, &two] {
+            let dir = d.dir("p");
+            let mut f = dir.create("a").unwrap();
+            f.write_at(0, &[9u8; 2 * SECTOR]).unwrap();
+            f.sync().unwrap();
+            let mut buf = [0u8; SECTOR];
+            f.read_at(0, &mut buf).unwrap();
+            f.read_direct(SECTOR as u64, &mut buf).unwrap();
+        }
+        let d1: Vec<u64> = (0..4).map(|_| one.lock().rng.next_u64()).collect();
+        let d2: Vec<u64> = (0..4).map(|_| two.lock().rng.next_u64()).collect();
+        assert_eq!(d1, d2);
+
+        // Enabling latent read fail injects a persistent sector that survives set_faults.
+        one.set_latent_read_fail((1, 1));
+        let f = one.dir("p").open("a").unwrap();
+        let mut buf = [0u8; SECTOR];
+        assert!(f.read_at(0, &mut buf).is_err());
+        assert_eq!(one.unreadable_ranges("p", "a"), vec![0..SECTOR as u64]);
+        one.set_latent_read_fail((0, 1));
+        one.set_faults(Faults::default());
+        assert!(f.read_at(0, &mut buf).is_err());
+        assert_eq!(one.stats().persistent_read_errors, 2);
+    }
+
+    #[test]
+    fn damaged_ranges_and_dir_stats_track_true_disk_corruption() {
+        // 1. Unsynced append's own torn block is NOT recorded as damage, while torn_blocks counts
+        //    on both global and dir stats.
+        let mut saw_append_tear = false;
+        for seed in 0..80 {
+            let (disk, _) = disk(seed);
+            disk.set_faults(Faults {
+                crash_keep: (0, 1),
+                crash_tear: (1, 1),
+                crash_tear_block: (1, 1),
+                ..Faults::default()
+            });
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            f.write_at(0, &[1u8; BLOCK]).unwrap();
+            f.sync().unwrap();
+            dir.sync().unwrap();
+            // Pure append in a new 4 KiB block.
+            f.write_at(BLOCK as u64, &[2u8; BLOCK]).unwrap();
+            disk.crash();
+            if disk.stats().torn_blocks > 0 {
+                saw_append_tear = true;
+                assert_eq!(disk.stats_in("p").torn_blocks, disk.stats().torn_blocks);
+                assert!(disk.damaged_ranges("p", "a").is_empty());
+                assert!(!disk.has_file_damage_in("p"));
+                break;
+            }
+        }
+        assert!(saw_append_tear, "expected at least one torn append block");
+
+        // 2. Shared 4 KiB block tear records ONLY prior durable bytes outside the unsynced write.
+        let mut saw_shared_tear = false;
+        for seed in 0..80 {
+            let (disk, _) = disk(seed);
+            disk.set_faults(Faults {
+                crash_keep: (0, 1),
+                crash_tear: (1, 1),
+                crash_tear_block: (1, 1),
+                ..Faults::default()
+            });
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            f.write_at(0, &[1u8; BLOCK]).unwrap();
+            f.sync().unwrap();
+            dir.sync().unwrap();
+            f.write_at(SECTOR as u64, &[2u8; SECTOR]).unwrap();
+            disk.crash();
+            if disk.stats().torn_blocks > 0 {
+                saw_shared_tear = true;
+                assert_eq!(disk.stats_in("p").torn_blocks, disk.stats().torn_blocks);
+                assert_eq!(
+                    disk.damaged_ranges("p", "a"),
+                    vec![0..SECTOR as u64, (2 * SECTOR) as u64..BLOCK as u64]
+                );
+                assert!(disk.has_file_damage_in("p"));
+                break;
+            }
+        }
+        assert!(saw_shared_tear, "expected at least one shared torn block");
+
+        // 3. Sector scramble records damage and bumps dir stats.
+        let mut saw_scramble = false;
+        for seed in 0..120 {
+            let (disk, _) = disk(seed);
+            disk.set_faults(Faults {
+                crash_keep: (0, 1),
+                crash_tear: (1, 1),
+                crash_tear_block: (0, 1),
+                crash_scramble: (1, 1),
+                ..Faults::default()
+            });
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            f.write_at(0, &[1u8; SECTOR]).unwrap();
+            f.sync().unwrap();
+            dir.sync().unwrap();
+            f.write_at(0, &[2u8; 100]).unwrap();
+            disk.crash();
+            if disk.stats().scrambled_sectors > 0 {
+                saw_scramble = true;
+                assert_eq!(
+                    disk.stats_in("p").scrambled_sectors,
+                    disk.stats().scrambled_sectors
+                );
+                assert_eq!(disk.damaged_ranges("p", "a"), vec![0..SECTOR as u64]);
+                assert!(disk.has_file_damage_in("p"));
+                break;
+            }
+        }
+        assert!(saw_scramble, "expected at least one scrambled sector");
+
+        // 4. Corrupt, lost write, misdirected write, rot, and dir_sync_fail lost_dirs.
+        let (d, _) = self::disk(9);
+        let dir = d.dir("p");
+        let mut f = dir.create("a").unwrap();
+        f.write_at(0, &[1u8; 4 * SECTOR]).unwrap();
+        f.sync().unwrap();
+        dir.sync().unwrap();
+        assert!(!d.has_file_damage_in("p"));
+        assert!(d.corrupt("p", "a", 10, 0x01));
+        assert!(d.damaged_ranges("p", "a").is_empty());
+        assert!(!d.has_file_damage_in("p"));
+
+        d.lose_writes_in("p", 0, 1);
+        f.write_at(SECTOR as u64, &[4u8; SECTOR]).unwrap();
+        f.sync().unwrap();
+        assert_eq!(
+            d.damaged_ranges("p", "a"),
+            vec![SECTOR as u64..(2 * SECTOR) as u64]
+        );
+        assert!(d.has_file_damage_in("p"));
+        f.write_at(SECTOR as u64, &[9u8; SECTOR]).unwrap();
+        f.sync().unwrap();
+        assert!(d.damaged_ranges("p", "a").is_empty());
+        // Durable overwrite heals damaged_ranges and current_damaged_ranges.
+        assert!(!d.has_file_damage_in("p"));
+
+        let (d, _) = self::disk(10);
+        let dir = d.dir("p");
+        let mut f = dir.create("a").unwrap();
+        f.write_at(0, &[1u8; 4 * SECTOR]).unwrap();
+        f.sync().unwrap();
+        dir.sync().unwrap();
+        d.misdirect_writes_in("p", 0, 1);
+        f.write_at(0, &[5u8; SECTOR]).unwrap();
+        f.sync().unwrap();
+        let dmg = d.damaged_ranges("p", "a");
+        let total_damaged: u64 = dmg.iter().map(|r| r.end - r.start).sum();
+        assert_eq!(
+            total_damaged,
+            2 * SECTOR as u64,
+            "expected origin and astray spans: {dmg:?}"
+        );
+        assert_eq!(dmg[0].start, 0);
+        assert!(dmg[0].end >= SECTOR as u64);
+
+        let (d, _) = self::disk(11);
+        let dir = d.dir("p");
+        let mut f = dir.create("a").unwrap();
+        f.write_at(0, &[1u8; SECTOR]).unwrap();
+        f.sync().unwrap();
+        dir.sync().unwrap();
+        d.set_faults(Faults {
+            rot: (1, 1),
+            ..Faults::default()
+        });
+        let mut buf = [0u8; SECTOR];
+        f.read_at(0, &mut buf).unwrap();
+        assert_eq!(d.damaged_ranges("p", "a").len(), 1);
+        assert!(d.has_file_damage_in("p"));
+
+        let mut saw_discarded_dir_op = false;
+        for seed in 0..80 {
+            let (d, _) = self::disk(seed);
+            let dir = d.dir("p");
+            dir.create("a").unwrap();
+            dir.create("b").unwrap();
+            dir.create("c").unwrap();
+            d.fail_next_dir_syncs_in("p", 1);
+            assert!(dir.sync().is_err());
+            if d.stats_in("p").lost_dirs > 0 {
+                saw_discarded_dir_op = true;
+                assert!(d.has_file_damage_in("p"));
+                break;
+            }
+        }
+        assert!(
+            saw_discarded_dir_op,
+            "expected dir_sync_fail to discard at least one dirty name op"
+        );
     }
 }

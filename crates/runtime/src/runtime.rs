@@ -3565,6 +3565,8 @@ fn leave<A: App>(shared: &Shared<A>, thread: Thread) {
         blob::leave(shared, worker);
     } else if name == blob::COPIER_THREAD {
         blob::leave_copier(shared);
+    } else if name == blob::NAMES_THREAD {
+        blob::leave_names(shared);
     }
     if thread.leave() {
         report_left(shared, &name);
@@ -3626,7 +3628,7 @@ fn report_left<A: App>(shared: &Shared<A>, name: &str) {
         && let Some(blobs) = &shared.blobs
     {
         blobs.left_running(worker);
-    } else if name == blob::COPIER_THREAD
+    } else if (name == blob::COPIER_THREAD || name == blob::NAMES_THREAD)
         && let Some(blobs) = &shared.blobs
     {
         blobs.copier_failed(LEFT.to_string());

@@ -19,7 +19,7 @@ use std::io;
 
 use zr_base::Rng;
 
-use super::{Disk, Fate, FileState, Pend, SimDisk, injected, lie};
+use super::{Disk, Fate, FileState, Pend, SimDisk, injected, lie, persistent_read_error};
 
 /// The writes a test has aimed, for the files of each directory.
 #[derive(Default)]
@@ -127,6 +127,14 @@ impl Disk {
         buf: &mut [u8],
     ) -> io::Result<usize> {
         self.stall();
+        if self.undisturbed == 0 {
+            let durable_len = self.files[&id].durable.len() as u64;
+            let start = offset.min(durable_len);
+            let end = offset.saturating_add(buf.len() as u64).min(durable_len);
+            if self.persistent_read_fails(id, start, end, true) {
+                return Err(persistent_read_error());
+            }
+        }
         if self.read_fails(id, false) {
             return Err(injected("read"));
         }

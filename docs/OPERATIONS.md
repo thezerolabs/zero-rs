@@ -194,7 +194,7 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 ## Metrics and counters
 
 `GET /metrics` (content type `text/plain; version=0.0.4; charset=utf-8`,
-`cache-control: no-store`; D454, D455) emits up to **79** Prometheus families.
+`cache-control: no-store`; D454, D455) emits up to **81** Prometheus families.
 Counter names end in `_total`; gauges do not. Caller-supplied follower labels
 escape `\`, `"`, and `\n`.
 
@@ -302,7 +302,7 @@ start in integer nanoseconds.
 
 ### Edge Prometheus families
 
-All 10 families carry label `edge="<id>"`. Where labeled with `protocol`, all 8
+All 12 families carry label `edge="<id>"`. Where labeled with `protocol`, all 8
 protocol values are emitted: `h1`, `h2`, `h3`, `ws`, `zr1`, `mqtt`, `smtp`,
 `smtps` (`smtp` includes STARTTLS upgrades; `ws` requests count under `ws`
 rather than the underlying HTTP carrier, while open WebSockets count under both
@@ -319,6 +319,8 @@ rather than the underlying HTTP carrier, while open WebSockets count under both
 | `zr_edge_accept_errors_total` | counter | none | attempts | Failed `accept` attempts (including retries every `10 ms` and pending network errors like `EPROTO`) and accepted sockets that failed registration. | Check `EMFILE`/`ENFILE` (`ulimit -n`) and kernel memory immediately. |
 | `zr_edge_steering_dropped_total` | counter | none | datagrams | Migrated HTTP/3 datagrams belonging to another edge dropped instead of forwarded (queue full, target edge stopped, or oversize datagram). QUIC retransmits. | Check inter-edge load, dead edges, and client NAT churn. |
 | `zr_edge_closed_untrusted_total` | counter | none | connections | Open client connections closed after a TLS reload because new client roots or CRLs rejected their client certificate. | Expected after revoking a client certificate; verify reload intent if unexpected. |
+| `zr_edge_connection_panics_total` | counter | none | panics | Per-connection panics caught and isolated inside an edge or partition resident (closing only the offending connection, leaving sibling connections and listeners running; D798). | Inspect logs for the panicking carrier, binding, or check; investigate if rising. |
+| `zr_edge_link_bytes` | gauge | none | bytes | Bytes currently held in TCP link buffers and outbound link staging across connections on this edge, bounded for unpooled links by `ServerConfig::link_memory` / `ServerConfig::link_cap()` (D799). | Watch for slow-reading clients; raise `link_memory` or tighten client timeouts if pinned at cap. |
 | `zr_edge_died_total` | counter | none | `0` or `1` | `1` once the edge thread died from a panic or failed poll (never restarts). | Page immediately; inspect `/healthz` `dead_edges` and restart server. |
 
 ### Gateway Prometheus families
@@ -440,9 +442,12 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   `too_large`, `too_early`, `bookkeeping`, `checks`, `backend`, `dropped`),
   `connections`, `address_refused`, `udp_read_errors`, `dead`, `protocols`
   (`Vec<ProtocolStats>`: `name`, `open`, `requests`), `closed_at_limit`,
-  `accept_errors`, `steering_dropped`, `closed_untrusted`, `latency`
-  (`Latency`), plus fixed-block TCP buffer pool figures (in-process only, `0`
-  when `ServerConfig::buffer_pool == 0`):
+  `accept_errors`, `steering_dropped`, `closed_untrusted`, `connection_panics`
+  (connections dropped after catching a per-connection panic; preserved if the
+  edge later dies; D798), `link_bytes` (bytes currently held in TCP transport
+  links on this edge, both pooled and unpooled; resets to `0` if the edge dies;
+  D799), `latency` (`Latency`), plus fixed-block TCP buffer pool figures
+  (in-process only, `0` when `ServerConfig::buffer_pool == 0`):
   - `pool_blocks_in_use`: 16 KiB blocks currently borrowed (resets to `0` if edge dies).
   - `pool_blocks_peak`: high-water mark of borrowed blocks since start.
   - `pool_read_pauses`: times readable TCP sockets paused waiting for a free block; raise `buffer_pool` if sustained.
@@ -827,6 +832,15 @@ restarted. Commands that were waiting for disk durability when the write failed
 have an unknown outcome: clients must retry with the **same idempotency key**
 once service resumes. In a replication group, the rest of the group continues
 while a quorum remains up (D350).
+
+By contrast, persistent or transient **read** I/O errors on replica batch files
+(`.frame`), segment units (`.rseg`), or parked copies (`park/`) do **not** halt
+the replica or node: they are reported as faulty at start, answered as damaged
+while running, and repaired from peers automatically (`#327`, D801). If a
+partition's store itself cannot be opened at group startup (for example, an
+unreadable `doubt.mark` or superblock I/O error), only that partition enters
+`Health::stopped` (`RefusalCode::Stopped`) while the node's healthy sibling
+partitions start and serve.
 
 **Signals:** `/healthz` HTTP `503` with `status: "stopped"`, non-empty `stopped`
 listing `(partition, reason)`, `zr_partition_stopped{partition="<p>"} == 1`.
@@ -1218,6 +1232,15 @@ it is fully caught up before touching another.**
 
 - A damaged `.frame` batch file is kept as faulty (D315) and repaired from a
   peer once verified against the known chain hash (D316).
+- Persistent or transient read I/O errors on replica batch files (`.frame`),
+  segment units (`.rseg`), or parked copies (`park/`) are reported as faulty at
+  start, answered as damaged while running, and repaired from peers
+  automatically without halting the store or node (writes and syncs still halt
+  the replica immediately; `#327`, D801). If a partition's store itself cannot
+  be opened at group startup (for example, an unreadable `doubt.mark` or
+  superblock I/O error), only that partition enters `Health::stopped`
+  (`RefusalCode::Stopped`) while the node's healthy sibling partitions start and
+  serve.
 - A primary holding a damaged uncommitted batch that no peer holds steps down
   automatically (D322).
 - A damaged batch already released by all peers is healed via peer snapshot

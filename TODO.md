@@ -32,11 +32,15 @@ figures of 0.3.0 are to be measured on the owner's reference hardware
 3. **A replica group on separate machines.** With the nodes of a group on
    separate servers: the round trip of an empty message over a peer link, as
    the floor of the network; a durable replicated write, as commands a
-   second and as p50 and p99 with 1, 256 and 16,384 commands on their way;
-   the time of a failover; and where a replicated write spends its time,
-   step by step. The commands for a group on three machines are written
-   out in the section "A group on separate machines" of
-   `docs/BENCHMARKS.md`.
+   second and as p50 and p99 with 1, 256 and 16,384 commands on their way
+   (closed-loop runs pause new sends during a stall, so their percentiles
+   exclude commands a stall would have delayed), plus open-loop
+   `zr-bench drive --rate <R>` runs at roughly 25%, 50%, and 75% of
+   closed-loop durable capacity reporting `p50`, `p99`, and `p99.9` from
+   scheduled due time alongside refused and unanswered counts; the time of a
+   failover; and where a replicated write spends its time, step by step. The
+   commands for a group on three machines are written out in the section
+   "A group on separate machines" of `docs/BENCHMARKS.md`.
 
    The cases are one script, `scripts/machines.sh`, run on every machine
    with the same list of addresses and its own role; it uses no ssh and

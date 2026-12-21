@@ -2551,10 +2551,13 @@ fn backup_replica_partition(
         )
     })?;
 
-    // Inspect and copy superblock file(s).
-    let attempts = if live { 3 } else { 1 };
-    let mut chosen: Option<(SuperblockReport, SuperblockState, StoreKind)> = None;
-    for _ in 0..attempts {
+    // Inspect and copy superblock file(s), retrying if live writes advance
+    // the twin across different generations while copying.
+    let copy_names = [SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME];
+    let sb_attempts = if live { 16 } else { 1 };
+    let mut chosen: Option<(SuperblockState, StoreKind)> = None;
+    let mut saw_src_active = false;
+    for attempt in 0..sb_attempts {
         let sbr = verify_superblock(&*mdir)?;
         if !live && !sbr.is_clean() {
             return Err(io::Error::new(
@@ -2565,36 +2568,107 @@ fn backup_replica_partition(
                 ),
             ));
         }
-        if let Some((_, generation, st, kind)) = sbr.active
+        if !matches!(sbr.active, Some((_, generation, _, _)) if generation > 0) {
+            if live && attempt + 1 < sb_attempts {
+                std::thread::yield_now();
+            }
+            continue;
+        }
+        saw_src_active = true;
+        for cname in copy_names {
+            let rel = format!("{pname}/replica/meta/{cname}");
+            let _ = fs::remove_file(join_rel(&dst.root, &rel));
+        }
+        let mut copied_sb = Vec::with_capacity(copy_names.len());
+        let mut vanished = false;
+        for (slot, cname) in copy_names.iter().enumerate() {
+            if matches!(sbr.copies[slot], CopyStatus::Whole { .. }) {
+                let rel = format!("{pname}/replica/meta/{cname}");
+                match copy_file_hashed(src, &rel, dst, &rel, buf) {
+                    Ok(entry) => copied_sb.push(entry),
+                    Err(e) if live && e.kind() == io::ErrorKind::NotFound => {
+                        vanished = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if vanished {
+            if attempt + 1 < sb_attempts {
+                std::thread::yield_now();
+            }
+            continue;
+        }
+        let dst_meta_path = dst.root.join(pname).join("replica").join("meta");
+        let dst_meta_ro = ReadOnlyDir::open(&dst_meta_path)?;
+        let dst_sbr = verify_superblock(&*dst_meta_ro)?;
+        if dst_sbr.is_clean()
+            && let Some((_, generation, st, kind)) = dst_sbr.active
             && generation > 0
         {
-            chosen = Some((sbr, st, kind));
+            files.extend(copied_sb);
+            chosen = Some((st, kind));
             break;
         }
-    }
-    let (sbr, sb_state, store_kind) = chosen.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{pname}/replica/meta has no intact superblock copy"),
-        )
-    })?;
-
-    let copy_names = [SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME];
-    for (slot, cname) in copy_names.iter().enumerate() {
-        if matches!(sbr.copies[slot], CopyStatus::Whole { .. }) {
-            let rel = format!("{pname}/replica/meta/{cname}");
-            files.push(copy_file_hashed(src, &rel, dst, &rel, buf)?);
+        if live
+            && attempt + 1 == sb_attempts
+            && let Some((slot, generation, st, kind)) = dst_sbr.active
+            && generation > 0
+        {
+            let win_name = copy_names[slot];
+            let twin_name = copy_names[1 - slot];
+            let win_rel = format!("{pname}/replica/meta/{win_name}");
+            let twin_rel = format!("{pname}/replica/meta/{twin_name}");
+            let _ = fs::remove_file(join_rel(&dst.root, &twin_rel));
+            let (win_file, _) = open_file_under_no_symlinks(&dst.root, &win_rel)?;
+            let twin_entry = copy_open_file_hashed(win_file, dst, &twin_rel, buf)?;
+            let recheck = verify_superblock(&*dst_meta_ro)?;
+            if !recheck.is_clean() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{pname}/replica/meta failed verification after stabilizing twin: {}",
+                        recheck
+                            .findings
+                            .first()
+                            .map_or("unknown finding", |f| f.detail.as_str())
+                    ),
+                ));
+            }
+            let win_entry = copied_sb
+                .into_iter()
+                .find(|e| e.path == win_rel)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{win_rel}: winning superblock entry missing"),
+                    )
+                })?;
+            let entries = if slot == 0 {
+                [win_entry, twin_entry]
+            } else {
+                [twin_entry, win_entry]
+            };
+            files.extend(entries);
+            chosen = Some((st, kind));
+            break;
+        }
+        if live && attempt + 1 < sb_attempts {
+            std::thread::yield_now();
         }
     }
-    // Verify at least one copied superblock file is whole in dst.
-    let dst_meta_ro = ReadOnlyDir::open(dst.root.join(pname).join("replica").join("meta"))?;
-    let dst_sbr = verify_superblock(&*dst_meta_ro)?;
-    if dst_sbr.active.is_none() {
-        return Err(io::Error::new(
+    let (sb_state, store_kind) = chosen.ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{pname}/replica/meta changed while copying"),
-        ));
-    }
+            if saw_src_active {
+                format!("{pname}/replica/meta changed while copying")
+            } else {
+                format!("{pname}/replica/meta has no intact superblock copy")
+            },
+        )
+    })?;
+    let attempts = if live { 3 } else { 1 };
 
     // Copy newest intact replica snapshot if present.
     let mut snap_lsn = Lsn::ZERO;

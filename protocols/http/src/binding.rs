@@ -375,6 +375,11 @@ pub trait HttpBinding: Send + Sync + 'static {
     /// here. `None` keeps the body unjudged, within the binding's limit.
     /// `head` has an empty body.
     ///
+    /// Any custom binding that accepts request bodies should implement this
+    /// method so unauthorized callers are rejected before request bodies are
+    /// buffered or `100 Continue` is sent, and should return `Some(0)` from
+    /// [`HttpBinding::body_limit`] on bodyless routes.
+    ///
     /// The default is `None`.
     fn head_caller(&self, _head: &HttpRequest, _conn: &ConnInfo) -> Option<Message> {
         None

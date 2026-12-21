@@ -33,8 +33,10 @@
 mod common;
 
 use common::*;
-use zero_rs_sim::{ClusterConfig, ClusterPlan, Followers, NetFaults, VIEW_DIR, run_cluster};
-use zr_core::{Projection, StoreError, Timestamp, ViewBatch, ViewRead};
+use zero_rs_sim::{
+    ClusterConfig, ClusterPlan, Followers, LOG_DIR, NetFaults, SimError, VIEW_DIR, run_cluster,
+};
+use zr_core::{LogError, Projection, StoreError, Timestamp, ViewBatch, ViewRead};
 use zr_store::dview::manifest::parse_manifest_name;
 use zr_store::dview::{DEFAULT_PACE, DiskViewConfig};
 use zr_testkit::ledger::Fact;
@@ -293,10 +295,8 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
                     )
                 }
                 // The node refused to go on and said that what it holds is
-                // damaged, on a disk that did damage it.
-                Err(failure) if failure.error.is_damage() && disk.damage() > 0 => {
-                    (0, 1, 0, 0, 0, 0)
-                }
+                // damaged, explained by disk-injected damage at that position.
+                Err(failure) if world.is_explained_damage(&failure.error) => (0, 1, 0, 0, 0, 0),
                 Err(failure) => return Err(failed(failure)),
             };
         Ok([
@@ -373,7 +373,7 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
         assert!(n > 0, "no {what} in {count} seeds");
     }
     assert!(
-        4 * kept >= count,
+        4 * kept >= 3 * count,
         "only {kept} of {count} seeds kept every rule to the end"
     );
     assert!(
@@ -637,4 +637,177 @@ fn a_group_of_five_keeps_every_rule_while_disks_tear_and_some_rot_and_refuse_cal
 #[test]
 fn groups_of_three_keep_every_rule_when_a_disk_refuses_one_kind_of_call_more() {
     groups(3, 33_000_000, SEEDS_OF_ONE_KIND_MORE, true);
+}
+
+#[test]
+fn persistent_unreadable_wal_sector_persists_past_sound_after_and_halts_with_io_error() {
+    let cfg = SimConfig {
+        seed: 231_001,
+        segment_size: 16_384,
+        write_unit: 4096,
+        ..SimConfig::default()
+    };
+    let mut world = World::new(Ledger, cfg).expect("world starts on sound disk");
+    for i in 1u128..=8 {
+        world.command(b"alice", Some(IdemKey(i)), Command::Deposit(10));
+    }
+    world.settle();
+    world.check().expect("clean before fault");
+
+    let seg_name = world
+        .disk()
+        .durable_names(LOG_DIR)
+        .into_iter()
+        .find(|n| n.ends_with(".seg"))
+        .expect("active segment exists");
+    let seg_len = world
+        .disk()
+        .read_file(LOG_DIR, &seg_name)
+        .expect("segment bytes")
+        .len() as u64;
+    assert!(
+        seg_len >= 128,
+        "expected active segment data, got {seg_len}"
+    );
+    assert!(
+        world
+            .disk()
+            .fail_reads_persistently(LOG_DIR, &seg_name, 64..128),
+        "mark active WAL sector persistently unreadable"
+    );
+
+    let mut load = Load::new(Mix::all());
+    let plan = Plan {
+        steps: 1,
+        crash: (1, 1),
+        ..Plan::calm(1)
+    };
+    let failure = drive(&mut world, &plan, &mut load).expect_err("must halt on unreadable WAL");
+    assert!(
+        matches!(failure.error, SimError::Log(LogError::Io(_))),
+        "expected Log(Io(_)), got: {}",
+        failure.error
+    );
+    assert!(
+        !world.is_up(),
+        "world must remain down after exhausting retries"
+    );
+    // Initial attempt plus 8 retries = 9 failed recoveries (strictly past SOUND_AFTER = 4).
+    assert_eq!(
+        world.stats().failed_recoveries,
+        9,
+        "expected initial recovery + 8 retries against persistent read error"
+    );
+    assert!(
+        world.disk().stats().persistent_read_errors >= 9,
+        "expected persistent read error on every retry, got {:?}",
+        world.disk().stats()
+    );
+    assert!(
+        !world
+            .disk()
+            .unreadable_ranges(LOG_DIR, &seg_name)
+            .is_empty(),
+        "persistent unreadable range must survive sound() across retries"
+    );
+    assert!(
+        world.violations().is_empty(),
+        "expected zero silent rule violations, got {:?}",
+        world.violations()
+    );
+}
+
+#[test]
+fn unexplained_wal_corruption_with_unrelated_disk_damage_fails_check() {
+    let cfg = SimConfig {
+        seed: 226_001,
+        segment_size: 16_384,
+        snapshot_every: 4,
+        release: false,
+        write_unit: 4096,
+        ..SimConfig::default()
+    };
+    let mut world = World::new(Ledger, cfg).expect("world starts");
+    for i in 1u128..=10 {
+        world.command(b"acct", Some(IdemKey(i)), Command::Deposit(5));
+        world.settle();
+    }
+    world.check().expect("clean before corruption");
+
+    // Cause genuine disk-injected bit-rot damage elsewhere (on a snapshot
+    // file) so `disk.stats().damage() > 0` and `has_file_damage_in(SNAP_DIR)`
+    // hold while leaving the WAL segment's `damaged_ranges` empty.
+    let snap_name = world
+        .disk()
+        .durable_names(zero_rs_sim::SNAP_DIR)
+        .into_iter()
+        .find(|n| n.ends_with(".snap"))
+        .expect("snapshot exists");
+    world.disk().set_faults(Faults {
+        rot: (1, 1),
+        ..world.disk().faults()
+    });
+    {
+        let snap_file = world
+            .disk()
+            .dir(zero_rs_sim::SNAP_DIR)
+            .open(&snap_name)
+            .expect("open snap");
+        let mut one = [0u8; 1];
+        let _ = snap_file.read_at(0, &mut one).expect("read snap with rot");
+    }
+    world.disk().set_faults(Faults {
+        rot: (0, 1),
+        ..world.disk().faults()
+    });
+
+    // Simulate a WAL bug: overwrite one byte inside the first durable batch
+    // body via normal write+sync (does NOT record disk-injected damaged_ranges).
+    let seg_name = world
+        .disk()
+        .durable_names(LOG_DIR)
+        .into_iter()
+        .find(|n| n.ends_with(".seg"))
+        .expect("segment exists");
+    let seg_bytes = world
+        .disk()
+        .read_file(LOG_DIR, &seg_name)
+        .expect("segment bytes");
+    let target_off = 64 + 48 + 8; // inside first batch body
+    assert!(target_off < seg_bytes.len());
+    let flipped = seg_bytes[target_off] ^ 0xff;
+    let mut file = world.disk().dir(LOG_DIR).open(&seg_name).expect("open seg");
+    file.write_at(target_off as u64, &[flipped])
+        .expect("write bug byte");
+    file.sync().expect("sync bug byte");
+    drop(file);
+
+    assert!(
+        world.disk().damaged_ranges(LOG_DIR, &seg_name).is_empty(),
+        "simulated WAL bug write must not populate damaged_ranges"
+    );
+    assert!(
+        world.disk().stats().damage() > 0 || world.disk().has_file_damage_in(zero_rs_sim::SNAP_DIR),
+        "expected unrelated disk damage to be present"
+    );
+
+    let err = world
+        .check()
+        .expect_err("unexplained WAL corruption must fail check()");
+    assert!(
+        !world.is_explained_damage(&err),
+        "unexplained WAL corruption must not be excused: {err}"
+    );
+    assert!(
+        matches!(err, SimError::Broken(_)) && !world.violations().is_empty(),
+        "expected SimError::Broken with recorded violation, got: {err}"
+    );
+    // Also verify the every_fault acceptance check rejects it even when
+    // restart hits LogError::Corrupt directly.
+    if let Err(restart_err) = world.restart() {
+        assert!(
+            !world.is_explained_damage(&restart_err),
+            "every_fault predicate must reject unexplained restart corruption: {restart_err}"
+        );
+    }
 }

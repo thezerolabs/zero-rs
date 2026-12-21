@@ -641,3 +641,101 @@ fn shipped_driver_sole_member_pin_slack_above_snapshot_every_restarts_and_scales
         report.violations
     );
 }
+
+#[test]
+fn shipped_driver_catches_duplicate_deposit_on_key_with_refused_deposits() {
+    let cfg = ShippedClusterConfig::calm(225_001, 3, &[]);
+    let mut world = ShippedClusterWorld::new_ledger(cfg);
+    world.advance(100 * MS);
+
+    let p = wait_primary(&mut world, 3_000 * MS);
+    let backup = [0usize, 1, 2].into_iter().find(|&s| s != p).unwrap();
+
+    // Send a 1-unit deposit to a backup so it is strictly Refused.
+    let ref_tok = world
+        .submit_deposit(backup, b"acct", IdemKey(1), 1)
+        .expect("backup up");
+    world.advance(20 * MS);
+    assert!(matches!(
+        world.take_outcome(ref_tok),
+        Some(Outcome::Refused(_))
+    ));
+
+    // Also send a 1-unit deposit to a backup on a second key with ONLY refused deposits.
+    let ref_only_tok = world
+        .submit_deposit(backup, b"refused-only", IdemKey(2), 1)
+        .expect("backup up");
+    world.advance(20 * MS);
+    assert!(matches!(
+        world.take_outcome(ref_only_tok),
+        Some(Outcome::Refused(_))
+    ));
+
+    // Accept one legitimate 1-unit deposit on `acct`.
+    wait_accepted_deposit(&mut world, b"acct", IdemKey(3), 1);
+
+    // Plant a second real 1-unit deposit application onto `acct` without
+    // registering it (balance becomes 2 while accepted=1 and refused=1).
+    let p_now = wait_primary(&mut world, 3_000 * MS);
+    let dup_tok = world
+        .plant_untracked_deposit(p_now, b"acct", 1)
+        .expect("primary up");
+    let deadline = world.now() + 3_000 * MS;
+    while world.now() < deadline {
+        if world.take_outcome(dup_tok).is_some() {
+            break;
+        }
+        world.advance(10 * MS);
+    }
+
+    assert!(world.settle(8_000 * MS), "world must settle");
+    let report = world.check_ledger();
+    assert!(
+        !report.is_ok(),
+        "expected planted second 1-unit deposit to fail check_ledger()"
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.rule == zero_rs_sim::ClusterRule::Engine(zero_rs_sim::Rule::Invented)),
+        "expected Invented violation, got {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn shipped_driver_catches_stale_balance_query_answer() {
+    let cfg = ShippedClusterConfig::calm(225_002, 3, &[]);
+    let mut world = ShippedClusterWorld::new_ledger(cfg);
+    world.advance(100 * MS);
+
+    wait_accepted_deposit(&mut world, b"acct", IdemKey(1), 5);
+    wait_accepted_deposit(&mut world, b"acct", IdemKey(2), 7);
+
+    world.set_plant_stale_query(true);
+    let p = wait_primary(&mut world, 3_000 * MS);
+    let qtok = world.submit_balance_query(p, b"acct").expect("primary up");
+    let deadline = world.now() + 3_000 * MS;
+    while world.now() < deadline {
+        if world.take_outcome(qtok).is_some() {
+            break;
+        }
+        world.advance(10 * MS);
+    }
+
+    assert!(world.settle(8_000 * MS), "world must settle");
+    let report = world.check_ledger();
+    assert!(
+        !report.is_ok(),
+        "expected planted stale balance query to fail check_ledger()"
+    );
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.rule == zero_rs_sim::ClusterRule::Linearizable),
+        "expected Linearizable violation, got {:?}",
+        report.violations
+    );
+}

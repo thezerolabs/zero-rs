@@ -405,3 +405,31 @@ fn a_served_cluster_under_relaxed_never_resumes_past_a_record_not_had() {
         "expected exact mark resumes across relaxed failovers (lags={total_lags})"
     );
 }
+
+#[test]
+fn a_served_cluster_catches_early_promote_reply_mismatch() {
+    let mut world = calm(239_001, 3);
+    world.drive(&ClusterPlan::calm(300));
+    let old = world
+        .primary()
+        .unwrap_or_else(|| panic!("no primary\n{}", world.tail(60)));
+    world.set_plant_early_promote_decision(true);
+    world.isolate(old, true);
+    world.drive(&ClusterPlan::calm(600));
+    world.heal_links();
+    world.drive(&ClusterPlan::calm(300));
+    let _ = world.settle(SETTLE);
+    world.answer_all();
+    let _ = world.settle(SETTLE);
+    match world.check() {
+        Ok(report) => panic!("planted early-promote decision went undetected: {report:?}"),
+        Err(failure) => assert!(
+            failure
+                .violations
+                .iter()
+                .any(|v| v.rule == ClusterRule::Engine(Rule::Answers)
+                    && v.detail.contains("reply")),
+            "expected Engine(Answers) reply mismatch, got: {failure}"
+        ),
+    }
+}

@@ -148,6 +148,8 @@ struct Incoming {
     /// Whether the handler has been asked if the body may be kept
     /// ([`HttpHandler::holding_body`](zr_http::HttpHandler::holding_body)).
     judged: bool,
+    /// Whether the client asked for `100 Continue` and a body is accepted.
+    expect_continue: bool,
 }
 
 /// A response head that waits to be sent. It is compressed only when it is
@@ -387,6 +389,10 @@ pub struct H2Carrier<H: HttpHandler> {
     /// Streams that held more than their charge covers when they were last
     /// given output. They are charged after an attempt to send.
     uncharged: Vec<u32>,
+    /// Streams opened with `!end_stream` whose head caller has not been
+    /// judged yet; settled when reading pauses so single-turn requests with
+    /// `DATA(END_STREAM)` in the same turn are judged only once.
+    unjudged: Vec<u32>,
     /// The streams closed last, oldest first.
     closed: VecDeque<(u32, Closed)>,
     /// The highest stream id the client has used.
@@ -499,6 +505,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             held: Vec::new(),
             over: Vec::new(),
             uncharged: Vec::new(),
+            unjudged: Vec::new(),
             closed: VecDeque::new(),
             highest_seen: 0,
             last_handled: 0,
@@ -814,6 +821,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.held.clear();
         self.over.clear();
         self.uncharged.clear();
+        self.unjudged.clear();
         self.scan_at = None;
     }
 
@@ -845,6 +853,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.held = Vec::new();
         self.over = Vec::new();
         self.uncharged = Vec::new();
+        self.unjudged = Vec::new();
         self.closed = VecDeque::new();
         self.handshake_deadline = None;
         self.idle_deadline = None;
@@ -884,6 +893,9 @@ impl<H: HttpHandler> H2Carrier<H> {
                 return;
             }
             if !self.readable || self.backlog() >= READ_GATE {
+                if self.settle_unjudged(gateway) {
+                    continue;
+                }
                 return;
             }
             #[allow(
@@ -898,6 +910,9 @@ impl<H: HttpHandler> H2Carrier<H> {
                 }
                 Ok(zr_gateway::Read::Data(_)) | Ok(zr_gateway::Read::Blocked) => {
                     self.readable = false;
+                    if self.settle_unjudged(gateway) {
+                        continue;
+                    }
                     return;
                 }
                 Ok(zr_gateway::Read::End) => {

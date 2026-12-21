@@ -814,6 +814,53 @@ fn a_tally_counts_websockets_and_what_the_gateway_takes_from_them() {
 }
 
 #[test]
+fn a_panicking_ws_session_still_increments_closed_tally() {
+    use zr_http::{HttpBinding, HttpRequest, Step, WsAction, WsSession};
+
+    struct PanicSession;
+    impl WsSession for PanicSession {
+        fn subprotocol(&self) -> Option<&str> {
+            None
+        }
+        fn on_message(&mut self, _data: Bytes, _binary: bool, _out: &mut Vec<WsAction>) {
+            panic!("session boom");
+        }
+        fn on_outbound(&mut self, _outbound: zr_gateway::Outbound, _out: &mut Vec<WsAction>) {}
+    }
+
+    struct PanicBinding;
+    impl HttpBinding for PanicBinding {
+        fn matches(&self, _head: &HttpRequest) -> bool {
+            true
+        }
+        fn start(&self, _request: HttpRequest, _conn: &ConnInfo) -> Step {
+            Step::WebSocket {
+                session: Box::new(PanicSession),
+            }
+        }
+        fn resume(&self, _state: zr_http::State, _reply: Reply) -> Step {
+            unreachable!()
+        }
+    }
+
+    let tally = Arc::new(WebTally::new());
+    let mut f = Fixture::with(
+        Router::new().mount(Arc::new(PanicBinding)),
+        WebLimits::default(),
+    );
+    f.handler = f.handler.with_tally(tally.clone());
+    open_h2(&mut f, 1);
+    assert_eq!((tally.opened(), tally.closed(), tally.open()), (1, 0, 1));
+
+    let msg = client_binary(b"trigger");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.tunnel(1, &msg);
+    }));
+    assert!(panicked.is_err());
+    assert_eq!((tally.opened(), tally.closed(), tally.open()), (1, 1, 0));
+}
+
+#[test]
 fn a_text_message_closes_the_websocket_with_1003() {
     let mut f = Fixture::plain();
     open(&mut f, 1);

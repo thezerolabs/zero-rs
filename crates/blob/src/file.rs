@@ -284,6 +284,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -1115,6 +1116,8 @@ struct StagedBlob {
 #[derive(Default)]
 struct Staged {
     blobs: HashMap<BlobRef, StagedBlob>,
+    /// Durable staged entries ordered by `(hash, len)` for `O(log N + page)` listing.
+    durable: BTreeMap<([u8; 32], u64), Timestamp>,
     /// The length of the content of every blob in `blobs`, added up.
     bytes: u64,
     /// For each tenant with a blob in `blobs` that counts for it, by the
@@ -1129,6 +1132,9 @@ impl Staged {
         let Some(staged) = self.blobs.remove(blob) else {
             return;
         };
+        if staged.durable {
+            self.durable.remove(&(blob.hash, blob.len));
+        }
         self.bytes -= blob.len;
         if let Some(key) = staged.tenant
             && let Entry::Occupied(mut entry) = self.tenants.entry(key)
@@ -1182,6 +1188,83 @@ impl Staged {
     }
 }
 
+/// Mutation delta count at which a shard's cached name index compacts back into `base`.
+const SHARD_NAMES_COMPACT_THRESHOLD: usize = 4096;
+
+/// Lazily populated sorted permanent-blob index for one shard.
+struct ShardNames {
+    /// Sorted, deduplicated `(hash, len)` entries from the initial listing or last compaction.
+    base: Vec<([u8; 32], u64)>,
+    /// Keys added since `base` was built.
+    added: BTreeSet<([u8; 32], u64)>,
+    /// Keys removed since `base` was built.
+    removed: HashSet<([u8; 32], u64)>,
+}
+
+impl ShardNames {
+    fn insert(&mut self, blob: &BlobRef) {
+        let key = (blob.hash, blob.len);
+        self.removed.remove(&key);
+        if self.base.binary_search(&key).is_err() {
+            self.added.insert(key);
+        }
+        self.maybe_compact();
+    }
+
+    fn remove(&mut self, blob: &BlobRef) {
+        let key = (blob.hash, blob.len);
+        self.added.remove(&key);
+        if self.base.binary_search(&key).is_ok() {
+            self.removed.insert(key);
+        }
+        self.maybe_compact();
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.added.len() + self.removed.len() >= SHARD_NAMES_COMPACT_THRESHOLD {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        let removed = std::mem::take(&mut self.removed);
+        let added = std::mem::take(&mut self.added);
+        let old_base = std::mem::take(&mut self.base);
+        let mut next =
+            Vec::with_capacity(old_base.len().saturating_sub(removed.len()) + added.len());
+        let mut bi = old_base
+            .into_iter()
+            .filter(|k| !removed.contains(k))
+            .peekable();
+        let mut ai = added
+            .into_iter()
+            .filter(|k| !removed.contains(k))
+            .peekable();
+        loop {
+            match (bi.peek(), ai.peek()) {
+                (Some(b), Some(a)) => match b.cmp(a) {
+                    std::cmp::Ordering::Less => next.push(bi.next().unwrap()),
+                    std::cmp::Ordering::Greater => next.push(ai.next().unwrap()),
+                    std::cmp::Ordering::Equal => {
+                        next.push(bi.next().unwrap());
+                        ai.next();
+                    }
+                },
+                (Some(_), None) => {
+                    next.extend(bi);
+                    break;
+                }
+                (None, Some(_)) => {
+                    next.extend(ai);
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        self.base = next;
+    }
+}
+
 /// The names given in one subdirectory.
 #[derive(Default)]
 struct Names {
@@ -1193,6 +1276,8 @@ struct Names {
     /// Permanent blobs quarantined as `<hex>-<len>.corrupt` in this
     /// subdirectory awaiting cleanup once a verified replacement is synced.
     quarantined: HashSet<BlobRef>,
+    /// Lazily populated sorted index of permanent blobs in this subdirectory.
+    listed: Option<ShardNames>,
 }
 
 /// The names one handle has given in a subdirectory and that still wait
@@ -1538,6 +1623,9 @@ impl Shared {
             self.replaced.fetch_add(1, Ordering::SeqCst);
         }
         names.given += 1;
+        if let Some(listed) = &mut names.listed {
+            listed.insert(blob);
+        }
         Ok(())
     }
 
@@ -1776,6 +1864,7 @@ impl FileBlobStore {
                     durable: true,
                     tenant: None,
                 });
+                staged.durable.insert((blob.hash, blob.len), expires);
             } else {
                 remove_if_present(&*dir, name)?;
             }
@@ -2294,6 +2383,7 @@ impl FileBlobStore {
                     blob.busy = false;
                     blob.durable = true;
                 }
+                staged.durable.insert((name.hash, name.len), *until);
                 old_corrupt_staged = staged.quarantined.remove(name);
             }
             (Ok(None), _) => {
@@ -2716,7 +2806,13 @@ impl FileBlobStore {
         let mut touched = BTreeSet::new();
         for (_, blob) in &gone {
             let shard = blob.hash[0] as usize;
-            remove_if_present(&*shared.shards[shard], &blob_name(blob))?;
+            {
+                let mut names = shared.names_write(shard);
+                remove_if_present(&*shared.shards[shard], &blob_name(blob))?;
+                if let Some(listed) = &mut names.listed {
+                    listed.remove(blob);
+                }
+            }
             touched.insert(shard);
         }
         // Each subdirectory is synced before the marks go, so that a crash
@@ -2860,6 +2956,9 @@ impl FileBlobStore {
                             &file_name,
                         )?;
                         names.given += 1;
+                        if let Some(listed) = &mut names.listed {
+                            listed.insert(blob);
+                        }
                     }
                 }
                 Ok::<(), io::Error>(())
@@ -3647,82 +3746,63 @@ impl BlobStore for FileBlobStore {
         if shared.failed() {
             return Err(stopped());
         }
-        // Snapshot durable staged entries before scanning shards so a concurrent
-        // pin (which syncs the shard before removing from `staged`) can never be
-        // missed in both.
-        let mut staged_snap: Vec<(BlobRef, Timestamp)> = {
+        // Snapshot at most `max + 1` durable staged entries strictly after `after`
+        // before scanning shards so a concurrent pin (which syncs the shard before
+        // removing from `staged`) can never be missed in both.
+        let after_key = after.map(|a| (a.hash, a.len));
+        let staged_lower = after_key.map_or(Bound::Unbounded, Bound::Excluded);
+        let staged_snap: Vec<(BlobRef, Timestamp)> = {
             let staged = shared.staged();
             if shared.failed() {
                 return Err(stopped());
             }
             staged
-                .blobs
-                .iter()
-                .filter(|(blob, entry)| {
-                    entry.durable && after.is_none_or(|a| (blob.hash, blob.len) > (a.hash, a.len))
-                })
-                .map(|(blob, entry)| (*blob, entry.expires))
+                .durable
+                .range((staged_lower, Bound::Unbounded))
+                .take(max.saturating_add(1))
+                .map(|(&(hash, len), &expires)| (BlobRef { hash, len }, expires))
                 .collect()
         };
-        staged_snap.sort_unstable_by_key(|(blob, _)| (blob.hash, blob.len));
-        let start_shard = after.map_or(0, |a| usize::from(a.hash[0]));
+        let start_shard = after_key.map_or(0, |a| usize::from(a.0[0]));
         let mut si = 0usize;
         let mut added = 0usize;
         for shard in start_shard..SHARDS {
-            let mut entries: BTreeMap<([u8; 32], u64), Option<Timestamp>> = BTreeMap::new();
-            let mut found_corrupt: Vec<BlobRef> = Vec::new();
-            {
-                let names = shared.names_read(shard);
-                if shared.failed() {
-                    return Err(stopped());
-                }
-                for fname in shared.shards[shard].list()? {
-                    if let Some(cblob) = parse_corrupt_name(&fname, shard) {
-                        found_corrupt.push(cblob);
-                        continue;
-                    }
-                    let Some(blob) = parse_blob_name(&fname, shard) else {
-                        continue;
-                    };
-                    if names.unsynced.contains(&blob) {
-                        continue;
-                    }
-                    if after.is_some_and(|a| (blob.hash, blob.len) <= (a.hash, a.len)) {
-                        continue;
-                    }
-                    entries.insert((blob.hash, blob.len), None);
-                }
+            let read = shared.names_read(shard);
+            if shared.failed() {
+                return Err(stopped());
             }
-            if !found_corrupt.is_empty() {
-                for cblob in found_corrupt {
-                    if entries.get(&(cblob.hash, cblob.len)) == Some(&None) {
-                        let _ = remove_if_present(&*shared.shards[shard], &corrupt_name(&cblob));
-                    } else {
-                        shared.names_write(shard).quarantined.insert(cblob);
-                    }
-                }
-            }
-            while let Some(&(blob, expires)) = staged_snap.get(si) {
-                let bshard = usize::from(blob.hash[0]);
-                if bshard < shard {
-                    si += 1;
-                    continue;
-                }
-                if bshard > shard {
-                    break;
-                }
-                entries
-                    .entry((blob.hash, blob.len))
-                    .or_insert(Some(expires));
-                si += 1;
-            }
-            for ((hash, len), staged) in entries {
-                if added < max {
-                    out.push((BlobRef { hash, len }, staged));
-                    added += 1;
-                } else {
+            if read.listed.is_some() {
+                if emit_shard_names(
+                    &read,
+                    shard,
+                    after_key,
+                    max,
+                    &staged_snap,
+                    &mut si,
+                    out,
+                    &mut added,
+                ) {
                     return Ok(false);
                 }
+                continue;
+            }
+            drop(read);
+            let mut write = shared.names_write(shard);
+            if shared.failed() {
+                return Err(stopped());
+            }
+            ensure_listed(shared, shard, &mut write)?;
+            if emit_shard_names(
+                &write,
+                shard,
+                after_key,
+                max,
+                &staged_snap,
+                &mut si,
+                out,
+                &mut added,
+            ) {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -3852,6 +3932,9 @@ impl BlobStore for FileBlobStore {
                 match shard.rename(&file_name, &corrupt_name(blob)) {
                     Ok(()) => {
                         names.quarantined.insert(*blob);
+                        if let Some(listed) = &mut names.listed {
+                            listed.remove(blob);
+                        }
                         names.given += 1;
                         let upto = names.given;
                         shared.replaced.fetch_add(1, Ordering::SeqCst);
@@ -3986,6 +4069,189 @@ fn parse_corrupt_name(name: &str, shard: usize) -> Option<BlobRef> {
         && usize::from(blob.hash[0]) == shard
         && corrupt_name(&blob) == name)
         .then_some(blob)
+}
+
+fn ensure_listed(shared: &Shared, shard: usize, names: &mut Names) -> io::Result<()> {
+    if names.listed.is_some() {
+        return Ok(());
+    }
+    let mut base = Vec::new();
+    let mut found_corrupt = Vec::new();
+    for fname in shared.shards[shard].list()? {
+        if let Some(cblob) = parse_corrupt_name(&fname, shard) {
+            found_corrupt.push(cblob);
+            continue;
+        }
+        let Some(blob) = parse_blob_name(&fname, shard) else {
+            continue;
+        };
+        base.push((blob.hash, blob.len));
+    }
+    base.sort_unstable();
+    base.dedup();
+    if !found_corrupt.is_empty() {
+        for cblob in found_corrupt {
+            if base.binary_search(&(cblob.hash, cblob.len)).is_ok()
+                && !names.unsynced.contains(&cblob)
+            {
+                let _ = remove_if_present(&*shared.shards[shard], &corrupt_name(&cblob));
+            } else {
+                names.quarantined.insert(cblob);
+            }
+        }
+    }
+    names.listed = Some(ShardNames {
+        base,
+        added: BTreeSet::new(),
+        removed: HashSet::new(),
+    });
+    Ok(())
+}
+
+type AddedKeyIter<'a> =
+    std::iter::Peekable<std::iter::Copied<std::collections::btree_set::Range<'a, ([u8; 32], u64)>>>;
+
+fn next_listed_key(
+    listed: &ShardNames,
+    unsynced: &HashSet<BlobRef>,
+    bi: &mut usize,
+    ai: &mut AddedKeyIter<'_>,
+) -> Option<([u8; 32], u64)> {
+    loop {
+        let b = listed.base.get(*bi).copied();
+        let a = ai.peek().copied();
+        let key = match (b, a) {
+            (Some(bk), Some(ak)) => match bk.cmp(&ak) {
+                std::cmp::Ordering::Less => {
+                    *bi += 1;
+                    bk
+                }
+                std::cmp::Ordering::Greater => ai.next().unwrap(),
+                std::cmp::Ordering::Equal => {
+                    *bi += 1;
+                    ai.next();
+                    bk
+                }
+            },
+            (Some(bk), None) => {
+                *bi += 1;
+                bk
+            }
+            (None, Some(_)) => ai.next().unwrap(),
+            (None, None) => return None,
+        };
+        if listed.removed.contains(&key) {
+            continue;
+        }
+        let blob = BlobRef {
+            hash: key.0,
+            len: key.1,
+        };
+        if unsynced.contains(&blob) {
+            continue;
+        }
+        return Some(key);
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "merges shard name index with bounded staged snapshot into caller output buffer"
+)]
+fn emit_shard_names(
+    names: &Names,
+    shard: usize,
+    after: Option<([u8; 32], u64)>,
+    max: usize,
+    staged_snap: &[(BlobRef, Timestamp)],
+    si: &mut usize,
+    out: &mut Vec<(BlobRef, Option<Timestamp>)>,
+    added: &mut usize,
+) -> bool {
+    let Some(listed) = &names.listed else {
+        return false;
+    };
+    let start_idx = match after {
+        Some(a) if usize::from(a.0[0]) == shard => match listed.base.binary_search(&a) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        },
+        _ => 0,
+    };
+    let lower = match after {
+        Some(a) if usize::from(a.0[0]) == shard => Bound::Excluded(a),
+        _ => Bound::Unbounded,
+    };
+    let mut bi = start_idx;
+    let mut ai = listed
+        .added
+        .range((lower, Bound::Unbounded))
+        .copied()
+        .peekable();
+    while let Some(&(blob, _)) = staged_snap.get(*si) {
+        if usize::from(blob.hash[0]) < shard {
+            *si += 1;
+        } else {
+            break;
+        }
+    }
+    let mut cur_perm = next_listed_key(listed, &names.unsynced, &mut bi, &mut ai);
+    loop {
+        let cur_staged = staged_snap
+            .get(*si)
+            .copied()
+            .filter(|(b, _)| usize::from(b.hash[0]) == shard);
+        let (blob, staged) = match (cur_perm, cur_staged) {
+            (Some(pk), Some((sb, exp))) => match pk.cmp(&(sb.hash, sb.len)) {
+                std::cmp::Ordering::Less => {
+                    cur_perm = next_listed_key(listed, &names.unsynced, &mut bi, &mut ai);
+                    (
+                        BlobRef {
+                            hash: pk.0,
+                            len: pk.1,
+                        },
+                        None,
+                    )
+                }
+                std::cmp::Ordering::Equal => {
+                    cur_perm = next_listed_key(listed, &names.unsynced, &mut bi, &mut ai);
+                    *si += 1;
+                    (
+                        BlobRef {
+                            hash: pk.0,
+                            len: pk.1,
+                        },
+                        None,
+                    )
+                }
+                std::cmp::Ordering::Greater => {
+                    *si += 1;
+                    (sb, Some(exp))
+                }
+            },
+            (Some(pk), None) => {
+                cur_perm = next_listed_key(listed, &names.unsynced, &mut bi, &mut ai);
+                (
+                    BlobRef {
+                        hash: pk.0,
+                        len: pk.1,
+                    },
+                    None,
+                )
+            }
+            (None, Some((sb, exp))) => {
+                *si += 1;
+                (sb, Some(exp))
+            }
+            (None, None) => return false,
+        };
+        if *added < max {
+            out.push((blob, staged));
+            *added += 1;
+        } else {
+            return true;
+        }
+    }
 }
 
 /// How many damaged blob files a scrub remembers, so as not to report them

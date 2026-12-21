@@ -22,7 +22,7 @@ use crate::stats::Label;
 /// How much is read from a socket at a time.
 pub(crate) const READ_CHUNK: usize = 64 * 1024;
 /// How much is read from one socket before others get their turn.
-const READ_BUDGET: usize = 256 * 1024;
+pub(crate) const READ_BUDGET: usize = 256 * 1024;
 
 /// Which carrier a connection runs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -69,7 +69,7 @@ const MAX_CAPPED_IOV: usize = 64;
 /// read while it was choosing a carrier handed out first.
 pub(crate) struct Held<'a> {
     pub(crate) socket: &'a mut TcpStream,
-    pub(crate) writable: &'a mut bool,
+    pub(crate) writable: bool,
     pub(crate) write_calls: &'a mut u64,
     pub(crate) link: &'a mut (dyn ByteLink + Send),
     pub(crate) events: &'a mut VecDeque<ConnEvent>,
@@ -82,17 +82,26 @@ pub(crate) struct Held<'a> {
     /// bytes handed to the link so TLS encryption work is bounded before
     /// socket writes.
     pub(crate) write_budget: Option<&'a mut usize>,
+    /// Optional remaining edge-wide unpooled TCP link byte allowance. `None`
+    /// for pooled links.
+    pub(crate) link_write_room: Option<usize>,
     /// Plaintext bytes accepted by the link (or written directly) in this call.
     pub(crate) plaintext_written: usize,
     /// Set when `write_budget` cut a write short while the link accepted all
     /// offered bytes (or a budgeted direct socket write ended early), so the
     /// edge must deliver a synthetic `Writable` event once budget is renewed.
     pub(crate) budget_write_blocked: bool,
+    /// Set when `link_write_room` cut a write short (or a zero-room direct
+    /// socket write hit `WouldBlock`), so the edge stalls further writes until
+    /// unpooled link bytes fall below `link_cap` or the empty socket becomes
+    /// writable again.
+    pub(crate) link_write_blocked: bool,
     /// Set when `allow_read == false` suppressed a `read` call or buffered a
     /// non-`Writable` event in `poll_event`, so the edge must schedule a
     /// `take_in` pass to replay it.
     pub(crate) budget_read_blocked: bool,
-    /// Set if a direct socket write during pool exhaustion failed.
+    /// Set if a direct socket write during pool exhaustion or link-cap bypass
+    /// failed.
     pub(crate) failed: bool,
 }
 
@@ -159,32 +168,52 @@ impl Connection for Held<'_> {
 
     fn write(&mut self, stream: StreamId, data: &[u8]) -> Result<usize, StreamError> {
         let single_call = self.write_budget.is_some();
-        let cap = match self.write_budget.as_deref() {
-            Some(&avail) if !data.is_empty() && avail == 0 => {
-                // Validate stream state (Closed, Unknown, Finished) without
-                // handing plaintext to the link or triggering TLS encryption.
-                let _ = self.link.write_pooled(stream, &[], self.pool)?;
-                self.budget_write_blocked = true;
-                return Ok(0);
-            }
-            Some(&avail) => data.len().min(avail),
-            None => data.len(),
-        };
-        let offered = &data[..cap];
-        let mut direct_short = false;
-        // When the edge pool is exhausted on a plain TCP link with an empty
-        // send queue and a writable socket, write directly to the socket so
-        // outbound replies still make forward progress without deadlock (even
-        // with a single-block pool under pipelining).
-        let result = if self.link.is_pooled()
+        let wb = self.write_budget.as_deref().copied();
+        let lr = self.link_write_room;
+        if !data.is_empty() && wb == Some(0) {
+            // Validate stream state (Closed, Unknown, Finished) without
+            // handing plaintext to the link or triggering TLS encryption.
+            let _ = self.link.write_pooled(stream, &[], self.pool)?;
+            self.budget_write_blocked = true;
+            return Ok(0);
+        }
+        // When the edge pool is exhausted on a plain TCP link, or when the
+        // per-edge unpooled link-bytes cap is full on an unpooled plain TCP or
+        // `kTLS` link, with an empty send queue and a writable socket, write
+        // directly to the socket so outbound replies make forward progress
+        // without deadlock. On link-cap bypass, `WouldBlock` leaves the
+        // remainder with the carrier instead of spilling into `self.link`.
+        let can_direct_pool = self.link.is_pooled()
             && !self.pool.has_free()
             && !self.link.has_output()
-            && *self.writable
+            && self.writable
             && stream == StreamId::SINGLE
-            && !offered.is_empty()
-            && self.link.can_write_stream()
-        {
+            && !data.is_empty()
+            && self.link.can_write_stream();
+        let can_direct_link = !self.link.is_pooled()
+            && lr == Some(0)
+            && !self.link.has_output()
+            && self.writable
+            && stream == StreamId::SINGLE
+            && !data.is_empty()
+            && self.link.can_write_stream();
+        if !data.is_empty() && lr == Some(0) && !can_direct_link {
+            let _ = self.link.write_pooled(stream, &[], self.pool)?;
+            self.link_write_blocked = true;
+            return Ok(0);
+        }
+        let mut cap = data.len();
+        if let Some(avail) = wb {
+            cap = cap.min(avail);
+        }
+        if !can_direct_link && let Some(room) = lr {
+            cap = cap.min(room);
+        }
+        let offered = &data[..cap];
+        let mut direct_short = false;
+        let result = if (can_direct_pool || can_direct_link) && !offered.is_empty() {
             let mut sent = 0;
+            let mut hit_would_block = false;
             while sent < offered.len() {
                 *self.write_calls += 1;
                 match self.socket.write(&offered[sent..]) {
@@ -203,8 +232,12 @@ impl Connection for Held<'_> {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        *self.writable = false;
-                        let _ = self.link.write_pooled(stream, &offered[sent..], self.pool);
+                        self.writable = false;
+                        if can_direct_link {
+                            hit_would_block = true;
+                        } else {
+                            let _ = self.link.write_pooled(stream, &offered[sent..], self.pool);
+                        }
                         break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -215,17 +248,32 @@ impl Connection for Held<'_> {
                     }
                 }
             }
+            if hit_would_block {
+                self.link_write_blocked = true;
+            }
             Ok(sent)
         } else {
-            self.link.write_pooled(stream, offered, self.pool)
+            let res = self.link.write_pooled(stream, offered, self.pool);
+            if let Ok(n) = res
+                && let Some(room) = self.link_write_room.as_mut()
+            {
+                *room = room.saturating_sub(n);
+            }
+            res
         };
         if let Ok(n) = result {
             self.plaintext_written = self.plaintext_written.saturating_add(n);
+            let wb_capped = wb.is_some_and(|avail| avail < data.len() && avail == cap && n == cap);
+            let lr_capped = !can_direct_link
+                && lr.is_some_and(|room| room < data.len() && room == cap && n == cap);
             if let Some(remaining) = self.write_budget.as_deref_mut() {
                 *remaining = remaining.saturating_sub(n);
-                if (cap < data.len() && n == cap) || direct_short {
+                if wb_capped || direct_short {
                     self.budget_write_blocked = true;
                 }
+            }
+            if lr_capped && !wb_capped {
+                self.link_write_blocked = true;
             }
         }
         result
@@ -372,14 +420,20 @@ impl PooledOut {
     }
 }
 
-const FLAG_READ_EOF: u8 = 1 << 0;
-const FLAG_WRITE_SHUT: u8 = 1 << 1;
-const FLAG_READ_WAITING: u8 = 1 << 2;
-const FLAG_WRITE_WAITING: u8 = 1 << 3;
-const FLAG_READ_CLOSED: u8 = 1 << 4;
-const FLAG_BUDGET_WRITABLE: u8 = 1 << 5;
-const FLAG_BUDGET_READABLE: u8 = 1 << 6;
-const FLAG_WRITE_QUEUED: u8 = 1 << 7;
+const FLAG_READ_EOF: u16 = 1 << 0;
+const FLAG_WRITE_SHUT: u16 = 1 << 1;
+const FLAG_READ_WAITING: u16 = 1 << 2;
+const FLAG_WRITE_WAITING: u16 = 1 << 3;
+const FLAG_READ_CLOSED: u16 = 1 << 4;
+const FLAG_BUDGET_WRITABLE: u16 = 1 << 5;
+const FLAG_BUDGET_READABLE: u16 = 1 << 6;
+const FLAG_WRITE_QUEUED: u16 = 1 << 7;
+const FLAG_READABLE: u16 = 1 << 8;
+const FLAG_WRITABLE: u16 = 1 << 9;
+const FLAG_QUEUED: u16 = 1 << 10;
+const FLAG_CLOSING: u16 = 1 << 11;
+const FLAG_TRACKED_UNPOOLED: u16 = 1 << 12;
+const FLAG_LINK_WRITE_BLOCKED: u16 = 1 << 13;
 
 /// One TCP connection.
 pub(crate) struct Conn {
@@ -407,14 +461,17 @@ pub(crate) struct Conn {
     ///
     /// [`ServerConfig::max_connections_per_address`]: crate::ServerConfig::max_connections_per_address
     pub(crate) source: Option<Source>,
-    pub(crate) readable: bool,
-    pub(crate) writable: bool,
     /// Packed connection state bits (`read_eof`, `write_shut`, `read_waiting`,
     /// `write_waiting`, `read_closed`, `budget_writable`, `budget_readable`,
-    /// `write_queued`) so `Conn` stays within its measured table entry size.
-    flags: u8,
+    /// `write_queued`, `readable`, `writable`, `queued`, `closing`,
+    /// `tracked_unpooled`, `link_write_blocked`) so `Conn` stays within its
+    /// measured table entry size.
+    flags: u16,
     /// Optional single-block pool staging buffer for pooled TLS links.
     out: PooledOut,
+    /// Bytes last accounted to this edge's `link_bytes` (and
+    /// `unpooled_link_bytes` when `FLAG_TRACKED_UNPOOLED` is set).
+    pub(crate) tracked_link_bytes: usize,
     /// Count of socket `read` system calls issued for this connection.
     pub(crate) read_calls: u64,
     /// Count of socket `write` / `write_vectored` system calls issued for this
@@ -427,10 +484,6 @@ pub(crate) struct Conn {
     pub(crate) hard_deadline: Option<Nanos>,
     /// The deadline the edge has filed for it.
     pub(crate) filed: Option<Nanos>,
-    /// Whether it is on the edge's list of connections to serve.
-    pub(crate) queued: bool,
-    /// Whether the edge has asked it to close.
-    pub(crate) closing: bool,
 }
 
 impl Conn {
@@ -455,26 +508,75 @@ impl Conn {
             share,
             buffers: Charge::new(),
             source: None,
-            readable: true,
-            writable: true,
-            flags: 0,
+            flags: FLAG_READABLE | FLAG_WRITABLE,
             out: PooledOut::EMPTY,
+            tracked_link_bytes: 0,
             read_calls: 0,
             write_calls: 0,
             carrier_due: None,
             hard_deadline: Some(hard_deadline),
             filed: None,
-            queued: false,
-            closing: false,
         }
     }
 
-    fn set_flag(&mut self, bit: u8, on: bool) {
+    fn set_flag(&mut self, bit: u16, on: bool) {
         if on {
             self.flags |= bit;
         } else {
             self.flags &= !bit;
         }
+    }
+
+    pub(crate) fn readable(&self) -> bool {
+        self.flags & FLAG_READABLE != 0
+    }
+
+    pub(crate) fn set_readable(&mut self, on: bool) {
+        self.set_flag(FLAG_READABLE, on);
+    }
+
+    pub(crate) fn writable(&self) -> bool {
+        self.flags & FLAG_WRITABLE != 0
+    }
+
+    pub(crate) fn set_writable(&mut self, on: bool) {
+        self.set_flag(FLAG_WRITABLE, on);
+    }
+
+    /// Whether this connection is on the edge's list of connections to serve.
+    pub(crate) fn queued(&self) -> bool {
+        self.flags & FLAG_QUEUED != 0
+    }
+
+    pub(crate) fn set_queued(&mut self, on: bool) {
+        self.set_flag(FLAG_QUEUED, on);
+    }
+
+    /// Whether the edge has asked this connection to close.
+    pub(crate) fn closing(&self) -> bool {
+        self.flags & FLAG_CLOSING != 0
+    }
+
+    pub(crate) fn set_closing(&mut self, on: bool) {
+        self.set_flag(FLAG_CLOSING, on);
+    }
+
+    /// Whether `tracked_link_bytes` is currently counted in `unpooled_link_bytes`.
+    pub(crate) fn tracked_unpooled(&self) -> bool {
+        self.flags & FLAG_TRACKED_UNPOOLED != 0
+    }
+
+    pub(crate) fn set_tracked_unpooled(&mut self, on: bool) {
+        self.set_flag(FLAG_TRACKED_UNPOOLED, on);
+    }
+
+    /// Whether a carrier write was cut short by the per-edge unpooled link cap.
+    pub(crate) fn link_write_blocked(&self) -> bool {
+        self.flags & FLAG_LINK_WRITE_BLOCKED != 0
+    }
+
+    pub(crate) fn set_link_write_blocked(&mut self, on: bool) {
+        self.set_flag(FLAG_LINK_WRITE_BLOCKED, on);
     }
 
     /// Records that the poller reported peer half-close or socket error so
@@ -559,15 +661,17 @@ impl Conn {
     /// gateway and runtime routing keys off `self.state.id()`.
     pub(crate) fn reset_for_adoption(&mut self, new_id: u64) {
         self.state.set_id(new_id);
-        self.queued = false;
         self.filed = None;
-        self.readable = true;
-        self.writable = true;
-        self.flags &= !(FLAG_READ_WAITING
-            | FLAG_WRITE_WAITING
-            | FLAG_BUDGET_WRITABLE
-            | FLAG_BUDGET_READABLE
-            | FLAG_WRITE_QUEUED);
+        self.flags = (self.flags
+            & !(FLAG_QUEUED
+                | FLAG_READ_WAITING
+                | FLAG_WRITE_WAITING
+                | FLAG_BUDGET_WRITABLE
+                | FLAG_BUDGET_READABLE
+                | FLAG_WRITE_QUEUED
+                | FLAG_LINK_WRITE_BLOCKED))
+            | FLAG_READABLE
+            | FLAG_WRITABLE;
     }
 
     /// Reads what the socket has, up to `allowance` (or `READ_BUDGET` when
@@ -594,7 +698,10 @@ impl Conn {
         }
         let single_call = allowance.is_some();
         let mut budget = match allowance {
-            Some(0) => return 0,
+            Some(0) => {
+                self.probe_closed(pool);
+                return 0;
+            }
             Some(limit) => READ_BUDGET.min(limit),
             None => READ_BUDGET,
         };
@@ -610,7 +717,7 @@ impl Conn {
             } else {
                 None
             };
-            while self.readable && !self.read_eof() && budget > 0 {
+            while self.readable() && !self.read_eof() && budget > 0 {
                 let sniffing = matches!(self.phase, Phase::Sniff(_));
                 if !sniffing && self.link.read_paused() {
                     break;
@@ -627,7 +734,7 @@ impl Conn {
                 match self.socket.read(&mut scratch[..limit]) {
                     Ok(0) => {
                         self.flags |= FLAG_READ_EOF;
-                        self.readable = false;
+                        self.set_readable(false);
                         if !sniffing {
                             self.link.feed_eof();
                         }
@@ -636,7 +743,7 @@ impl Conn {
                         total += n;
                         budget = budget.saturating_sub(n);
                         if n < limit && !self.read_closed() {
-                            self.readable = false;
+                            self.set_readable(false);
                         }
                         match &mut self.phase {
                             Phase::Sniff(sniffed) => {
@@ -653,7 +760,7 @@ impl Conn {
                             break;
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.readable = false,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.set_readable(false),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e)
                         if self.link.is_ktls() && zr_io::ktls::is_ktls_control_record_error(&e) =>
@@ -666,7 +773,7 @@ impl Conn {
                         }
                     }
                     Err(e) => {
-                        self.readable = false;
+                        self.set_readable(false);
                         self.flags |= FLAG_READ_EOF;
                         self.link.fail(&e.to_string());
                     }
@@ -675,7 +782,7 @@ impl Conn {
             return total;
         }
 
-        while self.readable && !self.read_eof() && budget > 0 {
+        while self.readable() && !self.read_eof() && budget > 0 {
             if matches!(self.phase, Phase::Sniff(_)) {
                 if !pool.has_free() {
                     break;
@@ -697,23 +804,23 @@ impl Conn {
                 match self.socket.read(&mut buf[..limit]) {
                     Ok(0) => {
                         self.flags |= FLAG_READ_EOF;
-                        self.readable = false;
+                        self.flags &= !FLAG_READABLE;
                     }
                     Ok(n) => {
                         total += n;
                         budget = budget.saturating_sub(n);
                         if n < limit && !read_closed {
-                            self.readable = false;
+                            self.flags &= !FLAG_READABLE;
                         }
                         sniffed.extend_from_slice(&buf[..n]);
                         if sniffed.len() >= 4 || single_call {
                             break;
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.readable = false,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.flags &= !FLAG_READABLE,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => {
-                        self.readable = false;
+                        self.flags &= !FLAG_READABLE;
                         self.flags |= FLAG_READ_EOF;
                         self.link.fail_pooled(&e.to_string(), pool);
                     }
@@ -730,21 +837,21 @@ impl Conn {
                     match self.socket.read(&mut spare[..limit]) {
                         Ok(0) => {
                             self.flags |= FLAG_READ_EOF;
-                            self.readable = false;
+                            self.set_readable(false);
                             self.link.feed_eof();
                         }
                         Ok(n) => {
                             total += n;
                             budget = budget.saturating_sub(n);
                             if n < limit && !self.read_closed() {
-                                self.readable = false;
+                                self.set_readable(false);
                             }
                             self.link.commit_recv(n, now, pool);
                             if single_call {
                                 break;
                             }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.readable = false,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.set_readable(false),
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(e)
                             if self.link.is_ktls()
@@ -758,7 +865,7 @@ impl Conn {
                             }
                         }
                         Err(e) => {
-                            self.readable = false;
+                            self.set_readable(false);
                             self.flags |= FLAG_READ_EOF;
                             self.link.fail_pooled(&e.to_string(), pool);
                         }
@@ -773,14 +880,14 @@ impl Conn {
                         Ok(0) => {
                             pool.release(block);
                             self.flags |= FLAG_READ_EOF;
-                            self.readable = false;
+                            self.set_readable(false);
                             self.link.feed_eof();
                         }
                         Ok(n) => {
                             total += n;
                             budget = budget.saturating_sub(n);
                             if n < limit && !self.read_closed() {
-                                self.readable = false;
+                                self.set_readable(false);
                             }
                             self.link.push_recv_block(block, n, now, pool);
                             if single_call {
@@ -789,7 +896,7 @@ impl Conn {
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             pool.release(block);
-                            self.readable = false;
+                            self.set_readable(false);
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                             pool.release(block);
@@ -808,7 +915,7 @@ impl Conn {
                         }
                         Err(e) => {
                             pool.release(block);
-                            self.readable = false;
+                            self.set_readable(false);
                             self.flags |= FLAG_READ_EOF;
                             self.link.fail_pooled(&e.to_string(), pool);
                         }
@@ -841,21 +948,21 @@ impl Conn {
             match self.socket.read(&mut scratch[..limit]) {
                 Ok(0) => {
                     self.flags |= FLAG_READ_EOF;
-                    self.readable = false;
+                    self.set_readable(false);
                     self.link.feed_eof();
                 }
                 Ok(n) => {
                     total += n;
                     budget = budget.saturating_sub(n);
                     if n < limit && !self.read_closed() {
-                        self.readable = false;
+                        self.set_readable(false);
                     }
                     self.link.feed(&scratch[..n], now);
                     if single_call {
                         break;
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.readable = false,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.set_readable(false),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if self.link.is_ktls() && zr_io::ktls::is_ktls_control_record_error(&e) => {
                     drop(tls_slab_buf);
@@ -867,13 +974,61 @@ impl Conn {
                     }
                 }
                 Err(e) => {
-                    self.readable = false;
+                    self.set_readable(false);
                     self.flags |= FLAG_READ_EOF;
                     self.link.fail(&e.to_string());
                 }
             }
         }
         total
+    }
+
+    /// Probes a peer-closed or errored socket when read allowance is zero so a
+    /// disconnected connection can still observe EOF or socket error and free
+    /// its buffered bytes without consuming data or incrementing `read_calls`.
+    fn probe_closed(&mut self, pool: &mut BlockPool) {
+        if !self.read_closed() || self.read_eof() {
+            return;
+        }
+        match self.socket.take_error() {
+            Ok(Some(e)) => {
+                self.set_readable(false);
+                self.flags |= FLAG_READ_EOF;
+                self.link.fail_pooled(&e.to_string(), pool);
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.set_readable(false);
+                self.flags |= FLAG_READ_EOF;
+                self.link.fail_pooled(&e.to_string(), pool);
+                return;
+            }
+        }
+        if self.link.is_ktls() {
+            return;
+        }
+        let mut byte = [0u8; 1];
+        match self.socket.peek(&mut byte) {
+            Ok(0) => {
+                self.flags |= FLAG_READ_EOF;
+                self.set_readable(false);
+                if !matches!(self.phase, Phase::Sniff(_)) {
+                    self.link.feed_eof();
+                }
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => {
+                self.set_readable(false);
+                self.flags |= FLAG_READ_EOF;
+                self.link.fail_pooled(&e.to_string(), pool);
+            }
+        }
     }
 
     /// Whether the peer has ended its side.
@@ -905,11 +1060,11 @@ impl Conn {
                 written: 0,
                 failed: false,
                 pool_blocked: false,
-                budget_stopped: self.writable && !self.flushed(),
+                budget_stopped: self.writable() && !self.flushed(),
             };
         }
         if self.link.is_pooled() || !pool.is_enabled() {
-            while self.writable && self.link.has_output() {
+            while self.writable() && self.link.has_output() {
                 let mut writer = CountingWriter {
                     socket: &mut self.socket,
                     calls: &mut self.write_calls,
@@ -932,7 +1087,7 @@ impl Conn {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        self.writable = false;
+                        self.set_writable(false);
                         break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -947,7 +1102,7 @@ impl Conn {
             loop {
                 if self.out.at == self.out.len {
                     self.out.release(pool);
-                    if !self.writable || !self.link.has_output() {
+                    if !self.writable() || !self.link.has_output() {
                         break;
                     }
                     let Some(b) = pool.acquire() else {
@@ -966,7 +1121,7 @@ impl Conn {
                     };
                     taken += n;
                 }
-                if !self.writable {
+                if !self.writable() {
                     break;
                 }
                 let at = self.out.at as usize;
@@ -997,7 +1152,7 @@ impl Conn {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        self.writable = false;
+                        self.set_writable(false);
                         break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -1011,7 +1166,7 @@ impl Conn {
             }
         }
         if !failed
-            && self.writable
+            && self.writable()
             && self.out_remaining() == 0
             && !self.link.has_output()
             && self.link.needs_ktls_close_notify()
@@ -1024,7 +1179,7 @@ impl Conn {
                         break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        self.writable = false;
+                        self.set_writable(false);
                         break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -1041,7 +1196,7 @@ impl Conn {
             let _ = self.socket.shutdown(Shutdown::Write);
         }
         let budget_stopped =
-            single_call && !failed && !pool_blocked && self.writable && !self.flushed();
+            single_call && !failed && !pool_blocked && self.writable() && !self.flushed();
         Flush {
             taken,
             written,
@@ -1080,7 +1235,7 @@ impl Conn {
             return false;
         }
         self.hard_deadline.get_or_insert(deadline);
-        if self.closing || self.link.wants_shutdown() || !self.flushed() {
+        if self.closing() || self.link.wants_shutdown() || !self.flushed() {
             return false;
         }
         let config = config.clone();
@@ -1155,7 +1310,7 @@ impl Conn {
         pooled: bool,
         pool: &mut BlockPool,
     ) -> bool {
-        if self.closing
+        if self.closing()
             || !self.flushed()
             || !matches!(self.phase, Phase::Running(_))
             || self.link.is_ktls()
@@ -1170,7 +1325,7 @@ impl Conn {
         self.out.release(pool);
         self.link = ktls_link;
         if let Err(e) = zr_io::ktls::install_ktls(self.socket.as_raw_fd(), &tx_keys, &rx_keys) {
-            self.readable = false;
+            self.set_readable(false);
             self.flags |= FLAG_READ_EOF;
             self.link.fail_pooled(&e.to_string(), pool);
             return false;
@@ -1192,19 +1347,19 @@ impl Conn {
             match zr_io::ktls::recv_ktls_control_record(self.socket.as_raw_fd(), buf) {
                 Ok((_, 0)) => {
                     self.flags |= FLAG_READ_EOF;
-                    self.readable = false;
+                    self.set_readable(false);
                     self.link.feed_eof();
                     return 0;
                 }
                 Ok((zr_io::ktls::TLS_RECORD_TYPE_ALERT, n)) => {
                     if n >= 2 && buf[1] == 0 {
                         self.flags |= FLAG_READ_EOF;
-                        self.readable = false;
+                        self.set_readable(false);
                         self.link.note_ktls_peer_close_notify();
                     } else {
                         let code = buf.get(1).copied().unwrap_or(0);
                         self.flags |= FLAG_READ_EOF;
-                        self.readable = false;
+                        self.set_readable(false);
                         self.link
                             .fail_pooled(&format!("peer sent TLS alert {code}"), pool);
                     }
@@ -1221,7 +1376,7 @@ impl Conn {
                 }
                 Ok((other, _)) => {
                     self.flags |= FLAG_READ_EOF;
-                    self.readable = false;
+                    self.set_readable(false);
                     self.link.fail_pooled(
                         &format!("unexpected kTLS record content type {other}"),
                         pool,
@@ -1229,13 +1384,13 @@ impl Conn {
                     return 0;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.readable = false;
+                    self.set_readable(false);
                     return 0;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     self.flags |= FLAG_READ_EOF;
-                    self.readable = false;
+                    self.set_readable(false);
                     self.link.fail_pooled(&e.to_string(), pool);
                     return 0;
                 }
@@ -1255,7 +1410,7 @@ impl Conn {
                 if pool.is_enabled() && self.link.is_pooled() {
                     let pushed = self.link.feed_pooled(data, now, pool);
                     if pushed < data.len() {
-                        self.readable = false;
+                        self.set_readable(false);
                         self.flags |= FLAG_READ_EOF;
                         self.link.fail_pooled(
                             "edge buffer pool exhausted during multishot receive",
@@ -1275,7 +1430,7 @@ impl Conn {
             return;
         }
         self.flags |= FLAG_READ_EOF;
-        self.readable = false;
+        self.set_readable(false);
         if !matches!(self.phase, Phase::Sniff(_)) {
             self.link.feed_eof();
         }
@@ -1284,7 +1439,7 @@ impl Conn {
     /// Fails the connection on a non-recoverable `io_uring` receive error.
     pub(crate) fn feed_uring_error(&mut self, reason: &str, pool: &mut BlockPool) {
         self.flags |= FLAG_READ_EOF;
-        self.readable = false;
+        self.set_readable(false);
         self.link.fail_pooled(reason, pool);
     }
 
@@ -1359,7 +1514,7 @@ mod tests {
                     .write(StreamId::SINGLE, &data[written..])
                     .expect("the link took no bytes");
             }
-            conn.writable = true;
+            conn.set_writable(true);
             conn.flush(&mut pool, None);
             if written == data.len() && conn.flushed() {
                 return;
@@ -1424,7 +1579,7 @@ mod tests {
                     .write_pooled(StreamId::SINGLE, &payload[written..], &mut pool)
                     .expect("the link took no bytes");
             }
-            conn.writable = true;
+            conn.set_writable(true);
             conn.flush(&mut pool, None);
             assert!(pool.in_use() <= 1);
             if written == payload.len() && conn.flushed() {
@@ -1465,7 +1620,7 @@ mod tests {
                 .expect("register");
             let mut events = Events::with_capacity(8);
             let mut buf = vec![0u8; READ_CHUNK];
-            conn.readable = false;
+            conn.set_readable(false);
 
             for round in 0..2u8 {
                 let req = [0x10 + round; 64];
@@ -1473,13 +1628,13 @@ mod tests {
                 peer.write_all(&req).expect("write req");
 
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while !conn.readable {
+                while !conn.readable() {
                     assert!(Instant::now() < deadline, "timed out waiting for readable");
                     poll.poll(&mut events, Some(Duration::from_millis(50)))
                         .expect("poll");
                     for ev in &events {
                         if ev.is_readable() || ev.is_read_closed() || ev.is_error() {
-                            conn.readable = true;
+                            conn.set_readable(true);
                         }
                         if ev.is_read_closed() || ev.is_error() {
                             conn.mark_read_closed();
@@ -1495,7 +1650,7 @@ mod tests {
                     1,
                     "pooled={pooled} round={round}: short read must stop without EAGAIN retry"
                 );
-                assert!(!conn.readable);
+                assert!(!conn.readable());
                 let mut got_req = [0u8; 64];
                 assert_eq!(
                     conn.link
@@ -1508,7 +1663,7 @@ mod tests {
                     conn.link.write_pooled(StreamId::SINGLE, &rep, &mut pool),
                     Ok(rep.len())
                 );
-                conn.writable = true;
+                conn.set_writable(true);
                 let flush = conn.flush(&mut pool, None);
                 assert!(!flush.failed);
                 assert!(conn.flushed());
@@ -1619,13 +1774,13 @@ mod tests {
                         }
                     }
                 }
-                conn.readable = true;
+                conn.set_readable(true);
                 let mut buf = vec![0u8; READ_CHUNK];
                 assert!(conn.read_socket(&mut buf, &mut pool, 0, None) > 0);
                 if sniffing {
                     // Sniff stops once 4 bytes arrive, keeping readable true so the
                     // next round still drains EOF.
-                    assert!(conn.readable);
+                    assert!(conn.readable());
                     let Phase::Sniff(sniffed) = &conn.phase else {
                         panic!("expected sniff phase");
                     };
@@ -1634,7 +1789,7 @@ mod tests {
                     conn.read_socket(&mut buf, &mut pool, 0, None);
                 }
                 assert!(conn.read_eof(), "pooled={pooled} sniffing={sniffing}");
-                assert!(!conn.readable);
+                assert!(!conn.readable());
                 assert_eq!(conn.read_calls(), 2);
                 if !sniffing {
                     let mut got = vec![0u8; payload.len()];
@@ -1671,15 +1826,15 @@ mod tests {
         let mut buf = vec![0u8; READ_CHUNK];
         assert_eq!(conn.read_socket(&mut buf, &mut pool, 0, Some(0)), 0);
         assert_eq!(conn.read_calls(), 0);
-        assert!(conn.readable);
+        assert!(conn.readable());
 
         let mut got = Vec::new();
         for _ in 0..200 {
-            conn.readable = true;
+            conn.set_readable(true);
             let n = conn.read_socket(&mut buf, &mut pool, 0, Some(120));
             assert!(n <= 120);
             if n == 120 {
-                assert!(conn.readable, "full allowance read must stay readable");
+                assert!(conn.readable(), "full allowance read must stay readable");
             }
             let mut chunk = [0u8; 128];
             while let Ok(StreamRead::Data(k)) =
@@ -1739,9 +1894,10 @@ mod tests {
         let mut budget = 1024usize;
         let payload = vec![0x42u8; 16 * 1024];
         {
+            let writable = conn.writable();
             let mut held = Held {
                 socket: &mut conn.socket,
-                writable: &mut conn.writable,
+                writable,
                 write_calls: &mut conn.write_calls,
                 link: &mut *conn.link,
                 events: &mut conn.held,
@@ -1749,8 +1905,10 @@ mod tests {
                 pool: &mut pool,
                 allow_read: false,
                 write_budget: Some(&mut budget),
+                link_write_room: None,
                 plaintext_written: 0,
                 budget_write_blocked: false,
+                link_write_blocked: false,
                 budget_read_blocked: false,
                 failed: false,
             };
@@ -1789,9 +1947,10 @@ mod tests {
             reason: zr_gateway::CloseReason::Local,
         });
         {
+            let writable = conn.writable();
             let mut held = Held {
                 socket: &mut conn.socket,
-                writable: &mut conn.writable,
+                writable,
                 write_calls: &mut conn.write_calls,
                 link: &mut *conn.link,
                 events: &mut conn.held,
@@ -1799,8 +1958,10 @@ mod tests {
                 pool: &mut pool,
                 allow_read: false,
                 write_budget: None,
+                link_write_room: None,
                 plaintext_written: 0,
                 budget_write_blocked: false,
+                link_write_blocked: false,
                 budget_read_blocked: false,
                 failed: false,
             };
@@ -1814,9 +1975,10 @@ mod tests {
             assert!(held.poll_event().is_none());
         }
         {
+            let writable = conn.writable();
             let mut held = Held {
                 socket: &mut conn.socket,
-                writable: &mut conn.writable,
+                writable,
                 write_calls: &mut conn.write_calls,
                 link: &mut *conn.link,
                 events: &mut conn.held,
@@ -1824,8 +1986,10 @@ mod tests {
                 pool: &mut pool,
                 allow_read: true,
                 write_budget: None,
+                link_write_room: None,
                 plaintext_written: 0,
                 budget_write_blocked: false,
+                link_write_blocked: false,
                 budget_read_blocked: false,
                 failed: false,
             };
@@ -1857,9 +2021,10 @@ mod tests {
         conn.link.feed(b"tail", 0);
         conn.link.fail("gone");
         {
+            let writable = conn.writable();
             let mut held = Held {
                 socket: &mut conn.socket,
-                writable: &mut conn.writable,
+                writable,
                 write_calls: &mut conn.write_calls,
                 link: &mut *conn.link,
                 events: &mut conn.held,
@@ -1867,8 +2032,10 @@ mod tests {
                 pool: &mut pool,
                 allow_read: false,
                 write_budget: None,
+                link_write_room: None,
                 plaintext_written: 0,
                 budget_write_blocked: false,
+                link_write_blocked: false,
                 budget_read_blocked: false,
                 failed: false,
             };
@@ -1882,9 +2049,10 @@ mod tests {
             assert!(held.poll_event().is_none());
         }
         {
+            let writable = conn.writable();
             let mut held = Held {
                 socket: &mut conn.socket,
-                writable: &mut conn.writable,
+                writable,
                 write_calls: &mut conn.write_calls,
                 link: &mut *conn.link,
                 events: &mut conn.held,
@@ -1892,8 +2060,10 @@ mod tests {
                 pool: &mut pool,
                 allow_read: true,
                 write_budget: None,
+                link_write_room: None,
                 plaintext_written: 0,
                 budget_write_blocked: false,
+                link_write_blocked: false,
                 budget_read_blocked: false,
                 failed: false,
             };
@@ -1911,5 +2081,52 @@ mod tests {
             ));
             assert!(held.poll_event().is_none());
         }
+    }
+
+    #[test]
+    fn held_write_direct_bypasses_link_cap_without_spilling_would_block() {
+        let (mut conn, mut peer) = pair();
+        let mut pool = BlockPool::disabled();
+        let chunk = vec![0x55u8; 64 * 1024];
+        let mut total_sent = 0usize;
+        for _ in 0..1024 {
+            let (sent, blocked, writable_after) = {
+                let writable = conn.writable();
+                let mut held = Held {
+                    socket: &mut conn.socket,
+                    writable,
+                    write_calls: &mut conn.write_calls,
+                    link: &mut *conn.link,
+                    events: &mut conn.held,
+                    upgrade: &mut conn.upgrade,
+                    pool: &mut pool,
+                    allow_read: true,
+                    write_budget: None,
+                    link_write_room: Some(0),
+                    plaintext_written: 0,
+                    budget_write_blocked: false,
+                    link_write_blocked: false,
+                    budget_read_blocked: false,
+                    failed: false,
+                };
+                let n = held.write(StreamId::SINGLE, &chunk).unwrap();
+                (n, held.link_write_blocked, held.writable)
+            };
+            conn.set_writable(writable_after);
+            total_sent += sent;
+            assert_eq!(
+                conn.link.buffered(),
+                0,
+                "WouldBlock remainder must not spill into link"
+            );
+            if blocked {
+                assert!(!conn.writable());
+                break;
+            }
+        }
+        assert!(total_sent > 0 && !conn.writable());
+        let mut got = vec![0u8; total_sent];
+        peer.read_exact(&mut got).unwrap();
+        assert!(got.iter().all(|&b| b == 0x55));
     }
 }

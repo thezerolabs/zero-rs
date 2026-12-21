@@ -709,6 +709,8 @@ fn every_in_process_stats_field_is_documented() {
         pool_blocks_in_use: _,
         pool_blocks_peak: _,
         pool_read_pauses: _,
+        connection_panics: _,
+        link_bytes: _,
         latency: _,
     } = edge;
     for field in [
@@ -728,6 +730,8 @@ fn every_in_process_stats_field_is_documented() {
         "pool_blocks_in_use",
         "pool_blocks_peak",
         "pool_read_pauses",
+        "connection_panics",
+        "link_bytes",
         "latency",
     ] {
         assert_backticked(&doc, field, "EdgeStats/ProtocolStats field");

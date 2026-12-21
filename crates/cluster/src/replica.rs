@@ -13978,11 +13978,37 @@ impl Replica {
                 self.note_snap_repair_retry(now);
                 return;
             }
-            // The source has no such snapshot, or no longer has it: its
-            // newest is asked for, after a while.
-            if t.id.is_none_or(|cur| id.lsn == 0 || cur.lsn == id.lsn) {
+            // The source has no such snapshot, or no longer has it. When we
+            // asked for its newest snapshot (`t.id.is_none()`), rotate to the
+            // next peer rather than staying pinned to a peer that cannot serve
+            // one; when a specific in-flight snapshot vanished, ask the same
+            // peer once for its newest snapshot.
+            if let Some(cur) = t.id {
+                if id.lsn == 0 || cur.lsn == id.lsn {
+                    self.counters.transfers_restarted += 1;
+                    t.id = None;
+                    t.written = 0;
+                    t.ahead.clear();
+                    t.asked = None;
+                    t.wait_until = now + self.cfg.request_timeout;
+                }
+            } else {
+                let members = t
+                    .notice
+                    .as_ref()
+                    .map_or(&self.members, |(rec, _)| &rec.members);
+                let n = members.len();
+                let start = members.position_of_node(t.source).unwrap_or(0);
+                let mut next_source = t.source;
+                for step in 1..=n {
+                    let candidate = members.node((start + step) % n);
+                    if candidate != self.cfg.replica {
+                        next_source = candidate;
+                        break;
+                    }
+                }
                 self.counters.transfers_restarted += 1;
-                t.id = None;
+                t.source = next_source;
                 t.written = 0;
                 t.ahead.clear();
                 t.asked = None;
@@ -14167,11 +14193,10 @@ impl Replica {
             *sent = Some((lsn, total));
         }
         if total == 0 {
-            if lsn == self.snapshot {
-                // Gone from the store: replaced by a newer one, which the
-                // replica hears of next.
-                self.snapshot = 0;
-            }
+            // Do not clear `self.snapshot`: a read I/O failure on a snapshot
+            // file may be transient, and replaced or damaged snapshots are
+            // updated by `snapshot_saved`, `reset_snapshot`, or
+            // `need_snapshot`.
             self.send(to, Self::no_snapshot(lsn), out);
             return;
         }

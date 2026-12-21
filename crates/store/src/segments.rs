@@ -68,10 +68,12 @@ use zr_wal::batch::{
     BatchHeader, BatchMark, batch_header_hash_for, batch_records, check_replica_batch_mark,
     decode_replica_batch_header_mark,
 };
+#[cfg(any(test, feature = "simulator"))]
+use zr_wal::segments::scan_segment;
 use zr_wal::segments::{
     Anchor, Classed, HeaderCopy, Item, ItemKind, Layout, MIN_SEGMENT_UNITS, MIN_UNIT, Mark,
     ReplicaSegment, Scanned, Step, check_replica_frame_with_mark, class_log_with,
-    encode_replica_frame_with_mark, frame_fits, replica_frame_batch, scan_segment,
+    encode_replica_frame_with_mark, frame_fits, replica_frame_batch, scan_segment_lossy,
 };
 use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
@@ -2181,14 +2183,26 @@ impl SegmentStore {
         let mut drop_pool: Vec<(u64, bool)> = Vec::new();
         for &pseq in &pool_seqs {
             let duplicate = seqs.binary_search(&pseq).is_ok();
-            let mut file = log.open(&pool_file(pseq))?;
-            let len = file.len()?;
+            let opened = log.open(&pool_file(pseq)).and_then(|file| {
+                let len = file.len()?;
+                Ok((file, len))
+            });
+            let (mut file, len) = match opened {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    // Never truncate a `.rpool` sharing a sequence number with a
+                    // live `.rseg` in case both names refer to the same inode.
+                    drop_pool.push((pseq, !duplicate));
+                    continue;
+                }
+            };
             let eligible = !duplicate
                 && kept_pool.len() < config.reuse_segments
                 && len == shape.segment_bytes();
             if eligible {
                 file.sync()?;
-                if file_is_zero(&*file, len)? {
+                if matches!(file_is_zero(&*file, len), Ok(true)) {
                     kept_pool.push_back(pseq);
                     continue;
                 }
@@ -2216,7 +2230,7 @@ impl SegmentStore {
                     ))
                 }
             };
-            let scan = scan_segment(layout, n, seq, len, bodies_from, read)?;
+            let scan = scan_segment_lossy(layout, n, seq, len, bodies_from, read);
             match scan.header {
                 Some(h) if h.size != shape.segment_bytes() || h.cluster_id != shape.cluster_id => {
                     return Err(unsound(
@@ -2225,7 +2239,9 @@ impl SegmentStore {
                 }
                 None if !scan.blank && len >= unit as u64 => {
                     let mut head = vec![0u8; unit];
-                    if read_full(&*file, 0, &mut head)? && ReplicaSegment::foreign(&head, layout) {
+                    if matches!(read_full(&*file, 0, &mut head), Ok(true))
+                        && ReplicaSegment::foreign(&head, layout)
+                    {
                         return Err(unsound("a segment is of another log"));
                     }
                 }
@@ -2373,19 +2389,62 @@ impl SegmentStore {
         {
             let seq = scans[si].seq;
             let mut bytes = vec![0u8; (to - from) as usize * unit];
-            let file = log.open(&segment_file(seq))?;
-            if !read_full(&*file, shape.at(from), &mut bytes)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "a segment ended while it was read",
-                ));
+            match log.open(&segment_file(seq)) {
+                Ok(file) if matches!(read_full(&*file, shape.at(from), &mut bytes), Ok(true)) => {
+                    drop(file);
+                    ios.push(Io::Write {
+                        seq,
+                        at: from,
+                        bytes,
+                    });
+                }
+                Ok(file) => {
+                    let mut unit_buf = vec![0u8; unit];
+                    let mut run_start: Option<u32> = None;
+                    let mut run_bytes = Vec::new();
+                    for u in from..to {
+                        if matches!(read_full(&*file, shape.at(u), &mut unit_buf), Ok(true)) {
+                            if run_start.is_none() {
+                                run_start = Some(u);
+                            }
+                            run_bytes.extend_from_slice(&unit_buf);
+                        } else {
+                            if let Some(start) = run_start.take() {
+                                ios.push(Io::Write {
+                                    seq,
+                                    at: start,
+                                    bytes: std::mem::take(&mut run_bytes),
+                                });
+                            }
+                            for kept in &mut classed.batches {
+                                if kept.seg == si
+                                    && kept.at <= u
+                                    && u < kept.at.saturating_add(kept.units.max(1))
+                                {
+                                    kept.intact = false;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(start) = run_start.take() {
+                        ios.push(Io::Write {
+                            seq,
+                            at: start,
+                            bytes: run_bytes,
+                        });
+                    }
+                }
+                Err(_) => {
+                    for kept in &mut classed.batches {
+                        if kept.seg == si
+                            && kept.at < to
+                            && kept.at.saturating_add(kept.units.max(1)) > from
+                        {
+                            kept.intact = false;
+                        }
+                    }
+                }
             }
-            drop(file);
-            ios.push(Io::Write {
-                seq,
-                at: from,
-                bytes,
-            });
         }
         let mut gone = vec![false; scans.len()];
         let mut heads: BTreeMap<usize, u64> = BTreeMap::new();
@@ -2751,14 +2810,15 @@ impl SegmentStore {
         {
             match self.disk.park.open(&batch_file(first)) {
                 Ok(file) => {
-                    let bytes = read_all(&*file)?;
-                    let frame = frame_of(&bytes);
-                    return Ok(parse_incarnation_batch_body(frame)
-                        .ok()
-                        .map(|(_, _, body)| body));
+                    if let Ok(bytes) = read_all(&*file) {
+                        let frame = frame_of(&bytes);
+                        return Ok(parse_incarnation_batch_body(frame)
+                            .ok()
+                            .map(|(_, _, body)| body));
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                Err(_) => {}
             }
         }
         let Some((si, bi)) = found else {
@@ -2768,11 +2828,12 @@ impl SegmentStore {
         let batch = self.segs[si].batches[bi];
         let file = match self.disk.dir.open(&segment_file(self.segs[si].seq)) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+            Err(_) => return Ok(None),
         };
         let mut frame = vec![0u8; batch.units as usize * shape.unit()];
-        if frame.is_empty() || !read_full(&*file, shape.at(batch.at), &mut frame)? {
+        if frame.is_empty()
+            || !matches!(read_full(&*file, shape.at(batch.at), &mut frame), Ok(true))
+        {
             return Ok(None);
         }
         let Some(raw) = replica_frame_batch(&frame, shape.layout) else {
@@ -4300,7 +4361,20 @@ impl SegmentStore {
         let Some(header) = parked.header else {
             return Ok(false);
         };
-        let raw = read_all(&*self.disk.park.open(&batch_file(first))?)?;
+        let raw = match self
+            .disk
+            .park
+            .open(&batch_file(first))
+            .and_then(|file| read_all(&*file))
+        {
+            Ok(raw) => raw,
+            Err(_) => {
+                if let Some(entry) = self.park.entries.get_mut(&first) {
+                    entry.intact = false;
+                }
+                return Ok(false);
+            }
+        };
         let frame = frame_of(&raw);
         if check_replica_batch_mark(frame).ok() != Some((header, parked.mark)) {
             return Err(unsound("a parked batch failed its checks during un-park"));
@@ -4802,9 +4876,24 @@ impl SegmentStore {
         };
         let sector = park::entry_sector(Some(&header), batch.mark);
         let shape = self.disk.shape;
-        let file = self.disk.dir.open(&segment_file(seq))?;
+        let file = match self.disk.dir.open(&segment_file(seq)) {
+            Ok(file) => file,
+            Err(_) => {
+                return Ok((
+                    sector,
+                    Bytes::new(),
+                    park::Parked {
+                        header: Some(header),
+                        mark: batch.mark,
+                        intact: false,
+                        bytes: SECTOR as u64,
+                        since,
+                    },
+                ));
+            }
+        };
         let mut raw = vec![0u8; batch.units as usize * shape.unit()];
-        if !raw.is_empty() && read_full(&*file, shape.at(batch.at), &mut raw)? {
+        if !raw.is_empty() && matches!(read_full(&*file, shape.at(batch.at), &mut raw), Ok(true)) {
             let extracted = replica_frame_batch(&raw, shape.layout);
             if let Some(frame) = extracted {
                 if check_replica_batch_mark(&frame).is_ok_and(|p| p == (header, batch.mark)) {
@@ -6338,8 +6427,11 @@ impl SegmentStore {
         let shape = self.disk.shape;
         let layout = shape.layout;
         let mut bytes = vec![0u8; shape.unit()];
-        let file = self.disk.file(seq)?;
-        if !read_full(&**file, shape.at(unit), &mut bytes)? {
+        let file = match self.disk.file(seq) {
+            Ok(file) => file,
+            Err(_) => return Ok(false),
+        };
+        if !matches!(read_full(&**file, shape.at(unit), &mut bytes), Ok(true)) {
             return Ok(false);
         }
         Ok(Mark::decode(&bytes, layout, seq, shape.at(unit)).is_some()
@@ -6748,13 +6840,14 @@ impl SegmentStore {
                     self.sending = None;
                     let file = match dir.open(&FileSnapshotStore::file_name(Lsn(*lsn))) {
                         Ok(file) => file,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(none)),
-                        Err(e) => return Err(e),
+                        Err(_) => return Ok(Some(none)),
                     };
-                    // A damaged snapshot is not sent: the peer would find
-                    // it damaged and ask for it again, and again.
-                    let total = file.len()?;
-                    if !crate::snapshot::check_file(&*file, *lsn, total)? {
+                    // A damaged or unreadable snapshot is not sent: the peer
+                    // would find it damaged and ask for it again, and again.
+                    let Ok(total) = file.len() else {
+                        return Ok(Some(none));
+                    };
+                    if !matches!(crate::snapshot::check_file(&*file, *lsn, total), Ok(true)) {
                         return Ok(Some(none));
                     }
                     self.sending = Some((*lsn, file));
@@ -6762,10 +6855,14 @@ impl SegmentStore {
                 let Some((_, file)) = &self.sending else {
                     return Ok(Some(none));
                 };
-                let total = file.len()?;
+                let Ok(total) = file.len() else {
+                    self.sending = None;
+                    return Ok(Some(none));
+                };
                 let n = total.saturating_sub(*offset).min(*len as u64) as usize;
                 let mut bytes = vec![0u8; n];
-                if !read_full(&**file, *offset, &mut bytes)? {
+                if !matches!(read_full(&**file, *offset, &mut bytes), Ok(true)) {
+                    self.sending = None;
                     return Ok(Some(none));
                 }
                 self.stats.chunks_read += 1;
@@ -6854,12 +6951,20 @@ impl SegmentStore {
         {
             match self.disk.park.open(&batch_file(first)) {
                 Ok(file) => {
-                    let bytes = read_all(&*file)?;
-                    let frame = Bytes::copy_from_slice(frame_of(&bytes));
-                    return Ok(DiskDone::Read(Some(frame)));
+                    if let Ok(bytes) = read_all(&*file) {
+                        let frame = Bytes::copy_from_slice(frame_of(&bytes));
+                        return Ok(DiskDone::Read(Some(frame)));
+                    }
+                    if found.is_none() {
+                        return Ok(DiskDone::Read(Some(Bytes::new())));
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                Err(_) => {
+                    if found.is_none() {
+                        return Ok(DiskDone::Read(Some(Bytes::new())));
+                    }
+                }
             }
         }
         let Some((si, bi)) = found else {
@@ -6874,10 +6979,12 @@ impl SegmentStore {
         let file = match self.disk.dir.open(&segment_file(self.segs[si].seq)) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DiskDone::Read(None)),
-            Err(e) => return Err(e),
+            Err(_) => return Ok(DiskDone::Read(Some(Bytes::new()))),
         };
         let mut frame = vec![0u8; batch.units as usize * shape.unit()];
-        if frame.is_empty() || !read_full(&*file, shape.at(batch.at), &mut frame)? {
+        if frame.is_empty()
+            || !matches!(read_full(&*file, shape.at(batch.at), &mut frame), Ok(true))
+        {
             return Ok(DiskDone::Read(Some(Bytes::new())));
         }
         let names = |b: &Vec<u8>| {
@@ -6900,6 +7007,8 @@ enum Got {
     Bad(u64, &'static str),
 }
 
+type CurrentSegment = (Arc<SegIndex>, Option<Box<dyn File>>);
+
 /// A reader of the log a [`SegmentStore`] keeps, read as it is on disk
 /// now.
 ///
@@ -6917,8 +7026,8 @@ enum Got {
 /// [`LogError::Corrupt`], once it has looked at the list of segments again.
 pub struct SegmentReader {
     shared: Arc<Shared>,
-    /// The segment it is in: its index and its file.
-    cur: Option<(Arc<SegIndex>, Box<dyn File>)>,
+    /// The segment it is in: its index and its file (`None` when open failed).
+    cur: Option<CurrentSegment>,
     /// The first and last positions of the batch read last from `cur`.
     seen: Option<(u64, u64)>,
     frame: Vec<u8>,
@@ -6945,10 +7054,10 @@ impl SegmentReader {
         self.cur = None;
         if let Some(index) = found {
             match self.shared.dir.open(&segment_file(index.seq)) {
-                Ok(file) => self.cur = Some((index, file)),
+                Ok(file) => self.cur = Some((index, Some(file))),
                 // Removed between the lookup and the open.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                Err(_) => self.cur = Some((index, None)),
             }
         }
         Ok(true)
@@ -6973,10 +7082,15 @@ impl SegmentReader {
         if slot.units == 0 {
             return Ok(Got::Bad(slot.first, "its header is lost"));
         }
+        let Some(file) = file else {
+            return Ok(Got::Bad(slot.first, "its segment cannot be opened"));
+        };
         self.frame.resize(slot.units as usize * layout.unit(), 0);
         let offset = u64::from(slot.at) * layout.unit() as u64;
-        if !read_full(&**file, offset, &mut self.frame)? {
-            return Ok(Got::Bad(slot.first, "its segment ends before it does"));
+        match read_full(&**file, offset, &mut self.frame) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Got::Bad(slot.first, "its segment ends before it does")),
+            Err(_) => return Ok(Got::Bad(slot.first, "its segment cannot be read")),
         }
         match check_replica_frame_with_mark(&self.frame, layout) {
             Some((header, _)) if header.first.0 == slot.first => {
@@ -7007,9 +7121,12 @@ impl SegmentReader {
             Ok(file) => file,
             // Gone since the view was given.
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Got::Nothing),
-            Err(e) => return Err(e),
+            Err(_) => return Ok(Got::Bad(first, "cannot be opened in the park")),
         };
-        let bytes = read_all(&*file)?;
+        let bytes = match read_all(&*file) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(Got::Bad(first, "cannot be read in the park")),
+        };
         let frame = frame_of(&bytes);
         match check_replica_batch_mark(frame) {
             Ok((header, _)) if header.first.0 == first => {
@@ -7476,13 +7593,19 @@ pub fn verify_segments(
     if !seqs.is_empty() {
         let mut layout: Option<(Layout, u32, u64)> = None;
         for (seq, name) in &seqs {
-            let file = dir.open(name)?;
-            let len = file.len()?;
+            let Ok(file) = dir.open(name) else {
+                continue;
+            };
+            let Ok(len) = file.len() else {
+                continue;
+            };
             if len < 64 {
                 continue;
             }
             let mut head = [0u8; 64];
-            if !crate::util::read_full(&*file, 0, &mut head)? || head.iter().all(|&b| b == 0) {
+            if !matches!(crate::util::read_full(&*file, 0, &mut head), Ok(true))
+                || head.iter().all(|&b| b == 0)
+            {
                 continue;
             }
             let unit = u32::from_le_bytes([head[56], head[57], head[58], head[59]]);
@@ -7490,7 +7613,7 @@ pub fn verify_segments(
                 continue;
             }
             let mut first_unit = vec![0u8; unit as usize];
-            if !crate::util::read_full(&*file, 0, &mut first_unit)? {
+            if !matches!(crate::util::read_full(&*file, 0, &mut first_unit), Ok(true)) {
                 continue;
             }
             if let Some((seg_hdr, u, secret)) = ReplicaSegment::inspect(&first_unit)
@@ -7522,8 +7645,30 @@ pub fn verify_segments(
             let mut prev_seq: Option<u64> = None;
             for (seq, name) in &seqs {
                 let seq = *seq;
-                let file = dir.open(name)?;
-                let len = file.len()?;
+                let file = match dir.open(name) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        report.files_checked += 1;
+                        report.findings.push(StoreFinding::new(
+                            name,
+                            0,
+                            format!("failed to open replica segment: {e}"),
+                        ));
+                        continue;
+                    }
+                };
+                let len = match file.len() {
+                    Ok(len) => len,
+                    Err(e) => {
+                        report.files_checked += 1;
+                        report.findings.push(StoreFinding::new(
+                            name,
+                            0,
+                            format!("failed to stat replica segment: {e}"),
+                        ));
+                        continue;
+                    }
+                };
                 report.files_checked += 1;
                 report.bytes_checked = report.bytes_checked.saturating_add(len);
                 if len > seg_bytes {
@@ -7535,13 +7680,20 @@ pub fn verify_segments(
                     continue;
                 }
                 let mut short_read: Option<u64> = None;
-                let scanned = scan_segment(layout, seg_units, seq, len, 0, |at, dst| {
-                    if !crate::util::read_full(&*file, at, dst)? {
-                        short_read.get_or_insert(at);
-                        dst.fill(0);
+                let mut read_errors: Vec<(u64, String)> = Vec::new();
+                let scanned = scan_segment_lossy(layout, seg_units, seq, len, 0, |at, dst| {
+                    match crate::util::read_full(&*file, at, dst) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => {
+                            short_read.get_or_insert(at);
+                            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"))
+                        }
+                        Err(e) => {
+                            read_errors.push((at, e.to_string()));
+                            Err(e)
+                        }
                     }
-                    Ok::<(), io::Error>(())
-                })?;
+                });
                 if let Some(at) = short_read {
                     report.findings.push(StoreFinding::new(
                         name,
@@ -7550,10 +7702,19 @@ pub fn verify_segments(
                     ));
                     continue;
                 }
-                if scanned.is_zero() {
+                let header_unreadable = read_errors.iter().any(|(at, _)| *at == 0);
+                for (at, err) in &read_errors {
+                    report.findings.push(StoreFinding::new(
+                        name,
+                        *at,
+                        format!("failed to read replica segment at offset {at}: {err}"),
+                    ));
+                }
+                if scanned.is_zero() && read_errors.is_empty() {
                     continue;
                 }
                 match scanned.header {
+                    None if header_unreadable => {}
                     None => {
                         report.findings.push(StoreFinding::new(
                             name,
@@ -7649,11 +7810,13 @@ pub fn verify_segments(
                             }
                         }
                         ItemKind::Other => {
-                            report.findings.push(StoreFinding::new(
-                                name,
-                                offset,
-                                format!("unsealed non-zero unit at offset {offset}"),
-                            ));
+                            if !read_errors.iter().any(|(at, _)| *at == offset) {
+                                report.findings.push(StoreFinding::new(
+                                    name,
+                                    offset,
+                                    format!("unsealed non-zero unit at offset {offset}"),
+                                ));
+                            }
                         }
                     }
                 }
@@ -7661,18 +7824,51 @@ pub fn verify_segments(
         } else {
             let mut buf = vec![0u8; 64 * 1024];
             for (_, name) in &seqs {
-                let file = dir.open(name)?;
-                let len = file.len()?;
+                let file = match dir.open(name) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        report.findings.push(StoreFinding::new(
+                            name,
+                            0,
+                            format!("failed to open replica segment: {e}"),
+                        ));
+                        report.files_checked += 1;
+                        continue;
+                    }
+                };
+                let len = match file.len() {
+                    Ok(len) => len,
+                    Err(e) => {
+                        report.findings.push(StoreFinding::new(
+                            name,
+                            0,
+                            format!("failed to stat replica segment: {e}"),
+                        ));
+                        report.files_checked += 1;
+                        continue;
+                    }
+                };
                 let mut at = 0u64;
                 while at < len {
                     let want = (len - at).min(buf.len() as u64) as usize;
-                    if !crate::util::read_full(&*file, at, &mut buf[..want])? {
-                        report.findings.push(StoreFinding::new(
-                            name,
-                            at,
-                            format!("replica segment ended unexpectedly at offset {at}"),
-                        ));
-                        break;
+                    match crate::util::read_full(&*file, at, &mut buf[..want]) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            report.findings.push(StoreFinding::new(
+                                name,
+                                at,
+                                format!("replica segment ended unexpectedly at offset {at}"),
+                            ));
+                            break;
+                        }
+                        Err(e) => {
+                            report.findings.push(StoreFinding::new(
+                                name,
+                                at,
+                                format!("failed to read replica segment at offset {at}: {e}"),
+                            ));
+                            break;
+                        }
                     }
                     report.bytes_checked = report.bytes_checked.saturating_add(want as u64);
                     if let Some(pos) = buf[..want].iter().position(|&b| b != 0) {
@@ -7691,8 +7887,30 @@ pub fn verify_segments(
     }
 
     // Verify `park/` subdirectory strictly read-only when present.
-    if let Some(park_dir) = dir.open_subdir(park::PARK)? {
-        let mut entries = park_dir.list()?;
+    let park_dir = match dir.open_subdir(park::PARK) {
+        Ok(park_dir) => park_dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            report.findings.push(StoreFinding::new(
+                park::PARK,
+                0,
+                format!("failed to open park directory: {e}"),
+            ));
+            None
+        }
+    };
+    if let Some(park_dir) = park_dir {
+        let mut entries = match park_dir.list() {
+            Ok(entries) => entries,
+            Err(e) => {
+                report.findings.push(StoreFinding::new(
+                    park::PARK,
+                    0,
+                    format!("failed to list park directory: {e}"),
+                ));
+                Vec::new()
+            }
+        };
         entries.sort_unstable();
         let mut buf = vec![0u8; 64 * 1024];
         for name in &entries {
@@ -7729,14 +7947,29 @@ pub fn verify_segments(
                     ));
                     continue;
                 }
-                let file = park_dir.open(name)?;
+                let file = match park_dir.open(name) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        report.files_checked += 1;
+                        report.findings.push(StoreFinding::new(
+                            rel,
+                            0,
+                            format!("failed to open parked batch file: {e}"),
+                        ));
+                        continue;
+                    }
+                };
                 report.files_checked += 1;
-                match crate::batches::verify_one_batch_file(
+                let checked = match crate::batches::verify_one_batch_file(
                     &*file,
                     first,
                     &mut buf,
                     &mut report.bytes_checked,
-                )? {
+                ) {
+                    Ok(checked) => checked,
+                    Err(e) => Err((0, format!("failed to read parked batch file: {e}"))),
+                };
+                match checked {
                     Ok((h, mark)) => {
                         let Some(last) = h
                             .count

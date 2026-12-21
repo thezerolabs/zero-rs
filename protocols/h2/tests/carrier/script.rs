@@ -53,6 +53,8 @@ pub struct Script {
     pub at_tick: Vec<HttpOut>,
     /// The stream of every head looked at.
     pub heads: Vec<u64>,
+    /// The stream of every request checked via `holding_body`.
+    pub holding_bodies: Vec<u64>,
     /// For each request handed over with the charge that holds its body:
     /// what the charge held, and what the budget had charged, then.
     pub handed: Vec<(usize, usize)>,
@@ -87,6 +89,7 @@ impl Script {
             timer: None,
             at_tick: Vec::new(),
             heads: Vec::new(),
+            holding_bodies: Vec::new(),
             handed: Vec::new(),
             held: HashSet::new(),
         }
@@ -148,6 +151,17 @@ impl HttpHandler for Script {
     ) -> Option<HttpResponse> {
         self.heads.push(stream);
         turned_down(head).then(who_are_you)
+    }
+
+    fn holding_body(
+        &mut self,
+        stream: u64,
+        head: &HttpRequest,
+        _: &mut dyn Dispatch,
+    ) -> Option<HttpResponse> {
+        self.holding_bodies.push(stream);
+        (head.path_str() == "/deny-body" && head.headers.get("authorization").is_none())
+            .then(who_are_you)
     }
 
     fn body_limit(&self, _stream: u64, head: &HttpRequest) -> usize {

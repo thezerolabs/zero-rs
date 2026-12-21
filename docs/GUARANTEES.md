@@ -628,6 +628,15 @@ runs one node, as before, and nothing in this section applies to it.
 - **A faulty batch is repaired with a copy from a peer,** kept only if its
   chain hash matches the one known for it: from the batch after it, from the
   superblock's commit point, or from the primary's headers (D316).
+- **A read I/O error on replica data is isolated as faulty or damaged, never
+  fatal** (`#327`, D801). A read I/O error on a replica's batch file, segment
+  unit, or parked copy (at start or while running) is reported as faulty or
+  answered as damaged rather than stopping the store, so peer repair proceeds.
+  A snapshot read I/O error does not stop the store or permanently clear its
+  advertised snapshot, and the lagging peer rotates to other peers when a
+  source replies `no_snapshot`. A partition whose store cannot be opened at
+  startup (for example, an unreadable `doubt.mark`) is isolated to
+  `Health::stopped` while healthy sibling partitions start and serve.
 - **Nothing is truncated without proof that it was never committed.** A
   replica truncates its log only at a batch shown to differ from the
   primary's, and never at or below its commit point. A committed batch

@@ -44,9 +44,14 @@ times: see [below](#a-durable-log-synced-with-fdatasync).
 - **network**: clients of the native protocol over loopback TCP, each with
   one command on its way, against a server with one edge thread, or four.
   Since 0.2.0, `--depth N` keeps N commands on each client's way, and
-  `--batch N` sends them N to a frame (D267).
+  `--batch N` sends them N to a frame (D267). With `--rate R`, runs in
+  open-loop mode sending on a fixed schedule regardless of replies: latency
+  is measured from each command's scheduled `due` time, with accepted-only
+  percentiles reported alongside refused, unanswered, and unsent counts.
 - **HTTP/3**: HTTP/3 clients over loopback UDP, each with one request on its
-  way, against a server with one edge thread, or four.
+  way, against a server with one edge thread, or four. With `--rate R`, runs
+  in open-loop mode from scheduled `due` time, reporting accepted-only
+  percentiles plus refused, unanswered, and unsent counts.
 - **allocations**: heap allocations per command, on every thread, while one
   caller keeps 64 commands on their way. In 0.2.0 the count included the
   caller's own: the key it formatted for each command. Since then the
@@ -55,7 +60,18 @@ times: see [below](#a-durable-log-synced-with-fdatasync).
 - **cluster** (since 0.2.0): a group of three replicas in one process,
   talking over loopback TCP, with 4 partitions. `--threads` callers keep
   `--depth` commands each on their way; with `--dir`, each replica keeps
-  its log on disk.
+  its log on disk. With `--rate R`, runs in open-loop mode (2 sender threads
+  by default) from scheduled `due` time, reporting accepted-only percentiles
+  plus refused, unanswered, and unsent counts.
+
+**Coordinated omission:** Closed-loop runs pause new sends while existing
+commands wait on a stall, so their latency percentiles describe only the
+bounded commands already in flight during the stall and exclude commands an
+open stream at the same offered rate would have queued behind it. At high
+in-flight depth, mean closed-loop latency is fixed by Little's law
+(`in_flight / rate`), not by service tail latency. Use `--rate R` open-loop
+runs (measured from scheduled `due` time) to capture stall-induced queueing
+delay.
 
 Latency in current `zr-bench` (since commit `49e76129`, 2 December 2026,
 recorded in [0.3.0](#030)) runs from the moment a command is submitted (before
@@ -73,6 +89,137 @@ is printed with `[not comparable]`. Prior to `0.4.1`, `zr-bench` counted
 refused replies in "commands/s" and folded them into the latency histogram, so
 historical rows below with non-zero refusals are not comparable with
 accepted-only runs.
+
+## Open-loop network, HTTP/3, group, and blob-sync (0.4.1)
+
+Measured on **20 December 2026** on a **shared Linux 6.8 KVM guest (12 vCPU,
+47 GiB RAM, ext4 on QEMU virtual SSD with write-back cache, not power-loss
+safe; `ulimit -S -n 524288`, `ZR_BENCH_STORE=segments`, commit `aa209d6d` +
+Batch 6)**. Host `uptime` one-minute load averages ranged from `0.43` at the
+start of the session to `8.56` during the separate-process run. As on earlier
+shared-VPS runs, `fdatasync` on a virtual disk with a write-back cache is not
+power-loss safe. Open-loop rows measure latency from each command's scheduled
+`due` time (accepted-only percentiles; rows with refused replies are marked
+`[not comparable]`).
+
+### Blob name-list sync (`zr-bench blob-sync`, `#254`, D800)
+
+| blobs | wall time | ns/blob | `List` pages | `Dir::list()` calls (shard / root) | `whole` |
+|--:|--:|--:|--:|---|---|
+| `1,000,000` | `2,400.124 ms` | `2,400.1` | `7,811` | `256` (`256` / `0`) | `true` |
+| `10,000,000` | `27,676.825 ms` | `2,767.7` | `78,123` | `256` (`256` / `0`) | `true` |
+
+The per-blob cost ratio over a `10×` scale increase is `1.15×`, confirming
+linear `O(N)` scaling with constant `256` shard `Dir::list()` calls and `0`
+root listings.
+
+### Native network (`memory`, 4 partitions, 10,000 keys, 5 s)
+
+Host one-minute load: `0.43` (closed-loop reference), `4.85` (open-loop).
+
+*Closed-loop reference — note: closed-loop percentiles exclude commands a stall
+would have delayed:*
+
+| clients / shape | cmds | rate | failed | p50 | p99 | p99.9 | max |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| `1 client, d1` | `2,657` | `530/s` | `0` | `966.7 µs` | `17.30 ms` | `37.75 ms` | `79.85 ms` |
+| `16 clients, d1` | `31,277` | `6,240/s` | `0` | `1.31 ms` | `20.97 ms` | `79.69 ms` | `150.12 ms` |
+| `1 client, d64b64` | `108,032` | `21,598/s` | `0` | `1.28 ms` | `18.87 ms` | `71.30 ms` | `74.38 ms` |
+| `16 clients, d64b64` | `467,840` | `93,496/s` | `0` | `4.33 ms` | `67.11 ms` | `115.34 ms` | `138.91 ms` |
+
+*Open-loop `--clients 16` (`16 clients` phase; latency from due time; `0`
+unanswered, `0` unsent):*
+
+| target rate / shape | cmds | rate | failed | p50 | p99 | p99.9 | max | 1-client phase |
+|---|--:|--:|--:|--:|--:|--:|--:|---|
+| `1,500/s` (d1) | `7,500` | `1,470/s` | `0` | `20.97 ms` | `184.55 ms` | `260.05 ms` | `307.16 ms` | `1,500/s`, p50 `4.72 ms`, p99 `42.99 ms`, p99.9 `58.72 ms` |
+| `3,000/s` (d1) | `15,000` | `2,992/s` | `0` | `12.85 ms` | `130.02 ms` | `184.55 ms` | `221.29 ms` | `2,995/s`, p50 `5.24 ms`, p99 `163.58 ms`, p99.9 `218.10 ms` |
+| `4,500/s` (d1) | `22,500` | `4,489/s` | `0` | `13.11 ms` | `163.58 ms` | `218.10 ms` | `245.06 ms` | `4,500/s`, p50 `3.60 ms`, p99 `47.19 ms`, p99.9 `66.06 ms` |
+| `25,000/s` (b64) | `125,000` | `24,967/s` | `0` | `18.35 ms` | `603.98 ms` | `671.09 ms` | `710.50 ms` | `24,994/s`, p50 `4.33 ms`, p99 `138.41 ms`, p99.9 `159.38 ms` |
+| `50,000/s` (b64) | `250,000` | `49,821/s` | `0` | `10.49 ms` | `121.63 ms` | `226.49 ms` | `292.52 ms` | `49,959/s`, p50 `10.22 ms`, p99 `327.16 ms`, p99.9 `352.32 ms` |
+| `70,000/s` (b64) | `350,000` | `68,884/s` | `0` | `31.98 ms` | `419.43 ms` | `461.37 ms` | `497.54 ms` | `62,631/s`, p50 `13.37 ms`, p99 `528.48 ms`, p99.9 `587.20 ms` |
+
+### HTTP/3 (`memory`, 4 partitions, 10,000 keys, 5 s)
+
+Host one-minute load: `0.43` (closed-loop reference), `4.85` (open-loop).
+
+*Closed-loop reference — note: closed-loop percentiles exclude commands a stall
+would have delayed:*
+
+| clients | cmds | rate | failed | p50 | p99 | p99.9 | max |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| `1 client` | `3,023` | `605/s` | `0` | `917.5 µs` | `13.89 ms` | `38.80 ms` | `83.27 ms` |
+| `16 clients` | `6,389` | `1,272/s` | `0` | `7.34 ms` | `83.89 ms` | `184.55 ms` | `209.22 ms` |
+
+*Open-loop (`16 clients` phase; latency from due time; `0` failed, `0`
+unanswered, `0` unsent):*
+
+| target rate | cmds | rate | p50 | p99 | p99.9 | max | 1-client phase |
+|---|--:|--:|--:|--:|--:|--:|---|
+| `300/s` | `1,500` | `300/s` | `21.50 ms` | `201.33 ms` | `285.21 ms` | `285.45 ms` | p50 `3.47 ms`, p99 `61.87 ms`, p99.9 `71.30 ms` |
+| `600/s` | `3,000` | `600/s` | `31.46 ms` | `264.24 ms` | `301.99 ms` | `310.36 ms` | p50 `4.00 ms`, p99 `83.89 ms`, p99.9 `111.15 ms` |
+| `900/s` | `4,500` | `891/s` | `27.26 ms` | `209.72 ms` | `335.54 ms` | `370.33 ms` | p50 `4.72 ms`, p99 `69.21 ms`, p99.9 `85.98 ms` |
+
+### 3-node in-process replication group (`zr-bench cluster`, `ZR_BENCH_STORE=segments`, 4 partitions, plain TCP peer links, 10,000 keys, 5 s)
+
+Host one-minute load: `0.43` (closed-loop reference), `5.22` (open-loop).
+Open-loop uses 2 sender threads. For `--sync full`, `fdatasync` /
+write-and-sync ran on `io_uring` against the virtual disk with write-back
+cache (not power-loss safe).
+
+*Closed-loop reference — note: closed-loop percentiles exclude commands a stall
+would have delayed:*
+
+| mode | shape | rate | p50 | p99 | p99.9 |
+|---|---|--:|--:|--:|--:|
+| default (no `--sync full`) | `16 × 1,024` | `432,783/s` | `22.02 ms` | `230.69 ms` | `402.65 ms` |
+| default (no `--sync full`) | `1 × 1` | `146/s` | `2.69 ms` | `67.11 ms` | `142.49 ms` |
+| `--sync full` (`io_uring`) | `16 × 1,024` | `326,444/s` | `35.65 ms` | `188.74 ms` | `327.16 ms` |
+| `--sync full` (`io_uring`) | `1 × 1` | `107/s` | `3.08 ms` | `73.40 ms` | `149.47 ms` |
+
+*Open-loop (latency from due time; `0` unanswered, `0` unsent):*
+
+| mode | target rate | cmds / acked | rate | failed / refused | p50 | p99 | p99.9 | max |
+|---|--:|--:|--:|---|--:|--:|--:|--:|
+| default | `100,000/s` | `500,000` | `99,584/s` | `0` | `25.69 ms` | `419.43 ms` | `469.76 ms` | `482.17 ms` |
+| default | `200,000/s` | `980,166` acked | `190,111/s` | `19,834` `Overloaded` refused `[not comparable]` | `637.53 ms` | `2,483.03 ms` | `2,595.79 ms` | `2,595.79 ms` |
+| default | `320,000/s` | `1,600,000` | `317,662/s` | `0` | `38.80 ms` | `671.09 ms` | `788.53 ms` | `824.15 ms` |
+| `--sync full` | `80,000/s` | `400,000` | `79,132/s` | `0` | `12.58 ms` | `205.52 ms` | `268.44 ms` | `284.21 ms` |
+| `--sync full` | `160,000/s` | `800,000` | `159,770/s` | `0` | `13.37 ms` | `130.02 ms` | `176.16 ms` | `192.48 ms` |
+| `--sync full` | `240,000/s` | `1,200,000` | `239,267/s` | `0` | `20.45 ms` | `570.43 ms` | `637.53 ms` | `642.29 ms` |
+
+### 3-node separate-process group (`zr-bench drive`, 3 `zr-bench node` processes, `ZR_BENCH_STORE=segments`, `--sync full`, 4 partitions, 16 threads, 10,000 keys, 5 s)
+
+Host one-minute load: `8.56` (`fdatasync` on virtual disk with write-back
+cache, not power-loss safe).
+
+*Closed-loop reference — note: closed-loop percentiles exclude commands a stall
+would have delayed:*
+
+| shape | cmds | rate | failed | p50 | p99 | p99.9 | max |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| `16 × 256` | `165,905` | `31,430/s` | `0` | `117.44 ms` | `352.32 ms` | `360.71 ms` | `377.23 ms` |
+| `1 × 1` | `118` | `23/s` | `0` | `27.79 ms` | `171.97 ms` | `339.25 ms` | `339.25 ms` |
+
+*Open-loop (latency from due time; `0` failed, `0` unanswered, `0` unsent):*
+
+| target rate | cmds | rate | p50 | p99 | p99.9 | max |
+|---|--:|--:|--:|--:|--:|--:|
+| `20,000/s` | `100,000` | `19,616/s` | `77.59 ms` | `285.21 ms` | `335.54 ms` | `397.56 ms` |
+| `40,000/s` | `200,000` | `39,492/s` | `77.59 ms` | `318.77 ms` | `385.88 ms` | `412.82 ms` |
+| `60,000/s` | `300,000` | `59,593/s` | `106.95 ms` | `419.43 ms` | `478.15 ms` | `511.34 ms` |
+
+### 3-node quorum compare writer (`zr-bench compare --level quorum`, 1 partition, 1 writer key, 100 B payload, `sync=full` on `io_uring`, `batches` store, 5 s after 1 s warm-up, grace 10 s)
+
+Host one-minute load: `5.22`. Note: `compare` printed the `batches` store path;
+virtual disk with write-back cache, not power-loss safe. Latency is measured
+from scheduled due time.
+
+| target rate | acked | refused | unanswered | unsent | `behind_max` | p50 | p99 | p99.9 | max |
+|---|--:|---|--:|--:|--:|--:|--:|--:|--:|
+| `15,000/s` | `75,000` | `0` | `0` | `0` | `48.50 ms` | `31.98 ms` | `239.08 ms` | `276.82 ms` | `278.52 ms` |
+| `30,000/s` | `150,000` | `0` | `0` | `0` | `25.21 ms` | `27.26 ms` | `188.74 ms` | `222.30 ms` | `223.79 ms` |
+| `45,000/s` | `217,552` | `7,448` `Overloaded` `[not comparable]` | `0` | `0` | `37.08 ms` | `33.55 ms` | `620.76 ms` | `654.31 ms` | `656.49 ms` |
 
 ## 0.3.0
 
@@ -150,7 +297,9 @@ batches), and post-release logs, though above zero per command:
 
 Four alternating rounds on the shared KVM VPS with the virtual SSD (batch `20`,
 1-min load `6.02 → 9.26`, range `5.83–11.44`). Medians and min–max ranges
-across the 4 rounds:
+across the 4 rounds. *Note: closed-loop rows (`closed`, `network`) pause sends
+during stalls, so their percentiles exclude commands a stall would have
+delayed:*
 
 | case | 0.2.0 (`975ab37`) throughput (med, range) | 0.3.0 (`d7934849`) throughput (med, range) | 0.2.0 p50 / p99 (med) | 0.3.0 p50 / p99 (med) |
 |---|--:|--:|--:|--:|
@@ -189,7 +338,8 @@ Four alternating rounds comparing `--profile frugal` against `--profile
 latency --pin-from 0` (and `--direct-io on` with `--sync full`) on the shared
 KVM VPS (batch `21`, 1-min load `7.47 → 9.61`, range `7.47–13.32`). `lock_memory`
 was refused in every latency run under the `6,166,320 KiB` `RLIMIT_MEMLOCK`
-cap, and cores were **not** isolated from other workloads.
+cap, and cores were **not** isolated from other workloads. *Note: closed-loop
+rows (`closed`) exclude commands a stall would have delayed:*
 
 | case (4 rounds each) | `frugal` med throughput (range) | `latency --pin-from 0` med throughput (range) | `frugal` p50 / p99 (med) | `latency` p50 / p99 (med) | notes |
 |---|--:|--:|--:|--:|---|
@@ -215,7 +365,8 @@ cap, and cores were **not** isolated from other workloads.
 ### Network variants and `tenant` (`d7934849`)
 
 Four alternating rounds per arm on the shared KVM VPS (batch `21`, 4 edges,
-1 and 16 clients, in memory; plus 2 rounds of `tenant` with a 36 B tenant ID):
+1 and 16 clients, in memory; plus 2 rounds of `tenant` with a 36 B tenant ID).
+*Note: closed-loop percentiles exclude commands a stall would have delayed:*
 
 | workload & arm | 1 client med throughput (p50 / p99) | 16 clients med throughput (p50 / p99) | 16c server CPU (µs/cmd, range) |
 |---|--:|--:|--:|
@@ -247,7 +398,8 @@ Three replicas in one process over loopback TCP, 4 partitions (batch `22`,
 1-min load `7.48 → 13.29`, range `7.48–22.79`, virtual SSD; plus the 60 s
 1-partition run in batch `30` and link/log tests in batch `24`).
 
-**In-memory plain and TLS (4 alternating rounds each):**
+**In-memory plain and TLS (4 alternating rounds each; *closed-loop percentiles
+exclude commands a stall would have delayed*):**
 
 | mode | `d8022b2f` 16×1024 med (range) | `d7934849` 16×1024 med (range) | `d8022b2f` 1×1 med (p50) | `d7934849` 1×1 med (p50) | direct sends / coalesced reader wakes (`d7934849`) |
 |---|--:|--:|--:|--:|---|
@@ -264,7 +416,7 @@ Three replicas in one process over loopback TCP, 4 partitions (batch `22`,
   versus `3,047` and `3,314` ticks (`1.52–1.66` cores) at `d8022b2f` (~6.6%
   higher).
 
-**Durable 1 × 1 (`--sync full`, 2 × 20 s loops, 4 alternating rounds + 2 extra rounds):**
+**Durable 1 × 1 (`--sync full`, 2 × 20 s loops, 4 alternating rounds + 2 extra rounds; *closed-loop percentiles exclude commands a stall would have delayed*):**
 
 | configuration | loop 1 / loop 2 med p50 | append start-to-end p50 | step breakdown (p50) | durable writes / dir syncs per batch | ext4 `jbd2` commits per batch (txns) |
 |---|--:|--:|---|---|---|
@@ -283,7 +435,7 @@ Three replicas in one process over loopback TCP, 4 partitions (batch `22`,
   below 10,000 in a single run on the contended virtual disk, and `1 × 1` p50
   was `0.68–0.70×` of tip `batches` (`0.51–0.57×` of `d8022b2f`).
 
-**Durable 16 × 1,024 (`--sync full`, 4 alternating rounds):**
+**Durable 16 × 1,024 (`--sync full`, 4 alternating rounds; *closed-loop percentiles exclude commands a stall would have delayed*):**
 
 | store | throughput med (range) | p50 / p99 (med) | failed | durable writes/batch | ext4 `jbd2`/batch |
 |---|--:|--:|--:|--:|--:|
@@ -323,7 +475,8 @@ Three replicas in one process over loopback TCP, 4 partitions (batch `22`,
 budget, 4 holder threads, loopback, 10 s silent hold, probe every second, and
 a 5 s busy check before and after; batches `01` at `6c7ab3cd` and `30` at
 `d7934849`). Kernel socket `Slab` is excluded because other host workloads
-shared the machine.
+shared the machine. *Note: `busy` percentiles are closed-loop and exclude
+commands a stall would have delayed:*
 
 | kind | carrier | commit | held | server RSS, none held | server RSS, held | bytes/conn, fresh | 10 s later | probe | busy (with N held) |
 |---|---|---|--:|--:|--:|--:|--:|---|---|
@@ -385,7 +538,7 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 - `iopoll` skipped (`nvme.poll_queues` absent); `passthrough` skipped (no
   destructible `/dev/ngXnY` NVMe namespace).
 
-**`rdma-pingpong --software` (SoftRoCE `zrrxe0`, 64 B × 1,000, `0` fallbacks, `0` lost) and `--seal-cpu`:**
+**`rdma-pingpong --software` (SoftRoCE `zrrxe0`, 64 B × 1,000, `0` fallbacks, `0` lost) and `--seal-cpu` (*closed-loop RTT percentiles exclude commands a stall would have delayed*):**
 
 | mode / metric | run 1 | run 2 |
 |---|--:|--:|
@@ -407,7 +560,7 @@ load `8.49 → 25.81`, range `6.36–27.91`).
   `14.59 → 52.22 µs` and `16.89 → 59.39 µs` (`3.5×–3.6×`); random p50
   `13.05 → 50.17 µs` and `14.59 → 52.22 µs` (`3.6×–3.8×`).
 
-**`view` (1,000,000 records × 300 B, 240 B entries):**
+**`view` (1,000,000 records × 300 B, 240 B entries; *closed-loop `get` percentiles exclude commands a stall would have delayed*):**
 
 | store & log | take-in (rec/s) | get p50 (ns) | scan (rec/s) | RSS (B/entry) | warm open |
 |---|--:|--:|--:|--:|--:|
@@ -415,7 +568,7 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | `mem`, memory log | `261,950` / `255,497` | `2,751` / `2,175` | `7.61M` / `3.44M` | `334` / `334` | — |
 | `map`, disk log | `159,585` / `141,180` | `2,815` / `2,815` | `5.16M` / `4.01M` | `348` / `351` | `3.145 s` / `4.581 s` |
 
-**`scoped --case all --seconds 1.0 --partitions 4` (2 runs):**
+**`scoped --case all --seconds 1.0 --partitions 4` (2 runs; *closed-loop percentiles exclude commands a stall would have delayed*):**
 
 | case | run 1 | run 2 |
 |---|---|---|
@@ -429,7 +582,7 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | `[7]` fan-out 1 / 100 / 1k / 10k subs (part µs/item) | `0.4` / `7.3` / `62.8` / `3,810.8` | `0.4` / `9.0` / `66.4` / `645.4` |
 | `[7]` fan-out 1 / 100 / 1k / 10k subs (socket p50) | `319.5 µs` / `3.01 ms` / `5.11 ms` / `9.44 ms` | `393.2 µs` / `2.95 ms` / `2.82 ms` / `9.96 ms` |
 
-**`scoped --case observer --seconds 3.0` (`WalObserver` hot-path commit latency, 1 partition, 2 runs on the Linux KVM host):**
+**`scoped --case observer --seconds 3.0` (`WalObserver` hot-path commit latency, 1 partition, 2 runs on the Linux KVM host; *closed-loop percentiles exclude commands a stall would have delayed*):**
 
 | mode | run 1 (`cmd/s`, p50 / p99) | run 2 (`cmd/s`, p50 / p99) |
 |---|---|---|
@@ -440,21 +593,21 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | `disk/active` (`SyncMode::Os` virtual SSD, active worker) | `838/s`, `901.12 µs` / `5.64 ms` (`0` dropped) | `994/s`, `770.05 µs` / `4.72 ms` (`0` dropped) |
 | `disk/stalled` (`SyncMode::Os` virtual SSD, stalled tap) | `888/s`, `835.58 µs` / `5.24 ms` (`492` dropped) | `959/s`, `835.58 µs` / `4.85 ms` (`528` dropped) |
 
-**`scoped --case drr --seconds 2.0` (50 quiet tenants sharing 1 `Runtime` partition under a 102.5k cmd/s rate-limited 1-tenant flood, 2 runs on the Linux KVM host):**
+**`scoped --case drr --seconds 2.0` (50 quiet tenants sharing 1 `Runtime` partition under a 102.5k cmd/s rate-limited 1-tenant flood, 2 runs on the Linux KVM host; *quiet-tenant closed-loop percentiles exclude commands a stall would have delayed*):**
 
 | mode | run 1 (quiet p50 / p99 / worst-tenant p99; flood) | run 2 (quiet p50 / p99 / worst-tenant p99; flood) |
 |---|---|---|
 | `drr=off (fifo)` | `94.21 µs` / `5.24 ms` / `8.55 ms` (`1,238/0` quiet ok/refused; `102,561/s` flood ok, `0` shed) | `75.78 µs` / `7.21 ms` / `73.25 ms` (`1,087/0` quiet ok/refused; `102,518/s` flood ok, `0` shed) |
 | `drr=on (q=2,cap=32)` | `58.37 µs` / `5.11 ms` / `6.02 ms` (`1,646/0` quiet ok/refused; `80,921/s` flood ok, `21,610` shed) | `120.83 µs` / `5.37 ms` / `9.65 ms` (`1,213/0` quiet ok/refused; `69,144/s` flood ok, `33,492` shed) |
 
-**`scoped --case timer-storm` (50,000 simultaneous `t_0` durable timers on 1 `Runtime` partition with `200 µs/tick` monotonic clock budget, 2 runs on the Linux KVM host):**
+**`scoped --case timer-storm` (50,000 simultaneous `t_0` durable timers on 1 `Runtime` partition with `200 µs/tick` monotonic clock budget, 2 runs on the Linux KVM host; *live OLTP closed-loop percentiles exclude commands a stall would have delayed*):**
 
 | run | storm drain (`timers/s`, fired / dup) | live OLTP p50 / p99 / max (ops) |
 |---|---|---|
 | run 1 | `29.48 ms` (`1,695,917 timers/s`, `50,000/50,000` fired, `0` dup) | `458.75 µs` / `2.23 ms` / `2.23 ms` (`48` ops) |
 | run 2 | `29.78 ms` (`1,679,171 timers/s`, `50,000/50,000` fired, `0` dup) | `434.18 µs` / `1.31 ms` / `1.31 ms` (`64` ops) |
 
-**In-memory table store write cost and Path 1 / Path 3 measurements (`ZR_TABLES_TIMING=1 ZR_TABLES_ROUNDS=5 --release`, 5-round medians on the 12-vCPU Linux KVM host; target gap tracked in `#519`):**
+**In-memory table store write cost and Path 1 / Path 3 measurements (`ZR_TABLES_TIMING=1 ZR_TABLES_ROUNDS=5 --release`, 5-round medians on the 12-vCPU Linux KVM host; target gap tracked in `#519`; *closed-loop latency percentiles exclude commands a stall would have delayed*):**
 
 | workload | measured median (5-round range) | `STATE_STORE.md` target / estimate | status |
 |---|---|---|---|
@@ -602,7 +755,8 @@ D490 to D496 set the figures against the roadmap's criteria.
 
 ### The log in memory
 
-The closed loop, four rounds. Latency in µs.
+The closed loop, four rounds. Latency in µs. *Note: closed-loop percentiles
+exclude commands a stall would have delayed.*
 
 On the Linux server:
 
@@ -613,7 +767,8 @@ On the Linux server:
 | 3 (0.2.0 first) | 2,000,445 | 110.6 | 294.9 | 3,070,343 | 67.6 | 278.5 | 197,170 | 1.8 | 22.0 | 415,430 | 1.8 | 4.6 |
 | 4 (now first) | 1,902,209 | 114.7 | 335.9 | 2,976,722 | 67.6 | 286.7 | 231,898 | 1.6 | 20.0 | 432,661 | 1.8 | 4.2 |
 
-On the Mac:
+On the Mac (*closed-loop percentiles exclude commands a stall would have
+delayed*):
 
 | round | 0.2.0, 4 × 64 | p50 | p99 | now, 4 × 64 | p50 | p99 | 0.2.0, 1 × 1 | p50 | p99 | now, 1 × 1 | p50 | p99 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -625,7 +780,8 @@ On the Mac:
 ### The native protocol, one command on each client's way
 
 Sixteen clients and one client, against four edge threads, four rounds.
-Latency in µs.
+Latency in µs. *Note: closed-loop percentiles exclude commands a stall would
+have delayed.*
 
 On the Linux server:
 
@@ -637,7 +793,8 @@ On the Linux server:
 | 4 (now first) | 184,106 | 73.7 | 278.5 | 185,373 | 73.7 | 262.1 | 18,447 | 135.2 | 18,675 | 155.6 |
 | mean, and median p99 | 187,030 | | 262.1 | 194,138 | | 270.3 | 18,325 | 139.3 | 18,700 | 155.6 |
 
-On the Mac:
+On the Mac (*closed-loop percentiles exclude commands a stall would have
+delayed*):
 
 | round | 0.2.0, 16 clients | p50 | p99 | now, 16 clients | p50 | p99 | 0.2.0, 1 client | p99 | now, 1 client | p99 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -650,7 +807,8 @@ On the Mac:
 ### The native protocol, many commands on each client's way
 
 Sixteen clients against four edge threads, each with `--depth` commands on
-its way, sent in batches of `--batch` or one at a time. Latency in µs.
+its way, sent in batches of `--batch` or one at a time. Latency in µs. *Note:
+closed-loop percentiles exclude commands a stall would have delayed.*
 
 On the Linux server, depths 8 to 32 ran after the rest, the same night:
 
@@ -671,7 +829,8 @@ On the Linux server, depths 8 to 32 ran after the rest, the same night:
 | 3 | 64 | 64 | 1,885,464 | 0 | 335.9 | 622.6 | 1,900.5 | 6,422.5 | 9,223.0 |
 | 4 | 64 | 64 | 2,074,810 | 0 | 270.3 | 540.7 | 1,572.9 | 6,422.5 | 9,700.7 |
 
-On the Mac, depths 8 to 32 at `eab2d4b`:
+On the Mac, depths 8 to 32 at `eab2d4b` (*closed-loop percentiles exclude
+commands a stall would have delayed*):
 
 | run | depth | batch | commands/s | failed | p50 | p90 | p99 | p99.9 | max |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -726,7 +885,7 @@ synced and the directories removed after each round.
 | highest | 640,942 | 843,700 | 607,886 | 533,461 | 562,165 |
 | highest ÷ lowest | 3.61 | 4.63 | 3.28 | 2.78 | 3.22 |
 
-1 × 1, p99 in µs:
+1 × 1, p99 in µs (*closed-loop percentiles exclude commands a stall would have delayed*):
 
 | round | 0.2.0 | plain rings, no bell | default | `--direct-io on` | `--bell off` |
 |---|--:|--:|--:|--:|--:|
@@ -751,7 +910,7 @@ synced and the directories removed after each round.
 | lowest | 368.6 | 360.4 | 434.2 | 368.6 | 368.6 |
 | highest | 720.9 | 802.8 | 884.7 | 704.5 | 639.0 |
 
-1 × 1, p50 in µs:
+1 × 1, p50 in µs (*closed-loop percentiles exclude commands a stall would have delayed*):
 
 | round | 0.2.0 | plain rings, no bell | default | `--direct-io on` | `--bell off` |
 |---|--:|--:|--:|--:|--:|
@@ -782,7 +941,8 @@ other four (medians 212,564 to 219,328), whichever build or variant ran
 there.
 
 A second session the same night, 8 rounds of four runs in an order that
-turns, no 0.2.0. Latency in µs:
+turns, no 0.2.0. Latency in µs (*closed-loop percentiles exclude commands a
+stall would have delayed*):
 
 | variant | 1 × 1, commands/s, mean | p50, median | p99, median | p99, lowest | p99, highest | 4 × 64, commands/s, median |
 |---|--:|--:|--:|--:|--:|--:|
@@ -831,7 +991,8 @@ Two rounds at `eab2d4b`:
 a write-back cache; host cache flush and power-loss durability unknown), on the Linux server, two runs each. The three
 replicas run in one process and talk over loopback TCP. Each row gives T
 callers with D commands on their way each, then one caller with one
-command at a time. Latency in µs.
+command at a time. Latency in µs. *Note: closed-loop percentiles exclude
+commands a stall would have delayed:*
 
 | callers | storage | run | commands/s | failed | p50 | p99 | p99.9 | one caller: commands/s | p50 | p99 |
 |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -886,7 +1047,8 @@ command at a time. Latency in µs.
 
 ### The log in memory: the engine alone
 
-Latency in µs.
+Latency in µs. *Note: closed-loop rows (`closed`, `network`, `HTTP/3`) exclude
+commands a stall would have delayed.*
 
 | case | commands/s | refused | p50 | p90 | p99 | p99.9 | max |
 |---|--:|--:|--:|--:|--:|--:|--:|
@@ -929,7 +1091,8 @@ acknowledged command is power-loss safe. One such flush takes about
 4.3 ms on this machine (the median of the 1 × 1 case), and it is the
 floor of every latency in this table.
 
-Latency in ms.
+Latency in ms. *Note: closed-loop rows (`closed`, `network`) exclude
+commands a stall would have delayed.*
 
 | case | commands/s | refused | p50 | p90 | p99 | p99.9 | max |
 |---|--:|--:|--:|--:|--:|--:|--:|
@@ -952,7 +1115,8 @@ command written before it, so the batches grow with the load.
 
 A full flush empties the cache of the whole drive, so the flushes of
 several partitions wait for one another. Under the closed load, more
-partitions give less:
+partitions give less (*closed-loop percentiles exclude commands a stall would
+have delayed*):
 
 | partitions | commands/s | p50 | p99 |
 |--:|--:|--:|--:|
@@ -971,7 +1135,8 @@ one full flush could serve every partition (D142).
 but may remain in its volatile write cache: it survives a crash of the process
 or operating system, **not** a loss of power (not power-loss safe).
 
-Latency in µs.
+Latency in µs. *Note: closed-loop rows (`closed`, `network`) exclude
+commands a stall would have delayed.*
 
 | case | commands/s | refused | p50 | p90 | p99 | p99.9 | max |
 |---|--:|--:|--:|--:|--:|--:|--:|
@@ -987,7 +1152,8 @@ Allocations: 9.01 per command.
 
 ### The log in memory
 
-Latency in µs.
+Latency in µs. *Note: closed-loop rows (`closed`, `network`, `HTTP/3`) exclude
+commands a stall would have delayed.*
 
 | case | commands/s | refused | p50 | p90 | p99 | p99.9 | max |
 |---|--:|--:|--:|--:|--:|--:|--:|
@@ -1031,7 +1197,8 @@ device to flush its cache. The device here is a KVM virtual disk reporting a
 write-back cache, whose host hypervisor flush policy is unknown (not verified
 power-loss safe).
 
-Latency in µs.
+Latency in µs. *Note: closed-loop rows (`closed`, `network`) exclude
+commands a stall would have delayed.*
 
 | case | commands/s | refused | p50 | p90 | p99 | p99.9 | max |
 |---|--:|--:|--:|--:|--:|--:|--:|
@@ -1066,6 +1233,8 @@ closed loop over 16 runs. Read these throughputs as a range.
 
 #### Partitions
 
+*Note: closed-loop percentiles exclude commands a stall would have delayed.*
+
 | partitions | commands/s | p50 | p99 |
 |--:|--:|--:|--:|
 | 1 | 814,774 | 286.7 | 835.6 |
@@ -1084,7 +1253,8 @@ power-loss safe). On Linux `fsync` issues the same virtual-disk cache flush as
 `fdatasync` plus file metadata, so on this guest it has the same host-dependent
 durability as `fdatasync` and costs about the same.
 
-Latency in µs.
+Latency in µs. *Note: closed-loop rows (`closed`, `network`) exclude
+commands a stall would have delayed.*
 
 | case | commands/s | refused | p50 | p90 | p99 | p99.9 | max |
 |---|--:|--:|--:|--:|--:|--:|--:|
@@ -1210,11 +1380,17 @@ target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --thre
 target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 4 --depth 256
 target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 8 --depth 512
 target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 16 --depth 1024
+target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 16 --rate 20000
+target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 16 --rate 40000
+target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 16 --rate 60000
 ```
 
 `drive` asks the nodes which of them is the primary of each partition and
 prints it, then prints the case, and then one caller with one command at a
-time, in the lines of `cluster`. Each caller has a connection of its own to
+time, in the lines of `cluster`. With `--rate <R>`, `drive` runs in open-loop
+mode and latency runs from each command's scheduled `due` time (accepted-only
+percentiles, plus refused, unanswered, and unsent counts). Each caller has a
+connection of its own to
 the primary, and `--partitions` must be what the nodes were given. A
 node's server reads its connections on one thread unless the node is given
 `--edges N`. What the storage and the links of each node did is printed by
@@ -1455,7 +1631,8 @@ said nothing: 100,000 in all, the most one edge takes while
 `ServerConfig::max_connections` is left at its default. The same server
 process and the same four connections both times, and between the making
 of the 99,996 and the second measurement a wait of 15 to 75 s. Each run
-had the machine to itself. Latency in µs.
+had the machine to itself. Latency in µs. *Note: closed-loop percentiles
+exclude commands a stall would have delayed.*
 
 | Wait | Held | Requests/s | p50 | p90 | p99 | p99.9 |
 |--:|--:|--:|--:|--:|--:|--:|

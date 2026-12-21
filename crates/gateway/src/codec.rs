@@ -837,6 +837,182 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Result of inspecting the front of an arriving `MESSAGE` frame through its
+/// `credential` field, before `payload` arrives.
+#[doc(hidden)]
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageHead {
+    /// More bytes are needed before `credential` finishes.
+    NeedMore,
+    /// The frame front is malformed, unknown, or an `Unsubscribe`; defer to
+    /// full-frame decoding.
+    Skip,
+    /// All fields preceding `payload` decoded cleanly (with `payload` empty).
+    Ready(Message),
+}
+
+enum HeadErr {
+    NeedMore,
+    Skip,
+}
+
+struct HeadReader<'a> {
+    src: &'a [u8],
+    at: usize,
+}
+
+impl<'a> HeadReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], HeadErr> {
+        let end = self.at.checked_add(n).ok_or(HeadErr::Skip)?;
+        if end > self.src.len() {
+            return Err(HeadErr::NeedMore);
+        }
+        let s = &self.src[self.at..end];
+        self.at = end;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8, HeadErr> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, HeadErr> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, HeadErr> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn u128(&mut self) -> Result<u128, HeadErr> {
+        Ok(u128::from_le_bytes(self.take(16)?.try_into().unwrap()))
+    }
+
+    fn var(&mut self) -> Result<u64, HeadErr> {
+        match read_var(&self.src[self.at..]) {
+            Ok((v, used)) => {
+                self.at += used;
+                Ok(v)
+            }
+            Err(VarRefusal::EndsFirst) => Err(HeadErr::NeedMore),
+            Err(VarRefusal::NotShortest | VarRefusal::Past64) => Err(HeadErr::Skip),
+        }
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], HeadErr> {
+        let len = usize::try_from(self.var()?).map_err(|_| HeadErr::Skip)?;
+        self.take(len)
+    }
+
+    fn position(&mut self) -> Result<Position, HeadErr> {
+        let partition = self.u32()?;
+        let lsn = Lsn(self.u64()?);
+        Ok(Position { partition, lsn })
+    }
+
+    fn mark_tail(&mut self) -> Result<(Fact, Option<Run>), HeadErr> {
+        let wire_fact = self.var()?;
+        let fact = if wire_fact == 0 {
+            Fact::WHOLE
+        } else if wire_fact < u64::from(u32::MAX) {
+            Fact::index((wire_fact - 1) as u32)
+        } else {
+            return Err(HeadErr::Skip);
+        };
+        let kind_byte = self.u8()?;
+        let run = if kind_byte == 0 {
+            None
+        } else {
+            let kind = RunKind::from_u8(kind_byte).ok_or(HeadErr::Skip)?;
+            let floor = Lsn(self.var()?);
+            let id = self.u64()?;
+            let hash = self.u64()?;
+            Some(Run {
+                kind,
+                id,
+                floor,
+                hash,
+            })
+        };
+        Ok((fact, run))
+    }
+}
+
+/// Decodes the header fields of a `MESSAGE` frame (`kind`, `flags`, `request`,
+/// optional `idem`, optional `after` and mark tail, `name`, `key`, and
+/// `credential`) preceding `payload`.
+#[doc(hidden)]
+pub fn decode_message_head(src: &[u8], promised: bool) -> MessageHead {
+    match decode_head(src, promised) {
+        Ok(message) => MessageHead::Ready(message),
+        Err(HeadErr::NeedMore) => MessageHead::NeedMore,
+        Err(HeadErr::Skip) => MessageHead::Skip,
+    }
+}
+
+fn decode_head(src: &[u8], promised: bool) -> Result<Message, HeadErr> {
+    let mut r = HeadReader { src, at: 0 };
+    let kind = Kind::from_u8(r.u8()?)
+        .filter(|kind| (promised || !needs_promises(*kind)) && *kind != Kind::Unsubscribe)
+        .ok_or(HeadErr::Skip)?;
+    let flags = r.u8()?;
+    if flags & CRITICAL_FLAGS & !(HAS_IDEM | HAS_AFTER | HAS_MARK) != 0 {
+        return Err(HeadErr::Skip);
+    }
+    if flags & HAS_MARK != 0 && (flags & HAS_AFTER == 0 || kind != Kind::Subscribe) {
+        return Err(HeadErr::Skip);
+    }
+    let request = r.var()?;
+    let idem = if flags & HAS_IDEM != 0 {
+        Some(IdemKey(r.u128()?))
+    } else {
+        None
+    };
+    let after = if flags & HAS_AFTER != 0 {
+        let position = r.position()?;
+        if flags & HAS_MARK != 0 {
+            let (fact, run) = r.mark_tail()?;
+            Some(After::Mark(Box::new(Mark::new(
+                Place::new(position, fact),
+                run,
+            ))))
+        } else {
+            Some(After::Position(position))
+        }
+    } else {
+        None
+    };
+    let name = r.bytes()?;
+    if std::str::from_utf8(name).is_err() {
+        return Err(HeadErr::Skip);
+    }
+    let key = r.bytes()?;
+    let credential = r.bytes()?;
+    let promise = if promised {
+        (flags & MEMORY_POINT != 0).then_some(Promise::Replicated)
+    } else {
+        Some(Promise::Durable)
+    };
+    Ok(Message {
+        kind,
+        request,
+        name: Bytes::copy_from_slice(name),
+        key: Bytes::copy_from_slice(key),
+        payload: Bytes::new(),
+        idem,
+        idem_input: None,
+        after,
+        after_incarnation: None,
+        promise,
+        credential: Bytes::copy_from_slice(credential),
+        principal: Bytes::new(),
+        tenant: Bytes::new(),
+        early: false,
+        background_catch_up: false,
+    })
+}
+
 /// Decodes a message, as a peer that does not read promises reads it. The
 /// fields of the result share `src`'s memory.
 ///
@@ -2126,5 +2302,74 @@ mod tests {
         let mut ssbytes = Vec::new();
         encode_outbound(&sub_stripped, &mut ssbytes);
         assert_eq!(ssbytes[0], 5);
+    }
+
+    #[test]
+    fn decode_message_head_handles_all_variants_and_truncations() {
+        for m in sample_messages() {
+            if m.kind == Kind::Unsubscribe {
+                let mut buf = Vec::new();
+                encode_message(&m, &mut buf);
+                assert_eq!(decode_message_head(&buf, false), MessageHead::Skip);
+                assert_eq!(decode_message_head(&buf, true), MessageHead::Skip);
+                continue;
+            }
+            let mut buf = Vec::new();
+            encode_message(&m, &mut buf);
+            let mut expected = m.clone();
+            expected.payload = Bytes::new();
+            // Compute the exact byte offset right after `credential` (before `payload`).
+            let payload_encoded_len = var_len(m.payload.len()) + m.payload.len();
+            let head_end = buf.len() - payload_encoded_len;
+            for cut in 0..head_end {
+                assert_eq!(
+                    decode_message_head(&buf[..cut], false),
+                    MessageHead::NeedMore,
+                    "kind={:?} cut={cut} head_end={head_end}",
+                    m.kind
+                );
+            }
+            assert_eq!(
+                decode_message_head(&buf[..head_end], false),
+                MessageHead::Ready(expected.clone())
+            );
+            assert_eq!(
+                decode_message_head(&buf, false),
+                MessageHead::Ready(expected)
+            );
+        }
+
+        // Promised WaitDurable is skipped when promised=false and decoded when promised=true.
+        let mut wd = Message::new(Kind::WaitDurable, 99);
+        wd.key = Bytes::from_static(b"acct-1");
+        wd.after = Some(After::Position(pos(2, 10)));
+        wd.after_incarnation = Some(4);
+        wd.credential = Bytes::from_static(b"tok");
+        let mut buf = Vec::new();
+        encode_message_promised(&wd, &mut buf);
+        assert_eq!(decode_message_head(&buf, false), MessageHead::Skip);
+        let MessageHead::Ready(got) = decode_message_head(&buf, true) else {
+            panic!("expected Ready for promised WaitDurable");
+        };
+        assert_eq!(got.kind, Kind::WaitDurable);
+        assert_eq!(got.request, 99);
+        assert_eq!(got.key.as_ref(), b"acct-1");
+        assert_eq!(got.credential.as_ref(), b"tok");
+        assert!(got.payload.is_empty());
+
+        // Unknown critical flag (bit 3) and non-UTF-8 name return Skip.
+        assert_eq!(
+            decode_message_head(&[Kind::Command as u8, 0x08, 1, 0, 0, 0], false),
+            MessageHead::Skip
+        );
+        assert_eq!(
+            decode_message_head(&[Kind::Command as u8, 0, 1, 1, 0xff, 0, 0], false),
+            MessageHead::Skip
+        );
+        // Non-shortest varint returns Skip.
+        assert_eq!(
+            decode_message_head(&[Kind::Command as u8, 0, 0x87, 0x00, 0, 0, 0], false),
+            MessageHead::Skip
+        );
     }
 }

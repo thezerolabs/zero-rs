@@ -306,7 +306,7 @@ use std::time::{Duration, Instant};
 use zero_rs_bench::compare::{self, Level, Shape};
 use zero_rs_bench::connections;
 use zero_rs_bench::drive::{
-    CASE_OPTIONS, Cases, DRIVE_OPTIONS, DriveOptions, RemoteGroup, drive_loop,
+    CASE_OPTIONS, Cases, DRIVE_OPTIONS, DriveOptions, RemoteGroup, drive_loop, drive_open_loop,
 };
 use zero_rs_bench::link::{self, LINK_OPTIONS, LinkEnd};
 use zero_rs_bench::node::{
@@ -314,8 +314,9 @@ use zero_rs_bench::node::{
 };
 use zero_rs_bench::{
     Args, Caller, Counted, Listeners, Load, LocalGroup, NetworkLink, NetworkRun, NetworkTarget,
-    Options, Placement, REPLICAS, ROUTING_SEED, ServerThreadCpu, Wire, closed_loop, group_loop, h3,
-    hold_idle_network, localhost_tls, network, network_measured, open_loop, read_server_thread_cpu,
+    Options, Placement, REPLICAS, ROUTING_SEED, ServerThreadCpu, Wire, closed_loop, group_loop,
+    group_open_loop, h3, h3_open_loop, hold_idle_network, localhost_tls, network, network_measured,
+    open_loop, read_server_thread_cpu,
 };
 use zr_base::alloc::Counting;
 use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
@@ -368,6 +369,9 @@ fn main() {
         }
         Some("blob") => {
             std::process::exit(zero_rs_bench::blob::run_cli(std::env::args().skip(2)));
+        }
+        Some("blob-sync") => {
+            std::process::exit(zero_rs_bench::blob_sync::run_cli(std::env::args().skip(2)));
         }
         Some("scoped") => {
             std::process::exit(zero_rs_bench::scoped::run_cli_with_allocator(
@@ -575,6 +579,8 @@ fn main() {
         let clients = options.clients;
         let depth = options.network_depth();
         let batch = options.batch;
+        // Preserve `zr-bench all --rate R`'s historical closed-loop `network` phase.
+        let network_rate = (what == "network").then(|| options.given_rate()).flatten();
         match options.link {
             NetworkLink::Tcp => {
                 let (server, target, tag) = if options.tls {
@@ -636,6 +642,7 @@ fn main() {
                         duration: Duration::from_millis(300),
                         depth,
                         batch,
+                        rate: None,
                     },
                     || {},
                     |_| {},
@@ -649,6 +656,7 @@ fn main() {
                         duration,
                         depth,
                         batch,
+                        rate: network_rate,
                     },
                     &format!("{tag}, 1 client"),
                 );
@@ -661,6 +669,7 @@ fn main() {
                         duration,
                         depth,
                         batch,
+                        rate: network_rate,
                     },
                     &format!("{tag}, {clients} clients"),
                 );
@@ -709,6 +718,7 @@ fn main() {
                         duration: Duration::from_millis(300),
                         depth,
                         batch,
+                        rate: None,
                     },
                     || {},
                     |_| {},
@@ -722,6 +732,7 @@ fn main() {
                         duration,
                         depth,
                         batch,
+                        rate: network_rate,
                     },
                     "shm, 1 client",
                 );
@@ -734,6 +745,7 @@ fn main() {
                         duration,
                         depth,
                         batch,
+                        rate: network_rate,
                     },
                     &format!("shm, {clients} clients"),
                 );
@@ -751,6 +763,7 @@ fn main() {
     }
     if what == "h3" {
         let clients = options.clients;
+        let h3_rate = options.given_rate();
         let server = Server::builder(&runtime)
             .tls(TlsSettings::self_signed(&["localhost"]).expect("a certificate"))
             .listen(Protocol::Http3, "127.0.0.1:0".parse().expect("address"))
@@ -761,19 +774,33 @@ fn main() {
                 // client with its streams and a request open; the defaults
                 // have room for about 111 for each GiB. That part is three
                 // eighths of the budget.
-                let each = c.quic.connection_memory() + 4 * c.quic.stream_memory();
+                let each = if h3_rate.is_some() {
+                    c.quic.connection_memory()
+                        + (c.quic.max_bidi_streams as usize + 4) * c.quic.stream_memory()
+                } else {
+                    c.quic.connection_memory() + 4 * c.quic.stream_memory()
+                };
                 c.memory_budget = c.memory_budget.max(clients.max(1) * each * 3);
             })
             .start()
             .expect("the server did not start");
         let addr = server.addr(Protocol::Http3).expect("an HTTP/3 listener");
         let _ = h3(addr, 1, &load, Duration::from_millis(300));
-        let began = so_far(Counted::of(&handle), listeners);
-        println!("{}", h3(addr, 1, &load, duration));
-        load_in_loop(&load, listeners, began, Counted::of(&handle));
-        let began = so_far(Counted::of(&handle), listeners);
-        println!("{}", h3(addr, clients, &load, duration));
-        load_in_loop(&load, listeners, began, Counted::of(&handle));
+        if let Some(rate) = h3_rate {
+            let began = so_far(Counted::of(&handle), listeners);
+            println!("{}", h3_open_loop(addr, 1, rate, &load, duration));
+            load_in_loop(&load, listeners, began, Counted::of(&handle));
+            let began = so_far(Counted::of(&handle), listeners);
+            println!("{}", h3_open_loop(addr, clients, rate, &load, duration));
+            load_in_loop(&load, listeners, began, Counted::of(&handle));
+        } else {
+            let began = so_far(Counted::of(&handle), listeners);
+            println!("{}", h3(addr, 1, &load, duration));
+            load_in_loop(&load, listeners, began, Counted::of(&handle));
+            let began = so_far(Counted::of(&handle), listeners);
+            println!("{}", h3(addr, clients, &load, duration));
+            load_in_loop(&load, listeners, began, Counted::of(&handle));
+        }
         server.shutdown();
     }
     if let Some(dir) = &dir {
@@ -1012,14 +1039,23 @@ fn cluster(args: &Args, options: &Options) {
 
     // Warm up, as the other runs do.
     let _ = group_loop(&group, 1, 16, &load, Duration::from_millis(300));
-    let threads = options.threads;
-    let depth = options.closed_depth();
-    let began = so_far(group.counted(), listeners);
-    println!("{}", group_loop(&group, threads, depth, &load, duration));
-    load_in_loop(&load, listeners, began, group.counted());
-    let began = so_far(group.counted(), listeners);
-    println!("{}", group_loop(&group, 1, 1, &load, duration));
-    load_in_loop(&load, listeners, began, group.counted());
+    if let Some(rate) = options.given_rate() {
+        let began = so_far(group.counted(), listeners);
+        println!(
+            "{}",
+            group_open_loop(&group, rate, &load, duration, options.senders)
+        );
+        load_in_loop(&load, listeners, began, group.counted());
+    } else {
+        let threads = options.threads;
+        let depth = options.closed_depth();
+        let began = so_far(group.counted(), listeners);
+        println!("{}", group_loop(&group, threads, depth, &load, duration));
+        load_in_loop(&load, listeners, began, group.counted());
+        let began = so_far(group.counted(), listeners);
+        println!("{}", group_loop(&group, 1, 1, &load, duration));
+        load_in_loop(&load, listeners, began, group.counted());
+    }
     for (node, dir) in dirs.iter().enumerate() {
         print_storage(&format!("storage of node {node}"), dir, "");
     }
@@ -1204,15 +1240,28 @@ fn callers_in_the_primary(node: &Node, options: &NodeOptions, cases: &Cases) -> 
 
     // Warm up, as `cluster` does.
     let _ = closed_loop(handle, 1, 16, &load, Duration::from_millis(300));
-    for (threads, depth) in [(cases.threads, cases.depth), (1, 1)] {
+    if let Some(rate) = cases.given_rate() {
+        let senders = cases.threads.max(1);
         let began = so_far(node.counted(), None);
-        let mut report = closed_loop(handle, threads, depth, &load, cases.duration);
+        let mut report = open_loop(handle, rate, &load, cases.duration, senders);
         report.name = format!(
-            "cluster: a group of {} in separate processes, callers in the primary's process, {threads} threads x {depth} on their way, {load}",
+            "cluster: a group of {} in separate processes, callers in the primary's process, \
+             open loop: {rate}/s from {senders} threads, {load}",
             options.peers.len()
         );
         println!("{report}");
         load_in_loop(&load, None, began, node.counted());
+    } else {
+        for (threads, depth) in [(cases.threads, cases.depth), (1, 1)] {
+            let began = so_far(node.counted(), None);
+            let mut report = closed_loop(handle, threads, depth, &load, cases.duration);
+            report.name = format!(
+                "cluster: a group of {} in separate processes, callers in the primary's process, {threads} threads x {depth} on their way, {load}",
+                options.peers.len()
+            );
+            println!("{report}");
+            load_in_loop(&load, None, began, node.counted());
+        }
     }
     true
 }
@@ -1249,11 +1298,18 @@ fn run_drive(args: &Args) {
 
     // Warm up, as `cluster` does.
     let _ = drive_loop(&group, 1, 16, &load, Duration::from_millis(300));
-    println!(
-        "{}",
-        drive_loop(&group, cases.threads, cases.depth, &load, cases.duration)
-    );
-    println!("{}", drive_loop(&group, 1, 1, &load, cases.duration));
+    if let Some(rate) = cases.given_rate() {
+        println!(
+            "{}",
+            drive_open_loop(&group, rate, &load, cases.duration, cases.threads)
+        );
+    } else {
+        println!(
+            "{}",
+            drive_loop(&group, cases.threads, cases.depth, &load, cases.duration)
+        );
+        println!("{}", drive_loop(&group, 1, 1, &load, cases.duration));
+    }
 }
 
 /// The options of `zr-bench tenant`.

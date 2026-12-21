@@ -786,6 +786,30 @@ fn over_tls_the_edge_makes_the_handshake_and_the_partitions_thread_makes_none() 
     runtime.shutdown();
 }
 
+struct PanicOnChange {
+    target: usize,
+    mine: usize,
+}
+
+impl Check for PanicOnChange {
+    fn name(&self) -> &'static str {
+        "panic-on-change"
+    }
+
+    fn check(&mut self, _: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        Verdict::Pass
+    }
+
+    fn change(&mut self, change: &dyn Any, _wall: Timestamp) -> Changed {
+        if change.downcast_ref::<PanicNow>().is_some() && self.mine == self.target {
+            panic!("intentional resident check panic for test");
+        }
+        Changed::NotMine
+    }
+}
+
+struct PanicNow;
+
 struct PanicOnCommand {
     trigger: &'static str,
 }
@@ -797,7 +821,7 @@ impl Check for PanicOnCommand {
 
     fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
         if message.name_str() == self.trigger {
-            panic!("intentional resident check panic for test");
+            panic!("intentional attached check panic for test");
         }
         Verdict::Pass
     }
@@ -819,11 +843,12 @@ fn a_resident_that_dies_closes_its_connections_and_gives_back_their_places() {
             c.attach_to_partitions = true;
             c.max_connections = 2;
         })
-        .checks(|_| {
+        .checks_with_total(|index, _| {
             Checks::new().with(
                 Slot::Custom,
-                Box::new(PanicOnCommand {
-                    trigger: "panic_now",
+                Box::new(PanicOnChange {
+                    target: 1,
+                    mine: index,
                 }),
             )
         })
@@ -843,8 +868,8 @@ fn a_resident_that_dies_closes_its_connections_and_gives_back_their_places() {
         server.edge_lent() == [2] && server.resident_stats()[0].attached == 2
     });
 
-    // Trigger panic inside Resident 0's take_in via check on c1.
-    c1.send_message(&Message::command(1, "panic_now", key0.clone(), Vec::new()));
+    // Trigger resident-level panic outside any connection via Check::change on Resident 0.
+    let _ = server.change_checks(PanicNow);
 
     // Both attached connections must be closed by Resident 0's drop.
     assert!(matches!(c1.next_item(), Ok(WireItem::Eof) | Err(_)));
@@ -897,6 +922,8 @@ fn a_resident_that_dies_closes_its_connections_and_gives_back_their_places() {
     runtime.shutdown();
 }
 
+struct HoldAndPanic;
+
 struct BarrierPanicCheck {
     entered: Mutex<Option<mpsc::Sender<()>>>,
     release: Mutex<Option<mpsc::Receiver<()>>>,
@@ -907,8 +934,12 @@ impl Check for BarrierPanicCheck {
         "barrier-panic"
     }
 
-    fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
-        if message.name_str() == "hold_and_panic" {
+    fn check(&mut self, _: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        Verdict::Pass
+    }
+
+    fn change(&mut self, change: &dyn Any, _wall: Timestamp) -> Changed {
+        if change.downcast_ref::<HoldAndPanic>().is_some() {
             if let Some(tx) = self.entered.lock().unwrap().take() {
                 let _ = tx.send(());
             }
@@ -917,7 +948,7 @@ impl Check for BarrierPanicCheck {
             }
             panic!("panic while another connection waits in dock");
         }
-        Verdict::Pass
+        Changed::NotMine
     }
 }
 
@@ -956,38 +987,44 @@ fn a_connection_waiting_in_the_dock_when_the_resident_ends_is_closed() {
         .unwrap();
     let addr = server.addr(Protocol::Native).unwrap();
 
-    // Connection A attaches to partition 0 and pauses partition 0 inside its check.
+    // Connection A attaches to partition 0.
     let mut ca = WireConn::connect(addr);
     assert!(ca.hello_and_attach(0).1.is_ok());
-    ca.send_message(&Message::command(1, "hold_and_panic", "alice", Vec::new()));
-    entered_rx
-        .recv_timeout(DEADLINE)
-        .expect("resident 0 did not enter barrier check");
 
-    // While partition 0 is paused inside take_in, Connection B sends ATTACH(0).
-    // The edge hands Connection B into dock[0], where it waits unadopted.
-    let mut cb = WireConn::connect(addr);
-    let _ = cb.hello(frame::CAP_AFFINE);
-    let mut attach_frame = Vec::new();
-    frame::put_attach(&mut attach_frame, 0).unwrap();
-    cb.send_raw(&attach_frame);
+    // Pause Resident 0 outside any connection via Check::change.
+    let changer = std::thread::scope(|scope| {
+        let h = scope.spawn(|| server.change_checks(HoldAndPanic));
+        entered_rx
+            .recv_timeout(DEADLINE)
+            .expect("resident 0 did not enter barrier change");
 
-    wait_until("Connection B docked while Resident 0 paused", || {
-        server.edge_lent() == [2]
+        // While partition 0 is paused inside take_in, Connection B sends ATTACH(0).
+        // The edge hands Connection B into dock[0], where it waits unadopted.
+        let mut cb = WireConn::connect(addr);
+        let _ = cb.hello(frame::CAP_AFFINE);
+        let mut attach_frame = Vec::new();
+        frame::put_attach(&mut attach_frame, 0).unwrap();
+        cb.send_raw(&attach_frame);
+
+        wait_until("Connection B docked while Resident 0 paused", || {
+            server.edge_lent() == [2]
+        });
+
+        // Release Resident 0 so it panics: Drop must close dock[0] and drop
+        // Connection B without sending ATTACHED, returning both places to the edge.
+        release_tx.send(()).unwrap();
+
+        assert!(matches!(ca.next_item(), Ok(WireItem::Eof) | Err(_)));
+        assert!(
+            matches!(cb.next_item(), Ok(WireItem::Eof) | Err(_)),
+            "waiting docked connection must close when resident dies"
+        );
+
+        drop(ca);
+        drop(cb);
+        h.join().unwrap()
     });
-
-    // Release Resident 0 so it panics: Drop must close dock[0] and drop
-    // Connection B without sending ATTACHED, returning both places to the edge.
-    release_tx.send(()).unwrap();
-
-    assert!(matches!(ca.next_item(), Ok(WireItem::Eof) | Err(_)));
-    assert!(
-        matches!(cb.next_item(), Ok(WireItem::Eof) | Err(_)),
-        "waiting docked connection must close when resident dies"
-    );
-
-    drop(ca);
-    drop(cb);
+    let _ = changer;
     wait_until("both places returned after dock close", || {
         server.resident_stats()[0].dead && server.edge_lent() == [0]
     });
@@ -1782,8 +1819,6 @@ fn edge_failure_stop_shuts_down_surviving_edges_and_residents_when_resident_dies
         .partitions(2)
         .start()
         .unwrap();
-    let handle = runtime.handle();
-    let key0 = key_for(&handle, 0);
 
     let server = Server::builder(&runtime)
         .configure(|c| {
@@ -1793,11 +1828,12 @@ fn edge_failure_stop_shuts_down_surviving_edges_and_residents_when_resident_dies
             c.shutdown_grace = Duration::from_millis(250);
             c.linger = Duration::from_millis(250);
         })
-        .checks(|_| {
+        .checks_with_total(|index, _| {
             Checks::new().with(
                 Slot::Custom,
-                Box::new(PanicOnCommand {
-                    trigger: "panic_now",
+                Box::new(PanicOnChange {
+                    target: 1,
+                    mine: index,
                 }),
             )
         })
@@ -1819,8 +1855,9 @@ fn edge_failure_stop_shuts_down_surviving_edges_and_residents_when_resident_dies
         rs[0].attached == 1 && rs[1].attached == 1 && server.edge_lent() == [2]
     });
 
-    // Panic resident 0: EdgeFailure::Stop must propagate to edge 0 and resident 1.
-    c0.send_message(&Message::command(1, "panic_now", key0, Vec::new()));
+    // Panic resident 0 outside any connection: EdgeFailure::Stop must propagate
+    // to edge 0 and resident 1.
+    let _ = server.change_checks(PanicNow);
 
     assert!(matches!(c0.next_item(), Ok(WireItem::Eof) | Err(_)));
     match c1.next_item() {
@@ -1854,6 +1891,86 @@ fn edge_failure_stop_shuts_down_surviving_edges_and_residents_when_resident_dies
         },
     );
 
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn attached_connection_check_panic_closes_only_that_connection() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(1)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let key0 = key_for(&handle, 0);
+
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+            c.max_attached = 2;
+        })
+        .checks(|_| {
+            Checks::new().with(
+                Slot::Custom,
+                Box::new(PanicOnCommand {
+                    trigger: "panic_now",
+                }),
+            )
+        })
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Native).unwrap();
+
+    let mut victim = WireConn::connect(addr);
+    assert!(victim.hello_and_attach(0).1.is_ok());
+    let mut sibling = WireConn::connect(addr);
+    assert!(sibling.hello_and_attach(0).1.is_ok());
+
+    wait_until("2 attached connections on resident 0", || {
+        server.edge_lent() == [2] && server.resident_stats()[0].attached == 2
+    });
+
+    // Send a check-panicking command with a payload on victim.
+    victim.send_message(&Message::command(
+        1,
+        "panic_now",
+        key0.clone(),
+        vec![b'p'; 16 * 1024],
+    ));
+    assert!(matches!(victim.next_item(), Ok(WireItem::Eof) | Err(_)));
+    drop(victim);
+
+    wait_until(
+        "only victim dropped and panic counted on resident 0",
+        || {
+            let rs = server.resident_stats();
+            !rs[0].dead
+                && rs[0].connection_panics == 1
+                && rs[0].attached == 1
+                && server.edge_lent() == [1]
+                && server.memory_held() == 0
+        },
+    );
+    assert!(server.health().is_ok(), "{:?}", server.health());
+
+    // Sibling stays healthy and continues running commands on resident 0.
+    let out = sibling.command(1, "deposit", &key0, b"5");
+    assert!(matches!(out.reply, Reply::Accepted { .. }), "{out:?}");
+
+    // The freed max_attached slot can be claimed by a new attached connection.
+    let mut newcomer = WireConn::connect(addr);
+    assert!(newcomer.hello_and_attach(0).1.is_ok());
+    let out2 = newcomer.command(1, "deposit", &key0, b"7");
+    match out2.reply {
+        Reply::Accepted { body, .. } => assert_eq!(&body[..], b"12"),
+        other => panic!("expected Accepted(12), got {other:?}"),
+    }
+
+    drop(sibling);
+    drop(newcomer);
     server.shutdown();
     runtime.shutdown();
 }

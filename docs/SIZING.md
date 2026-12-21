@@ -90,6 +90,7 @@ M_total = M_os
         + M_base
         + f_snap * S_app
         + M_active
+        + M_link
         + sum_p( N_p * m_p )
         + N_total * m_kern
         + M_sock_buf
@@ -125,6 +126,19 @@ Where:
     emptied queues back to `1,024 B` (`KEEP_CAPACITY`, `KEEP_OUTPUT`,
     `KEEP_OUT`), and active bursts are charged per connection up to
     `memory_budget`.
+- `M_link`: unpooled TCP/TLS transport-link buffers (receive and send queues
+  plus outbound link staging) held outside `memory_budget` once the budget is
+  full:
+  `M_link <= min(E * link_cap, N_tcp * (link.recv + link.send + 64 KiB))`.
+  With default `LinkLimits`, an unpooled TCP connection can hold up to
+  `~576 KiB` (`262,144 B` send + `262,144 B` recv + `64 KiB` staging; or up to
+  `~640 KiB` per D213 including one `64 KiB` read past `link.recv`, up to
+  `327,679 B` recv) outside `memory_budget` once the budget is full; it is now
+  hard-bounded per edge by `ServerConfig::link_memory` /
+  `ServerConfig::link_cap()` (default
+  `max(memory_budget / 4 / edges, 2 * (link.recv + link.send + 64 KiB))`; `0` extra
+  for pooled plain TCP / `kTLS` links when `ServerConfig::buffer_pool > 0`,
+  D799).
 - `sum_p( N_p * m_p )`: idle userspace connection memory across protocol kinds
   `p ∈ {native, tls, http1, ws, mqtt, sub}`.
 - `N_total * m_kern`: kernel socket slab (`N_total = sum_p N_p`,
@@ -187,7 +201,12 @@ Counted against it are:
   to the socket) and of shared-memory links, as far as the share has room, plus
   each accepted shared-memory connection's mapping (`2 * shm_ring_bytes + 4096`
   bytes, held directly against `memory_budget` rather than `connection_share`
-  until the connection ends; refused and counted in `closed_at_limit` when full);
+  until the connection ends; refused and counted in `closed_at_limit` when full).
+  Once `memory_budget` is full, unpooled TCP/TLS link buffers remain accounted
+  outside `memory_budget` as `M_link` above and are hard-bounded per edge by
+  `ServerConfig::link_memory` / `ServerConfig::link_cap()` (`0` extra for
+  pooled plain TCP / `kTLS` links when `ServerConfig::buffer_pool > 0`; D799),
+  so `M_active <= memory_budget` still holds;
 - each edge's `ServerConfig::buffer_pool`, charged whole as the server starts
   (`E * buffer_pool <= M_budget`, or the server does not start);
 - what QUIC holds for each HTTP/3 client, from the moment the client is taken

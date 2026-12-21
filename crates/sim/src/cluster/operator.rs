@@ -10,7 +10,7 @@
 
 use zr_cluster::{
     AddressUse, ChangeAccepted, ChangeError, GroupRecord, Member, MemberAddress, MemberChange,
-    MemberRole, quorum,
+    MemberRole, OpenEntryInfo, PendingChangeInfo, quorum,
 };
 use zr_core::Nanos;
 use zr_wal::batch::{BatchMark, decode_replica_batch_header_mark};
@@ -39,7 +39,104 @@ pub(crate) struct Operator {
     addr_seq: u16,
 }
 
+fn pending_names(pending: Option<&PendingChangeInfo>, learner: Option<u16>) -> bool {
+    let Some(p) = pending else {
+        return false;
+    };
+    let Some(node) = learner else {
+        return true;
+    };
+    (match &p.change {
+        MemberChange::Add(m) => m.node == node,
+        MemberChange::Replace { new, .. } => new.node == node,
+        MemberChange::Remove { node: n, .. } | MemberChange::NewAddress { node: n, .. } => {
+            *n == node
+        }
+    }) || p.proposed.contains_node(node)
+}
+
+fn open_entry_names(open: Option<&OpenEntryInfo>, learner: Option<u16>) -> bool {
+    let Some(o) = open else {
+        return false;
+    };
+    let Some(node) = learner else {
+        return true;
+    };
+    o.proposed.contains_node(node)
+}
+
 impl ClusterWorld {
+    /// Product learner-drop gate computed solely from live non-stalled active
+    /// members' reported `Replica::members()` snapshots (D573). When
+    /// `weak_learner_drop_quorum` is set, lowers the required durable-view
+    /// attestations from a majority to `1` to reproduce D573 resurrection.
+    pub(crate) fn product_can_drop_learner_in(
+        &self,
+        rec: &GroupRecord,
+        learner: Option<u16>,
+    ) -> bool {
+        let Some(primary_slot) = self.primary() else {
+            return false;
+        };
+        let Some(primary) = self.nodes[primary_slot].replica.as_ref() else {
+            return false;
+        };
+        let p_info = primary.members();
+        if p_info.record.epoch != rec.epoch
+            || p_info.settling
+            || pending_names(p_info.pending.as_ref(), learner)
+            || open_entry_names(p_info.open_entry.as_ref(), learner)
+        {
+            return false;
+        }
+        let req_view = primary.view();
+        let required_quorum = if self.weak_learner_drop_quorum {
+            1
+        } else {
+            quorum(rec.members.len())
+        };
+        let mut attested = 0usize;
+        for m in rec.members.iter() {
+            let Some(&slot) = self.slot_of.get(&m.node) else {
+                continue;
+            };
+            if !self.reachable(slot)
+                || !matches!(self.nodes[slot].slot_state, PartitionSlot::Running)
+            {
+                continue;
+            }
+            let Some(r) = self.nodes[slot].replica.as_ref() else {
+                continue;
+            };
+            let info = r.members();
+            if r.member_role() == MemberRole::Member
+                && r.stint() == m.stint
+                && info.record.epoch == rec.epoch
+                && !info.settling
+                && !pending_names(info.pending.as_ref(), learner)
+                && !open_entry_names(info.open_entry.as_ref(), learner)
+                && r.view() == req_view
+                && info.durable_log_view == Some(req_view)
+            {
+                attested += 1;
+            }
+        }
+        attested >= required_quorum
+    }
+
+    /// Drops `learner` if allowed by the product durable-view rule, counting
+    /// drops that the omniscient check would have blocked.
+    fn try_drop_learner(&mut self, rec: &GroupRecord, learner: u16) -> bool {
+        if !self.product_can_drop_learner_in(rec, Some(learner)) {
+            return false;
+        }
+        if !self.safe_to_drop_learner(rec) {
+            self.non_omniscient_learner_drops += 1;
+        }
+        let _ = self.drop_partition(learner);
+        true
+    }
+
     /// Returns whether `node_id`'s slot is marked damaged, lost its
     /// change-placed superblock, or is currently an `Empty` slot despite being
     /// listed in the active epoch record.
@@ -144,13 +241,11 @@ impl ClusterWorld {
                         }
                     } else if let Some((MemberRole::Learner, _, true)) = info
                         && Some(node_id) != active_learner
-                        && self
-                            .active_record
-                            .as_ref()
-                            .is_some_and(|rec| self.safe_to_drop_learner(rec))
+                        && let Some(rec) = self.active_record.clone()
+                        && self.product_can_drop_learner_in(&rec, Some(node_id))
                         && (force_reclaim || self.rng.chance(1, 2))
                     {
-                        let _ = self.drop_partition(node_id);
+                        self.try_drop_learner(&rec, node_id);
                     }
                 }
                 PartitionSlot::RetiredStateless { area, .. } => {
@@ -238,9 +333,8 @@ impl ClusterWorld {
                 self.operator.goal = None;
                 if let Some(learner) = goal.learner
                     && !rec.members.contains_node(learner)
-                    && self.safe_to_drop_learner(&rec)
                 {
-                    let _ = self.drop_partition(learner);
+                    self.try_drop_learner(&rec, learner);
                 }
                 return;
             }
@@ -249,21 +343,19 @@ impl ClusterWorld {
                     && matches!(self.drop_change(leader), Ok(true))
                 {
                     self.operator.goal = None;
-                    if let Some(learner) = goal.learner
-                        && self.safe_to_drop_learner(&rec)
-                    {
-                        let _ = self.drop_partition(learner);
+                    if let Some(learner) = goal.learner {
+                        self.try_drop_learner(&rec, learner);
                     }
                     return;
                 }
-                // Drop an un-registered goal only when every active member is
-                // up and no active replica or disk holds a pending or marked
-                // entry above `rec.q`.
-                if self.safe_to_drop_learner(&rec) {
+                // Drop an un-registered goal only when the product durable-view
+                // rule attests it is safe to drop.
+                let safe = match goal.learner {
+                    Some(learner) => self.try_drop_learner(&rec, learner),
+                    None => self.product_can_drop_learner_in(&rec, None),
+                };
+                if safe {
                     self.operator.goal = None;
-                    if let Some(learner) = goal.learner {
-                        let _ = self.drop_partition(learner);
-                    }
                     return;
                 }
             }
@@ -473,12 +565,9 @@ impl ClusterWorld {
             }
             Ok(ChangeAccepted::Done) => {
                 if let Some(l) = learner
-                    && self
-                        .active_record
-                        .as_ref()
-                        .is_some_and(|rec| self.safe_to_drop_learner(rec))
+                    && let Some(rec) = self.active_record.clone()
                 {
-                    let _ = self.drop_partition(l);
+                    self.try_drop_learner(&rec, l);
                 }
             }
             Err(_) => {
@@ -555,10 +644,8 @@ impl ClusterWorld {
             }
             Err(_) => {
                 self.operator.goal = None;
-                if let Some(learner) = goal.learner
-                    && self.safe_to_drop_learner(rec)
-                {
-                    let _ = self.drop_partition(learner);
+                if let Some(learner) = goal.learner {
+                    self.try_drop_learner(rec, learner);
                 }
             }
         }
@@ -589,10 +676,8 @@ impl ClusterWorld {
                         && self.drop_change(leader).is_ok()
                     {
                         self.operator.goal = None;
-                        if let Some(l) = prev.learner
-                            && self.safe_to_drop_learner(&rec)
-                        {
-                            let _ = self.drop_partition(l);
+                        if let Some(l) = prev.learner {
+                            self.try_drop_learner(&rec, l);
                         }
                     }
                     if self.operator.goal.is_none() {
@@ -607,9 +692,8 @@ impl ClusterWorld {
                     self.operator.goal = None;
                     if let Some(learner) = goal.learner
                         && !rec.members.contains_node(learner)
-                        && self.safe_to_drop_learner(&rec)
                     {
-                        let _ = self.drop_partition(learner);
+                        self.try_drop_learner(&rec, learner);
                     }
                     continue;
                 }

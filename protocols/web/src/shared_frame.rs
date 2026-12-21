@@ -1,6 +1,6 @@
 //! Encode-once plaintext WebSocket broadcast framing ([`SharedFrame`]) and
-//! zero-re-encoding fan-out helpers for both Linux `kTLS` direct writes and
-//! slab-pooled user-space TLS scratch encryption.
+//! non-blocking, partial-write-safe fan-out helpers for both direct socket
+//! writes and slab-pooled user-space TLS scratch encryption.
 //!
 //! When one message fans out to thousands of WebSocket subscribers, encoding
 //! and framing the RFC 6455 server frame per recipient wastes both CPU and
@@ -8,15 +8,23 @@
 //! complete unmasked server WebSocket frame so the payload is serialized and
 //! framed **once**, then shared across every subscriber:
 //!
-//! * On Linux `kTLS` connections, [`KtlsDirectSink`] writes `&frame[..]`
-//!   directly to the kernel socket with zero user-space crypto buffer copy.
-//! * On user-space TLS connections (older Linux kernels, containers without
-//!   `kTLS`, or macOS), [`ScratchTlsRecipient`] and
-//!   [`fanout_shared_frame_with_scratch`] reuse a single per-edge or
-//!   thread-local scratch buffer across all recipients, retaining zero
-//!   per-connection outbound crypto buffers while idle.
+//! * [`KtlsDirectSink`] wraps any non-blocking [`std::io::Write`] (such as a
+//!   `kTLS`-offloaded socket or plain TCP stream) and writes `&frame[..]`
+//!   directly without copying through a user-space crypto buffer.
+//! * [`ScratchTlsRecipient`] and [`fanout_shared_frame_with_scratch`] reuse a
+//!   single per-edge or thread-local scratch buffer across all recipients on
+//!   the fast path.
+//!
+//! Writers `W` must be non-blocking for slow-subscriber isolation: a blocking
+//! writer stalls the fan-out loop. Healthy sinks that accept every write
+//! immediately allocate nothing and retain zero bytes. Backpressured sinks
+//! that return [`std::io::ErrorKind::WouldBlock`] retain bounded per-sink
+//! pending state (defaulting to 64 frames / 1 MiB, dropping back to zero
+//! bytes once flushed). Callers must close any sink reported as
+//! [`SinkStatus::Broken`].
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -192,11 +200,137 @@ fn encode_unmasked_server_frame_into(out: &mut Vec<u8>, opcode: Opcode, payload:
     out.extend_from_slice(payload);
 }
 
+/// Default per-sink cap on buffered frames while backpressured.
+const DEFAULT_MAX_QUEUED_FRAMES: usize = 64;
+
+/// Default per-sink cap on buffered bytes while backpressured (1 MiB).
+const DEFAULT_MAX_QUEUED_BYTES: usize = 1024 * 1024;
+
+/// Per-recipient delivery status returned by non-blocking fan-out and flush
+/// operations.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkStatus {
+    /// The complete frame (or all pending data) was accepted by the writer.
+    Delivered,
+    /// The writer returned [`io::ErrorKind::WouldBlock`]; the remaining bytes
+    /// are queued on the sink within its configured bounds until flushed.
+    Queued {
+        /// Total pending bytes currently buffered on this sink.
+        pending_bytes: usize,
+        /// Total pending frames currently buffered on this sink, including any
+        /// partially written head frame or TLS record.
+        pending_frames: usize,
+    },
+    /// The sink encountered a fatal I/O error, encryptor error, or queue
+    /// overflow and is permanently latched broken. The caller must close it.
+    Broken {
+        /// The error kind that latched the sink broken.
+        kind: io::ErrorKind,
+    },
+}
+
+/// Outcome recorded in [`FanoutReport::incomplete`] for a sink that did not
+/// complete immediate delivery.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SinkOutcome {
+    /// Index of the sink in the slice passed to the fan-out or flush helper.
+    pub index: usize,
+    /// Exact number of wire bytes accepted by the writer during this call.
+    pub bytes_written: usize,
+    /// Resulting status of the sink after this call.
+    pub status: SinkStatus,
+}
+
+/// Writes as much of `buf` as `writer` accepts without blocking.
+///
+/// Retries [`io::ErrorKind::Interrupted`], turns `Ok(0)` into
+/// [`io::ErrorKind::WriteZero`], and returns `(written_so_far, Err(err))` on
+/// [`io::ErrorKind::WouldBlock`] or any fatal error so callers never lose
+/// partial write progress.
+fn write_nonblocking<W: io::Write>(writer: &mut W, buf: &[u8]) -> (usize, io::Result<()>) {
+    let mut written = 0usize;
+    while written < buf.len() {
+        match writer.write(&buf[written..]) {
+            Ok(0) => {
+                return (
+                    written,
+                    Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    )),
+                );
+            }
+            Ok(n) => {
+                let Some(next) = written.checked_add(n).filter(|&end| end <= buf.len()) else {
+                    return (
+                        written,
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "writer reported more bytes written than offered",
+                        )),
+                    );
+                };
+                written = next;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return (written, Err(err)),
+        }
+    }
+    (written, Ok(()))
+}
+
+fn outcome_to_io_result(bytes_written: usize, status: SinkStatus) -> io::Result<usize> {
+    match status {
+        SinkStatus::Delivered => Ok(bytes_written),
+        SinkStatus::Queued { .. } => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "shared frame queued for later flush",
+        )),
+        SinkStatus::Broken { kind } => Err(io::Error::new(kind, "broadcast sink is broken")),
+    }
+}
+
 /// A recipient transport capable of accepting a pre-encoded [`SharedFrame`].
 pub trait BroadcastSink {
     /// Writes `frame` to this recipient, returning the number of wire bytes
     /// written on success.
     fn send_shared_frame(&mut self, frame: &SharedFrame) -> io::Result<usize>;
+
+    /// Sends `frame` non-blockingly, returning the exact wire bytes accepted
+    /// during this call and the sink's resulting [`SinkStatus`].
+    fn send_shared_frame_outcome(&mut self, frame: &SharedFrame) -> (usize, SinkStatus) {
+        match self.send_shared_frame(frame) {
+            Ok(n) => (n, SinkStatus::Delivered),
+            Err(err) => (0, SinkStatus::Broken { kind: err.kind() }),
+        }
+    }
+
+    /// Attempts to flush any bounded pending state held by this sink,
+    /// returning `(bytes_written, status)`.
+    fn flush_pending(&mut self) -> (usize, SinkStatus) {
+        if self.is_broken() {
+            (
+                0,
+                SinkStatus::Broken {
+                    kind: io::ErrorKind::BrokenPipe,
+                },
+            )
+        } else {
+            (0, SinkStatus::Delivered)
+        }
+    }
+
+    /// Number of pending bytes currently buffered on this sink.
+    fn pending_bytes(&self) -> usize {
+        0
+    }
+
+    /// Whether this sink is permanently latched broken and must be closed.
+    fn is_broken(&self) -> bool {
+        false
+    }
 }
 
 /// Per-recipient TLS record encryptor that encrypts plaintext into a
@@ -208,20 +342,54 @@ pub trait ScratchEncryptor {
     fn encrypt_into(&mut self, plaintext: &[u8], scratch: &mut Vec<u8>) -> io::Result<usize>;
 }
 
-/// Direct zero-copy broadcast sink for Linux `kTLS`-offloaded sockets (or
-/// plain TCP streams).
+/// Direct broadcast sink wrapping any non-blocking [`io::Write`] (such as a
+/// `kTLS`-offloaded socket or plain TCP stream).
 ///
 /// Writes `frame.as_bytes()` straight to `W` without copying through a
-/// user-space crypto buffer.
+/// user-space crypto buffer. On immediate delivery nothing is cloned or
+/// allocated. When `W` returns [`io::ErrorKind::WouldBlock`], the remaining
+/// tail of the frame (and subsequent frames while draining) is queued within
+/// bounded per-sink limits (default: 64 frames / 1 MiB) and released back to
+/// zero bytes once flushed. Queue overflow or any non-`WouldBlock` error
+/// permanently latches the sink broken.
 #[derive(Debug)]
 pub struct KtlsDirectSink<W> {
     writer: W,
+    pending: VecDeque<SharedFrame>,
+    head_offset: usize,
+    queued_bytes: usize,
+    max_queued_frames: usize,
+    max_queued_bytes: usize,
+    broken: bool,
+    last_error: Option<io::ErrorKind>,
 }
 
 impl<W> KtlsDirectSink<W> {
-    /// Wraps `writer` as a direct zero-copy broadcast sink.
+    /// Wraps `writer` as a direct non-blocking broadcast sink with default
+    /// queue limits (64 frames / 1 MiB).
     pub fn new(writer: W) -> KtlsDirectSink<W> {
-        KtlsDirectSink { writer }
+        KtlsDirectSink {
+            writer,
+            pending: VecDeque::new(),
+            head_offset: 0,
+            queued_bytes: 0,
+            max_queued_frames: DEFAULT_MAX_QUEUED_FRAMES,
+            max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
+            broken: false,
+            last_error: None,
+        }
+    }
+
+    /// Overrides the maximum number of queued frames and queued bytes retained
+    /// while backpressured before latching broken.
+    pub fn with_queue_limits(
+        mut self,
+        max_queued_frames: usize,
+        max_queued_bytes: usize,
+    ) -> KtlsDirectSink<W> {
+        self.max_queued_frames = max_queued_frames;
+        self.max_queued_bytes = max_queued_bytes;
+        self
     }
 
     /// Borrows the wrapped writer.
@@ -238,29 +406,213 @@ impl<W> KtlsDirectSink<W> {
     pub fn into_inner(self) -> W {
         self.writer
     }
+
+    /// Number of unsent bytes currently buffered on this sink.
+    pub fn pending_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    /// Number of queued frames currently buffered on this sink.
+    pub fn pending_frames(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Whether this sink has permanently latched broken and must be closed.
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    /// Error kind that caused this sink to latch broken, if any.
+    pub fn broken_error(&self) -> Option<io::ErrorKind> {
+        self.last_error
+    }
+
+    fn broken_status(&self) -> SinkStatus {
+        SinkStatus::Broken {
+            kind: self.last_error.unwrap_or(io::ErrorKind::BrokenPipe),
+        }
+    }
+
+    fn latch_broken(&mut self, kind: io::ErrorKind) -> SinkStatus {
+        self.broken = true;
+        self.last_error = Some(kind);
+        self.pending = VecDeque::new();
+        self.head_offset = 0;
+        self.queued_bytes = 0;
+        SinkStatus::Broken { kind }
+    }
+
+    fn pending_status(&self) -> SinkStatus {
+        SinkStatus::Queued {
+            pending_bytes: self.queued_bytes,
+            pending_frames: self.pending.len(),
+        }
+    }
+
+    fn reset_if_empty(&mut self) {
+        if self.pending.is_empty() && self.pending.capacity() > 0 {
+            self.pending = VecDeque::new();
+            self.head_offset = 0;
+            self.queued_bytes = 0;
+        }
+    }
+
+    fn queue_frame(&mut self, frame: &SharedFrame, offset: usize) -> SinkStatus {
+        let rem = frame.len().saturating_sub(offset);
+        let next_frames = self.pending.len().saturating_add(1);
+        let next_bytes = self.queued_bytes.saturating_add(rem);
+        if next_frames > self.max_queued_frames || next_bytes > self.max_queued_bytes {
+            return self.latch_broken(io::ErrorKind::OutOfMemory);
+        }
+        if self.pending.is_empty() {
+            self.head_offset = offset;
+        }
+        self.pending.push_back(frame.clone());
+        self.queued_bytes = next_bytes;
+        self.pending_status()
+    }
+
+    /// Attempts to write queued bytes without blocking, returning
+    /// `(bytes_written, status)`.
+    pub fn flush_pending(&mut self) -> (usize, SinkStatus)
+    where
+        W: io::Write,
+    {
+        if self.broken {
+            return (0, self.broken_status());
+        }
+        let mut total = 0usize;
+        while let Some(front) = self.pending.front() {
+            let slice = &front.as_bytes()[self.head_offset..];
+            let (written, res) = write_nonblocking(&mut self.writer, slice);
+            total += written;
+            self.queued_bytes = self.queued_bytes.saturating_sub(written);
+            match res {
+                Ok(()) => {
+                    self.pending.pop_front();
+                    self.head_offset = 0;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.head_offset += written;
+                    return (total, self.pending_status());
+                }
+                Err(err) => {
+                    return (total, self.latch_broken(err.kind()));
+                }
+            }
+        }
+        self.reset_if_empty();
+        (total, SinkStatus::Delivered)
+    }
+
+    fn send_outcome(&mut self, frame: &SharedFrame) -> (usize, SinkStatus)
+    where
+        W: io::Write,
+    {
+        if self.broken {
+            return (0, self.broken_status());
+        }
+        let flushed = if !self.pending.is_empty() {
+            let (n, status) = self.flush_pending();
+            match status {
+                SinkStatus::Delivered => n,
+                SinkStatus::Queued { .. } => {
+                    let next = self.queue_frame(frame, 0);
+                    return (n, next);
+                }
+                SinkStatus::Broken { .. } => return (n, status),
+            }
+        } else {
+            0
+        };
+        let (written, res) = write_nonblocking(&mut self.writer, frame.as_bytes());
+        let total = flushed + written;
+        let status = match res {
+            Ok(()) => SinkStatus::Delivered,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => self.queue_frame(frame, written),
+            Err(err) => self.latch_broken(err.kind()),
+        };
+        (total, status)
+    }
 }
 
 impl<W: io::Write> BroadcastSink for KtlsDirectSink<W> {
     fn send_shared_frame(&mut self, frame: &SharedFrame) -> io::Result<usize> {
-        let bytes = frame.as_bytes();
-        self.writer.write_all(bytes)?;
-        Ok(bytes.len())
+        let (written, status) = self.send_outcome(frame);
+        outcome_to_io_result(written, status)
+    }
+
+    fn send_shared_frame_outcome(&mut self, frame: &SharedFrame) -> (usize, SinkStatus) {
+        self.send_outcome(frame)
+    }
+
+    fn flush_pending(&mut self) -> (usize, SinkStatus) {
+        KtlsDirectSink::flush_pending(self)
+    }
+
+    fn pending_bytes(&self) -> usize {
+        KtlsDirectSink::pending_bytes(self)
+    }
+
+    fn is_broken(&self) -> bool {
+        KtlsDirectSink::is_broken(self)
     }
 }
 
-/// Fallback user-space TLS recipient that holds zero per-connection outbound
-/// encryption buffers and borrows a shared scratch buffer only while writing.
+/// Fallback user-space TLS recipient that borrows a shared scratch buffer on
+/// the fast path and retains zero bytes while idle.
+///
+/// Writers `W` must be non-blocking for slow-subscriber isolation. If `W`
+/// returns [`io::ErrorKind::WouldBlock`] mid-record, the unsent ciphertext
+/// tail is saved in `unsent_ciphertext` so the AEAD record sequence number is
+/// never lost or desynchronized. Subsequent frames arriving while draining
+/// stay unencrypted in `pending_frames` within bounded limits (default: 64
+/// frames / 1 MiB) and are encrypted one at a time during flush once
+/// `unsent_ciphertext` drains. When fully drained, all per-recipient buffers
+/// reset to zero bytes. Any encryptor error, queue overflow, or non-`WouldBlock`
+/// write error permanently latches the recipient broken.
 #[derive(Debug)]
 pub struct ScratchTlsRecipient<E, W> {
     encryptor: E,
     writer: W,
+    unsent_ciphertext: Vec<u8>,
+    ciphertext_offset: usize,
+    pending_frames: VecDeque<SharedFrame>,
+    queued_plaintext_bytes: usize,
+    max_queued_frames: usize,
+    max_queued_bytes: usize,
+    broken: bool,
+    last_error: Option<io::ErrorKind>,
 }
 
 impl<E, W> ScratchTlsRecipient<E, W> {
-    /// Pairs a per-connection [`ScratchEncryptor`] with its underlying wire
-    /// writer.
+    /// Pairs a per-connection [`ScratchEncryptor`] with its underlying
+    /// non-blocking wire writer using default queue limits (64 frames / 1 MiB).
     pub fn new(encryptor: E, writer: W) -> ScratchTlsRecipient<E, W> {
-        ScratchTlsRecipient { encryptor, writer }
+        ScratchTlsRecipient {
+            encryptor,
+            writer,
+            unsent_ciphertext: Vec::new(),
+            ciphertext_offset: 0,
+            pending_frames: VecDeque::new(),
+            queued_plaintext_bytes: 0,
+            max_queued_frames: DEFAULT_MAX_QUEUED_FRAMES,
+            max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
+            broken: false,
+            last_error: None,
+        }
+    }
+
+    /// Overrides the maximum number of queued frames and queued bytes retained
+    /// while backpressured before latching broken.
+    pub fn with_queue_limits(
+        mut self,
+        max_queued_frames: usize,
+        max_queued_bytes: usize,
+    ) -> ScratchTlsRecipient<E, W> {
+        self.max_queued_frames = max_queued_frames;
+        self.max_queued_bytes = max_queued_bytes;
+        self
     }
 
     /// Borrows the encryptor.
@@ -288,8 +640,126 @@ impl<E, W> ScratchTlsRecipient<E, W> {
         (self.encryptor, self.writer)
     }
 
+    /// Total unsent ciphertext and queued plaintext bytes retained on this
+    /// recipient.
+    pub fn pending_bytes(&self) -> usize {
+        self.unsent_ciphertext
+            .len()
+            .saturating_sub(self.ciphertext_offset)
+            .saturating_add(self.queued_plaintext_bytes)
+    }
+
+    /// Total pending frames on this recipient, counting an unsent ciphertext
+    /// tail as one frame.
+    pub fn pending_frames(&self) -> usize {
+        usize::from(self.ciphertext_offset < self.unsent_ciphertext.len())
+            .saturating_add(self.pending_frames.len())
+    }
+
+    /// Whether this recipient has permanently latched broken and must be
+    /// closed.
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    /// Error kind that caused this recipient to latch broken, if any.
+    pub fn broken_error(&self) -> Option<io::ErrorKind> {
+        self.last_error
+    }
+
+    fn broken_status(&self) -> SinkStatus {
+        SinkStatus::Broken {
+            kind: self.last_error.unwrap_or(io::ErrorKind::BrokenPipe),
+        }
+    }
+
+    fn latch_broken(&mut self, kind: io::ErrorKind) -> SinkStatus {
+        self.broken = true;
+        self.last_error = Some(kind);
+        self.unsent_ciphertext = Vec::new();
+        self.ciphertext_offset = 0;
+        self.pending_frames = VecDeque::new();
+        self.queued_plaintext_bytes = 0;
+        SinkStatus::Broken { kind }
+    }
+
+    fn pending_status(&self) -> SinkStatus {
+        SinkStatus::Queued {
+            pending_bytes: self.pending_bytes(),
+            pending_frames: self.pending_frames(),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.ciphertext_offset < self.unsent_ciphertext.len() || !self.pending_frames.is_empty()
+    }
+
+    fn reset_if_empty(&mut self) {
+        if self.ciphertext_offset >= self.unsent_ciphertext.len()
+            && self.unsent_ciphertext.capacity() > 0
+        {
+            self.unsent_ciphertext = Vec::new();
+            self.ciphertext_offset = 0;
+        }
+        if self.pending_frames.is_empty() && self.pending_frames.capacity() > 0 {
+            self.pending_frames = VecDeque::new();
+            self.queued_plaintext_bytes = 0;
+        }
+    }
+
+    fn save_unsent_ciphertext(&mut self, tail: &[u8]) -> SinkStatus {
+        let next_frames = self.pending_frames.len().saturating_add(1);
+        let next_bytes = self.queued_plaintext_bytes.saturating_add(tail.len());
+        if next_frames > self.max_queued_frames || next_bytes > self.max_queued_bytes {
+            return self.latch_broken(io::ErrorKind::OutOfMemory);
+        }
+        self.unsent_ciphertext = tail.to_vec();
+        self.ciphertext_offset = 0;
+        self.pending_status()
+    }
+
+    fn queue_frame(&mut self, frame: &SharedFrame) -> SinkStatus {
+        let next_frames = self.pending_frames().saturating_add(1);
+        let next_bytes = self.pending_bytes().saturating_add(frame.len());
+        if next_frames > self.max_queued_frames || next_bytes > self.max_queued_bytes {
+            return self.latch_broken(io::ErrorKind::OutOfMemory);
+        }
+        self.pending_frames.push_back(frame.clone());
+        self.queued_plaintext_bytes = self.queued_plaintext_bytes.saturating_add(frame.len());
+        self.pending_status()
+    }
+
+    fn encrypt_and_send(&mut self, plaintext: &[u8], scratch: &mut Vec<u8>) -> (usize, SinkStatus)
+    where
+        E: ScratchEncryptor,
+        W: io::Write,
+    {
+        scratch.clear();
+        let ct_len = match self.encryptor.encrypt_into(plaintext, scratch) {
+            Ok(n) if n <= scratch.len() => n,
+            Ok(_) => {
+                scratch.clear();
+                return (0, self.latch_broken(io::ErrorKind::InvalidData));
+            }
+            Err(err) => {
+                scratch.clear();
+                return (0, self.latch_broken(err.kind()));
+            }
+        };
+        let (written, res) = write_nonblocking(&mut self.writer, &scratch[..ct_len]);
+        let status = match res {
+            Ok(()) => SinkStatus::Delivered,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                self.save_unsent_ciphertext(&scratch[written..ct_len])
+            }
+            Err(err) => self.latch_broken(err.kind()),
+        };
+        scratch.clear();
+        (written, status)
+    }
+
     /// Encrypts `frame` into the reusable `scratch` buffer and writes the
-    /// resulting ciphertext to this recipient's wire writer.
+    /// resulting ciphertext to this recipient's non-blocking wire writer.
     pub fn send_with_scratch(
         &mut self,
         frame: &SharedFrame,
@@ -299,16 +769,97 @@ impl<E, W> ScratchTlsRecipient<E, W> {
         E: ScratchEncryptor,
         W: io::Write,
     {
-        scratch.clear();
-        let written = self.encryptor.encrypt_into(frame.as_bytes(), scratch)?;
-        if written > scratch.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "ScratchEncryptor reported more bytes than present in scratch buffer",
-            ));
+        let (written, status) = self.send_with_scratch_outcome(frame, scratch);
+        outcome_to_io_result(written, status)
+    }
+
+    fn send_with_scratch_outcome(
+        &mut self,
+        frame: &SharedFrame,
+        scratch: &mut Vec<u8>,
+    ) -> (usize, SinkStatus)
+    where
+        E: ScratchEncryptor,
+        W: io::Write,
+    {
+        if self.broken {
+            return (0, self.broken_status());
         }
-        self.writer.write_all(&scratch[..written])?;
-        Ok(written)
+        let flushed = if self.has_pending() {
+            let (n, status) = self.flush_with_scratch(scratch);
+            match status {
+                SinkStatus::Delivered => n,
+                SinkStatus::Queued { .. } => {
+                    let next = self.queue_frame(frame);
+                    return (n, next);
+                }
+                SinkStatus::Broken { .. } => return (n, status),
+            }
+        } else {
+            0
+        };
+        let (written, status) = self.encrypt_and_send(frame.as_bytes(), scratch);
+        (flushed + written, status)
+    }
+
+    /// Drains any saved unsent ciphertext tail and then encrypts and writes
+    /// queued frames one at a time using `scratch`, returning
+    /// `(bytes_written, status)`.
+    pub fn flush_with_scratch(&mut self, scratch: &mut Vec<u8>) -> (usize, SinkStatus)
+    where
+        E: ScratchEncryptor,
+        W: io::Write,
+    {
+        if self.broken {
+            return (0, self.broken_status());
+        }
+        let mut total = 0usize;
+        if self.ciphertext_offset < self.unsent_ciphertext.len() {
+            let (written, res) = write_nonblocking(
+                &mut self.writer,
+                &self.unsent_ciphertext[self.ciphertext_offset..],
+            );
+            total += written;
+            match res {
+                Ok(()) => {
+                    self.unsent_ciphertext = Vec::new();
+                    self.ciphertext_offset = 0;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.ciphertext_offset += written;
+                    return (total, self.pending_status());
+                }
+                Err(err) => {
+                    return (total, self.latch_broken(err.kind()));
+                }
+            }
+        }
+        while let Some(frame) = self.pending_frames.pop_front() {
+            self.queued_plaintext_bytes = self.queued_plaintext_bytes.saturating_sub(frame.len());
+            let (written, status) = self.encrypt_and_send(frame.as_bytes(), scratch);
+            total += written;
+            if status != SinkStatus::Delivered {
+                return (total, status);
+            }
+        }
+        scratch.clear();
+        self.reset_if_empty();
+        (total, SinkStatus::Delivered)
+    }
+
+    /// Flushes any pending ciphertext and queued frames using the calling
+    /// thread's reusable scratch encryption buffer.
+    pub fn flush_pending(&mut self) -> (usize, SinkStatus)
+    where
+        E: ScratchEncryptor,
+        W: io::Write,
+    {
+        TLS_FANOUT_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let res = self.flush_with_scratch(&mut scratch);
+            scratch.clear();
+            res
+        })
     }
 }
 
@@ -318,45 +869,107 @@ thread_local! {
 
 impl<E: ScratchEncryptor, W: io::Write> BroadcastSink for ScratchTlsRecipient<E, W> {
     fn send_shared_frame(&mut self, frame: &SharedFrame) -> io::Result<usize> {
+        let (written, status) = self.send_shared_frame_outcome(frame);
+        outcome_to_io_result(written, status)
+    }
+
+    fn send_shared_frame_outcome(&mut self, frame: &SharedFrame) -> (usize, SinkStatus) {
         TLS_FANOUT_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            let res = self.send_with_scratch(frame, &mut scratch);
+            let res = self.send_with_scratch_outcome(frame, &mut scratch);
             scratch.clear();
             res
         })
     }
+
+    fn flush_pending(&mut self) -> (usize, SinkStatus) {
+        ScratchTlsRecipient::flush_pending(self)
+    }
+
+    fn pending_bytes(&self) -> usize {
+        ScratchTlsRecipient::pending_bytes(self)
+    }
+
+    fn is_broken(&self) -> bool {
+        ScratchTlsRecipient::is_broken(self)
+    }
 }
 
-/// Aggregate delivery counters returned by [`fanout_shared_frame`] and
-/// [`fanout_shared_frame_with_scratch`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// Aggregate delivery counters returned by [`fanout_shared_frame`],
+/// [`fanout_shared_frame_with_scratch`], [`fanout_shared_frame_tls_fallback`],
+/// and the `flush_*` helpers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FanoutReport {
-    /// Recipients that successfully accepted the broadcast frame.
+    /// Recipients that delivered the complete frame (or flushed all pending
+    /// data).
     pub delivered: usize,
-    /// Recipients whose write returned an I/O error.
+    /// Recipients that returned [`io::ErrorKind::WouldBlock`] and retain
+    /// bounded pending state.
+    pub queued: usize,
+    /// Recipients permanently latched [`SinkStatus::Broken`].
     pub failed: usize,
-    /// Total wire bytes written across all delivered recipients.
+    /// Exact total wire bytes accepted across all writers during this call,
+    /// including partial writes made before `WouldBlock` or an error.
     pub bytes_written: usize,
+    /// Per-sink outcomes for every recipient whose status is not
+    /// [`SinkStatus::Delivered`]. Stays empty (zero allocations) when every
+    /// sink delivers immediately.
+    pub incomplete: Vec<SinkOutcome>,
+}
+
+fn record_outcome(
+    report: &mut FanoutReport,
+    index: usize,
+    bytes_written: usize,
+    status: SinkStatus,
+) {
+    report.bytes_written += bytes_written;
+    match status {
+        SinkStatus::Delivered => {
+            report.delivered += 1;
+        }
+        SinkStatus::Queued { .. } => {
+            report.queued += 1;
+            report.incomplete.push(SinkOutcome {
+                index,
+                bytes_written,
+                status,
+            });
+        }
+        SinkStatus::Broken { .. } => {
+            report.failed += 1;
+            report.incomplete.push(SinkOutcome {
+                index,
+                bytes_written,
+                status,
+            });
+        }
+    }
 }
 
 /// Fans out one pre-encoded [`SharedFrame`] to every sink in `sinks` without
 /// re-encoding or reallocating the frame.
 ///
-/// Errors from individual sinks are isolated and counted in
-/// [`FanoutReport::failed`] so one stalled or closed recipient never blocks
-/// delivery to the remaining subscribers.
+/// Writers must be non-blocking for slow-subscriber isolation. Backpressure
+/// (`WouldBlock`) and fatal errors from individual sinks are isolated and
+/// recorded in [`FanoutReport::incomplete`] so one stalled or closed recipient
+/// never blocks delivery to the remaining subscribers.
 pub fn fanout_shared_frame<S: BroadcastSink>(frame: &SharedFrame, sinks: &mut [S]) -> FanoutReport {
     let mut report = FanoutReport::default();
-    for sink in sinks {
-        match sink.send_shared_frame(frame) {
-            Ok(n) => {
-                report.delivered += 1;
-                report.bytes_written += n;
-            }
-            Err(_) => {
-                report.failed += 1;
-            }
-        }
+    for (index, sink) in sinks.iter_mut().enumerate() {
+        let (written, status) = sink.send_shared_frame_outcome(frame);
+        record_outcome(&mut report, index, written, status);
+    }
+    report
+}
+
+/// Attempts to flush pending data on every sink in `sinks`, reporting any sink
+/// that remains queued or is latched broken in [`FanoutReport::incomplete`].
+pub fn flush_shared_sinks<S: BroadcastSink>(sinks: &mut [S]) -> FanoutReport {
+    let mut report = FanoutReport::default();
+    for (index, sink) in sinks.iter_mut().enumerate() {
+        let (written, status) = sink.flush_pending();
+        record_outcome(&mut report, index, written, status);
     }
     report
 }
@@ -370,16 +983,24 @@ pub fn fanout_shared_frame_with_scratch<E: ScratchEncryptor, W: io::Write>(
     scratch: &mut Vec<u8>,
 ) -> FanoutReport {
     let mut report = FanoutReport::default();
-    for recipient in recipients {
-        match recipient.send_with_scratch(frame, scratch) {
-            Ok(n) => {
-                report.delivered += 1;
-                report.bytes_written += n;
-            }
-            Err(_) => {
-                report.failed += 1;
-            }
-        }
+    for (index, recipient) in recipients.iter_mut().enumerate() {
+        let (written, status) = recipient.send_with_scratch_outcome(frame, scratch);
+        record_outcome(&mut report, index, written, status);
+    }
+    scratch.clear();
+    report
+}
+
+/// Flushes pending ciphertext and queued frames across `recipients`, reusing
+/// the single `scratch` buffer and clearing it before returning.
+pub fn flush_tls_recipients_with_scratch<E: ScratchEncryptor, W: io::Write>(
+    recipients: &mut [ScratchTlsRecipient<E, W>],
+    scratch: &mut Vec<u8>,
+) -> FanoutReport {
+    let mut report = FanoutReport::default();
+    for (index, recipient) in recipients.iter_mut().enumerate() {
+        let (written, status) = recipient.flush_with_scratch(scratch);
+        record_outcome(&mut report, index, written, status);
     }
     scratch.clear();
     report
@@ -394,6 +1015,17 @@ pub fn fanout_shared_frame_tls_fallback<E: ScratchEncryptor, W: io::Write>(
     TLS_FANOUT_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         fanout_shared_frame_with_scratch(frame, recipients, &mut scratch)
+    })
+}
+
+/// Flushes pending ciphertext and queued frames across `recipients` using the
+/// calling thread's single reusable scratch encryption buffer.
+pub fn flush_tls_recipients_tls_fallback<E: ScratchEncryptor, W: io::Write>(
+    recipients: &mut [ScratchTlsRecipient<E, W>],
+) -> FanoutReport {
+    TLS_FANOUT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        flush_tls_recipients_with_scratch(recipients, &mut scratch)
     })
 }
 
@@ -462,6 +1094,9 @@ struct SharedPushArmGuard(bool);
 impl Drop for SharedPushArmGuard {
     fn drop(&mut self) {
         SHARED_PUSH_ARMED.with(|c| c.set(self.0));
+        if !self.0 {
+            TAKEN_SHARED_PUSH.with(|slot| *slot.borrow_mut() = None);
+        }
     }
 }
 
@@ -747,7 +1382,33 @@ mod tests {
         let mut failing = [KtlsDirectSink::new(FailingWriter)];
         let report = fanout_shared_frame(&frame, &mut failing);
         assert_eq!(report.delivered, 0);
+        assert_eq!(report.queued, 0);
         assert_eq!(report.failed, 1);
         assert_eq!(report.bytes_written, 0);
+        assert_eq!(report.incomplete.len(), 1);
+    }
+
+    #[test]
+    fn shared_push_arm_guard_clears_taken_slot_on_panic() {
+        let res = std::panic::catch_unwind(|| {
+            with_shared_push_slot(|| {
+                let emitted = try_emit_shared_push(
+                    1,
+                    false,
+                    Place::whole(zr_core::Position {
+                        partition: 0,
+                        lsn: zr_core::Lsn(1),
+                    }),
+                    &Bytes::from_static(b"t"),
+                    &Bytes::from_static(b"b"),
+                    |out| out.extend_from_slice(b"hello"),
+                );
+                assert!(emitted);
+                panic!("boom inside shared push slot");
+            })
+        });
+        assert!(res.is_err());
+        assert!(!SHARED_PUSH_ARMED.with(Cell::get));
+        assert!(TAKEN_SHARED_PUSH.with(|slot| slot.borrow().is_none()));
     }
 }

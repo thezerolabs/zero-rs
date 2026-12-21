@@ -2158,6 +2158,15 @@ impl Client {
         self.delivered(outbound)
     }
 
+    /// Attempts to return the next already-arrived or non-blockingly readable
+    /// reply or push without waiting for the server.
+    ///
+    /// Returns `Ok(None)` when no complete message is immediately available.
+    /// Queued requests are not flushed by this call.
+    pub fn try_recv(&mut self) -> io::Result<Option<Outbound>> {
+        self.try_recv_nonblocking()
+    }
+
     /// The next reply or push, as [`recv`](Client::recv) returns it but
     /// with the client's own word for a request it may not send again left
     /// as it is.

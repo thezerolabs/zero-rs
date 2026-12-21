@@ -83,7 +83,7 @@ fn one_node_with_several_writes_in_flight_keeps_every_rule() {
                 let _ = load.acknowledged_are_in_the_log(&mut world);
                 (1, 0, report.checked.acknowledged)
             }
-            Err(failure) if failure.error.is_damage() && disk.damage() > 0 => (0, 1, 0),
+            Err(failure) if world.is_explained_damage(&failure.error) => (0, 1, 0),
             Err(failure) => return Err(failed(failure)),
         };
         Ok([
@@ -117,7 +117,11 @@ fn one_node_with_several_writes_in_flight_keeps_every_rule() {
          peak_k={peak_in_flight} ooo={ooo} failed_w={failed_writes} failed_s={failed_syncs}"
     );
     if !one_seed() {
-        assert!(kept > 0, "at least one seed must complete cleanly");
+        let count = runs.len() as u64;
+        assert!(
+            4 * kept >= 3 * count,
+            "only {kept} of {count} seeds kept every rule cleanly"
+        );
         assert!(acknowledged > 0, "must acknowledge commands");
         assert!(crashes > 0, "must exercise crashes");
         assert!(

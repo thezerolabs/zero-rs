@@ -297,6 +297,8 @@ pub mod watermark;
 /// documentation, "A replica's log in segments".
 pub mod segments {
     pub use crate::batch::BatchMark;
+    #[doc(hidden)]
+    pub use crate::format::scan_segment_lossy;
     pub use crate::format::{
         Anchor, Classed, HeaderCopy, Item, ItemKind, Kept, Layout, MAX_UNIT, MIN_SEGMENT_UNITS,
         MIN_UNIT, Mark, ReplicaSegment, Scanned, Step, Unsound, check_replica_frame,

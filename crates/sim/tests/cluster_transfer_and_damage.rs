@@ -7,13 +7,18 @@
 
 use std::collections::BTreeMap;
 
-use zero_rs_sim::{ClusterConfig, ClusterPlan, ClusterWorld, NetFaults, SIM_CLUSTER, run_cluster};
+use zero_rs_sim::{
+    CLUSTER_LOG_DIR, ClusterConfig, ClusterPlan, ClusterWorld, LogStore, NetFaults, SIM_CLUSTER,
+    run_cluster,
+};
 use zr_cluster::{TransferError, TransferStatus, plan_drain_transfers, plan_leader_transfers};
 use zr_core::placement::{Lists, Marks, NodeEntry};
 use zr_core::{IdemKey, Lsn, Nanos};
 use zr_engine::{Caller, Outcome};
 use zr_io::Faults;
+use zr_store::segments::Shape;
 use zr_testkit::ledger::{Answer, Command, Query};
+use zr_wal::LogSecret;
 
 const MS: Nanos = 1_000_000;
 const SETTLE: Nanos = 30_000 * MS;
@@ -705,5 +710,107 @@ fn disk_loss_restart_without_reformatting_never_loses_committed_batches() {
             .check()
             .unwrap_or_else(|f| panic!("seed {seed} broke rules after disk loss: {f}"));
         assert_eq!(report.disks_lost, 3);
+    }
+}
+
+#[test]
+fn persistent_unreadable_batch_heals_from_peer_on_batches_and_segments() {
+    for &segments in &[false, true] {
+        let seed = if segments { 231_102 } else { 231_101 };
+        let mut cfg = ClusterConfig::new(seed, 3);
+        cfg.net = NetFaults::none();
+        cfg.max_drift_ppm = 0;
+        cfg.max_offset = 0;
+        cfg.snapshot_every = u64::MAX;
+        cfg.store = if segments {
+            let shape = Shape::new(4096, 16, LogSecret::new(seed ^ 0x51a9_2310), SIM_CLUSTER)
+                .expect("valid segment shape");
+            LogStore::Segments(shape)
+        } else {
+            LogStore::Batches
+        };
+        let mut world = ClusterWorld::new(cfg);
+        world.settle(SETTLE).expect("initial settle");
+
+        let committed = commit_raw_writes(&mut world, 10);
+        world.settle(SETTLE).expect("settled before damage");
+
+        let p = wait_primary(&mut world, 5_000 * MS);
+        let victim = (p + 1) % 3;
+        world.crash(victim);
+
+        let (file_name, range) = if segments {
+            let (seq, parts) = world
+                .segment_parts(victim)
+                .into_iter()
+                .find(|(_, parts)| {
+                    parts
+                        .iter()
+                        .any(|part| matches!(part.kind, zr_store::segments::PartKind::Body { .. }))
+                })
+                .expect("segment holding acknowledged batch");
+            let body = parts
+                .iter()
+                .find(|part| matches!(part.kind, zr_store::segments::PartKind::Body { .. }))
+                .expect("body part");
+            (
+                zr_store::segments::segment_file(seq),
+                body.at..body.at.saturating_add(body.len.min(64)),
+            )
+        } else {
+            let files = world.batch_files(victim);
+            assert!(files.len() >= 3, "expected >= 3 batch files, got {files:?}");
+            let first = files[1];
+            let name = zero_rs_sim::batch_file(first);
+            let len = world
+                .disk(victim)
+                .read_file(CLUSTER_LOG_DIR, &name)
+                .expect("batch bytes")
+                .len() as u64;
+            let start = zero_rs_sim::BATCH_AT;
+            (name, start..len.min(start + 64))
+        };
+        assert!(
+            world
+                .disk(victim)
+                .fail_reads_persistently(CLUSTER_LOG_DIR, &file_name, range),
+            "segments={segments}: inject persistent unreadable range into {file_name}"
+        );
+
+        world.restart(victim);
+        world.settle(SETTLE).unwrap_or_else(|v| {
+            panic!(
+                "segments={segments}: did not settle after persistent read error: {v}\n{}",
+                world.tail(80)
+            )
+        });
+        assert!(
+            world.counters(victim).repaired >= 1,
+            "segments={segments}: expected victim {victim} to repair unreadable batch from peer: {:?}",
+            world.counters(victim)
+        );
+        assert!(
+            world
+                .disk(victim)
+                .unreadable_ranges(CLUSTER_LOG_DIR, &file_name)
+                .is_empty(),
+            "segments={segments}: expected peer repair overwrite to heal unreadable ranges on {file_name}"
+        );
+        let holder = world.primary().expect("primary up");
+        let r = world.replica(holder).expect("primary replica");
+        for &(lsn, hash) in &committed {
+            assert_eq!(
+                r.hash_at(lsn),
+                Some(hash),
+                "segments={segments}: committed batch {lsn} altered"
+            );
+        }
+        let report = world
+            .check()
+            .unwrap_or_else(|f| panic!("segments={segments}: broke rules: {f}"));
+        assert_eq!(
+            report.keeper_stops, 0,
+            "segments={segments}: replica must not loop on keeper_refused"
+        );
     }
 }

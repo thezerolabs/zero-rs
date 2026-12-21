@@ -439,6 +439,13 @@ pub struct ResidentStats {
     pub hand_out_nanos: u64,
     /// Longest single `hand_out` turn in nanoseconds.
     pub hand_out_max_nanos: u64,
+    /// Connections dropped by this resident because serving, delivering,
+    /// closing, or encoding outcomes for them panicked. Preserved if the
+    /// resident later dies.
+    pub connection_panics: u64,
+    /// Bytes currently held in TCP transport links on this resident. Reset to
+    /// `0` when the resident closes or dies.
+    pub link_bytes: u64,
     /// Whether this resident has died (for example from a panic).
     pub dead: bool,
     /// Summary of request latencies in nanoseconds observed by this resident.
@@ -457,6 +464,8 @@ pub(crate) struct ResidentBlock {
     hand_out_turns: AtomicU64,
     hand_out_nanos: AtomicU64,
     hand_out_max_nanos: AtomicU64,
+    connection_panics: AtomicU64,
+    link_bytes: AtomicU64,
     dead: AtomicBool,
     latency: AtomicHistogram,
 }
@@ -508,16 +517,34 @@ impl ResidentBlock {
         self.latency.merge_into(dst);
     }
 
+    /// Records one isolated per-connection panic on the resident thread.
+    pub(crate) fn record_connection_panic(&self) {
+        self.connection_panics.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publishes the current TCP link buffer bytes held by this resident.
+    pub(crate) fn set_link_bytes(&self, bytes: usize) {
+        self.link_bytes.store(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Reads the last-published TCP link buffer bytes held by this resident.
+    pub(crate) fn link_bytes(&self) -> u64 {
+        self.link_bytes.load(Ordering::Relaxed)
+    }
+
     /// Marks the resident dead and clears its live attached connection count.
     pub(crate) fn died(&self) {
         let relaxed = Ordering::Relaxed;
         self.attached.store(0, relaxed);
+        self.link_bytes.store(0, relaxed);
         self.dead.store(true, relaxed);
     }
 
     /// Clears the live attached connection count on clean resident shutdown.
     pub(crate) fn closed_clean(&self) {
-        self.attached.store(0, Ordering::Relaxed);
+        let relaxed = Ordering::Relaxed;
+        self.attached.store(0, relaxed);
+        self.link_bytes.store(0, relaxed);
     }
 
     /// Reads a snapshot of this resident's counters for `partition`.
@@ -533,6 +560,8 @@ impl ResidentBlock {
             hand_out_turns: self.hand_out_turns.load(relaxed),
             hand_out_nanos: self.hand_out_nanos.load(relaxed),
             hand_out_max_nanos: self.hand_out_max_nanos.load(relaxed),
+            connection_panics: self.connection_panics.load(relaxed),
+            link_bytes: self.link_bytes.load(relaxed),
             dead: self.dead.load(relaxed),
             latency: self.latency.summary(),
         }

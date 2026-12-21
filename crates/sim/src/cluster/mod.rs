@@ -1103,6 +1103,12 @@ pub struct ClusterWorld {
     /// Number of times an automatic simulated operator `accept_loss` waiver
     /// fired during [`run_cluster`] or [`run_served`].
     operator_loss_waivers: u64,
+    /// Number of learner drops allowed by the product durable-view rule that
+    /// the omniscient check would have blocked.
+    non_omniscient_learner_drops: u64,
+    /// When `true`, weakens the product learner-drop durable-view quorum from
+    /// a majority to `1` to reproduce the D573 resurrection hazard.
+    weak_learner_drop_quorum: bool,
 }
 
 impl ClusterWorld {
@@ -1287,6 +1293,8 @@ impl ClusterWorld {
             view_dvc_received: BTreeMap::new(),
             checked_start_views: BTreeSet::new(),
             operator_loss_waivers: 0,
+            non_omniscient_learner_drops: 0,
+            weak_learner_drop_quorum: false,
             cfg,
         };
         for i in 0..initial_active {
@@ -1306,6 +1314,30 @@ impl ClusterWorld {
     /// this world.
     pub fn operator_loss_waivers(&self) -> u64 {
         self.operator_loss_waivers
+    }
+
+    /// Number of learner drops allowed by the product durable-view rule that
+    /// the omniscient check would have blocked (for example while a backup was
+    /// crashed).
+    pub fn non_omniscient_learner_drops(&self) -> u64 {
+        self.non_omniscient_learner_drops
+    }
+
+    /// Weakens the product learner-drop durable-view quorum from a majority to
+    /// `1` when `weak` is `true`, so tests can reproduce the D573 resurrection
+    /// hazard.
+    #[doc(hidden)]
+    pub fn set_weak_learner_drop_quorum(&mut self, weak: bool) {
+        self.weak_learner_drop_quorum = weak;
+    }
+
+    /// Evaluates the operator's product learner-drop rule for `learner` using
+    /// only live non-stalled members' reported `MembersInfo` snapshots.
+    #[doc(hidden)]
+    pub fn product_can_drop_learner(&self, learner: u16) -> bool {
+        self.active_record
+            .as_ref()
+            .is_some_and(|rec| self.product_can_drop_learner_in(rec, Some(learner)))
     }
 
     /// Number of automatic simulated operator `accept_loss` waivers issued by
@@ -5406,6 +5438,16 @@ impl ClusterWorld {
     pub fn tune_engine(&mut self, f: impl FnOnce(&mut EngineConfig)) {
         if let Some(s) = self.served.as_mut() {
             s.tune_engine(f);
+        }
+    }
+
+    /// Plants a defect in a served group where the next failover promotion
+    /// with committed state hands the engine a stale empty state so it decides
+    /// before catch-up finishes.
+    #[doc(hidden)]
+    pub fn set_plant_early_promote_decision(&mut self, on: bool) {
+        if let Some(s) = self.served.as_mut() {
+            s.set_plant_early_promote_decision(on);
         }
     }
 

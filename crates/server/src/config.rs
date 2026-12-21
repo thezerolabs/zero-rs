@@ -921,11 +921,15 @@ pub struct ServerConfig {
     /// `keep_off`); otherwise the server refuses to start.
     pub profile: Option<Profile>,
     /// What the server does when one of its edge threads dies: by a panic
-    /// in what the edge runs, the application's checks and bindings among
-    /// it, or because the system's poll failed. The dead edge is over
-    /// either way. Its connections are closed and its listeners with them,
-    /// and it is not started again. [`Server::health`] and `/healthz` name
-    /// it and say why, and [`EdgeStats::dead`] and `/metrics` show it.
+    /// outside any single connection (for example in `Check::change`) or
+    /// because the system's poll failed. Panics inside a single connection's
+    /// checks, bindings, carriers, or outcome encoding are isolated to that
+    /// connection, closing only it and incrementing
+    /// [`EdgeStats::connection_panics`] (and `zr_edge_connection_panics_total`).
+    /// The dead edge is over either way. Its connections are closed and its
+    /// listeners with them, and it is not started again. [`Server::health`]
+    /// and `/healthz` name it and say why, and [`EdgeStats::dead`] and
+    /// `/metrics` show it.
     ///
     /// [`EdgeFailure::Report`], the default, leaves the other edges
     /// serving. [`EdgeFailure::Stop`] stops the whole server.
@@ -937,6 +941,7 @@ pub struct ServerConfig {
     /// edge dies asks [`Server::health`] now and then (DX11110).
     ///
     /// [`Server::health`]: crate::Server::health
+    /// [`EdgeStats::connection_panics`]: crate::EdgeStats::connection_panics
     /// [`EdgeStats::dead`]: crate::EdgeStats::dead
     pub on_edge_failure: EdgeFailure,
     /// The certificate, for HTTPS, HTTP/3, SMTPS and STARTTLS.
@@ -964,6 +969,17 @@ pub struct ServerConfig {
     /// exceeds [`ServerConfig::memory_budget`] is rejected when the server
     /// starts.
     pub buffer_pool: usize,
+    /// Per-edge byte cap on unpooled TCP/TLS transport-link buffers (receive
+    /// and send queues held between sockets and carriers), or `None` (the
+    /// default) for
+    /// `(memory_budget / 4 / edges.max(1)).max(2 * (link.recv + link.send + 64 KiB))`.
+    ///
+    /// Setting `Some(0)` is rejected by [`ServerConfig::check_limits`]. Once an
+    /// edge's unpooled link bytes reach [`ServerConfig::link_cap`], the edge
+    /// stops reading further bytes from sockets into unpooled links and defers
+    /// unpooled link writes (still writing directly to writable empty plain TCP
+    /// or `kTLS` sockets) until buffered bytes drain below the cap.
+    pub link_memory: Option<usize>,
     /// How many connections the kernel may queue on each listening TCP socket
     /// waiting for an edge thread to accept them (default
     /// [`ServerConfig::DEFAULT_LISTEN_BACKLOG`], 128; valid range
@@ -1504,6 +1520,20 @@ impl ServerConfig {
             .unwrap_or_else(|| self.memory_budget.saturating_sub(self.reserve()) / 2)
     }
 
+    /// Per-edge byte cap for unpooled TCP/TLS link buffers:
+    /// [`ServerConfig::link_memory`] where set, and otherwise
+    /// `(memory_budget / 4 / edges.max(1)).max(2 * (link.recv + link.send + 64 KiB))`.
+    pub fn link_cap(&self) -> usize {
+        self.link_memory.unwrap_or_else(|| {
+            let one_link = self
+                .link
+                .recv
+                .saturating_add(self.link.send)
+                .saturating_add(64 * 1024);
+            (self.memory_budget / 4 / self.edges.max(1)).max(one_link.saturating_mul(2))
+        })
+    }
+
     /// The server's memory budget, with its reserve.
     pub(crate) fn budget(&self) -> Budget {
         Budget::with_reserve(self.memory_budget, self.reserve())
@@ -1564,6 +1594,11 @@ impl ServerConfig {
                 self.quic_part(),
                 self.memory_budget
             )));
+        }
+        if self.link_memory == Some(0) {
+            return Err(ServerError::Config(
+                "link_memory must be at least 1 byte when set".into(),
+            ));
         }
         if self.shutdown_grace < self.linger {
             return Err(ServerError::Config(format!(
@@ -1889,6 +1924,7 @@ impl Default for ServerConfig {
             limits: Limits::default(),
             link: LinkLimits::default(),
             buffer_pool: 0,
+            link_memory: None,
             listen_backlog: Self::DEFAULT_LISTEN_BACKLOG,
             tcp_keepalive: None,
             tcp_user_timeout: None,
@@ -2209,6 +2245,32 @@ mod tests {
         config.edges = 4;
         config.buffer_pool = usize::MAX / 2;
         assert!(config.check_limits().is_err());
+    }
+
+    #[test]
+    fn link_memory_and_default_link_cap_are_checked() {
+        let mut config = ServerConfig::default();
+        assert_eq!(config.link_memory, None);
+        let floor = (config.link.recv + config.link.send + 64 * 1024) * 2;
+        assert_eq!(config.link_cap(), (config.memory_budget / 4).max(floor));
+
+        // Multiple edges split the default quarter budget, clamped by the floor.
+        config.edges = 4;
+        assert_eq!(config.link_cap(), (config.memory_budget / 16).max(floor));
+
+        // Small budget falls back to 2 * (link.recv + link.send + 64 KiB).
+        config.memory_budget = 200_000;
+        config.edges = 1;
+        assert_eq!(config.link_cap(), floor);
+
+        // Explicit positive override is respected; Some(0) is rejected.
+        config.link_memory = Some(128 * 1024);
+        assert_eq!(config.link_cap(), 128 * 1024);
+        config.check_limits().unwrap();
+
+        config.link_memory = Some(0);
+        let err = config.check_limits().unwrap_err().to_string();
+        assert!(err.contains("link_memory"), "{err}");
     }
 
     #[test]

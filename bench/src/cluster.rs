@@ -13,7 +13,7 @@
 //! or a round under way when a loop starts or ends is counted partly with
 //! each side.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -33,7 +33,10 @@ use zr_testkit::Ledger;
 use zr_testkit::ledger::Query;
 use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use crate::{Counted, KeyBuf, Load, Report, keep_on_their_way_from, micros, on_their_way_at_most};
+use crate::{
+    Counted, GateGuard, KeyBuf, Load, OPEN_LOOP_GRACE, PhaseGate, Report, due_after,
+    keep_on_their_way_from, micros, on_their_way_at_most, scheduled_count,
+};
 
 /// How many nodes the group has.
 pub const REPLICAS: usize = 3;
@@ -1030,6 +1033,175 @@ pub fn group_loop(
     report.elapsed = started.elapsed();
     let name = format!(
         "{threads} threads x {depth} on their way, {:.2} s",
+        report.elapsed.as_secs_f64()
+    );
+    group.looped(name, &before);
+    report
+}
+
+/// Sends `rate` commands of `load` a second across `senders` threads against
+/// `group` for `duration`, timing every command from its scheduled due instant
+/// and routing each command through `routes[partition]`.
+pub fn group_open_loop(
+    group: &LocalGroup,
+    rate: u64,
+    load: &Load,
+    duration: Duration,
+    senders: usize,
+) -> Report {
+    let load = *load;
+    let rate = rate.max(1);
+    let senders = senders.max(1);
+    let total_scheduled = scheduled_count(duration, rate);
+    let before = group.before_loop();
+    let gate = PhaseGate::new(senders);
+    let mut main_guard = GateGuard::new(&gate);
+    let workers: Vec<_> = (0..senders)
+        .map(|first| {
+            let handles = group.handles.clone();
+            let routes = group.routes.clone();
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let mut guard = GateGuard::new(&gate);
+                let mut latency = Histogram::new();
+                let mut refused_latency = Histogram::new();
+                let (mut ops, mut failed) = (0u64, 0u64);
+                let mut refused = BTreeMap::new();
+                let Some(started) = gate.worker_ready() else {
+                    guard.disarm();
+                    return (0, 0, latency, refused_latency, refused);
+                };
+                let give_up = started + duration + OPEN_LOOP_GRACE;
+                let step = senders as u64;
+                let mut next = first as u64;
+                let mut idem = load.idem_keys();
+                type WaitingCall = (Instant, usize, zr_runtime::Call<Outcome<Ledger>>);
+                let mut waiting: Vec<VecDeque<WaitingCall>> = (0..handles[0].partitions())
+                    .map(|_| VecDeque::new())
+                    .collect();
+                let mut outstanding = 0usize;
+                let mut finish =
+                    |partition: usize,
+                     node: usize,
+                     was_due: Instant,
+                     call: zr_runtime::Call<Outcome<Ledger>>| {
+                        let outcome = call.wait();
+                        let took = was_due.elapsed().as_nanos() as u64;
+                        hear(&routes, partition, node, &outcome);
+                        if crate::accepted(&outcome) {
+                            latency.record(took);
+                            ops += 1;
+                        } else {
+                            refused_latency.record(took);
+                            failed += 1;
+                            crate::tally(&outcome, &mut refused);
+                        }
+                    };
+                loop {
+                    let now = Instant::now();
+                    while next < total_scheduled {
+                        let due = started + due_after(next, rate);
+                        if due > now {
+                            break;
+                        }
+                        let key = KeyBuf::new(next + 1, load.keys);
+                        let partition = handles[0].partition_of(key.as_bytes()) as usize;
+                        let node = routes[partition].load(Ordering::Relaxed);
+                        let call = load.send(&handles[node], &key, &mut idem);
+                        if call.is_ready() {
+                            finish(partition, node, due, call);
+                        } else {
+                            waiting[partition].push_back((due, node, call));
+                            outstanding += 1;
+                        }
+                        next = next.saturating_add(step);
+                    }
+                    for (partition, queue) in waiting.iter_mut().enumerate() {
+                        while queue.front().is_some_and(|(_, _, call)| call.is_ready()) {
+                            let (was_due, node, call) = queue.pop_front().expect("front");
+                            outstanding -= 1;
+                            finish(partition, node, was_due, call);
+                        }
+                    }
+                    if (next >= total_scheduled && outstanding == 0) || Instant::now() >= give_up {
+                        break;
+                    }
+                    if outstanding == 0 && next < total_scheduled {
+                        let next_due = started + due_after(next, rate);
+                        let wait = next_due.saturating_duration_since(Instant::now());
+                        if wait > Duration::from_micros(200) {
+                            std::thread::sleep((wait / 2).min(Duration::from_millis(1)));
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+                let unissued = if next < total_scheduled {
+                    (total_scheduled - next).div_ceil(step)
+                } else {
+                    0
+                };
+                if unissued > 0 {
+                    failed += unissued;
+                    *refused.entry("unsent".to_string()).or_default() += unissued;
+                }
+                if outstanding > 0 {
+                    failed += outstanding as u64;
+                    *refused.entry("unanswered".to_string()).or_default() += outstanding as u64;
+                }
+                gate.worker_done();
+                guard.disarm();
+                (ops, failed, latency, refused_latency, refused)
+            })
+        })
+        .collect();
+    if !gate.wait_all_ready() {
+        main_guard.disarm();
+        for worker in workers {
+            let _ = worker.join().expect("a benchmark thread panicked");
+        }
+        panic!("a cluster open-loop thread exited before becoming ready");
+    }
+    let started = gate.release_start();
+    if !gate.wait_all_done() {
+        main_guard.disarm();
+        for worker in workers {
+            let _ = worker.join().expect("a benchmark thread panicked");
+        }
+        panic!("a cluster open-loop thread exited before completing the run");
+    }
+    let elapsed = started.elapsed();
+    gate.release_finish();
+    main_guard.disarm();
+
+    let mut report = Report {
+        name: format!(
+            "cluster open loop: a group of {REPLICAS} on the loopback interface, {rate}/s from \
+             {senders} threads, {load}"
+        ),
+        ops: 0,
+        failed: 0,
+        refused: BTreeMap::new(),
+        elapsed,
+        latency: Histogram::new(),
+        refused_latency: Histogram::new(),
+        at_most: None,
+    };
+    for worker in workers {
+        let (ops, failed, latency, refused_latency, refused) =
+            worker.join().expect("a benchmark thread panicked");
+        report.ops += ops;
+        report.failed += failed;
+        report.latency.merge(&latency);
+        report.refused_latency.merge(&refused_latency);
+        for (why, n) in refused {
+            *report.refused.entry(why).or_default() += n;
+        }
+    }
+    let name = format!(
+        "open loop {rate}/s from {senders} threads, {:.2} s",
         report.elapsed.as_secs_f64()
     );
     group.looped(name, &before);

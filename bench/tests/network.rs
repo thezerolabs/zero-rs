@@ -178,6 +178,7 @@ fn attached_network_run_crosses_zero_threads_and_wakes_none() {
             duration: Duration::from_millis(200),
             depth: 1,
             batch: 0,
+            rate: None,
         },
         || {
             std::thread::yield_now();
@@ -211,6 +212,7 @@ fn attached_network_run_crosses_zero_threads_and_wakes_none() {
             duration: Duration::from_millis(200),
             depth: 1,
             batch: 0,
+            rate: None,
         },
         || {
             std::thread::yield_now();
@@ -292,6 +294,7 @@ fn network_over_tls_carries_out_every_command_both_ordinary_and_affine() {
             duration: Duration::from_millis(200),
             depth: 1,
             batch: 0,
+            rate: None,
         },
         || {
             std::thread::yield_now();

@@ -108,8 +108,9 @@ pub use policy::{OriginPolicy, PolicyError};
 pub use router::Router;
 pub use shared_frame::{
     BroadcastSink, FanoutReport, KtlsDirectSink, ScratchEncryptor, ScratchTlsRecipient,
-    SharedFrame, fanout_shared_frame, fanout_shared_frame_tls_fallback,
-    fanout_shared_frame_with_scratch,
+    SharedFrame, SinkOutcome, SinkStatus, fanout_shared_frame, fanout_shared_frame_tls_fallback,
+    fanout_shared_frame_with_scratch, flush_shared_sinks, flush_tls_recipients_tls_fallback,
+    flush_tls_recipients_with_scratch,
 };
 #[doc(hidden)]
 pub use shared_frame::{reset_shared_push_fanout_stats, shared_push_fanout_stats};

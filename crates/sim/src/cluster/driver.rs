@@ -524,6 +524,7 @@ struct RunningNode<A: App> {
     installed_seen: u64,
     last_replay_floor_keep: Nanos,
     last_commit_seen: u64,
+    last_record_captured: u64,
     last_drained_epoch: u32,
 }
 
@@ -552,15 +553,51 @@ impl<A: App> NodeSlot<A> {
 /// Tracked in-flight client request for end-to-end outcome verification.
 #[derive(Clone, Debug)]
 struct PendingReq {
+    slot: usize,
+    submitted_on_primary: bool,
     idem: Option<IdemKey>,
     kind: ReqKind,
 }
 
 #[derive(Clone, Debug)]
+struct AcceptedDeposit {
+    lsn: Lsn,
+    balance: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedDeposit {
+    key: Vec<u8>,
+    amount: u64,
+    in_flight: usize,
+    ever_timed_out_or_dropped: bool,
+    accepted: Option<AcceptedDeposit>,
+}
+
+#[derive(Clone, Debug)]
+struct CompletedQuery {
+    token: u64,
+    key: Vec<u8>,
+    position: Lsn,
+    got: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
 enum ReqKind {
-    LedgerDeposit { key: Vec<u8>, amount: u64 },
-    LedgerQuery,
-    InboxDeliver { mailbox: Vec<u8>, blob: BlobRef },
+    LedgerDeposit {
+        key: Vec<u8>,
+        amount: u64,
+    },
+    LedgerQuery {
+        key: Vec<u8>,
+        min_lsn: Lsn,
+        #[allow(dead_code, reason = "kept for linearizability diagnostics")]
+        invoked_seq: u64,
+    },
+    InboxDeliver {
+        mailbox: Vec<u8>,
+        blob: BlobRef,
+    },
     InboxQuery,
     AppCommand,
     AppQuery,
@@ -593,12 +630,16 @@ pub struct ShippedClusterWorld<A: App> {
     corrupted_slots: BTreeSet<usize>,
     /// Global committed `(lsn -> chain_hash)` agreement oracle.
     committed_hashes: BTreeMap<u64, u64>,
+    /// Global committed `(lsn -> raw record payload)` captured before log
+    /// release prunes batch files.
+    committed_records: BTreeMap<u64, Vec<u8>>,
     /// Highest-epoch durably written group record for [`ClusterRule::QuorumHeld`].
     durable_active_record: GroupRecord,
     /// Ground-truth durable batches per `(node_id, stint)` (`first -> chain_hash`).
     durable_held: BTreeMap<(u16, u64), BTreeMap<u64, u64>>,
-    /// Highest durable snapshot/release base per `(node_id, stint)`.
-    durable_base: BTreeMap<(u16, u64), u64>,
+    /// Highest durable snapshot/release base `(base_lsn, base_chain_hash)` per
+    /// `(node_id, stint)`.
+    durable_bases: BTreeMap<(u16, u64), (u64, u64)>,
     /// Committed batches checked by [`ClusterRule::QuorumHeld`] (`last -> (first, hash)`).
     committed_batches: BTreeMap<u64, (u64, u64)>,
     /// `(epoch, last)` pairs already reported for [`ClusterRule::QuorumHeld`].
@@ -607,10 +648,17 @@ pub struct ShippedClusterWorld<A: App> {
     primaries: BTreeMap<(u32, u64), u16>,
     /// Global `epoch -> GroupRecord` agreement oracle.
     epoch_records: BTreeMap<u32, GroupRecord>,
-    /// Submitted idempotent deposits by key (upper bound for Invented check).
-    submitted_deposits: BTreeMap<u128, (Vec<u8>, u64)>,
-    /// Accepted idempotent deposits by key (`Ledger` mode).
-    accepted_deposits: BTreeMap<u128, (Vec<u8>, u64)>,
+    /// Per-idempotency-key lifecycle tracking for exact ledger replay.
+    tracked_deposits: BTreeMap<u128, TrackedDeposit>,
+    /// Highest position among drained `Outcome::Accepted` acknowledgements.
+    max_accepted_lsn: Lsn,
+    /// Monotonic event sequence counter for query invocation ordering.
+    next_event_seq: u64,
+    /// Completed `LedgerQuery::Balance` answers verified against replay.
+    completed_queries: Vec<CompletedQuery>,
+    /// Planted defect toggle causing the next balance query with `min_lsn > 0`
+    /// to report a stale position `min_lsn - 1`.
+    plant_stale_query: bool,
     /// Accepted idempotent blob deliveries (`Inbox` mode).
     accepted_blobs: BTreeMap<u128, (Vec<u8>, BlobRef)>,
     /// Ground-truth bytes of every uploaded blob (`BlobRef -> Bytes`).
@@ -654,6 +702,7 @@ impl ShippedClusterWorld<Ledger> {
         let token = self.alloc_token();
         let node = self.nodes.get_mut(slot)?;
         let running = node.running.as_mut()?;
+        let submitted_on_primary = running.driver.replica().role() == Role::Primary;
         let caller = Caller::key(key);
         running.driver.member_mut().command(
             token,
@@ -661,12 +710,22 @@ impl ShippedClusterWorld<Ledger> {
             Some(idem),
             LedgerCommand::Deposit(amount),
         );
-        self.submitted_deposits
+        let entry = self
+            .tracked_deposits
             .entry(idem.0)
-            .or_insert_with(|| (key.to_vec(), amount));
+            .or_insert_with(|| TrackedDeposit {
+                key: key.to_vec(),
+                amount,
+                in_flight: 0,
+                ever_timed_out_or_dropped: false,
+                accepted: None,
+            });
+        entry.in_flight += 1;
         self.pending_reqs.insert(
             token,
             PendingReq {
+                slot,
+                submitted_on_primary,
                 idem: Some(idem),
                 kind: ReqKind::LedgerDeposit {
                     key: key.to_vec(),
@@ -678,13 +737,43 @@ impl ShippedClusterWorld<Ledger> {
         Some(token)
     }
 
+    /// Plants a second real deposit application onto `slot` using an untracked
+    /// idempotency key so the ledger applies an extra `amount` to `key`.
+    #[doc(hidden)]
+    pub fn plant_untracked_deposit(&mut self, slot: usize, key: &[u8], amount: u64) -> Option<u64> {
+        let token = self.alloc_token();
+        let node = self.nodes.get_mut(slot)?;
+        let running = node.running.as_mut()?;
+        let caller = Caller::key(key);
+        let idem = IdemKey(0xd00b_1e00_0000_0000_u128.saturating_add(u128::from(token)));
+        running.driver.member_mut().command(
+            token,
+            &caller,
+            Some(idem),
+            LedgerCommand::Deposit(amount),
+        );
+        self.drive_node_after(slot);
+        Some(token)
+    }
+
+    /// Plants a defect where the next balance query answered with
+    /// `min_lsn > 0` reports a stale position `min_lsn - 1`.
+    #[doc(hidden)]
+    pub fn set_plant_stale_query(&mut self, on: bool) {
+        self.plant_stale_query = on;
+    }
+
     /// Submits a [`LedgerQuery::Balance`] query to `slot`, returning its
     /// tracking token.
     pub fn submit_balance_query(&mut self, slot: usize, key: &[u8]) -> Option<u64> {
         let token = self.alloc_token();
+        let min_lsn = self.max_accepted_lsn;
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
+        let invoked_seq = self.next_event_seq;
         let node = self.nodes.get_mut(slot)?;
         let clock_now = node.clock.now();
         let running = node.running.as_mut()?;
+        let submitted_on_primary = running.driver.replica().role() == Role::Primary;
         let caller = Caller::key(key);
         let (replica, member, out) = running.driver.parts_mut();
         member.query(
@@ -699,27 +788,229 @@ impl ShippedClusterWorld<Ledger> {
         self.pending_reqs.insert(
             token,
             PendingReq {
+                slot,
+                submitted_on_primary,
                 idem: None,
-                kind: ReqKind::LedgerQuery,
+                kind: ReqKind::LedgerQuery {
+                    key: key.to_vec(),
+                    min_lsn,
+                    invoked_seq,
+                },
             },
         );
         self.drive_node_after(slot);
         Some(token)
     }
 
-    /// Checks every [`ClusterRule`] plus final [`Ledger`] state consistency
-    /// across all surviving voting members against accepted and submitted
-    /// idempotent deposits.
+    /// Checks every [`ClusterRule`] plus exact per-`IdemKey` replay of the
+    /// committed log, balance query linearizability/values, and final
+    /// [`Ledger`] state consistency across all surviving voting members.
     pub fn check_ledger(&mut self) -> ShippedClusterReport {
         self.check_common();
-        let mut min_balances: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
-        for (key, amount) in self.accepted_deposits.values() {
-            *min_balances.entry(key.clone()).or_default() += *amount;
+        let settled_head = self.report.settled_head;
+
+        let mut all_keys: BTreeSet<Vec<u8>> = self
+            .tracked_deposits
+            .values()
+            .map(|td| td.key.clone())
+            .collect();
+        for q in &self.completed_queries {
+            all_keys.insert(q.key.clone());
         }
-        let mut max_balances: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
-        for (key, amount) in self.submitted_deposits.values() {
-            *max_balances.entry(key.clone()).or_default() += *amount;
+
+        let mut errs: Vec<(ClusterRule, String)> = Vec::new();
+        let mut queries_by_pos: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for (idx, q) in self.completed_queries.iter().enumerate() {
+            if q.position.0 > settled_head.0 {
+                errs.push((
+                    ClusterRule::Engine(Rule::Answers),
+                    format!(
+                        "query {} answered at position {} past settled head {settled_head}",
+                        q.token, q.position
+                    ),
+                ));
+            } else {
+                queries_by_pos.entry(q.position.0).or_default().push(idx);
+            }
         }
+
+        let engine_cfg = EngineConfig {
+            partition: PARTITION,
+            ..EngineConfig::default()
+        };
+        let mut core = Core::new(
+            Arc::clone(&self.app),
+            PARTITION,
+            engine_cfg.idem_entries,
+            engine_cfg.idem_bytes,
+        );
+        let mut idem_occurrences: BTreeMap<u128, Vec<(u64, u64)>> = BTreeMap::new();
+
+        if let Some(indices) = queries_by_pos.remove(&0) {
+            for idx in indices {
+                let q = &self.completed_queries[idx];
+                let want = core.state().balance(&q.key);
+                if q.got != Some(want) {
+                    errs.push((
+                        ClusterRule::Engine(Rule::Answers),
+                        format!(
+                            "query {} for {:?} answered {:?} at position 0, replayed balance is {want}",
+                            q.token, q.key, q.got
+                        ),
+                    ));
+                }
+            }
+        }
+
+        for lsn in 1..=settled_head.0 {
+            let Some(raw) = self.committed_records.get(&lsn) else {
+                errs.push((
+                    ClusterRule::Engine(Rule::Lost),
+                    format!("committed record at lsn {lsn} missing from captured log"),
+                ));
+                break;
+            };
+            if let Err(e) = core.apply_record(Lsn(lsn), raw) {
+                errs.push((
+                    ClusterRule::Engine(Rule::Diverged),
+                    format!("committed log failed to replay at lsn {lsn}: {e}"),
+                ));
+                break;
+            }
+            match zr_wal::parse_enveloped_record_view(raw) {
+                Ok((_, view)) if view.body.is_none() && view.incarnation.is_none() => {
+                    all_keys.insert(view.key.to_vec());
+                    match view.idem {
+                        Some(idem) => {
+                            if !self.tracked_deposits.contains_key(&idem.0) {
+                                errs.push((
+                                    ClusterRule::Engine(Rule::Invented),
+                                    format!(
+                                        "committed log contains unknown idempotency key {} at lsn {lsn}",
+                                        idem.0
+                                    ),
+                                ));
+                            }
+                            let bal_after = core.state().balance(view.key);
+                            let occ = idem_occurrences.entry(idem.0).or_default();
+                            if let Some((prev_lsn, _)) = occ.first() {
+                                errs.push((
+                                    ClusterRule::Engine(Rule::Duplicate),
+                                    format!(
+                                        "idempotency key {} appeared at both lsn {prev_lsn} and lsn {lsn}",
+                                        idem.0
+                                    ),
+                                ));
+                            }
+                            occ.push((lsn, bal_after));
+                        }
+                        None => {
+                            errs.push((
+                                ClusterRule::Engine(Rule::Invented),
+                                format!(
+                                    "committed log contains unexpected unkeyed ledger record at lsn {lsn}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    errs.push((
+                        ClusterRule::Engine(Rule::Invented),
+                        format!("committed record at lsn {lsn} failed to parse: {e}"),
+                    ));
+                }
+            }
+            if let Some(indices) = queries_by_pos.remove(&lsn) {
+                for idx in indices {
+                    let q = &self.completed_queries[idx];
+                    let want = core.state().balance(&q.key);
+                    if q.got != Some(want) {
+                        errs.push((
+                            ClusterRule::Engine(Rule::Answers),
+                            format!(
+                                "query {} for {:?} answered {:?} at position {lsn}, replayed balance is {want}",
+                                q.token, q.key, q.got
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Exact per-IdemKey classification against replayed log occurrences.
+        for (&idem, td) in &self.tracked_deposits {
+            let occ = idem_occurrences
+                .get(&idem)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(acc) = &td.accepted {
+                let acc_bal = acc.balance;
+                match occ {
+                    [] => errs.push((
+                        ClusterRule::Engine(Rule::Lost),
+                        format!(
+                            "accepted deposit idem={idem} (key={:?}, amount={}) at {} missing from settled log",
+                            td.key, td.amount, acc.lsn
+                        ),
+                    )),
+                    [(lsn, bal)] => {
+                        if *lsn != acc.lsn.0 {
+                            errs.push((
+                                ClusterRule::Engine(Rule::Lost),
+                                format!(
+                                    "accepted deposit idem={idem} reported lsn {}, found at lsn {lsn}",
+                                    acc.lsn
+                                ),
+                            ));
+                        }
+                        if acc_bal != Some(*bal) {
+                            errs.push((
+                                ClusterRule::Engine(Rule::Answers),
+                                format!(
+                                    "accepted deposit idem={idem} reported balance {acc_bal:?}, replayed balance at lsn {lsn} is {bal}"
+                                ),
+                            ));
+                        }
+                    }
+                    many => errs.push((
+                        ClusterRule::Engine(Rule::Duplicate),
+                        format!(
+                            "accepted deposit idem={idem} appeared {} times in settled log: {many:?}",
+                            many.len()
+                        ),
+                    )),
+                }
+            } else if td.in_flight == 0 && !td.ever_timed_out_or_dropped {
+                if !occ.is_empty() {
+                    errs.push((
+                        ClusterRule::Engine(Rule::Invented),
+                        format!(
+                            "refused deposit idem={idem} (key={:?}, amount={}) appeared in settled log: {occ:?}",
+                            td.key, td.amount
+                        ),
+                    ));
+                }
+            } else if occ.len() > 1 {
+                errs.push((
+                    ClusterRule::Engine(Rule::Duplicate),
+                    format!(
+                        "unknown deposit idem={idem} appeared {} times in settled log: {occ:?}",
+                        occ.len()
+                    ),
+                ));
+            }
+        }
+
+        let expected_balances: BTreeMap<Vec<u8>, u64> = all_keys
+            .into_iter()
+            .map(|k| {
+                let b = core.state().balance(&k);
+                (k, b)
+            })
+            .collect();
+
         let active_slots: Vec<usize> = self
             .active_record()
             .map(|rec| {
@@ -729,65 +1020,40 @@ impl ShippedClusterWorld<Ledger> {
                     .collect()
             })
             .unwrap_or_default();
-        let mut reference_balances: Option<BTreeMap<Vec<u8>, u64>> = None;
         for slot in active_slots {
-            let mut errs = Vec::new();
             let node_id = self.nodes[slot].node_id;
             if let Some(running) = self.nodes[slot].running.as_ref()
                 && running.driver.replica().member_role() == MemberRole::Member
             {
                 let state = running.standby.core().state();
-                let mut node_balances = BTreeMap::new();
-                for (key, &max_want) in &max_balances {
+                for (key, &want) in &expected_balances {
                     let got = state.balance(key);
-                    node_balances.insert(key.clone(), got);
-                    let min_want = min_balances.get(key).copied().unwrap_or(0);
-                    if got < min_want {
-                        errs.push((
-                            ClusterRule::Engine(Rule::Lost),
-                            format!(
-                                "node {node_id} standby balance for {key:?} is {got}, below accepted minimum {min_want}"
-                            ),
-                        ));
-                    }
-                    if got > max_want {
-                        errs.push((
-                            ClusterRule::Engine(Rule::Duplicate),
-                            format!(
-                                "node {node_id} standby balance for {key:?} is {got}, above submitted maximum {max_want}"
-                            ),
-                        ));
-                    }
-                }
-                match &reference_balances {
-                    None => reference_balances = Some(node_balances.clone()),
-                    Some(ref_map) if ref_map != &node_balances => {
+                    if got != want {
                         errs.push((
                             ClusterRule::Engine(Rule::Diverged),
                             format!(
-                                "node {node_id} standby balances diverged from peer: {node_balances:?} vs {ref_map:?}"
+                                "node {node_id} standby balance for {key:?} is {got}, replayed log has {want}"
                             ),
                         ));
                     }
-                    Some(_) => {}
                 }
                 if let Some(engine) = running.driver.member().engine() {
-                    for (key, &want) in &node_balances {
+                    for (key, &want) in &expected_balances {
                         let got = engine.state().balance(key);
                         if got != want {
                             errs.push((
                                 ClusterRule::Engine(Rule::Diverged),
                                 format!(
-                                    "node {node_id} primary engine balance for {key:?} is {got}, standby has {want}"
+                                    "node {node_id} primary engine balance for {key:?} is {got}, replayed log has {want}"
                                 ),
                             ));
                         }
                     }
                 }
             }
-            for (rule, detail) in errs {
-                self.broke(rule, detail);
-            }
+        }
+        for (rule, detail) in errs {
+            self.broke(rule, detail);
         }
         self.report.clone()
     }
@@ -813,6 +1079,7 @@ impl ShippedClusterWorld<Inbox> {
         let token = self.alloc_token();
         let node = self.nodes.get_mut(slot)?;
         let running = node.running.as_mut()?;
+        let submitted_on_primary = running.driver.replica().role() == Role::Primary;
         let caller = Caller::key(mailbox);
         running.driver.member_mut().command(
             token,
@@ -823,6 +1090,8 @@ impl ShippedClusterWorld<Inbox> {
         self.pending_reqs.insert(
             token,
             PendingReq {
+                slot,
+                submitted_on_primary,
                 idem: Some(idem),
                 kind: ReqKind::InboxDeliver {
                     mailbox: mailbox.to_vec(),
@@ -840,6 +1109,7 @@ impl ShippedClusterWorld<Inbox> {
         let node = self.nodes.get_mut(slot)?;
         let clock_now = node.clock.now();
         let running = node.running.as_mut()?;
+        let submitted_on_primary = running.driver.replica().role() == Role::Primary;
         let caller = Caller::key(mailbox);
         let (replica, member, out) = running.driver.parts_mut();
         member.query(
@@ -854,6 +1124,8 @@ impl ShippedClusterWorld<Inbox> {
         self.pending_reqs.insert(
             token,
             PendingReq {
+                slot,
+                submitted_on_primary,
                 idem: None,
                 kind: ReqKind::InboxQuery,
             },
@@ -1203,6 +1475,7 @@ impl<A: App> ShippedClusterWorld<A> {
         let token = self.alloc_token();
         let node = self.nodes.get_mut(slot)?;
         let running = node.running.as_mut()?;
+        let submitted_on_primary = running.driver.replica().role() == Role::Primary;
         let caller = Caller::key(key);
         running
             .driver
@@ -1211,6 +1484,8 @@ impl<A: App> ShippedClusterWorld<A> {
         self.pending_reqs.insert(
             token,
             PendingReq {
+                slot,
+                submitted_on_primary,
                 idem,
                 kind: ReqKind::AppCommand,
             },
@@ -1225,12 +1500,15 @@ impl<A: App> ShippedClusterWorld<A> {
         let node = self.nodes.get_mut(slot)?;
         let clock_now = node.clock.now();
         let running = node.running.as_mut()?;
+        let submitted_on_primary = running.driver.replica().role() == Role::Primary;
         let caller = Caller::key(key);
         let (replica, member, out) = running.driver.parts_mut();
         member.query(replica, clock_now, token, &caller, None, query, out);
         self.pending_reqs.insert(
             token,
             PendingReq {
+                slot,
+                submitted_on_primary,
                 idem: None,
                 kind: ReqKind::AppQuery,
             },
@@ -1396,15 +1674,19 @@ impl<A: App> ShippedClusterWorld<A> {
             faulty_slots,
             corrupted_slots: BTreeSet::new(),
             committed_hashes: BTreeMap::new(),
+            committed_records: BTreeMap::new(),
             durable_active_record: formation_record,
             durable_held: BTreeMap::new(),
-            durable_base: BTreeMap::new(),
+            durable_bases: BTreeMap::new(),
             committed_batches: BTreeMap::new(),
             quorum_violated: BTreeSet::new(),
             primaries: BTreeMap::new(),
             epoch_records,
-            submitted_deposits: BTreeMap::new(),
-            accepted_deposits: BTreeMap::new(),
+            tracked_deposits: BTreeMap::new(),
+            max_accepted_lsn: Lsn::ZERO,
+            next_event_seq: 0,
+            completed_queries: Vec::new(),
+            plant_stale_query: false,
             accepted_blobs: BTreeMap::new(),
             blob_bodies: BTreeMap::new(),
             upload_results: BTreeMap::new(),
@@ -1610,6 +1892,7 @@ impl<A: App> ShippedClusterWorld<A> {
         {
             self.nodes[slot].retired = Some(area);
             self.nodes[slot].running = None;
+            self.drop_pending_for_slot(slot);
             return;
         }
         let rcfg = self.replica_config(node_id);
@@ -1870,10 +2153,13 @@ impl<A: App> ShippedClusterWorld<A> {
 
         let boot_stint = replica.stint();
         let boot_base = replica.base().0;
-        let boot_base_known =
-            boot_base > 0 && replica.hash_at(replica.base()).is_some_and(|h| h != 0);
+        let boot_base_hash = (boot_base > 0)
+            .then(|| replica.hash_at(replica.base()))
+            .flatten()
+            .filter(|&h| h != 0);
         let boot_record = replica.group_record().clone();
         let last_commit_seen = replica.commit().0;
+        let last_record_captured = boot_base;
         let tick_every = (replica.config().heartbeat / 2).max(5 * MS);
         let mut driver = MemberDriver::new(
             replica,
@@ -1907,10 +2193,11 @@ impl<A: App> ShippedClusterWorld<A> {
             installed_seen: initial_installed,
             last_replay_floor_keep: clock_now,
             last_commit_seen,
+            last_record_captured,
             last_drained_epoch: boot_record.epoch,
         });
-        if boot_base_known {
-            self.note_base(node_id, boot_stint, boot_base);
+        if let Some(bh) = boot_base_hash {
+            self.note_base(node_id, boot_stint, boot_base, bh);
         }
         self.drain_store_durability(slot);
         self.advance_durable_active_record(boot_record);
@@ -1968,12 +2255,38 @@ impl<A: App> ShippedClusterWorld<A> {
         }
     }
 
-    fn note_base(&mut self, node_id: u16, stint: u64, base: u64) {
-        if base == 0 {
+    fn note_base(&mut self, node_id: u16, stint: u64, base: u64, base_hash: u64) {
+        if base == 0 || base_hash == 0 {
             return;
         }
-        let slot = self.durable_base.entry((node_id, stint)).or_insert(0);
-        *slot = (*slot).max(base);
+        if let Some(&committed) = self.committed_hashes.get(&base)
+            && committed != base_hash
+        {
+            self.broke(
+                ClusterRule::Agreement,
+                format!(
+                    "node {node_id} durable base {base} reports hash {base_hash:#x}, committed hash is {committed:#x}"
+                ),
+            );
+            return;
+        }
+        let key = (node_id, stint);
+        match self.durable_bases.get(&key).copied() {
+            Some((prev_base, prev_hash)) if base == prev_base => {
+                if prev_hash != base_hash {
+                    self.broke(
+                        ClusterRule::Agreement,
+                        format!(
+                            "node {node_id} durable base {base} changed hash from {prev_hash:#x} to {base_hash:#x}"
+                        ),
+                    );
+                }
+            }
+            Some((prev_base, _)) if base < prev_base => {}
+            _ => {
+                self.durable_bases.insert(key, (base, base_hash));
+            }
+        }
     }
 
     fn count_holders(&self, members: &Members, first: u64, last: u64, hash: u64) -> usize {
@@ -1981,10 +2294,14 @@ impl<A: App> ShippedClusterWorld<A> {
             .iter()
             .filter(|m| {
                 let key = (m.node, m.stint);
-                self.durable_held
+                let has_batch = self
+                    .durable_held
                     .get(&key)
-                    .is_some_and(|h| h.get(&first) == Some(&hash))
-                    || self.durable_base.get(&key).is_some_and(|&b| b >= last)
+                    .is_some_and(|h| h.get(&first) == Some(&hash));
+                let has_base = self.durable_bases.get(&key).is_some_and(|&(b, bh)| {
+                    b >= last && self.committed_hashes.get(&b).is_none_or(|&ch| ch == bh)
+                });
+                has_batch || has_base
             })
             .count()
     }
@@ -2057,7 +2374,7 @@ impl<A: App> ShippedClusterWorld<A> {
             && state.base.0 > 0
             && state.base_chain_hash != 0
         {
-            self.note_base(node_id, stint, state.base.0);
+            self.note_base(node_id, stint, state.base.0, state.base_chain_hash);
         }
         if let Some(area) = area {
             self.advance_durable_active_record(area.record);
@@ -2128,9 +2445,11 @@ impl<A: App> ShippedClusterWorld<A> {
             }
         }
 
-        // Check `Agreement` and `QuorumHeld` on every commit notification.
+        // Check `Agreement` and `QuorumHeld` on every commit notification, and
+        // capture newly committed record bytes before log release prunes them.
         for lsn in events.commits {
             self.report.commits += 1;
+            let disk = self.nodes[slot].disk.clone();
             let commit_info = self.nodes[slot].running.as_mut().map(|r| {
                 let rep = r.driver.replica();
                 let hash = rep.chain_hash_at(lsn);
@@ -2154,9 +2473,53 @@ impl<A: App> ShippedClusterWorld<A> {
                     cur = b.first.0.saturating_sub(1);
                 }
                 r.last_commit_seen = r.last_commit_seen.max(scanned_to);
-                (hash, batches)
+                let mut captured: Vec<(u64, Vec<u8>)> = Vec::new();
+                let capture_to = lsn.0.min(rep.readable().0);
+                let mut from = r
+                    .last_record_captured
+                    .saturating_add(1)
+                    .max(base.saturating_add(1));
+                if from <= capture_to
+                    && let Ok(mut reader) = disk.undisturbed(|| (r.open)())
+                {
+                    let mut furthest = r.last_record_captured;
+                    disk.undisturbed(|| {
+                        while from <= capture_to {
+                            let want = (capture_to - from + 1).min(1024) as usize;
+                            let res = reader.read(Lsn(from), want, &mut |rec_lsn, payload| {
+                                if rec_lsn.0 <= capture_to {
+                                    captured.push((rec_lsn.0, payload.to_vec()));
+                                    furthest = furthest.max(rec_lsn.0);
+                                }
+                                Ok(())
+                            });
+                            match res {
+                                Ok(next) if next.0 > from => from = next.0,
+                                _ => break,
+                            }
+                        }
+                    });
+                    r.last_record_captured = furthest;
+                }
+                (hash, batches, captured)
             });
-            if let Some((hash, batches)) = commit_info {
+            if let Some((hash, batches, captured)) = commit_info {
+                for (rec_lsn, payload) in captured {
+                    match self.committed_records.get(&rec_lsn) {
+                        Some(prev) if prev.as_slice() != payload.as_slice() => {
+                            self.broke(
+                                ClusterRule::Agreement,
+                                format!(
+                                    "node {node_id} committed divergent record bytes at lsn {rec_lsn}"
+                                ),
+                            );
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.committed_records.insert(rec_lsn, payload);
+                        }
+                    }
+                }
                 if let Some(h) = hash {
                     match self.committed_hashes.get(&lsn.0).copied() {
                         Some(prev) if prev != h => {
@@ -2173,6 +2536,19 @@ impl<A: App> ShippedClusterWorld<A> {
                     }
                 }
                 for (first, last, bh) in batches.into_iter().rev() {
+                    match self.committed_hashes.get(&last).copied() {
+                        Some(prev) if prev != bh => {
+                            self.broke(
+                                ClusterRule::Agreement,
+                                format!(
+                                    "node {node_id} committed batch end {last} hash {bh:#x}, previous {prev:#x}"
+                                ),
+                            );
+                        }
+                        _ => {
+                            self.committed_hashes.insert(last, bh);
+                        }
+                    }
                     self.check_committed_quorum(first, last, bh, node_id);
                 }
             }
@@ -2313,6 +2689,7 @@ impl<A: App> ShippedClusterWorld<A> {
             }
             self.nodes[slot].retired = Some(area);
             self.nodes[slot].running = None;
+            self.drop_pending_for_slot(slot);
             return;
         }
 
@@ -2327,6 +2704,24 @@ impl<A: App> ShippedClusterWorld<A> {
             if let Some(&to_slot) = self.node_to_slot.get(&to_node) {
                 self.net
                     .send(self.now, from_u16, to_slot as u16, version, bytes);
+            }
+        }
+    }
+
+    fn drop_pending_for_slot(&mut self, slot: usize) {
+        let dropped: Vec<u64> = self
+            .pending_reqs
+            .iter()
+            .filter_map(|(&tok, req)| (req.slot == slot).then_some(tok))
+            .collect();
+        for tok in dropped {
+            if let Some(req) = self.pending_reqs.remove(&tok)
+                && let Some(idem) = req.idem
+                && matches!(req.kind, ReqKind::LedgerDeposit { .. })
+                && let Some(td) = self.tracked_deposits.get_mut(&idem.0)
+            {
+                td.in_flight = td.in_flight.saturating_sub(1);
+                td.ever_timed_out_or_dropped = true;
             }
         }
     }
@@ -2350,8 +2745,11 @@ impl<A: App> ShippedClusterWorld<A> {
         for (token, outcome) in drained {
             let req = self.pending_reqs.remove(&token);
             match &outcome {
-                Outcome::Accepted { position, .. } => {
+                Outcome::Accepted {
+                    position, reply, ..
+                } => {
                     self.report.accepted += 1;
+                    self.next_event_seq = self.next_event_seq.saturating_add(1);
                     if position.lsn > commit_now {
                         self.broke(
                             ClusterRule::Engine(Rule::Early),
@@ -2361,14 +2759,49 @@ impl<A: App> ShippedClusterWorld<A> {
                             ),
                         );
                     }
+                    if position.lsn > self.max_accepted_lsn {
+                        self.max_accepted_lsn = position.lsn;
+                    }
                     if let Some(req) = &req
                         && let Some(idem) = req.idem
                     {
                         match &req.kind {
                             ReqKind::LedgerDeposit { key, amount } => {
-                                self.accepted_deposits
-                                    .entry(idem.0)
-                                    .or_insert_with(|| (key.clone(), *amount));
+                                let bal = (reply as &dyn std::any::Any)
+                                    .downcast_ref::<zr_testkit::ledger::Balance>()
+                                    .map(|b| b.0);
+                                let td = self.tracked_deposits.entry(idem.0).or_insert_with(|| {
+                                    TrackedDeposit {
+                                        key: key.clone(),
+                                        amount: *amount,
+                                        in_flight: 0,
+                                        ever_timed_out_or_dropped: false,
+                                        accepted: None,
+                                    }
+                                });
+                                td.in_flight = td.in_flight.saturating_sub(1);
+                                let dup_err = match &td.accepted {
+                                    Some(prev) => {
+                                        if prev.lsn != position.lsn || prev.balance != bal {
+                                            Some(format!(
+                                                "deposit idem={} accepted twice with different results: ({}, {:?}) vs ({}, {bal:?})",
+                                                idem.0, prev.lsn, prev.balance, position.lsn
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    None => {
+                                        td.accepted = Some(AcceptedDeposit {
+                                            lsn: position.lsn,
+                                            balance: bal,
+                                        });
+                                        None
+                                    }
+                                };
+                                if let Some(msg) = dup_err {
+                                    self.broke(ClusterRule::Engine(Rule::Duplicate), msg);
+                                }
                             }
                             ReqKind::InboxDeliver { mailbox, blob } => {
                                 self.accepted_blobs
@@ -2379,11 +2812,66 @@ impl<A: App> ShippedClusterWorld<A> {
                         }
                     }
                 }
+                Outcome::Answer { position, answer } => {
+                    if let Some(req) = &req
+                        && let ReqKind::LedgerQuery { key, min_lsn, .. } = &req.kind
+                    {
+                        let mut pos_lsn = position.lsn;
+                        if self.plant_stale_query && *min_lsn > Lsn::ZERO {
+                            self.plant_stale_query = false;
+                            pos_lsn = Lsn(min_lsn.0 - 1);
+                        }
+                        if pos_lsn > commit_now {
+                            self.broke(
+                                ClusterRule::Engine(Rule::Early),
+                                format!(
+                                    "node {} answered query {token} at {pos_lsn} ahead of commit {commit_now}",
+                                    self.nodes[slot].node_id
+                                ),
+                            );
+                        }
+                        if pos_lsn < *min_lsn {
+                            self.broke(
+                                ClusterRule::Linearizable,
+                                format!(
+                                    "node {} answered query {token} for {key:?} at {pos_lsn}, behind acknowledged {min_lsn}",
+                                    self.nodes[slot].node_id
+                                ),
+                            );
+                        }
+                        let got = (answer as &dyn std::any::Any)
+                            .downcast_ref::<zr_testkit::ledger::Answer>()
+                            .map(|a| a.0);
+                        self.completed_queries.push(CompletedQuery {
+                            token,
+                            key: key.clone(),
+                            position: pos_lsn,
+                            got,
+                        });
+                    }
+                }
                 Outcome::Rejected(_) => {
                     self.report.rejected += 1;
+                    if let Some(req) = &req
+                        && let Some(idem) = req.idem
+                        && matches!(req.kind, ReqKind::LedgerDeposit { .. })
+                        && let Some(td) = self.tracked_deposits.get_mut(&idem.0)
+                    {
+                        td.in_flight = td.in_flight.saturating_sub(1);
+                    }
                 }
                 Outcome::Refused(refusal) => {
                     self.report.refused += 1;
+                    if let Some(req) = &req
+                        && let Some(idem) = req.idem
+                        && matches!(req.kind, ReqKind::LedgerDeposit { .. })
+                        && let Some(td) = self.tracked_deposits.get_mut(&idem.0)
+                    {
+                        td.in_flight = td.in_flight.saturating_sub(1);
+                        if req.submitted_on_primary && refusal.code != RefusalCode::Overloaded {
+                            td.ever_timed_out_or_dropped = true;
+                        }
+                    }
                     if refusal.code == RefusalCode::NotLeader {
                         self.verify_not_leader_route(slot, refusal, min_epoch, &committed_record);
                     }
@@ -3227,6 +3715,7 @@ impl<A: App> ShippedClusterWorld<A> {
         }
         self.nodes[slot].links.stop();
         self.nodes[slot].running = None;
+        self.drop_pending_for_slot(slot);
         self.nodes[slot].disk.crash();
         self.net.drop_in_flight_for(slot as u16);
         self.nodes[slot].restart_at = Some(self.now.saturating_add(restart_delay));
@@ -3297,6 +3786,7 @@ impl<A: App> ShippedClusterWorld<A> {
         };
         self.nodes[slot].links.stop();
         self.nodes[slot].running = None;
+        self.drop_pending_for_slot(slot);
         self.nodes[slot].retired = None;
         self.nodes[slot].formatted = false;
         self.nodes[slot].restart_at = None;
@@ -3425,6 +3915,7 @@ impl<A: App> ShippedClusterWorld<A> {
                 .is_some_and(|r| r.driver.replica().role() == Role::Stopped);
             if stopped {
                 self.nodes[slot].running = None;
+                self.drop_pending_for_slot(slot);
             }
             if self.nodes[slot].formatted
                 && self.nodes[slot].running.is_none()
@@ -3715,6 +4206,20 @@ impl<A: App> ShippedClusterWorld<A> {
                         entry.insert(bytes);
                     }
                 }
+            }
+        }
+        let base_checks: Vec<((u16, u64), (u64, u64))> =
+            self.durable_bases.iter().map(|(&k, &v)| (k, v)).collect();
+        for ((node_id, _stint), (b, bh)) in base_checks {
+            if let Some(&ch) = self.committed_hashes.get(&b)
+                && ch != bh
+            {
+                self.broke(
+                    ClusterRule::Agreement,
+                    format!(
+                        "node {node_id} durable base {b} has hash {bh:#x}, committed hash is {ch:#x}"
+                    ),
+                );
             }
         }
         self.check_all_committed_quorum(&rec);

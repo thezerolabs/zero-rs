@@ -94,6 +94,8 @@ pub struct Options {
     pub depth: Option<usize>,
     /// `--rate`: the commands a second of the open loop.
     pub rate: u64,
+    /// Whether `--rate` was explicitly passed on the command line.
+    pub rate_given: bool,
     /// `--senders`: the threads the open loop deals its commands to.
     pub senders: usize,
     /// `--clients`: the connections of `network` and of `h3`.
@@ -170,6 +172,7 @@ impl Options {
             threads: args.num("threads", 4),
             depth: args.get("depth").map(|_| args.num("depth", 0)),
             rate: args.num("rate", 100_000),
+            rate_given: args.get("rate").is_some(),
             senders: args.num("senders", 2),
             clients: args.num("clients", 16),
             edges: args.num("edges", 1),
@@ -198,6 +201,13 @@ impl Options {
     /// unless `--depth` says.
     pub fn network_depth(&self) -> usize {
         self.depth.unwrap_or(NETWORK_DEPTH)
+    }
+
+    /// The `--rate` value when explicitly passed on the command line and
+    /// greater than zero, selecting open-loop mode for `network`, `h3`, and
+    /// `cluster`. Returns `None` when omitted or `--rate 0`.
+    pub fn given_rate(&self) -> Option<u64> {
+        (self.rate_given && self.rate > 0).then_some(self.rate)
     }
 }
 
@@ -309,6 +319,7 @@ mod tests {
                 threads: 4,
                 depth: None,
                 rate: 100_000,
+                rate_given: false,
                 senders: 2,
                 clients: 16,
                 edges: 1,
@@ -377,6 +388,24 @@ mod tests {
             options(&["open", "--duration", "0.25"]).duration(),
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+    fn given_rate_is_some_only_when_explicitly_passed_and_nonzero() {
+        let omitted = options(&["network"]);
+        assert_eq!(omitted.rate, 100_000);
+        assert!(!omitted.rate_given);
+        assert_eq!(omitted.given_rate(), None);
+
+        let zero = options(&["network", "--rate", "0"]);
+        assert_eq!(zero.rate, 0);
+        assert!(zero.rate_given);
+        assert_eq!(zero.given_rate(), None);
+
+        let explicit = options(&["network", "--rate", "5000"]);
+        assert_eq!(explicit.rate, 5000);
+        assert!(explicit.rate_given);
+        assert_eq!(explicit.given_rate(), Some(5000));
     }
 
     #[test]

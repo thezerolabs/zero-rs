@@ -1892,3 +1892,39 @@ fn a_replica_whose_lowest_run_lacks_base_hash_cuts_a_higher_run_from_refused_bas
     assert_eq!(g.replica(b).counters().anomalies, 0);
     assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
 }
+
+#[test]
+fn a_backup_rotates_snapshot_source_when_the_primary_cannot_serve_one() {
+    let mut g = Group::tuned(3, 81, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    let other = (p + 2) % 3;
+    g.crash(b);
+    let committed = g.commit_batches(7);
+    release_on(&mut g, &[p, other], 7);
+    // Simulate a primary whose snapshot read fails transiently (`total == 0`):
+    // the backup must rotate to `other` rather than staying pinned to `p`,
+    // and `p` must keep its advertised snapshot LSN.
+    g.nodes[p].store.snapshots.remove(&7);
+    g.start(b);
+    assert!(
+        g.run_until(20_000, |g| g.settled()),
+        "backup rotates snapshot source to healthy sibling backup"
+    );
+    assert!(
+        g.replica(b).counters().transfers_restarted >= 1,
+        "expected rotation restart away from primary"
+    );
+    assert_eq!(g.nodes[b].installed, vec![Lsn(7)]);
+    assert_eq!(g.replica(p).snapshot(), Lsn(7));
+    assert_eq!(
+        g.nodes[b].store.snapshots.get(&7),
+        Some(&Bytes::from(state_at(7)))
+    );
+    for &(lsn, hash) in &committed {
+        if lsn.0 >= 7 {
+            assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+        }
+    }
+}

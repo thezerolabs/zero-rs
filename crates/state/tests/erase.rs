@@ -2,16 +2,17 @@
 //! and bottommost tombstone retention tests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, Mutex};
 
 use zero_rs_state::block::Op;
 use zero_rs_state::erase::{self, KeyRange};
 use zero_rs_state::format::{FileId, Parity, Settings, TableSettings};
 use zero_rs_state::levels::{FileMeta, Levels, remove_seal_before_files};
-use zero_rs_state::listing::{self, Seal};
+use zero_rs_state::listing::{self, Intent, Seal};
 use zero_rs_state::merge::{self, DirRunSource, MergeOptions};
 use zero_rs_state::run::{Reads, RunBuilder, RunError, RunSpec, RunWriter};
-use zr_io::{Dir, SimClock, SimDisk};
+use zr_io::{Dir, DirLock, File, Pending, SimClock, SimDisk};
 
 const BS: usize = 4096;
 
@@ -92,6 +93,101 @@ fn save_seal(dir: &dyn Dir, seal: &Seal) -> String {
     dir.rename(&tmp, &name).unwrap();
     dir.sync().unwrap();
     name
+}
+
+fn save_intent(dir: &dyn Dir, intent: &Intent) -> String {
+    let name = format!("cp-{:016x}.intent", intent.boundary);
+    let tmp = format!("{name}.tmp");
+    let bytes = listing::file_bytes(intent.position, &intent.encode().unwrap());
+    let mut f = dir.create(&tmp).unwrap();
+    f.write_at(0, &bytes).unwrap();
+    f.sync().unwrap();
+    drop(f);
+    dir.rename(&tmp, &name).unwrap();
+    dir.sync().unwrap();
+    name
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DirOp {
+    Remove(String),
+    Sync,
+}
+
+struct RecordingDir {
+    inner: Arc<dyn Dir>,
+    ops: Arc<Mutex<Vec<DirOp>>>,
+}
+
+impl RecordingDir {
+    fn new(inner: Arc<dyn Dir>) -> (Arc<Self>, Arc<Mutex<Vec<DirOp>>>) {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                inner,
+                ops: ops.clone(),
+            }),
+            ops,
+        )
+    }
+}
+
+impl Dir for RecordingDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.open(name)
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.create(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(DirOp::Remove(name.to_string()));
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(DirOp::Sync);
+        self.inner.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.inner.subdir(name)
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
 }
 
 fn list_run_ids(dir: &dyn Dir) -> Vec<FileId> {
@@ -279,45 +375,70 @@ fn range_is_gone_after_three_checkpoints() {
     }
 }
 
-/// Removing an evicted checkpoint seal removes the seal file and syncs the directory before any
-/// run file that only it names is removed.
+/// Removing an evicted checkpoint seal removes the seal and intent files and syncs the directory
+/// before any run file that only it names is removed, followed by a final directory sync.
 #[test]
 fn a_seal_goes_before_its_files() {
     let disk = sim_disk(23);
-    let dir: Arc<dyn Dir> = disk.dir("runs");
+    let raw_dir: Arc<dyn Dir> = disk.dir("runs");
+    let (rec_dir, ops) = RecordingDir::new(raw_dir.clone());
     let settings = make_settings(8 * 1024, 64 * 1024, 2);
     let mut levels = Levels::new(settings.clone()).unwrap();
+    let mut saw_eviction = false;
 
     for b in 1..=6u64 {
         let entries: Vec<_> = (0..10u64)
             .map(|i| (Op::Put, key(1, i), vec![b as u8; 512]))
             .collect();
-        let meta = write_flush(&dir, &settings, b, b, &entries, &[]);
+        let meta = write_flush(&raw_dir, &settings, b, b, &entries, &[]);
         let bytes = meta.logical_bytes();
         let res = levels
             .on_flush(b, b, Some(meta), bytes, b % 2 == 0, Vec::new())
             .unwrap();
+        if let Some(ref intent) = res.intent {
+            save_intent(&*raw_dir, intent);
+        }
         let mut seals = res.newly_sealed;
-        seals.extend(drain_all(&dir, &mut levels, &settings));
+        seals.extend(drain_all(&raw_dir, &mut levels, &settings));
         for seal in seals {
-            save_seal(&*dir, &seal);
+            save_seal(&*raw_dir, &seal);
             if let Some(evicted) = levels.record_counted_seal(seal) {
+                saw_eviction = true;
                 let seal_name = format!("cp-{:016x}.seal", evicted.boundary);
-                let dead = levels.reclaimable_files(list_run_ids(&*dir), &BTreeSet::new());
+                let intent_name = format!("cp-{:016x}.intent", evicted.boundary);
+                assert!(raw_dir.exists(&seal_name).unwrap());
+                assert!(raw_dir.exists(&intent_name).unwrap());
+                let dead = levels.reclaimable_files(list_run_ids(&*raw_dir), &BTreeSet::new());
                 assert!(!dead.is_empty());
-                remove_seal_before_files(&*dir, &seal_name, None, &dead).unwrap();
-                assert!(!dir.exists(&seal_name).unwrap());
+                let expected_runs: Vec<String> = dead.iter().map(|id| id.file_name()).collect();
+                ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                remove_seal_before_files(&*rec_dir, &seal_name, Some(&intent_name), &dead).unwrap();
+                let recorded = ops.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut expected = vec![
+                    DirOp::Remove(seal_name.clone()),
+                    DirOp::Remove(intent_name.clone()),
+                    DirOp::Sync,
+                ];
+                expected.extend(expected_runs.into_iter().map(DirOp::Remove));
+                expected.push(DirOp::Sync);
+                assert_eq!(
+                    recorded, expected,
+                    "seal and intent must be removed and synced before obsolete run files"
+                );
+                assert!(!raw_dir.exists(&seal_name).unwrap());
+                assert!(!raw_dir.exists(&intent_name).unwrap());
                 // Every remaining seal on disk names only files that still exist.
                 for kept in levels.kept_seals() {
                     let kname = format!("cp-{:016x}.seal", kept.boundary);
-                    assert!(dir.exists(&kname).unwrap());
+                    assert!(raw_dir.exists(&kname).unwrap());
                     for sf in &kept.files {
-                        assert!(dir.exists(&sf.id.file_name()).unwrap());
+                        assert!(raw_dir.exists(&sf.id.file_name()).unwrap());
                     }
                 }
             }
         }
     }
+    assert!(saw_eviction, "expected at least one seal eviction");
 }
 
 /// A multi-file merge piece interrupted between its output files adopts every whole file already

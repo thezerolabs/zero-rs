@@ -49,6 +49,7 @@
 
 pub mod archive_manifest;
 pub mod blob;
+pub mod blob_sync;
 mod cluster;
 pub mod compare;
 pub mod connections;
@@ -80,14 +81,14 @@ use zr_client::rustls::{RootCertStore, pki_types::CertificateDer};
 use zr_client::{
     AffineClient, AffinePipeline, Client, Message, Outbound, Pipeline, Reply, RequestId,
 };
-use zr_core::RoutingSeed;
+use zr_core::{IdemKey, RoutingSeed};
 use zr_runtime::{Call, Handle, Outcome};
 use zr_server::TlsSettings;
 use zr_testkit::Ledger;
 
 use load::IdemKeys;
 
-pub use cluster::{ClusterStore, LocalGroup, REPLICAS, Wire, group_loop};
+pub use cluster::{ClusterStore, LocalGroup, REPLICAS, Wire, group_loop, group_open_loop};
 pub use load::{Counted, Listeners, Load};
 pub use options::{NetworkLink, Options, Placement};
 
@@ -239,12 +240,12 @@ impl KeyBuf {
     }
 }
 
-fn accepted(outcome: &Outcome<Ledger>) -> bool {
+pub(crate) fn accepted(outcome: &Outcome<Ledger>) -> bool {
     matches!(outcome, Outcome::Accepted { .. })
 }
 
 /// Counts an outcome that was not an acceptance under its reason.
-fn tally(outcome: &Outcome<Ledger>, refused: &mut BTreeMap<String, u64>) {
+pub(crate) fn tally(outcome: &Outcome<Ledger>, refused: &mut BTreeMap<String, u64>) {
     let why = match outcome {
         Outcome::Refused(refusal) => format!("{:?}", refusal.code),
         Outcome::Rejected(_) => "Rejected".to_string(),
@@ -898,6 +899,45 @@ pub fn read_server_thread_cpu() -> Option<ServerThreadCpu> {
     }
 }
 
+/// Maximum time open-loop benchmark drivers wait past `deadline` for in-flight
+/// requests to finish before counting them as `"unanswered"`.
+pub(crate) const OPEN_LOOP_GRACE: Duration = Duration::from_secs(30);
+
+/// Maximum queued replies configured on non-blocking open-loop native clients.
+pub(crate) const OPEN_LOOP_MAX_QUEUED: usize = 65_536;
+
+/// Short write timeout configured on non-blocking open-loop native clients so
+/// socket backpressure returns promptly and lets the loop drain replies.
+pub(crate) const OPEN_LOOP_WRITE_TIMEOUT: Duration = Duration::from_millis(1);
+
+/// Overflow-safe offset from `started` for scheduled command `n` (0-indexed)
+/// at `rate` commands per second.
+pub(crate) fn due_after(n: u64, rate: u64) -> Duration {
+    let rate = u128::from(rate.max(1));
+    let nanos = u128::from(n) * 1_000_000_000u128 / rate;
+    let secs = u64::try_from(nanos / 1_000_000_000u128).unwrap_or(u64::MAX);
+    let subsec = (nanos % 1_000_000_000u128) as u32;
+    Duration::new(secs, subsec)
+}
+
+/// Exact number of commands scheduled in `[0, duration)` at `rate` commands per
+/// second, matching `due_after(n, rate) < duration`.
+pub(crate) fn scheduled_count(duration: Duration, rate: u64) -> u64 {
+    let rate = u128::from(rate.max(1));
+    let total = duration
+        .as_nanos()
+        .saturating_mul(rate)
+        .div_ceil(1_000_000_000u128);
+    u64::try_from(total).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn is_would_block_or_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 /// Parameters for a native-protocol network benchmark phase.
 #[derive(Clone, Copy, Debug)]
 pub struct NetworkRun<'a> {
@@ -911,6 +951,9 @@ pub struct NetworkRun<'a> {
     pub depth: usize,
     /// Commands per batch frame, or `0` for one command per frame.
     pub batch: usize,
+    /// When `Some(rate)`, run open-loop at `rate` commands/s total across
+    /// `clients` instead of closed-loop.
+    pub rate: Option<u64>,
 }
 
 /// How benchmark clients connect to a server in [`network_measured`] and
@@ -998,10 +1041,59 @@ impl BenchClient {
         }
     }
 
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            BenchClient::Ordinary(client) => client.set_write_timeout(timeout),
+            BenchClient::Affine(client) => client.set_write_timeout(timeout),
+        }
+    }
+
+    fn set_max_queued(&mut self, max: usize) {
+        match self {
+            BenchClient::Ordinary(client) => client.set_max_queued(max),
+            BenchClient::Affine(client) => client.set_max_queued(max),
+        }
+    }
+
     fn set_autoflush(&mut self, on: bool) {
         match self {
             BenchClient::Ordinary(client) => client.set_autoflush(on),
             BenchClient::Affine(client) => client.set_autoflush(on),
+        }
+    }
+
+    fn unsent(&self) -> usize {
+        match self {
+            BenchClient::Ordinary(client) => client.unsent(),
+            BenchClient::Affine(client) => client.unsent(),
+        }
+    }
+
+    fn send(&mut self, message: Message) -> io::Result<RequestId> {
+        match self {
+            BenchClient::Ordinary(client) => client.send(message),
+            BenchClient::Affine(client) => client.send(message),
+        }
+    }
+
+    fn send_batch(&mut self, messages: &mut [Message]) -> io::Result<()> {
+        match self {
+            BenchClient::Ordinary(client) => client.send_batch(messages),
+            BenchClient::Affine(client) => client.send_batch(messages),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            BenchClient::Ordinary(client) => client.flush(),
+            BenchClient::Affine(client) => client.flush(),
+        }
+    }
+
+    fn try_recv(&mut self) -> io::Result<Option<Outbound>> {
+        match self {
+            BenchClient::Ordinary(client) => client.try_recv(),
+            BenchClient::Affine(client) => client.try_recv(),
         }
     }
 
@@ -1058,7 +1150,7 @@ impl BenchPipeline<'_> {
 #[derive(Default)]
 struct GateState {
     ready: usize,
-    started: bool,
+    started: Option<Instant>,
     done: usize,
     finished: bool,
     aborted: bool,
@@ -1066,15 +1158,16 @@ struct GateState {
 
 /// Panic-safe two-phase rendezvous between the main benchmark thread and client
 /// worker threads so snapshots bracket pure command traffic (excluding connect,
-/// TLS handshake, `warm()`, and socket teardown).
-struct PhaseGate {
+/// TLS handshake, `warm()`, and socket teardown) and all workers share the
+/// exact post-handshake `started` instant.
+pub(crate) struct PhaseGate {
     total: usize,
     state: Mutex<GateState>,
     changed: Condvar,
 }
 
 impl PhaseGate {
-    fn new(total: usize) -> Arc<PhaseGate> {
+    pub(crate) fn new(total: usize) -> Arc<PhaseGate> {
         Arc::new(PhaseGate {
             total,
             state: Mutex::new(GateState::default()),
@@ -1082,23 +1175,23 @@ impl PhaseGate {
         })
     }
 
-    fn abort(&self) {
+    pub(crate) fn abort(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.aborted = true;
         self.changed.notify_all();
     }
 
-    fn worker_ready(&self) -> bool {
+    pub(crate) fn worker_ready(&self) -> Option<Instant> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.ready += 1;
         self.changed.notify_all();
-        while !s.started && !s.aborted {
+        while s.started.is_none() && !s.aborted {
             s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
         }
-        !s.aborted
+        if s.aborted { None } else { s.started }
     }
 
-    fn worker_done(&self) {
+    pub(crate) fn worker_done(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.done += 1;
         self.changed.notify_all();
@@ -1107,7 +1200,7 @@ impl PhaseGate {
         }
     }
 
-    fn wait_all_ready(&self) -> bool {
+    pub(crate) fn wait_all_ready(&self) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while s.ready < self.total && !s.aborted {
             s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -1115,13 +1208,15 @@ impl PhaseGate {
         !s.aborted
     }
 
-    fn release_start(&self) {
+    pub(crate) fn release_start(&self) -> Instant {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.started = true;
+        let now = Instant::now();
+        s.started = Some(now);
         self.changed.notify_all();
+        now
     }
 
-    fn wait_all_done(&self) -> bool {
+    pub(crate) fn wait_all_done(&self) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while s.done < self.total && !s.aborted {
             s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -1129,27 +1224,27 @@ impl PhaseGate {
         !s.aborted
     }
 
-    fn release_finish(&self) {
+    pub(crate) fn release_finish(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.finished = true;
         self.changed.notify_all();
     }
 }
 
-struct GateGuard {
+pub(crate) struct GateGuard {
     gate: Arc<PhaseGate>,
     active: bool,
 }
 
 impl GateGuard {
-    fn new(gate: &Arc<PhaseGate>) -> GateGuard {
+    pub(crate) fn new(gate: &Arc<PhaseGate>) -> GateGuard {
         GateGuard {
             gate: Arc::clone(gate),
             active: true,
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.active = false;
     }
 }
@@ -1190,6 +1285,51 @@ fn network_report_name(
     }
 }
 
+fn network_open_loop_report_name(
+    label: &str,
+    clients: usize,
+    rate: u64,
+    batch: usize,
+    load: &Load,
+) -> String {
+    if batch <= 1 {
+        format!("{label} open loop: {rate}/s across {clients} native clients, {load}")
+    } else {
+        format!(
+            "{label} open loop: {rate}/s across {clients} native clients, batches up to {batch}, \
+             {load}"
+        )
+    }
+}
+
+/// Runs `clients` native-protocol TCP connections in open-loop mode at `rate`
+/// commands/s total for `duration`, timing every reply from its scheduled due
+/// instant.
+pub fn network_open_loop(
+    addr: SocketAddr,
+    clients: usize,
+    rate: u64,
+    load: &Load,
+    duration: Duration,
+    depth: usize,
+    batch: usize,
+) -> Report {
+    network_measured(
+        NetworkTarget::Tcp(addr),
+        NetworkRun {
+            clients,
+            load,
+            duration,
+            depth,
+            batch,
+            rate: Some(rate.max(1)),
+        },
+        || {},
+        |_| {},
+    )
+    .0
+}
+
 /// Runs `clients` warmed partition-affine native TCP clients against `addr`,
 /// matching [`network`] in load shape and reporting.
 pub fn network_affine(
@@ -1208,6 +1348,7 @@ pub fn network_affine(
             duration,
             depth,
             batch,
+            rate: None,
         },
         || {},
         |_| {},
@@ -1234,6 +1375,7 @@ pub fn network_tls(
             duration,
             depth,
             batch,
+            rate: None,
         },
         || {},
         |_| {},
@@ -1260,6 +1402,7 @@ pub fn network_affine_tls(
             duration,
             depth,
             batch,
+            rate: None,
         },
         || {},
         |_| {},
@@ -1285,6 +1428,7 @@ pub fn network_measured<B, A>(
     let depth = run.depth.max(1);
     let batch = run.batch.min(depth);
     let count = run.clients.max(1);
+    let open_rate = run.rate.map(|r| r.max(1));
     let gate = PhaseGate::new(count);
     let mut main_guard = GateGuard::new(&gate);
     let stop = Arc::new(AtomicBool::new(false));
@@ -1298,11 +1442,25 @@ pub fn network_measured<B, A>(
                 load,
                 duration: run.duration,
                 depth,
-                batch,
+                batch: if open_rate.is_some() {
+                    run.batch
+                } else {
+                    batch
+                },
             };
             std::thread::spawn(move || {
                 let mut guard = GateGuard::new(&gate);
-                let share = if work.depth == 1 && work.batch == 0 {
+                let share = if let Some(rate) = open_rate {
+                    network_open_loop_worker(
+                        &target,
+                        work,
+                        c as u64,
+                        count as u64,
+                        rate,
+                        &stop,
+                        &gate,
+                    )
+                } else if work.depth == 1 && work.batch == 0 {
                     one_at_a_time(&target, work, &stop, Some(&gate))
                 } else {
                     pipelined(&target, work, &stop, Some(&gate))
@@ -1321,8 +1479,7 @@ pub fn network_measured<B, A>(
         panic!("a client thread exited before becoming ready");
     }
     let before = on_ready();
-    let started = Instant::now();
-    gate.release_start();
+    let started = gate.release_start();
 
     if !gate.wait_all_done() {
         stop.store(true, Ordering::Relaxed);
@@ -1337,15 +1494,25 @@ pub fn network_measured<B, A>(
     gate.release_finish();
     main_guard.disarm();
 
+    let (name, at_most) = match open_rate {
+        Some(rate) => (
+            network_open_loop_report_name(label, count, rate, run.batch, &load),
+            None,
+        ),
+        None => (
+            network_report_name(label, run.clients, depth, batch, &load),
+            Some(on_their_way_at_most(run.clients, depth)),
+        ),
+    };
     let mut report = Report {
-        name: network_report_name(label, run.clients, depth, batch, &load),
+        name,
         ops: 0,
         failed: 0,
         refused: BTreeMap::new(),
         elapsed,
         latency: Histogram::new(),
         refused_latency: Histogram::new(),
-        at_most: Some(on_their_way_at_most(run.clients, depth)),
+        at_most,
     };
     for worker in workers {
         let (ops, failed, latency, refused_latency, refused) =
@@ -1475,10 +1642,9 @@ fn one_at_a_time(
             client
                 .set_read_timeout(Some(Duration::from_secs(30)))
                 .expect("timeout");
-            if !gate.worker_ready() {
+            let Some(now) = gate.worker_ready() else {
                 return (0, 0, latency, refused_latency, refused);
-            }
-            let now = Instant::now();
+            };
             (now, now + work.duration, client)
         }
         None => {
@@ -1550,10 +1716,9 @@ fn pipelined(
             client
                 .set_read_timeout(Some(Duration::from_secs(30)))
                 .expect("timeout");
-            if !gate.worker_ready() {
+            let Some(began) = gate.worker_ready() else {
                 return (0, 0, latency, refused_latency, refused);
-            }
-            let began = Instant::now();
+            };
             (began, began + work.duration, client)
         }
         None => {
@@ -1649,6 +1814,183 @@ fn pipelined(
     (ops, failed, latency, refused_latency, refused)
 }
 
+fn network_open_loop_worker(
+    target: &NetworkTarget,
+    work: ClientWork,
+    first: u64,
+    step: u64,
+    rate: u64,
+    stop: &AtomicBool,
+    gate: &PhaseGate,
+) -> ClientShare {
+    let mut latency = Histogram::new();
+    let mut refused_latency = Histogram::new();
+    let (mut ops, mut failed) = (0u64, 0u64);
+    let mut refused = BTreeMap::new();
+    let mut client = target.connect();
+    client
+        .set_read_timeout(Some(OPEN_LOOP_GRACE))
+        .expect("read timeout");
+    client
+        .set_write_timeout(Some(OPEN_LOOP_WRITE_TIMEOUT))
+        .expect("write timeout");
+    client.set_max_queued(OPEN_LOOP_MAX_QUEUED);
+    client.set_autoflush(false);
+
+    let Some(started) = gate.worker_ready() else {
+        return (0, 0, latency, refused_latency, refused);
+    };
+    let total_scheduled = scheduled_count(work.duration, rate);
+    let give_up = started + work.duration + OPEN_LOOP_GRACE;
+    let mut idem = work.load.idem_keys();
+    let mut next = first;
+    let mut pending: VecDeque<(Instant, Message)> = VecDeque::new();
+    let mut in_flight: HashMap<RequestId, Instant> = HashMap::new();
+    let mut batch_buf: Vec<Message> = Vec::with_capacity(work.batch.max(1));
+    let mut batch_dues: Vec<Instant> = Vec::with_capacity(work.batch.max(1));
+    let mut fatal = false;
+
+    loop {
+        let now = Instant::now();
+        if !fatal && !stop.load(Ordering::Relaxed) {
+            while next < total_scheduled {
+                let due = started + due_after(next, rate);
+                if due > now {
+                    break;
+                }
+                let msg = work
+                    .load
+                    .message(&KeyBuf::new(next + 1, work.load.keys), &mut idem);
+                pending.push_back((due, msg));
+                next = next.saturating_add(step);
+            }
+        }
+        if !fatal && !pending.is_empty() {
+            if work.batch > 1 {
+                while !pending.is_empty() {
+                    let take = pending.len().min(work.batch);
+                    batch_buf.clear();
+                    batch_dues.clear();
+                    for _ in 0..take {
+                        let (due, msg) = pending.pop_front().expect("pending item");
+                        batch_dues.push(due);
+                        batch_buf.push(msg);
+                    }
+                    match client.send_batch(&mut batch_buf) {
+                        Ok(()) => {
+                            for (msg, due) in batch_buf.drain(..).zip(batch_dues.drain(..)) {
+                                in_flight.insert(msg.request, due);
+                            }
+                        }
+                        Err(e) if is_would_block_or_timeout(&e) => {
+                            while let (Some(due), Some(msg)) = (batch_dues.pop(), batch_buf.pop()) {
+                                pending.push_front((due, msg));
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            while let (Some(due), Some(msg)) = (batch_dues.pop(), batch_buf.pop()) {
+                                pending.push_front((due, msg));
+                            }
+                            fatal = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                while let Some((due, msg)) = pending.pop_front() {
+                    match client.send(msg.clone()) {
+                        Ok(req) => {
+                            in_flight.insert(req, due);
+                        }
+                        Err(e) if is_would_block_or_timeout(&e) => {
+                            pending.push_front((due, msg));
+                            break;
+                        }
+                        Err(_) => {
+                            pending.push_front((due, msg));
+                            fatal = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !fatal && client.unsent() > 0 {
+            match client.flush() {
+                Ok(()) => {}
+                Err(e) if is_would_block_or_timeout(&e) => {}
+                Err(_) => fatal = true,
+            }
+        }
+        while !fatal {
+            match client.try_recv() {
+                Ok(Some(outbound)) => {
+                    let Some(due) = in_flight.remove(&outbound.request) else {
+                        continue;
+                    };
+                    let took = due.elapsed().as_nanos() as u64;
+                    let why = match outbound.reply {
+                        Reply::Accepted { .. } => {
+                            latency.record(took);
+                            ops += 1;
+                            continue;
+                        }
+                        Reply::Rejected { .. } => "Rejected".to_string(),
+                        Reply::Refused(refusal) => format!("{:?}", refusal.code),
+                        _ => "Other".to_string(),
+                    };
+                    refused_latency.record(took);
+                    failed += 1;
+                    *refused.entry(why).or_default() += 1;
+                }
+                Ok(None) => break,
+                Err(e) if is_would_block_or_timeout(&e) => break,
+                Err(_) => {
+                    fatal = true;
+                    break;
+                }
+            }
+        }
+        if fatal
+            || (next >= total_scheduled && pending.is_empty() && in_flight.is_empty())
+            || Instant::now() >= give_up
+            || (stop.load(Ordering::Relaxed) && pending.is_empty() && in_flight.is_empty())
+        {
+            break;
+        }
+        if in_flight.is_empty() && pending.is_empty() && next < total_scheduled {
+            let next_due = started + due_after(next, rate);
+            let wait = next_due.saturating_duration_since(Instant::now());
+            if wait > Duration::from_micros(200) {
+                std::thread::sleep((wait / 2).min(Duration::from_millis(1)));
+            } else {
+                std::hint::spin_loop();
+            }
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+
+    let unissued = if next < total_scheduled {
+        (total_scheduled - next).div_ceil(step)
+    } else {
+        0
+    };
+    let unsent = pending.len() as u64 + unissued;
+    if unsent > 0 {
+        failed += unsent;
+        *refused.entry("unsent".to_string()).or_default() += unsent;
+    }
+    if !in_flight.is_empty() {
+        let unanswered = in_flight.len() as u64;
+        failed += unanswered;
+        *refused.entry("unanswered".to_string()).or_default() += unanswered;
+    }
+    gate.worker_done();
+    (ops, failed, latency, refused_latency, refused)
+}
+
 /// Runs `clients` HTTP/3 connections against `addr`, each with one request
 /// on its way, for `duration`. Each request is a command of `load`, sent as
 /// a POST, with its idempotency key, where it has one, in the
@@ -1735,6 +2077,184 @@ pub fn h3(addr: SocketAddr, clients: usize, load: &Load, duration: Duration) -> 
         }
     }
     report.elapsed = started.elapsed();
+    report
+}
+
+/// Runs `clients` HTTP/3 connections against `addr` in open-loop mode at `rate`
+/// requests/s total for `duration`, timing every response from its scheduled
+/// due instant.
+pub fn h3_open_loop(
+    addr: SocketAddr,
+    clients: usize,
+    rate: u64,
+    load: &Load,
+    duration: Duration,
+) -> Report {
+    let load = *load;
+    let rate = rate.max(1);
+    let count = clients.max(1);
+    let gate = PhaseGate::new(count);
+    let mut main_guard = GateGuard::new(&gate);
+    let total_scheduled = scheduled_count(duration, rate);
+    let workers: Vec<_> = (0..count)
+        .map(|c| {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let mut guard = GateGuard::new(&gate);
+                let mut latency = Histogram::new();
+                let mut refused_latency = Histogram::new();
+                let (mut ops, mut failed) = (0u64, 0u64);
+                let mut refused: BTreeMap<String, u64> = BTreeMap::new();
+                let mut client =
+                    h3::H3Client::connect(addr, c as u8).expect("could not connect over HTTP/3");
+                client
+                    .set_nonblocking(true)
+                    .expect("non-blocking HTTP/3 socket");
+                let Some(started) = gate.worker_ready() else {
+                    guard.disarm();
+                    return (0, 0, latency, refused_latency, refused);
+                };
+                let give_up = started + duration + OPEN_LOOP_GRACE;
+                let step = count as u64;
+                let mut next = c as u64;
+                let mut idem = load.idem_keys();
+                let body = load.body();
+                let mut pending: VecDeque<(Instant, String, Option<IdemKey>)> = VecDeque::new();
+                let mut in_flight: HashMap<u64, Instant> = HashMap::new();
+                let mut fatal = false;
+
+                loop {
+                    let now = Instant::now();
+                    if !fatal {
+                        while next < total_scheduled {
+                            let due = started + due_after(next, rate);
+                            if due > now {
+                                break;
+                            }
+                            let path = format!(
+                                "/c/{}?key={}",
+                                load.name(),
+                                KeyBuf::new(next + 1, load.keys).as_str()
+                            );
+                            pending.push_back((due, path, idem.next_key()));
+                            next = next.saturating_add(step);
+                        }
+                    }
+                    while !fatal {
+                        let Some((due, path, key)) = pending.pop_front() else {
+                            break;
+                        };
+                        match client.try_start_post(&path, &body, key) {
+                            Ok(Some(stream_id)) => {
+                                in_flight.insert(stream_id, due);
+                            }
+                            Ok(None) => {
+                                pending.push_front((due, path, key));
+                                break;
+                            }
+                            Err(_) => {
+                                pending.push_front((due, path, key));
+                                fatal = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !fatal && client.step_nonblocking().is_err() {
+                        fatal = true;
+                    }
+                    for (stream_id, code) in client.take_finished() {
+                        let Some(due) = in_flight.remove(&stream_id) else {
+                            continue;
+                        };
+                        let took = due.elapsed().as_nanos() as u64;
+                        if code == 200 {
+                            latency.record(took);
+                            ops += 1;
+                        } else {
+                            refused_latency.record(took);
+                            failed += 1;
+                            *refused.entry(format!("HTTP {code}")).or_default() += 1;
+                        }
+                    }
+                    if fatal
+                        || (next >= total_scheduled && pending.is_empty() && in_flight.is_empty())
+                        || Instant::now() >= give_up
+                    {
+                        break;
+                    }
+                    if in_flight.is_empty() && pending.is_empty() && next < total_scheduled {
+                        let next_due = started + due_after(next, rate);
+                        let wait = next_due.saturating_duration_since(Instant::now());
+                        if wait > Duration::from_micros(200) {
+                            std::thread::sleep((wait / 2).min(Duration::from_millis(1)));
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+                let unissued = if next < total_scheduled {
+                    (total_scheduled - next).div_ceil(step)
+                } else {
+                    0
+                };
+                let unsent = pending.len() as u64 + unissued;
+                if unsent > 0 {
+                    failed += unsent;
+                    *refused.entry("unsent".to_string()).or_default() += unsent;
+                }
+                if !in_flight.is_empty() {
+                    let unanswered = in_flight.len() as u64;
+                    failed += unanswered;
+                    *refused.entry("unanswered".to_string()).or_default() += unanswered;
+                }
+                gate.worker_done();
+                guard.disarm();
+                (ops, failed, latency, refused_latency, refused)
+            })
+        })
+        .collect();
+    if !gate.wait_all_ready() {
+        main_guard.disarm();
+        for worker in workers {
+            let _ = worker.join().expect("a client thread panicked");
+        }
+        panic!("an HTTP/3 client thread exited before becoming ready");
+    }
+    let started = gate.release_start();
+    if !gate.wait_all_done() {
+        main_guard.disarm();
+        for worker in workers {
+            let _ = worker.join().expect("a client thread panicked");
+        }
+        panic!("an HTTP/3 client thread exited before completing the run");
+    }
+    let elapsed = started.elapsed();
+    gate.release_finish();
+    main_guard.disarm();
+
+    let mut report = Report {
+        name: format!("h3 open loop: {rate}/s across {count} HTTP/3 clients, {load}"),
+        ops: 0,
+        failed: 0,
+        refused: BTreeMap::new(),
+        elapsed,
+        latency: Histogram::new(),
+        refused_latency: Histogram::new(),
+        at_most: None,
+    };
+    for worker in workers {
+        let (ops, failed, latency, refused_latency, refused) =
+            worker.join().expect("a client thread panicked");
+        report.ops += ops;
+        report.failed += failed;
+        report.latency.merge(&latency);
+        report.refused_latency.merge(&refused_latency);
+        for (why, n) in refused {
+            *report.refused.entry(why).or_default() += n;
+        }
+    }
     report
 }
 

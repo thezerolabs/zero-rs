@@ -281,7 +281,7 @@ fn observer_commit_path_performs_zero_per_record_allocations_across_batch_sizes_
     engine.set_observer(None);
 
     // 3. Multi-partition tap with an active concurrent consumer draining other shards.
-    let mp_tap = Arc::new(BoundedObserverTap::new(256));
+    let mp_tap = Arc::new(BoundedObserverTap::new(1024));
     let mut engines: Vec<Engine<MultiFactApp, u64, ()>> = (0..4u32)
         .map(|partition| {
             let p_cfg = EngineConfig {

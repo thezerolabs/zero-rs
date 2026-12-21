@@ -691,13 +691,14 @@ impl BatchStore {
                     self.sending = None;
                     let file = match dir.open(&FileSnapshotStore::file_name(Lsn(*lsn))) {
                         Ok(file) => file,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(none)),
-                        Err(e) => return Err(e),
+                        Err(_) => return Ok(Some(none)),
                     };
-                    // A damaged snapshot is not sent: the peer would find
-                    // it damaged and ask for it again, and again.
-                    let total = file.len()?;
-                    if !crate::snapshot::check_file(&*file, *lsn, total)? {
+                    // A damaged or unreadable snapshot is not sent: the peer
+                    // would find it damaged and ask for it again, and again.
+                    let Ok(total) = file.len() else {
+                        return Ok(Some(none));
+                    };
+                    if !matches!(crate::snapshot::check_file(&*file, *lsn, total), Ok(true)) {
                         return Ok(Some(none));
                     }
                     self.sending = Some((*lsn, file));
@@ -705,10 +706,17 @@ impl BatchStore {
                 let Some((_, file)) = &self.sending else {
                     return Ok(Some(none));
                 };
-                let total = file.len()?;
+                let Ok(total) = file.len() else {
+                    self.sending = None;
+                    return Ok(Some(none));
+                };
                 let n = total.saturating_sub(*offset).min(*len as u64) as usize;
                 let mut bytes = vec![0u8; n];
-                if !crate::util::read_full(&**file, *offset, &mut bytes)? {
+                if !matches!(
+                    crate::util::read_full(&**file, *offset, &mut bytes),
+                    Ok(true)
+                ) {
+                    self.sending = None;
                     return Ok(Some(none));
                 }
                 self.stats.chunks_read += 1;
@@ -805,7 +813,7 @@ impl BatchReader {
     }
 
     /// The batch that holds `lsn`: its first position and its frame.
-    fn batch(&mut self, lsn: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
+    fn batch(&mut self, lsn: u64) -> Result<Option<(u64, Vec<u8>)>, LogError> {
         let first = match self.seen {
             Some((first, last)) if first <= lsn && lsn <= last => first,
             Some((_, last)) if lsn == last + 1 => lsn,
@@ -826,9 +834,17 @@ impl BatchReader {
         let file = match self.log.open(&batch_file(first)) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+            Err(e) => {
+                return Err(LogError::Corrupt {
+                    lsn: Lsn(first),
+                    detail: format!("failed to open batch file: {e}"),
+                });
+            }
         };
-        let bytes = read_all(&*file)?;
+        let bytes = read_all(&*file).map_err(|e| LogError::Corrupt {
+            lsn: Lsn(first),
+            detail: format!("failed to read batch file: {e}"),
+        })?;
         let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]).to_vec();
         Ok(Some((first, frame)))
     }
@@ -973,19 +989,46 @@ pub(crate) fn verify_doubt_mark(
 ) -> io::Result<()> {
     use crate::util::StoreFinding;
 
+    let label = format!("{prefix}{}", mark::MARK);
     let file = match dir.open(mark::MARK) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => {
+            report.findings.push(StoreFinding::new(
+                label,
+                0,
+                format!("failed to open doubt mark: {e}"),
+            ));
+            return Ok(());
+        }
     };
-    let len = file.len()?;
+    let len = match file.len() {
+        Ok(len) => len,
+        Err(e) => {
+            report.findings.push(StoreFinding::new(
+                label,
+                0,
+                format!("failed to stat doubt mark: {e}"),
+            ));
+            return Ok(());
+        }
+    };
     drop(file);
     report.bytes_checked = report
         .bytes_checked
         .saturating_add(len.min(mark::MARK_LEN as u64));
 
-    let label = format!("{prefix}{}", mark::MARK);
-    let read = mark::read_mark(dir)?;
+    let read = match mark::read_mark(dir) {
+        Ok(read) => read,
+        Err(e) => {
+            report.findings.push(StoreFinding::new(
+                label,
+                0,
+                format!("failed to read doubt mark: {e}"),
+            ));
+            return Ok(());
+        }
+    };
     if !read.existed {
         return Ok(());
     }
@@ -1108,9 +1151,27 @@ pub fn verify_batches(
             ));
             continue;
         }
-        let file = dir.open(&name)?;
+        let file = match dir.open(&name) {
+            Ok(file) => file,
+            Err(e) => {
+                report.files_checked += 1;
+                report.findings.push(StoreFinding::new(
+                    name,
+                    0,
+                    format!("failed to open batch file: {e}"),
+                ));
+                expected_next = None;
+                expected_parent = None;
+                continue;
+            }
+        };
         report.files_checked += 1;
-        match verify_one_batch_file(&*file, first, &mut buf, &mut report.bytes_checked)? {
+        let checked =
+            match verify_one_batch_file(&*file, first, &mut buf, &mut report.bytes_checked) {
+                Ok(checked) => checked,
+                Err(e) => Err((0, format!("failed to read batch file: {e}"))),
+            };
+        match checked {
             Ok((h, mark)) => {
                 if let Some(want_first) = expected_next
                     && h.first.0 != want_first
@@ -1203,7 +1264,10 @@ pub(crate) fn verify_one_batch_file(
     buf: &mut [u8],
     bytes_checked: &mut u64,
 ) -> io::Result<Result<(zr_wal::BatchHeader, BatchMark), (u64, String)>> {
-    let len = file.len()?;
+    let len = match file.len() {
+        Ok(len) => len,
+        Err(e) => return Ok(Err((0, format!("failed to stat batch file: {e}")))),
+    };
     if len == 0 {
         return Ok(Err((0, "empty leftover batch file".to_string())));
     }
@@ -1211,11 +1275,15 @@ pub(crate) fn verify_one_batch_file(
         return Ok(Err((0, format!("batch file is truncated ({len} bytes)"))));
     }
     let mut sector = [0u8; SECTOR];
-    if !crate::util::read_full(file, 0, &mut sector)? {
-        return Ok(Err((
-            0,
-            "batch file ended inside persist record".to_string(),
-        )));
+    match crate::util::read_full(file, 0, &mut sector) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(Err((
+                0,
+                "batch file ended inside persist record".to_string(),
+            )));
+        }
+        Err(e) => return Ok(Err((0, format!("failed to read persist record: {e}")))),
     }
     *bytes_checked += SECTOR as u64;
     let (persist, persist_mark) = match files::record_of(&sector, first) {
@@ -1231,11 +1299,17 @@ pub(crate) fn verify_one_batch_file(
         }
     };
     let mut frame_hdr = [0u8; BATCH_HEADER];
-    if !crate::util::read_full(file, BATCH_AT, &mut frame_hdr)? {
-        return Ok(Err((
-            BATCH_AT,
-            "batch file ended inside batch header".to_string(),
-        )));
+    match crate::util::read_full(file, BATCH_AT, &mut frame_hdr) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(Err((
+                BATCH_AT,
+                "batch file ended inside batch header".to_string(),
+            )));
+        }
+        Err(e) => {
+            return Ok(Err((BATCH_AT, format!("failed to read batch header: {e}"))));
+        }
     }
     *bytes_checked += BATCH_HEADER as u64;
     let (h, mark) = match decode_replica_batch_header_mark(&frame_hdr) {
@@ -1275,11 +1349,20 @@ pub(crate) fn verify_one_batch_file(
     let mut bad_frame = false;
     while at < expected_len {
         let want = (expected_len - at).min(buf.len() as u64) as usize;
-        if !crate::util::read_full(file, at, &mut buf[..want])? {
-            return Ok(Err((
-                at,
-                format!("batch file ended unexpectedly at offset {at}"),
-            )));
+        match crate::util::read_full(file, at, &mut buf[..want]) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(Err((
+                    at,
+                    format!("batch file ended unexpectedly at offset {at}"),
+                )));
+            }
+            Err(e) => {
+                return Ok(Err((
+                    at,
+                    format!("failed to read batch body at offset {at}: {e}"),
+                )));
+            }
         }
         crc = zr_base::crc::crc32c_append(crc, &buf[..want]);
         *bytes_checked += want as u64;
