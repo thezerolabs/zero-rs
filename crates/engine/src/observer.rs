@@ -1352,8 +1352,20 @@ impl<A: App> PayloadDecryptor for AppFactDecryptor<A> {
     fn decrypt_outcome(
         &self,
         cursor: u64,
+        namespace_id: NamespaceId,
+        key: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<DecryptOutcome, String> {
+        self.decrypt_fact_outcome(cursor, namespace_id, key, 0, 1, ciphertext)
+    }
+
+    fn decrypt_fact_outcome(
+        &self,
+        cursor: u64,
         _namespace_id: NamespaceId,
         key: &[u8],
+        fact_index: u32,
+        fact_count: u32,
         ciphertext: &[u8],
     ) -> Result<DecryptOutcome, String> {
         if ciphertext.starts_with(b"ZRE1") {
@@ -1366,7 +1378,8 @@ impl<A: App> PayloadDecryptor for AppFactDecryptor<A> {
                 partition: self.partition,
                 lsn: Lsn(cursor),
             },
-        );
+        )
+        .with_fact_position(fact_index, fact_count);
         match self.app.open_fact_bytes(ciphertext, &ctx) {
             Ok(DecodeOutcome::Value(plain)) => Ok(DecryptOutcome::Plaintext(plain)),
             Ok(DecodeOutcome::Erased { .. }) => Ok(DecryptOutcome::Erased),
@@ -1799,9 +1812,17 @@ pub(crate) fn build_committed_delta(
         Vec::with_capacity(fact_count)
     };
     let mut saw_erased = false;
-    for raw_fact in view.facts() {
+    let fact_count_u32 = view.fact_count();
+    for (idx, raw_fact) in view.facts().enumerate() {
         match decryptor {
-            Some(dec) => match dec.decrypt_outcome(lsn.0, namespace_id, view.key, raw_fact) {
+            Some(dec) => match dec.decrypt_fact_outcome(
+                lsn.0,
+                namespace_id,
+                view.key,
+                idx as u32,
+                fact_count_u32,
+                raw_fact,
+            ) {
                 Ok(DecryptOutcome::Plaintext(p)) => facts.push(Bytes::from(p)),
                 Ok(DecryptOutcome::Erased) => {
                     saw_erased = true;

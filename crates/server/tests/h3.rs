@@ -1854,8 +1854,9 @@ fn eleven_http3_resets_close_nothing_under_the_default_limit_or_spread_beyond_th
 fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_advertised_size() {
     const SHARE: usize = 40_000;
     const CALL_HELD: usize = "Foo/get".len() + "c0".len();
-    // More than the head of these requests takes, less than a packet.
-    const TAIL: usize = 512;
+    // Split inside the final 50 bytes before FIN so the carrier exercises its
+    // arriving-body share check (`head.max(body)`).
+    const TAIL: usize = 50;
     let jmap_body = |len: usize| {
         let prefix = format!(
             r#"{{"using":["{}"],"methodCalls":[["Foo/get",{{"accountId":"A1","pad":""#,
@@ -1959,9 +1960,8 @@ fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
 
     // Body + first call's held bytes == share succeeds; one byte more gets
     // the limit problem. While a body is still arriving the carrier charges
-    // the request's head with it, which leaves less than this room: so the
-    // last of each body comes in one packet with the end of the stream,
-    // and the binding judges it whole.
+    // `head.max(body)`, so pausing inside the final 50 bytes before FIN must
+    // never produce 503.
     let fits = jmap_body(SHARE - CALL_HELD);
     let stream = h3.open_with_tail(
         &[

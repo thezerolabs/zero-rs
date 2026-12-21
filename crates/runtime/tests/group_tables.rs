@@ -1334,6 +1334,7 @@ fn snapshot_install_on_live_backup_keeps_consistent_views_and_enforces_budget() 
                 value: vec![0xEE; 512],
             },
         );
+        let mut last_lsn = overwrite_lsn;
         let survivors: Vec<usize> = (0..3).filter(|&i| i != backup).collect();
         wait_until("survivors release past backup next position", || {
             let released = survivors.iter().all(|&i| {
@@ -1341,7 +1342,7 @@ fn snapshot_install_on_live_backup_keeps_consistent_views_and_enforces_budget() 
             });
             if !released {
                 next_idem += 1;
-                send_cmd(
+                let (_, lsn, _) = send_cmd(
                     &nodes,
                     b"k",
                     Some(next_idem),
@@ -1350,6 +1351,7 @@ fn snapshot_install_on_live_backup_keeps_consistent_views_and_enforces_budget() 
                         value: vec![0xAA; 256],
                     },
                 );
+                last_lsn = lsn;
             }
             released
         });
@@ -1357,7 +1359,7 @@ fn snapshot_install_on_live_backup_keeps_consistent_views_and_enforces_budget() 
         // Heal the live backup; it must catch up via snapshot installation.
         net.cut(backup, false);
         let new_view = backup_reader
-            .wait(overwrite_lsn, SETTLE)
+            .wait(last_lsn, SETTLE)
             .expect("live backup reader advances past installed snapshot");
         let mut buf = Vec::new();
         assert!(new_view.get(ITEMS, &item_key(1), &mut buf).unwrap());

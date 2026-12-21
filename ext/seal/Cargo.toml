@@ -15,11 +15,12 @@ zr-wire.workspace = true
 aws-lc-rs.workspace = true
 
 [features]
-# `Sealed::new`, which takes the nonce seed from its caller, for tests that
-# must repeat what they seal. Never for a program that runs.
+# Deterministic nonce/entropy constructors (`Sealed::new`, `Sealed::seeded_by`,
+# `CounterNonces::seeded_by`, `MultiScopeKeyRing::with_entropy`), for tests
+# that must repeat what they seal. Never for a program that runs.
 testing = []
 
-# These build their applications with `Sealed::new`.
+# These build their applications with `Sealed::new` or `Sealed::seeded_by`.
 [[test]]
 name = "sealed"
 required-features = ["testing"]

@@ -165,6 +165,7 @@ fn fleet_five_nodes_eight_partitions_moves_and_faults() {
     let pushes: u64 = reports.iter().map(|r| r.gossip_pushes).sum();
     let digests: u64 = reports.iter().map(|r| r.gossip_digests).sum();
     let crashes: u64 = reports.iter().map(|r| r.node_crashes).sum();
+    let lost_disks: u64 = reports.iter().map(|r| r.lost_disks).sum();
     let forgotten: u64 = reports.iter().map(|r| r.retired_forgotten).sum();
     for r in &reports {
         assert_eq!(r.committed_sum, r.expected_sum);
@@ -179,6 +180,7 @@ fn fleet_five_nodes_eight_partitions_moves_and_faults() {
         "expected placement gossip traffic"
     );
     assert!(crashes > 0, "expected node-level crashes");
+    assert!(lost_disks > 0, "expected node-level lost disks");
     assert!(forgotten > 0, "expected forgotten retired replicas");
 }
 
@@ -193,6 +195,7 @@ fn fleet_seven_nodes_seven_partitions_moves_and_faults() {
     let commands: u64 = reports.iter().map(|r| r.commands_acked).sum();
     let moves_done: u64 = reports.iter().map(|r| r.moves_completed).sum();
     let corrected: u64 = reports.iter().map(|r| r.wrong_entries_corrected).sum();
+    let lost_disks: u64 = reports.iter().map(|r| r.lost_disks).sum();
     let forgotten: u64 = reports.iter().map(|r| r.retired_forgotten).sum();
     for r in &reports {
         assert_eq!(r.committed_sum, r.expected_sum);
@@ -201,6 +204,7 @@ fn fleet_seven_nodes_seven_partitions_moves_and_faults() {
     assert!(commands > 0, "expected acknowledged counter commands");
     assert!(moves_done > 0, "expected completed partition moves");
     assert!(corrected > 0, "expected primary corrections");
+    assert!(lost_disks > 0, "expected node-level lost disks");
     assert!(forgotten > 0, "expected forgotten retired replicas");
 }
 
@@ -1492,4 +1496,198 @@ fn negative_combine_accepts_stale_view_snapshot_wipes_committed_member() {
         err.breaks(FleetRule::Agreement),
         "expected FleetRule::Agreement, got: {err}"
     );
+}
+
+#[test]
+fn lost_disk_wipes_multi_partition_holder_hint_tombstone_and_learner_and_recovers() {
+    let mut world = FleetWorld::new(FleetConfig::calm(86_000_001, 5, 8, 3));
+    wait_primaries(&mut world, 5_000 * MS);
+    world.settle(SETTLE).expect("initial settle");
+
+    let victim = 0u16;
+    let initial_parts: Vec<u32> = (0..world.config().partitions)
+        .filter(|&p| world.active_record(p).members.contains_node(victim))
+        .collect();
+    assert!(
+        initial_parts.len() >= 3,
+        "victim must hold multiple partitions initially"
+    );
+
+    // Move one partition off `victim` so it holds a forgotten tombstone.
+    let tomb_part = initial_parts[0];
+    let tomb_to = non_member_of(&world, tomb_part);
+    world
+        .start_move(tomb_part, victim, tomb_to)
+        .expect("start move to create tombstone");
+    world
+        .settle(SETTLE)
+        .expect("tombstone move settled before lost disk");
+    assert!(
+        world.node_has_tombstone(victim, tomb_part),
+        "victim must retain forgotten tombstone before disk loss"
+    );
+
+    // Commit writes across `victim`'s remaining held partitions and persist `fleet.hints`.
+    let held_parts: Vec<u32> = (0..world.config().partitions)
+        .filter(|&p| world.active_record(p).members.contains_node(victim))
+        .collect();
+    assert!(
+        held_parts.len() >= 2,
+        "victim must still hold multiple active partitions before disk loss"
+    );
+    for (idx, &p) in held_parts.iter().enumerate() {
+        world.client_increment(idx % world.config().client_count, p, (idx as u64) + 1);
+    }
+    world
+        .settle(SETTLE)
+        .expect("writes on victim's held partitions settled");
+    world.flush_hints(victim);
+    let tomb_hint_epoch = world
+        .table(victim)
+        .get(tomb_part)
+        .expect("tomb_part table entry before disk loss")
+        .entry()
+        .epoch();
+    assert!(
+        tomb_hint_epoch >= 1,
+        "expected moved epoch in victim's persisted table before disk loss"
+    );
+
+    // Start a move onto `victim` and isolate it so its learner stays in-flight prior to Register.
+    let learner_part = (0..world.config().partitions)
+        .find(|&p| p != tomb_part && !world.active_record(p).members.contains_node(victim))
+        .expect("non-held partition for learner");
+    let learner_from = world.active_record(learner_part).members.node(0);
+    world.isolate_node(victim, true);
+    let _move_id = world
+        .start_move(learner_part, learner_from, victim)
+        .expect("start in-flight learner move");
+    let join_deadline = world.now() + 5_000 * MS;
+    let mut old_learner_stint = None;
+    while world.now() < join_deadline {
+        if let Some(learner) = world.node_learners(victim).get(&learner_part) {
+            old_learner_stint = Some(learner.stint());
+            break;
+        }
+        world.advance(10 * MS);
+    }
+    let old_learner_stint = old_learner_stint.expect("victim must hold an in-flight learner");
+    assert!(
+        !world
+            .active_record(learner_part)
+            .members
+            .contains_node(victim),
+        "learner must still be uncommitted prior to Register"
+    );
+    assert!(
+        world.node_has_tombstone(victim, tomb_part),
+        "tombstone must exist immediately before disk loss"
+    );
+    assert!(
+        held_parts.iter().all(|&p| world.node_holds(victim, p)),
+        "victim must hold multiple active partitions immediately before disk loss"
+    );
+
+    assert!(
+        world.lose_node_disk(victim),
+        "victim must be eligible to lose its disk"
+    );
+    assert_eq!(world.report().lost_disks, 1);
+
+    // Heal and restart `victim` empty; verify all partition data, tombstone, learner, and hints are gone.
+    world.heal_links();
+    world.restart_node(victim);
+    assert_eq!(
+        world.node_partition_count(victim),
+        0,
+        "restarted victim must have zero partitions on disk"
+    );
+    assert!(
+        !world.node_has_tombstone(victim, tomb_part),
+        "forgotten tombstone must be wiped by disk loss"
+    );
+    assert!(
+        !world.node_learners(victim).contains_key(&learner_part),
+        "in-flight learner must be wiped by disk loss"
+    );
+    let post_wipe_epoch = world
+        .table(victim)
+        .get(tomb_part)
+        .expect("formation entry from fresh fleet.block")
+        .entry()
+        .epoch();
+    assert_eq!(
+        post_wipe_epoch, 0,
+        "persisted fleet.hints must be wiped by disk loss"
+    );
+
+    // Verify the in-flight move re-joins `victim` under a fresh stint.
+    let rejoin_deadline = world.now() + 10_000 * MS;
+    let mut rejoined_stint = None;
+    while world.now() < rejoin_deadline {
+        if let Some(learner) = world.node_learners(victim).get(&learner_part)
+            && learner.stint() != old_learner_stint
+        {
+            rejoined_stint = Some(learner.stint());
+            break;
+        }
+        if let Some(member) = world
+            .active_record(learner_part)
+            .members
+            .iter()
+            .find(|m| m.node == victim)
+            && member.stint != old_learner_stint
+        {
+            rejoined_stint = Some(member.stint);
+            break;
+        }
+        world.advance(10 * MS);
+    }
+    let rejoined_stint =
+        rejoined_stint.expect("in-flight learner move must re-join victim under a fresh stint");
+
+    // Settle must finish the re-joined move and replace all of `victim`'s lost active replicas.
+    world
+        .settle(SETTLE)
+        .expect("fleet must recover after lost disk");
+    for &p in &held_parts {
+        assert!(
+            !world.active_record(p).members.contains_node(victim),
+            "lost active replica on p={p} must be replaced off victim"
+        );
+    }
+    assert!(
+        world
+            .active_record(learner_part)
+            .members
+            .iter()
+            .any(|m| m.node == victim && m.stint == rejoined_stint),
+        "victim must hold learner_part under the fresh rejoined stint"
+    );
+    assert!(world.node_holds(victim, learner_part));
+
+    // Move one replaced partition back onto `victim` under a fresh stint.
+    let back_part = held_parts[0];
+    let back_from = world.active_record(back_part).members.node(0);
+    world
+        .start_move(back_part, back_from, victim)
+        .expect("start move back onto victim");
+    world
+        .settle(SETTLE)
+        .expect("move back onto victim must settle");
+    let back_member = world
+        .active_record(back_part)
+        .members
+        .iter()
+        .find(|m| m.node == victim)
+        .expect("victim must rejoin back_part");
+    assert_ne!(
+        back_member.stint, 0,
+        "victim must return to back_part under a fresh stint"
+    );
+    assert!(world.node_holds(victim, back_part));
+
+    let report = held(world.check());
+    assert_eq!(report.lost_disks, 1);
+    assert_eq!(report.committed_sum, report.expected_sum);
 }

@@ -635,6 +635,62 @@ fn mqtt_refuses_a_bad_credential_at_connect_where_one_is_required() {
     runtime.shutdown();
 }
 
+#[test]
+fn mqtt_requires_credential_automatically_when_checks_do_unless_overridden() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Mqtt, local())
+        .checks(|_| Checks::new().with(Slot::Authenticate, Box::new(Sesame)))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Mqtt).unwrap();
+
+    for password in [None, Some("open says me")] {
+        let mut stream = connect(addr);
+        stream.write_all(&mqtt_connect(password)).unwrap();
+        assert_eq!(
+            mqtt_read(&mut stream),
+            (0x20, vec![0, 4]),
+            "CONNACK, bad user name or password: {password:?}"
+        );
+        match stream.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("the connection is still open: {other:?}"),
+        }
+    }
+
+    let mut stream = connect(addr);
+    stream
+        .write_all(&mqtt_connect(Some("open sesame")))
+        .unwrap();
+    assert_eq!(
+        mqtt_read(&mut stream),
+        (0x20, vec![0, 0]),
+        "CONNACK, accepted"
+    );
+    stream.write_all(&[0xe0, 0]).unwrap();
+    server.shutdown();
+
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Mqtt, local())
+        .mqtt_require_credential(false)
+        .checks(|_| Checks::new().with(Slot::Authenticate, Box::new(Sesame)))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Mqtt).unwrap();
+    let mut stream = connect(addr);
+    stream.write_all(&mqtt_connect(None)).unwrap();
+    assert_eq!(
+        mqtt_read(&mut stream),
+        (0x20, vec![0, 0]),
+        "CONNACK, anonymous allowed when overridden"
+    );
+    stream.write_all(&[0xe0, 0]).unwrap();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// An MQTT PUBLISH: at QoS 1 with the packet identifier given, at QoS 0
 /// with none.
 fn mqtt_publish(topic: &str, packet_id: Option<u16>, payload: &str) -> Vec<u8> {

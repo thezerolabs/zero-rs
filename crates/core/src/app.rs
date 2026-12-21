@@ -137,6 +137,12 @@ pub trait App: Send + Sync + Sized + 'static {
     /// partition identifier (greater than or equal to the partition count) is
     /// ignored by [`Partitioner::route_for`] and falls back to the default
     /// hash. The default returns `None`.
+    ///
+    /// `route_key` is neither persisted in `partitions` nor exchanged or
+    /// checked in client or replica link hellos. An override must therefore
+    /// return the same partition across restarts, upgrades, and every replica
+    /// in the group for the life of the data (except across a coordinated
+    /// state migration).
     #[inline]
     fn route_key(&self, _placement_key: &[u8]) -> Option<PartitionId> {
         None
@@ -718,18 +724,35 @@ pub struct CodecCtx<'a> {
     pub key: &'a [u8],
     /// The record's position in the log.
     pub position: Position,
+    /// Zero-based index of this fact within its record (`0` for replies and
+    /// single-fact contexts).
+    pub fact_index: u32,
+    /// Total number of facts in this record (`1` for replies and default
+    /// single-fact contexts).
+    pub fact_count: u32,
 }
 
 impl<'a> CodecCtx<'a> {
     /// Creates a codec context for a record on `partition` under routing key
-    /// `key` at log `position`.
+    /// `key` at log `position`, defaulting to `(fact_index = 0, fact_count = 1)`.
     #[inline]
     pub const fn new(partition: PartitionId, key: &'a [u8], position: Position) -> CodecCtx<'a> {
         CodecCtx {
             partition,
             key,
             position,
+            fact_index: 0,
+            fact_count: 1,
         }
+    }
+
+    /// Returns the same context bound to `(fact_index, fact_count)` within the
+    /// enclosing record.
+    #[inline]
+    pub const fn with_fact_position(mut self, fact_index: u32, fact_count: u32) -> CodecCtx<'a> {
+        self.fact_index = fact_index;
+        self.fact_count = fact_count;
+        self
     }
 
     /// The partition holding the record.
@@ -754,6 +777,18 @@ impl<'a> CodecCtx<'a> {
     #[inline]
     pub const fn lsn(&self) -> Lsn {
         self.position.lsn
+    }
+
+    /// Zero-based index of this fact within its record.
+    #[inline]
+    pub const fn fact_index(&self) -> u32 {
+        self.fact_index
+    }
+
+    /// Total number of facts in this record.
+    #[inline]
+    pub const fn fact_count(&self) -> u32 {
+        self.fact_count
     }
 }
 

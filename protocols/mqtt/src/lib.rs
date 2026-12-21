@@ -45,7 +45,9 @@
 //!   answered with return code 3, and a connection whose subscriptions
 //!   take it past the budget is closed. A kept session charges its name and
 //!   filters itself: see [Sessions](#sessions).
-//! * With [`MqttConfig::require_credential`] set, the password is judged
+//! * With [`MqttConfig::require_credential`] set (enabled automatically by
+//!   `Server` when its checks require a credential, unless overridden), the
+//!   password is judged
 //!   at CONNECT as well: the gateway is asked to judge a query named
 //!   [`CONNECT_NAME`] that carries it, and sends it nowhere. A CONNECT with
 //!   no password, or with one the gateway refuses as unauthorized, too
@@ -92,7 +94,8 @@
 //!   from the same caller (see [Sessions](#sessions)), takes over: the
 //!   older connection is closed (MQTT 3.1.1 section 3.1.4).
 //! * The client is disconnected when nothing arrives for one and a half
-//!   times its keep-alive interval, or for [`MqttConfig::idle_timeout`] if
+//!   times its keep-alive interval (capped at [`MqttConfig::max_keep_alive`]
+//!   when non-zero), or for [`MqttConfig::idle_timeout`] if
 //!   it asked for no keep-alive, and when more than
 //!   [`MqttConfig::max_pending_output`] bytes would have to wait for it to
 //!   read.

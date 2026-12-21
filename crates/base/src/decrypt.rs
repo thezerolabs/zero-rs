@@ -43,6 +43,21 @@ pub trait PayloadDecryptor: Send + Sync {
         self.decrypt(cursor, namespace_id, key, ciphertext)
             .map(DecryptOutcome::Plaintext)
     }
+
+    /// Decrypts a single fact at `(fact_index, fact_count)` within the record
+    /// at `(cursor, namespace_id, key)`. Defaults to [`Self::decrypt_outcome`]
+    /// for decryptors that do not bind per-fact position into associated data.
+    fn decrypt_fact_outcome(
+        &self,
+        cursor: u64,
+        namespace_id: NamespaceId,
+        key: &[u8],
+        _fact_index: u32,
+        _fact_count: u32,
+        ciphertext: &[u8],
+    ) -> Result<DecryptOutcome, String> {
+        self.decrypt_outcome(cursor, namespace_id, key, ciphertext)
+    }
 }
 
 impl<F> PayloadDecryptor for F

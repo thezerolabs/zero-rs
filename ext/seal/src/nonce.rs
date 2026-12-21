@@ -12,9 +12,10 @@
 //! [`CounterNonces`] is built from twelve random bytes, the seed, drawn from
 //! the operating system once each time the process starts:
 //! [`seeded_by_os`](CounterNonces::seeded_by_os) draws them. A test that
-//! must give the same nonces each time hands a seed of its own to
-//! `Sealed::new`, which is built only for tests: those of this crate, and
-//! with the `testing` feature those of others. The first four bytes
+//! must give the same nonces each time hands a seed or RNG to `Sealed::new`,
+//! `Sealed::seeded_by`, or `CounterNonces::seeded_by`, which are built only
+//! for tests: those of this crate, and with the `testing` feature those of
+//! others. The first four bytes
 //! of the seed are a prefix that stays the same for the life of the source.
 //! The last eight are where a 64-bit counter starts. Each nonce is the prefix
 //! followed by the counter, big-endian, and the counter then goes up by one,
@@ -112,15 +113,21 @@ impl CounterNonces {
 
     /// A source that starts at twelve bytes drawn from `entropy`.
     ///
-    /// Production callers pass [`OsEntropy`] (or call
-    /// [`CounterNonces::seeded_by_os`]). Deterministic simulations pass
-    /// [`zr_base::SimRng`] so sealed outputs repeat bit-for-bit for a given
+    /// Built only under `cfg(test)` or the `testing` feature so production
+    /// callers cannot pass a weak or fixed entropy source by mistake. Use
+    /// [`CounterNonces::seeded_by_os`] in production. Deterministic tests pass
+    /// `zr_base::SimRng` so sealed outputs repeat bit-for-bit for a given
     /// seed without calling the operating system's random number generator.
     ///
     /// # Errors
     ///
     /// [`SeedError`] if `entropy` fails to produce twelve random bytes.
+    #[cfg(any(test, feature = "testing"))]
     pub fn seeded_by(entropy: &dyn Entropy) -> Result<CounterNonces, SeedError> {
+        CounterNonces::seed_from(entropy)
+    }
+
+    fn seed_from(entropy: &dyn Entropy) -> Result<CounterNonces, SeedError> {
         let mut seed = [0u8; NONCE_LEN];
         entropy.fill_bytes(&mut seed).map_err(|_| SeedError)?;
         Ok(CounterNonces::new(seed))
@@ -134,7 +141,7 @@ impl CounterNonces {
     ///
     /// [`SeedError`] if the generator cannot be read.
     pub fn seeded_by_os() -> Result<CounterNonces, SeedError> {
-        CounterNonces::seeded_by(&OsEntropy::new())
+        CounterNonces::seed_from(&OsEntropy::new())
     }
 
     /// The number of nonces given so far.

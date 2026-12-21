@@ -31,11 +31,11 @@ use zr_io::{Dir, StdDir, StdOptions, check_write_unit};
 
 use crate::members_cli::{
     DEFAULT_HOLD_NS, EXIT_CONNECT, EXIT_CREDENTIAL, EXIT_OK, EXIT_REFUSED, EXIT_USAGE, HttpClient,
-    HttpOpts, JsonVal, MAX_HOLD_NS, MemberAddr, MemberEntry, drop_change_on_primary,
-    extract_error_detail, format_members_summary, http_err_code, is_deadline_timeout,
-    merge_addresses, parse_addresses_val, parse_duration, parse_json, parse_member_spec,
-    parse_members_from_record, parse_node_pos, parse_u32_pos, quorum, resolve_primary,
-    sleep_bounded, submit_change_following_leader, survives, write_json_str,
+    HttpOpts, JsonVal, MAX_HOLD_NS, MemberAddr, MemberEntry, apply_endpoint_schemes,
+    drop_change_on_primary, extract_error_detail, format_members_summary, http_err_code,
+    is_deadline_timeout, merge_addresses, parse_addresses_val, parse_duration, parse_json,
+    parse_member_spec, parse_members_from_record, parse_node_pos, parse_u32_pos, quorum,
+    resolve_primary, sleep_bounded, submit_change_following_leader, survives, write_json_str,
 };
 
 const OPS_SUBCOMMANDS: &[&str] = &[
@@ -90,7 +90,8 @@ fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
     while i < raw_args.len() {
         let arg = raw_args[i].to_str()?;
         if arg == "-h" || arg == "--help" {
-            return None;
+            i += 1;
+            continue;
         }
         if arg == "--" {
             return raw_args
@@ -257,6 +258,7 @@ struct OpsArgs {
     without: Vec<u16>,
     plan: bool,
     apply: bool,
+    now: bool,
     keep: bool,
     keep_learner: bool,
     yes: bool,
@@ -553,6 +555,7 @@ fn parse_ops_cli(raw_args: &[OsString]) -> Result<OpsArgs, String> {
                 }
                 "--now" => {
                     no_val(name)?;
+                    parsed.now = true;
                 }
                 "--keep" => {
                     no_val(name)?;
@@ -617,6 +620,28 @@ fn parse_ops_cli(raw_args: &[OsString]) -> Result<OpsArgs, String> {
     if parsed.no_peer_check && parsed.subcommand != "format" {
         return Err("--no-peer-check is only valid for format".to_string());
     }
+    if parsed.now && parsed.subcommand != "rebalance" {
+        return Err("--now is only valid for rebalance".to_string());
+    }
+    if !parsed.help {
+        let mut endpoints: Vec<(&'static str, &mut String)> = Vec::new();
+        if let Some(addr) = parsed.addr.as_mut() {
+            endpoints.push(("--addr", addr));
+        }
+        if let Some(at) = parsed.at.as_mut() {
+            endpoints.push(("--at", at));
+        }
+        if let Some(from_admin) = parsed.from_admin.as_mut() {
+            endpoints.push(("--from-admin", from_admin));
+        }
+        for peer_admin in &mut parsed.peer_admins {
+            endpoints.push(("--peer-admin", peer_admin));
+        }
+        for (_, node_admin) in &mut parsed.node_addrs {
+            endpoints.push(("--node", node_admin));
+        }
+        apply_endpoint_schemes(&mut parsed.http, endpoints)?;
+    }
     Ok(parsed)
 }
 
@@ -672,16 +697,21 @@ fn print_help(subcommand: &str, out: &mut dyn Write) {
         "drain" => {
             "usage: zr-ctl --addr <admin> drain <node> [--partitions <n>] [--timeout <dur>] [--json]"
         }
-        "placement" => "usage: zr-ctl --addr <admin> placement [--timeout <dur>] [--json]",
+        "placement" => {
+            "usage: zr-ctl --addr <admin> placement [--partition <p>] [--node <id>] \
+             [--timeout <dur>] [--json]"
+        }
         "move" => {
             "usage: zr-ctl --addr <admin> move <partition> <from> <to> [--at <to-admin>] \
              [--from-admin <addr>] [--peer <addr>] [--client <addr>] [--admin-addr <addr>] \
              [--from-stint <u64>] [--hold <dur>] [--max-moves <n>] [--views <v1,v2>] \
-             [--keep] [--keep-learner] [--yes] [--cancel] [--stop-after <step>] [--json]"
+             [--keep] [--keep-learner] [--yes] [--cancel] [--stop-after <step>] \
+             [--timeout <dur>] [--json]"
         }
         "rebalance" => {
-            "usage: zr-ctl --addr <admin> rebalance (--plan | --apply) [--without <node>...] \
-             [--node <id=admin>...] [--max-moves <n>] [--hold <dur>] [--keep] [--yes] [--json]"
+            "usage: zr-ctl --addr <admin> rebalance (--plan | --apply) [--now] [--without <node>...] \
+             [--node <id=admin>...] [--max-moves <n>] [--hold <dur>] [--keep] [--yes] \
+             [--timeout <dur>] [--json]"
         }
         "rebuild-view" => {
             "usage: zr-ctl --addr <admin> rebuild-view <partition> <view> [--timeout <dur>] [--json]"
@@ -693,6 +723,22 @@ fn print_help(subcommand: &str, out: &mut dyn Write) {
         _ => "usage: zr-ctl <format|drain|placement|move|rebalance|rebuild-view|accept-loss> ...",
     };
     let _ = writeln!(out, "{line}");
+    if subcommand == "rebalance" {
+        let _ = writeln!(
+            out,
+            "note: --apply transfers leaders directly; --now is accepted as a compatibility alias."
+        );
+    }
+    let _ = writeln!(
+        out,
+        "common options: [--timeout <dur>] [--token-file <file>] [--tls --roots|--ca <file> \
+         [--server-name <name>] [--cert <file> --key <file>]] [--json]"
+    );
+    let _ = writeln!(
+        out,
+        "endpoints (--addr, --at, --from-admin, --peer-admin, --node id=addr) accept host:port, \
+         http://host:port, or https://host:port (https:// enables TLS; http:// with --tls is rejected)."
+    );
 }
 
 fn require_addr(parsed: &OpsArgs) -> Result<&str, (i32, String)> {
@@ -2981,10 +3027,73 @@ fn cmd_placement(
     deadline: Instant,
     out: &mut dyn Write,
 ) -> Result<(), (i32, String)> {
+    if !parsed.node_addrs.is_empty() {
+        return Err((
+            EXIT_USAGE,
+            "placement --node expects a numeric node id, not <node>=<admin>".to_string(),
+        ));
+    }
     let addr = require_addr(parsed)?;
     let report = fetch_placement(client, addr, deadline)?;
+    let filter_p = parsed.partition_opt;
+    let filter_node = parsed.node_opt;
+    let entries: Vec<&PlacementEntry> = report
+        .entries
+        .iter()
+        .filter(|e| {
+            filter_p.is_none_or(|p| e.partition == p)
+                && filter_node.is_none_or(|node| {
+                    e.leader == Some(node) || e.members.iter().any(|m| m.node == node)
+                })
+        })
+        .collect();
+    let nodes: Vec<&PlacementNode> = report
+        .nodes
+        .iter()
+        .filter(|n| filter_node.is_none_or(|node| n.node == node))
+        .collect();
+
     if parsed.json {
-        let _ = writeln!(out, "{}", report.raw.to_json());
+        if filter_p.is_none() && filter_node.is_none() {
+            let _ = writeln!(out, "{}", report.raw.to_json());
+            return Ok(());
+        }
+        let mut filtered = report.raw.clone();
+        if let JsonVal::Obj(ref mut map) = filtered {
+            if let Some(JsonVal::Arr(arr)) = map.get_mut("entries") {
+                arr.retain(|item| {
+                    let p_ok = filter_p.is_none_or(|p| item.u32_field("partition") == Some(p));
+                    let n_ok = filter_node.is_none_or(|node| {
+                        let primary = item
+                            .u16_field("primary")
+                            .or_else(|| item.u16_field("leader"))
+                            .filter(|&n| n != NO_NODE);
+                        primary == Some(node)
+                            || item
+                                .get("members")
+                                .and_then(JsonVal::as_arr)
+                                .is_some_and(|ms| {
+                                    ms.iter().any(|m| match m {
+                                        JsonVal::Num(n) => u16::try_from(*n).ok() == Some(node),
+                                        JsonVal::Obj(_) => m.u16_field("node") == Some(node),
+                                        _ => false,
+                                    })
+                                })
+                    });
+                    p_ok && n_ok
+                });
+            }
+            if let Some(node) = filter_node
+                && let Some(JsonVal::Arr(arr)) = map.get_mut("nodes")
+            {
+                arr.retain(|item| match item {
+                    JsonVal::Num(n) => u16::try_from(*n).ok() == Some(node),
+                    JsonVal::Obj(_) => item.u16_field("node") == Some(node),
+                    _ => false,
+                });
+            }
+        }
+        let _ = writeln!(out, "{}", filtered.to_json());
         return Ok(());
     }
 
@@ -2992,7 +3101,7 @@ fn cmd_placement(
         "cluster_id: {}  partitions: {}  nodes: {}",
         report.cluster_id,
         report.partitions,
-        report.nodes.len()
+        nodes.len()
     );
     if let Some(ver) = report.table_version {
         let _ = write!(header, "  table_version: {ver}");
@@ -3002,16 +3111,20 @@ fn cmd_placement(
 
     let mut rep_counts: BTreeMap<u16, u32> = BTreeMap::new();
     let mut pri_counts: BTreeMap<u16, u32> = BTreeMap::new();
-    for n in &report.nodes {
+    for n in &nodes {
         rep_counts.entry(n.node).or_insert(0);
         pri_counts.entry(n.node).or_insert(0);
     }
 
-    for e in &report.entries {
+    for e in &entries {
         for m in &e.members {
-            *rep_counts.entry(m.node).or_insert(0) += 1;
+            if filter_node.is_none_or(|node| m.node == node) {
+                *rep_counts.entry(m.node).or_insert(0) += 1;
+            }
         }
-        if let Some(l) = e.leader {
+        if let Some(l) = e.leader
+            && filter_node.is_none_or(|node| l == node)
+        {
             *pri_counts.entry(l).or_insert(0) += 1;
         }
         let view_s = e.view.map_or_else(|| "-".to_string(), |v| v.to_string());
@@ -3041,7 +3154,7 @@ fn cmd_placement(
 
     if !rep_counts.is_empty() {
         let node_map: BTreeMap<u16, &PlacementNode> =
-            report.nodes.iter().map(|n| (n.node, n)).collect();
+            nodes.iter().copied().map(|n| (n.node, n)).collect();
         let _ = writeln!(
             out,
             "NODE  REPLICAS  PRIMARIES  DRAINING  CAUGHT_UP  UNHEARD"

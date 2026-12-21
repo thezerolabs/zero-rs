@@ -1871,6 +1871,59 @@ fn a_zr_v2_session_that_sends_a_mark_is_refused_unsupported() {
 }
 
 #[test]
+fn plain_binding_matches_sec_websocket_protocol_case_sensitively() {
+    let not_leader = Refusal::not_leader(Some(3), "elsewhere");
+    let sub_reply = Reply::Subscribed {
+        mark: zr_core::Mark::index(at(0, 5), 1),
+    };
+    let push_reply = Reply::Push {
+        topic: Bytes::from_static(b"room"),
+        place: zr_core::Place::index(at(0, 6), 2),
+        body: Bytes::from_static(b"item"),
+    };
+
+    for (offer, expected_header) in [("ZR.V3", None), ("zr.v1, ZR.V3", Some("zr.v1"))] {
+        let mut f = Fixture::plain();
+        let mut req = upgrade();
+        req.headers.remove("sec-websocket-protocol");
+        req.headers.push("sec-websocket-protocol", offer);
+        let resp = accepted(f.request(1, req), 1);
+        assert_eq!(resp.status, 101);
+        assert_eq!(
+            field(&resp, "sec-websocket-protocol"),
+            expected_header,
+            "{offer}"
+        );
+
+        // Session must speak zr.v1: legacy tags (5 and 7) and NotLeader -> Stopped.
+        assert!(say(&mut f, 1, &Message::subscribe(1, "room")).is_empty());
+        let _ = f.gateway.take();
+        let sub_out = f.reply(1, sub_reply.clone());
+        let push_out = f.reply(1, push_reply.clone());
+        let tags: Vec<u8> = [sub_out, push_out]
+            .into_iter()
+            .flat_map(|out| {
+                let (bytes, ended) = sent(&out, 1);
+                assert!(!ended);
+                server_events(&bytes).into_iter().map(|ev| match ev {
+                    WsEvent::Message { data, binary: true } => data[0],
+                    other => panic!("expected binary message, got {other:?}"),
+                })
+            })
+            .collect();
+        assert_eq!(tags, vec![5, 7], "{offer}");
+
+        assert!(say(&mut f, 1, &Message::command(2, "set", "k", "")).is_empty());
+        let _ = f.gateway.take();
+        let ref_out = f.reply(2, Reply::Refused(not_leader.clone()));
+        assert!(
+            matches!(&heard(&ref_out, 1)[0].reply, Reply::Refused(r) if r.code == RefusalCode::Stopped),
+            "{offer}"
+        );
+    }
+}
+
+#[test]
 fn gateway_websocket_subscribers_on_one_key_share_a_single_encoded_shared_frame_allocation() {
     use zero_rs_web::{
         GatewayHandler, PlainBinding, reset_shared_push_fanout_stats, shared_push_fanout_stats,

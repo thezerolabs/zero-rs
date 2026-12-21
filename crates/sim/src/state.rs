@@ -415,9 +415,11 @@ where
                 }
                 let held: Vec<&[u8]> = view.facts().collect();
                 let mut same = held.len() == facts.len();
-                for (fact, held) in facts.iter().zip(&held) {
+                let fact_count = facts.len() as u32;
+                for (idx, (fact, held)) in facts.iter().zip(&held).enumerate() {
                     bytes.clear();
-                    self.app.encode_fact(fact, &codec_ctx, &mut bytes);
+                    let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
+                    self.app.encode_fact(fact, &fact_ctx, &mut bytes);
                     same &= bytes.as_slice() == *held;
                 }
                 if !same {

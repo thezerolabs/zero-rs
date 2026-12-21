@@ -238,6 +238,27 @@ const HELP_OPTIONS: &str = "
                  remove blank prepared segment(s) left above a gap by an earlier build
   view           inspect, check, back up, restore, put-run, or rebuild a stopped
                  disk-backed view (see `zr-ctl view --help`)
+  archive        verify, head, compare, restore, or rebuild a partition archive
+                 directory (see `zr-ctl archive --help`)
+
+  membership commands (see `zr-ctl --help <command>`):
+  members        show membership and learner state for one or all partitions
+  add            join a node as a learner and add it to a partition
+  remove         remove a member from a partition
+  replace        atomically replace one partition member with another
+  address        update a member's advertised peer, client, or admin addresses
+  drop-change    cancel an open membership change or drop a learner
+  forget         remove retired partition data after durable quorum verification
+  new-group      form a new partition group across specified nodes
+
+  fleet commands (see `zr-ctl --help <command>`):
+  format         format fleet.block and formation superblocks offline
+  drain          transfer leadership off a node
+  placement      show cluster placement entries and node summary (GET /admin/placement)
+  move           move a partition replica from one node to another
+  rebalance      plan or apply replica and leader rebalancing across a fleet
+  rebuild-view   trigger an online view rebuild on a node
+  accept-loss    authorize recovery after loss of replicated memory
 
   --addr         the listener: 127.0.0.1:8080 unless given
   --timeout      how long to wait for the answer, in seconds: 5 unless given

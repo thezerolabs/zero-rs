@@ -9,7 +9,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3179 |
+| Externally visible public items | 3190 |
 | Public `enum` types | 396 |
 | Public `struct` types with public fields | 653 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 208 |
@@ -1851,12 +1851,15 @@ Source root: `ext/seal/src/lib.rs` (87 public items).
 | `Algorithm` | enum | frozen | fixed enum (2 variants) |
 | `ContextError` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `CounterNonces` | struct | opaque | opaque struct (private fields) |
+| `DEFAULT_MAX_BLOCK_SEALS_PER_GEN` | const | — | constant |
 | `DURABLE_SALT_FILE` | const | — | constant |
 | `DURABLE_SALT_MAGIC` | const | — | constant |
 | `DirSaltStore` | struct | opaque | opaque struct (private fields) |
 | `ERASED_MARKER_LEN` | const | — | constant |
 | `ERASED_MARKER_MAGIC` | const | — | constant |
+| `ERASED_MARKER_V2_LEN` | const | — | constant |
 | `ERASED_MARKER_VERSION` | const | — | constant |
+| `ERASED_MARKER_VERSION_V2` | const | — | constant |
 | `FactRole` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `GuardError` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
 | `Header` | struct | frozen | fixed value struct (3 pub fields) |
@@ -1909,25 +1912,33 @@ Source root: `ext/seal/src/lib.rs` (87 public items).
 | `decode_erased_marker` | fn | — | function |
 | `encode_erased_marker` | fn | — | function |
 | `envelope::DOMAIN_FACT_V2` | const | — | constant |
+| `envelope::DOMAIN_FACT_V3` | const | — | constant |
 | `envelope::DOMAIN_REPLY_V2` | const | — | constant |
+| `envelope::DOMAIN_REPLY_V3` | const | — | constant |
 | `envelope::DOMAIN_SNAP_V2` | const | — | constant |
+| `envelope::DOMAIN_SNAP_V3` | const | — | constant |
 | `envelope::HEADER_LEN` | const | — | constant |
 | `envelope::OVERHEAD` | const | — | constant |
 | `envelope::TAG_LEN` | const | — | constant |
 | `envelope::VERSION` | const | — | constant |
 | `envelope::VERSION_V2` | const | — | constant |
+| `envelope::VERSION_V3` | const | — | constant |
 | `envelope::encode_aad_v2` | fn | — | function |
+| `envelope::encode_aad_v3` | fn | — | function |
 | `envelope::header` | fn | — | function |
 | `envelope::key_id` | fn | — | function |
 | `envelope::key_id_any` | fn | — | function |
 | `envelope::open` | fn | — | function |
 | `envelope::open_snapshot_with_context` | fn | — | function |
 | `envelope::open_v2` | fn | — | function |
+| `envelope::open_v3` | fn | — | function |
 | `envelope::open_with_context` | fn | — | function |
 | `envelope::seal` | fn | — | function |
 | `envelope::seal_snapshot_v2` | fn | — | function |
 | `envelope::seal_v2` | fn | — | function |
 | `envelope::seal_v2_with_key` | fn | — | function |
+| `envelope::seal_v3` | fn | — | function |
+| `envelope::seal_v3_with_key` | fn | — | function |
 | `is_erased_marker` | fn | — | function |
 | `keys::KEY_LEN` | const | — | constant |
 | `keys::MAX_KEYS` | const | — | constant |

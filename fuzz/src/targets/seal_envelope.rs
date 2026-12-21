@@ -79,6 +79,9 @@ const VERSION: u8 = 1;
 /// The version-2 byte, as the envelope module documents it.
 const VERSION_V2: u8 = 2;
 
+/// The version-3 byte, as the envelope module documents it.
+const VERSION_V3: u8 = 3;
+
 /// The ring, once with each key current.
 fn rings() -> &'static [KeyRing; 2] {
     static RINGS: OnceLock<[KeyRing; 2]> = OnceLock::new();
@@ -237,9 +240,9 @@ fn open_v2_bytes(input: &mut Input<'_>) {
     let key = input.piece();
     let bytes = input.rest();
 
-    // Header and key_id_any must match the raw wire header for both v1 and v2.
+    // Header and key_id_any must match the raw wire header for v1, v2, and v3.
     let expected_header = (bytes.len() >= OVERHEAD
-        && (bytes[0] == VERSION || bytes[0] == VERSION_V2))
+        && (bytes[0] == VERSION || bytes[0] == VERSION_V2 || bytes[0] == VERSION_V3))
         .then(|| Header {
             version: bytes[0],
             key_id: u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]),
@@ -261,8 +264,10 @@ fn open_v2_bytes(input: &mut Input<'_>) {
                     .expect("twelve bytes of nonce");
                 let rebuilt = if bytes[0] == VERSION {
                     seal(id, nonce, kind, &plain)
-                } else {
+                } else if bytes[0] == VERSION_V2 {
                     seal_v2(id, nonce, ctx, &plain)
+                } else {
+                    seal_v3(id, nonce, ctx, &plain)
                 };
                 assert_eq!(
                     rebuilt, bytes,
@@ -503,6 +508,23 @@ fn seal_v2(id: u32, nonce: [u8; NONCE_LEN], ctx: AadContext<'_>, plain: &[u8]) -
     out
 }
 
+/// `plain` sealed as version-3 bound to `ctx` under key `id` and `nonce`.
+fn seal_v3(id: u32, nonce: [u8; NONCE_LEN], ctx: AadContext<'_>, plain: &[u8]) -> Vec<u8> {
+    let at = KEYS
+        .iter()
+        .position(|key| key.0 == id)
+        .expect("a key of the ring");
+    let mut out = Vec::new();
+    envelope::seal_v3(
+        &rings()[at],
+        &Given(Mutex::new(Some(nonce))),
+        ctx,
+        plain,
+        &mut out,
+    )
+    .expect("a plaintext of the input's length seals");
+    out
+}
 /// The one nonce the input names, given once and then none: the seal
 /// crate's own source takes a seed only from inside its crate, and the
 /// first nonce it gave was its seed, so the sealed bytes are the same.
@@ -575,7 +597,9 @@ fn open_v2_checked(
         }))
     } else if bytes.len() < OVERHEAD {
         Some(OpenV2Error::TooShort)
-    } else if bytes[0] != VERSION_V2 && !(allow_v1 && bytes[0] == VERSION) {
+    } else if bytes[0] != VERSION_V2
+        && !(allow_v1 && (bytes[0] == VERSION || bytes[0] == VERSION_V3))
+    {
         Some(OpenV2Error::Version(bytes[0]))
     } else {
         let id = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
@@ -710,6 +734,7 @@ mod tests {
     fn the_form_is_the_crates() {
         assert_eq!(VERSION, envelope::VERSION);
         assert_eq!(VERSION_V2, envelope::VERSION_V2);
+        assert_eq!(VERSION_V3, envelope::VERSION_V3);
         assert_eq!(OVERHEAD, 1 + 4 + NONCE_LEN + envelope::TAG_LEN);
         assert_eq!(OVERHEAD, 33);
         assert!(!rings()[0].contains(UNKNOWN));

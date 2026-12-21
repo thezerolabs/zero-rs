@@ -1312,8 +1312,10 @@ impl<A: App> Core<A> {
             },
         );
         let mut skipped_by: Vec<Lsn> = Vec::new();
-        for bytes in view.facts() {
-            match self.app.decode_fact(bytes, &codec_ctx) {
+        let fact_count = view.fact_count();
+        for (idx, bytes) in view.facts().enumerate() {
+            let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
+            match self.app.decode_fact(bytes, &fact_ctx) {
                 Ok(DecodeOutcome::Value(fact)) => facts.push(fact),
                 Ok(DecodeOutcome::Erased { by }) => {
                     // Rule 4: non-future or cross-partition erasure is fatal.

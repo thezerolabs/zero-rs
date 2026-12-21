@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use aws_lc_rs::aead;
 use zr_base::crc::crc32c;
-use zr_core::{EraseKeyStore, KeyDestroyReason, Lsn, Position};
+use zr_core::{EraseKeyStore, KeyDestroyReason, Lsn, PartitionId, Position};
 
 use crate::envelope;
 
@@ -305,6 +305,13 @@ pub trait KeyStore {
             _ => None,
         }
     }
+
+    /// Returns whether legacy version-1 envelopes sealed with `id` may be
+    /// opened at `position`. Defaults to `true` for stores that do not enforce
+    /// per-key or per-partition cut-offs.
+    fn allows_v1(&self, _id: u32, _position: Position) -> bool {
+        true
+    }
 }
 
 /// Each key is heap-allocated behind an [`Arc`] so that the ring's list moves
@@ -315,6 +322,12 @@ struct Entry {
     id: u32,
     algorithm: Algorithm,
     key: Arc<aead::LessSafeKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum V1Policy {
+    Forbidden,
+    Cutoff(BTreeMap<PartitionId, Lsn>),
 }
 
 /// A small set of encryption keys, each with a numeric id and a cipher.
@@ -381,6 +394,8 @@ pub struct KeyRing {
     /// other ring in the process has had, whenever a key is added, tombstoned,
     /// or the current key changes. A clone keeps it until it changes.
     generation: u64,
+    forbid_v1: bool,
+    v1_policies: BTreeMap<u32, V1Policy>,
 }
 
 /// The source of [`KeyRing`] generations: each is used once in a process.
@@ -398,7 +413,70 @@ impl KeyRing {
             tombstones: BTreeMap::new(),
             current: 0,
             generation: next_generation(),
+            forbid_v1: false,
+            v1_policies: BTreeMap::new(),
         })
+    }
+
+    /// A ring with one current key that refuses legacy version-1 envelopes
+    /// everywhere (see [`KeyRing::forbid_v1`]).
+    pub fn new_strict(id: u32, algorithm: Algorithm, key: &[u8]) -> Result<KeyRing, KeyError> {
+        let mut ring = KeyRing::new(id, algorithm, key)?;
+        ring.forbid_v1 = true;
+        Ok(ring)
+    }
+
+    /// Refuses legacy version-1 envelopes for every key and every position on
+    /// this ring.
+    pub fn forbid_v1(&mut self) {
+        self.forbid_v1 = true;
+    }
+
+    /// Refuses legacy version-1 envelopes sealed with `id` at every position.
+    /// The policy is preserved if `id` is later tombstoned.
+    pub fn forbid_key_v1(&mut self, id: u32) {
+        self.v1_policies.insert(id, V1Policy::Forbidden);
+    }
+
+    /// Restricts legacy version-1 envelopes sealed with `id` on `partition` to
+    /// positions with `position.lsn <= max_lsn`. Partitions without a
+    /// configured cut-off for `id` refuse version-1 envelopes once any cut-off
+    /// is set for `id`. The policy is preserved if `id` is later tombstoned.
+    pub fn set_v1_cutoff(&mut self, id: u32, partition: PartitionId, max_lsn: Lsn) {
+        match self.v1_policies.get_mut(&id) {
+            Some(V1Policy::Cutoff(map)) => {
+                map.insert(partition, max_lsn);
+            }
+            _ => {
+                let mut map = BTreeMap::new();
+                map.insert(partition, max_lsn);
+                self.v1_policies.insert(id, V1Policy::Cutoff(map));
+            }
+        }
+    }
+
+    /// Returns the configured version-1 maximum LSN cut-off for `(id, partition)`,
+    /// if a cut-off map is set for `id` containing `partition`.
+    pub fn v1_cutoff(&self, id: u32, partition: PartitionId) -> Option<Lsn> {
+        match self.v1_policies.get(&id) {
+            Some(V1Policy::Cutoff(map)) => map.get(&partition).copied(),
+            _ => None,
+        }
+    }
+
+    /// Returns whether legacy version-1 envelopes sealed with `id` may be
+    /// opened at `position` under this ring's strict flag and per-key policies.
+    pub fn allows_v1(&self, id: u32, position: Position) -> bool {
+        if self.forbid_v1 {
+            return false;
+        }
+        match self.v1_policies.get(&id) {
+            None => true,
+            Some(V1Policy::Forbidden) => false,
+            Some(V1Policy::Cutoff(map)) => map
+                .get(&position.partition)
+                .is_some_and(|&max_lsn| position.lsn <= max_lsn),
+        }
     }
 
     /// Adds a key that opens but does not seal. Refuses identifiers already
@@ -691,6 +769,10 @@ impl KeyStore for KeyRing {
 
     fn tombstone_of(&self, id: u32) -> Option<Position> {
         self.tombstones.get(&id).copied()
+    }
+
+    fn allows_v1(&self, id: u32, position: Position) -> bool {
+        KeyRing::allows_v1(self, id, position)
     }
 }
 

@@ -726,7 +726,14 @@ impl MqttCarrier {
                 Err(refusal) => return self.refuse(connack_for(refusal.code), conn, gateway, now),
             }
         }
-        self.keep_alive = Nanos::from(connect.keep_alive) * SECOND * 3 / 2;
+        let requested = Nanos::from(connect.keep_alive) * SECOND;
+        let effective = if self.config.max_keep_alive > 0 && requested > self.config.max_keep_alive
+        {
+            self.config.max_keep_alive
+        } else {
+            requested
+        };
+        self.keep_alive = effective.saturating_add(effective / 2);
         self.last_heard = now;
         // A client that gave an identifier claims its session, and a
         // connection that holds it goes. A claim that would keep a session,

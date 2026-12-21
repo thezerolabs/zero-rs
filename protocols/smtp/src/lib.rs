@@ -215,8 +215,11 @@
 //!   address literals accepted are IPv4 and `IPv6:` ones. A source route is
 //!   checked and dropped. `<>` is accepted as a sender and `<Postmaster>`
 //!   as a recipient.
-//! * Recipients are not looked up. Every well-formed one is accepted, and
-//!   the application decides about the message as a whole.
+//! * The carrier keeps no recipient table of its own. Each `RCPT` is judged
+//!   by the gateway's checks as `smtp.envelope` (see
+//!   [What the checks see before any content](#what-the-checks-see-before-any-content));
+//!   with no check installed, every well-formed recipient is accepted and the
+//!   application decides about the message as a whole.
 //! * No `Received:` line is added to the content. The content is stored as
 //!   it was sent, so that the same message always has the same blob, and
 //!   so the same idempotency key when it is sent again; the envelope

@@ -209,11 +209,26 @@ fn failed_partition_is_isolated_while_sibling_serves() {
             assert!(Instant::now() < deadline, "partition 1 did not lead");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let ans = rt
-            .handle()
-            .command(key1.clone(), Command::Deposit(25))
-            .wait_timeout(PATIENCE)
-            .unwrap_or_else(|_| panic!("seed command timed out"));
+        let seed_deadline = Instant::now() + SETTLE;
+        let ans = loop {
+            assert!(Instant::now() < seed_deadline, "seed command timed out");
+            match rt
+                .handle()
+                .command(key1.clone(), Command::Deposit(25))
+                .wait_timeout(PATIENCE)
+                .unwrap_or_else(|_| panic!("seed command timed out"))
+            {
+                Outcome::Refused(r)
+                    if matches!(
+                        r.code,
+                        RefusalCode::NotLeader | RefusalCode::Overloaded | RefusalCode::Unavailable
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => break other,
+            }
+        };
         assert!(
             matches!(
                 ans,
@@ -277,11 +292,29 @@ fn failed_partition_is_isolated_while_sibling_serves() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let ans = rt
-        .handle()
-        .command(key1.clone(), Command::Deposit(17))
-        .wait_timeout(PATIENCE)
-        .unwrap_or_else(|_| panic!("partition 1 command timed out"));
+    let cmd_deadline = Instant::now() + SETTLE;
+    let ans = loop {
+        assert!(
+            Instant::now() < cmd_deadline,
+            "partition 1 command timed out"
+        );
+        match rt
+            .handle()
+            .command(key1.clone(), Command::Deposit(17))
+            .wait_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("partition 1 command timed out"))
+        {
+            Outcome::Refused(r)
+                if matches!(
+                    r.code,
+                    RefusalCode::NotLeader | RefusalCode::Overloaded | RefusalCode::Unavailable
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => break other,
+        }
+    };
     assert!(
         matches!(
             ans,

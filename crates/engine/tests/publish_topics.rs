@@ -223,8 +223,10 @@ fn oracle(
             let view = RecordView::parse(payload).unwrap();
             let key_pk = rule.placement_key(view.key);
             let cctx = CodecCtx::new(0, view.key, Position { partition: 0, lsn });
+            let fact_count = view.fact_count();
             for (idx, raw) in view.facts().enumerate() {
-                let DecodeOutcome::Value(fact) = app.decode_fact(raw, &cctx).unwrap() else {
+                let fact_ctx = cctx.with_fact_position(idx as u32, fact_count);
+                let DecodeOutcome::Value(fact) = app.decode_fact(raw, &fact_ctx).unwrap() else {
                     panic!("unexpected erased fact");
                 };
                 let fact_id = Fact::index(idx as u32);

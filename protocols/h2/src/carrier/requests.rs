@@ -388,7 +388,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                     // input, which leaves the budget's reserve free. It is
                     // within the budget's limit, which caps the limit on
                     // bodies, so a wait may make room for it.
-                    let holds = stream.holds().saturating_add(data.len());
+                    let holds = stream.holds_with_body(data.len());
                     if !stream.charge.hold_input(gateway.budget(), holds) {
                         self.reject_for_now(id, gateway);
                         return;

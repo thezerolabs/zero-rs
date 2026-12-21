@@ -212,6 +212,9 @@ pub struct FleetPlan {
     /// Per-step probability `(num, den)` to crash a node (affecting all
     /// partitions hosted on that node simultaneously).
     pub crash_node: (u64, u64),
+    /// Per-step probability `(num, den)` to wipe a node's disk within the
+    /// per-partition fault budget when no uncommitted membership change is open.
+    pub lose_disk: (u64, u64),
     /// Per-step probability `(num, den)` to stall a node temporarily.
     pub stall_node: (u64, u64),
     /// Per-step probability `(num, den)` to inject a network partition or
@@ -246,6 +249,7 @@ impl Default for FleetPlan {
             dual_operator: (1, 18),
             cancel_move: (1, 45),
             crash_node: (1, 30),
+            lose_disk: (1, 90),
             stall_node: (1, 40),
             cut_link: (1, 25),
             return_removed: (1, 35),
@@ -270,6 +274,7 @@ impl FleetPlan {
             dual_operator: (0, 1),
             cancel_move: (0, 1),
             crash_node: (0, 1),
+            lose_disk: (0, 1),
             stall_node: (0, 1),
             cut_link: (0, 1),
             return_removed: (0, 1),
@@ -433,6 +438,8 @@ pub struct FleetReport {
     pub joins_refused_other_record: u64,
     /// Node-level crashes injected.
     pub node_crashes: u64,
+    /// Node-level lost-disk faults injected.
+    pub lost_disks: u64,
     /// Node-level stalls injected.
     pub node_stalls: u64,
     /// Asymmetric or symmetric link cuts injected.
@@ -2462,6 +2469,7 @@ impl FleetWorld {
         // Send link-up digests immediately on boot to repair from peers/feeders.
         self.emit_link_up_digests(node_id, now);
         self.nodes[idx].next_gossip_tick_at = now.saturating_add(self.cfg.table_interval);
+        self.clear_recovered_damaged_nodes();
         self.mix(0xb007 ^ (u64::from(node_id) << 16) ^ (booted_parts.len() as u64));
     }
 
@@ -2704,7 +2712,7 @@ impl FleetWorld {
                     let n = &self.nodes[usize::from(m.node)];
                     if !n.down {
                         match n.partitions.get(&partition) {
-                            None => true,
+                            None => false,
                             Some(PartHost::Tombstone { area, .. }) => {
                                 area.record.epoch > snap.epoch || area.stint != m.stint
                             }
@@ -6168,6 +6176,33 @@ impl FleetWorld {
                 "forget quorum not yet durable".to_string(),
             ));
         }
+        // If a member counted in `snaps` crashed, stalled, or lost its disk
+        // while the async Forget RPC was in flight, retry once quorum is back.
+        let need = quorum(target.members.len());
+        let still_online_durable = target
+            .members
+            .iter()
+            .filter(|m| {
+                snaps.iter().any(|snap| {
+                    snap.node == m.node
+                        && matches!(
+                            &snap.state,
+                            PartitionSlotState::Active(a)
+                                if a.info.role == MemberRole::Member
+                                    && a.info.stint == m.stint
+                                    && a.durable_epoch.is_some_and(|de| de >= target.epoch)
+                        )
+                }) && {
+                    let n = &self.nodes[usize::from(m.node)];
+                    !n.down && n.stalled_until.is_none() && n.partitions.contains_key(&partition)
+                }
+            })
+            .count();
+        if still_online_durable < need && self.defect != Some(FleetDefect::ForgetBeforeMajority) {
+            return Err(MembershipError::Busy(
+                "forget quorum changed while gathering snapshots".to_string(),
+            ));
+        }
         let disk = &self.nodes[idx].disk;
         disk.wipe(&part_log_dir(partition));
         disk.wipe(&part_snap_dir(partition));
@@ -6588,10 +6623,23 @@ impl FleetWorld {
             Ok(AdminCommandStatus::Done(outcome)) => match (action, outcome) {
                 (OpActionKind::Join, AdminOutcome::Joined(jr)) => {
                     match &mut self.active_moves[op_idx].task {
-                        OperatorTask::Replace { step, .. } => {
+                        OperatorTask::Replace {
+                            step,
+                            rebuilt_views,
+                        } => {
+                            if step.to_stint() != Some(jr.stint) {
+                                rebuilt_views.clear();
+                            }
                             *step = step.clone().with_to_stint(jr.stint);
                         }
-                        OperatorTask::AddMember { to_stint, .. } => {
+                        OperatorTask::AddMember {
+                            to_stint,
+                            rebuilt_views,
+                            ..
+                        } => {
+                            if *to_stint != Some(jr.stint) {
+                                rebuilt_views.clear();
+                            }
                             *to_stint = Some(jr.stint);
                         }
                         _ => {}
@@ -6696,6 +6744,18 @@ impl FleetWorld {
             .filter_map(|m| m.task.source_node())
             .collect();
         let pick_transfer = |from: u16, member_nodes: &[u16]| -> Option<u16> {
+            let active_candidates: Vec<u16> = member_nodes
+                .iter()
+                .copied()
+                .filter(|&n| {
+                    n != from && matches!(member_obs.get(&n), Some(ObservedSlotSnapshot::Active(_)))
+                })
+                .collect();
+            let candidates: &[u16] = if active_candidates.is_empty() {
+                member_nodes
+            } else {
+                &active_candidates
+            };
             let mut adjusted_marks = marks_opt.clone().unwrap_or_else(Marks::new);
             for &other_from in &other_froms {
                 if other_from != from
@@ -6706,7 +6766,7 @@ impl FleetWorld {
                 }
             }
             let placement = lists_opt.as_ref().map(|l| (l, &adjusted_marks));
-            choose_transfer_target(FLEET_CLUSTER, p, from, member_nodes, placement)
+            choose_transfer_target(FLEET_CLUSTER, p, from, candidates, placement)
         };
 
         match &op_snapshot.task {
@@ -6859,7 +6919,45 @@ impl FleetWorld {
                             );
                         }
                     }
-                    MoveAction::Commit => {}
+                    MoveAction::Commit => {
+                        if let Some(lead) = state.leader
+                            && let Some(active_info) = primary_snap.active()
+                            && active_info.info.open_entry.is_none()
+                            && let Some(pend) = active_info.info.pending.as_ref()
+                            && !pend.handed_out
+                            && matches!(target_obs.as_ref(), Some(ObservedSlotSnapshot::Empty))
+                            && let MemberChange::Replace {
+                                old_node,
+                                old_stint,
+                                new,
+                            } = &pend.change
+                            && *old_node == from
+                            && *old_stint == from_stint
+                            && new.node == to
+                            && step.to_stint() == Some(new.stint)
+                        {
+                            let addr = combined
+                                .primary_leader_admin
+                                .clone()
+                                .unwrap_or_else(|| self.node_admin_addr(lead));
+                            self.submit_op_admin(
+                                op_idx,
+                                lead,
+                                &addr,
+                                OpActionKind::DropChange,
+                                AdminCommand::DropChange {
+                                    partition: p,
+                                    expected: Some(ExpectedChange::Replace {
+                                        old_node: from,
+                                        old_stint: from_stint,
+                                        new_node: to,
+                                        new_stint: new.stint,
+                                    }),
+                                },
+                                t,
+                            );
+                        }
+                    }
                     MoveAction::Forget => {
                         let addr = self.node_admin_addr(from);
                         self.submit_op_admin(
@@ -7750,6 +7848,11 @@ impl FleetWorld {
             if want == cur
                 || self.nodes[usize::from(want)].down
                 || self.nodes[usize::from(want)].stalled_until.is_some()
+                || !matches!(
+                    self.nodes[usize::from(want)].partitions.get(&p),
+                    Some(PartHost::Running { replica, .. })
+                        if replica.member_role() == MemberRole::Member
+                )
             {
                 continue;
             }
@@ -8527,6 +8630,7 @@ impl FleetWorld {
         }
 
         self.step_operators();
+        self.clear_recovered_damaged_nodes();
         self.step_clients();
         self.audit_table_invariants();
         self.audit_planted_corrections();
@@ -8611,28 +8715,31 @@ impl FleetWorld {
                 let _ = self.client_increment(ci, p, delta);
             }
 
-            // 2. Start a partition move (via `plan` or random choice).
-            if self.active_moves.len() < 3 && self.rng.chance(plan.move_start.0, plan.move_start.1)
-            {
-                let picked = if self.rng.chance(plan.use_planner.0, plan.use_planner.1) {
-                    let without_node = if self.rng.chance(1, 3) {
-                        vec![self.rng.below(u64::from(self.cfg.nodes)) as u16]
-                    } else {
-                        Vec::new()
-                    };
-                    self.pick_planned_move(&without_node)
-                        .or_else(|| self.random_valid_move())
-                } else {
-                    self.random_valid_move()
-                };
-                if let Some((p, from, to)) = picked
-                    && !self.active_moves.iter().any(|m| {
-                        m.task.partition() == p
-                            && m.task.source_node() == Some(from)
-                            && m.task.to_node() == Some(to)
-                    })
-                {
+            // 2. Start a partition move (preferentially replacing wiped active members).
+            if self.active_moves.len() < 3 {
+                if let Some((p, from, to)) = self.pick_wiped_replacement(false) {
                     let _ = self.start_move(p, from, to);
+                } else if self.rng.chance(plan.move_start.0, plan.move_start.1) {
+                    let picked = if self.rng.chance(plan.use_planner.0, plan.use_planner.1) {
+                        let without_node = if self.rng.chance(1, 3) {
+                            vec![self.rng.below(u64::from(self.cfg.nodes)) as u16]
+                        } else {
+                            Vec::new()
+                        };
+                        self.pick_planned_move(&without_node)
+                            .or_else(|| self.random_valid_move())
+                    } else {
+                        self.random_valid_move()
+                    };
+                    if let Some((p, from, to)) = picked
+                        && !self.active_moves.iter().any(|m| {
+                            m.task.partition() == p
+                                && m.task.source_node() == Some(from)
+                                && m.task.to_node() == Some(to)
+                        })
+                    {
+                        let _ = self.start_move(p, from, to);
+                    }
                 }
             }
 
@@ -8788,6 +8895,20 @@ impl FleetWorld {
                 let _ = self.spread_leaders();
             }
 
+            // 12. Node-level lost disk within per-partition fault budgets.
+            if self.rng.chance(plan.lose_disk.0, plan.lose_disk.1) {
+                let eligible: Vec<u16> = (0..self.cfg.nodes)
+                    .filter(|&n| self.can_lose_node_disk(n))
+                    .collect();
+                if !eligible.is_empty() {
+                    let victim = eligible[self.rng.below(eligible.len() as u64) as usize];
+                    if self.lose_node_disk(victim) {
+                        let down_for = self.rng.range(40 * MS, 250 * MS);
+                        self.restart_node_after(victim, down_for);
+                    }
+                }
+            }
+
             self.advance(plan.step_dt);
         }
     }
@@ -8824,6 +8945,231 @@ impl FleetWorld {
         true
     }
 
+    /// Returns whether `node` can lose its entire disk without violating any
+    /// partition's fault budget, durable quorum of committed state, or
+    /// uncommitted membership change safety.
+    pub fn can_lose_node_disk(&self, node: u16) -> bool {
+        if node >= self.cfg.nodes || self.nodes[usize::from(node)].damaged {
+            return false;
+        }
+        for p in 0..self.cfg.partitions {
+            for n in &self.nodes {
+                if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p) {
+                    let info = replica.members();
+                    if info.pending.is_some() || info.open_entry.is_some() {
+                        return false;
+                    }
+                }
+            }
+            if self.active_moves.iter().any(|m| {
+                m.task.partition() == p
+                    && (matches!(
+                        m.task,
+                        OperatorTask::AddMember { .. } | OperatorTask::RemoveMember { .. }
+                    ) || matches!(
+                        m.phase,
+                        OpPhase::AwaitCmd {
+                            action: OpActionKind::Change,
+                            ..
+                        }
+                    ))
+            }) {
+                return false;
+            }
+            if self.nodes.iter().any(|n| {
+                n.admin.queue.iter().any(|(_, cmd)| {
+                    matches!(cmd, AdminCommand::Change { partition, .. } if *partition == p)
+                })
+            }) || self.admin_wire.iter().any(|Reverse(env)| {
+                matches!(
+                    env.payload,
+                    AdminPayload::SubmitReq {
+                        cmd: AdminCommand::Change { partition, .. },
+                        ..
+                    } if partition == p
+                )
+            }) {
+                return false;
+            }
+            let po = &self.partitions[p as usize];
+            let rec = &po.active_record;
+            if !rec.members.contains_node(node) {
+                continue;
+            }
+            if rec.members.len() <= 1 {
+                return false;
+            }
+            let need = quorum(rec.members.len());
+            let bad = rec
+                .members
+                .iter()
+                .filter(|m| m.node == node || self.nodes[usize::from(m.node)].damaged)
+                .count();
+            if bad > rec.members.len().saturating_sub(need) {
+                return false;
+            }
+            let max_committed_lsn = po.committed_hashes.keys().next_back().copied().unwrap_or(0);
+            let durable_others = rec
+                .members
+                .iter()
+                .filter(|m| m.node != node && !self.nodes[usize::from(m.node)].damaged)
+                .filter(|m| {
+                    let n = &self.nodes[usize::from(m.node)];
+                    if n.down {
+                        return false;
+                    }
+                    matches!(
+                        n.partitions.get(&p),
+                        Some(PartHost::Running {
+                            replica,
+                            stint,
+                            last_durable_epoch,
+                            ..
+                        }) if *stint == m.stint
+                            && *last_durable_epoch == Some(rec.epoch)
+                            && replica.member_role() == MemberRole::Member
+                            && replica.is_anchored()
+                            && !replica.is_healing()
+                            && replica.role() != Role::Recovering
+                            && replica.commit().0 >= max_committed_lsn
+                    )
+                })
+                .count();
+            if durable_others < need {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Crashes `node` and replaces its disk with a fresh empty disk formatted
+    /// only with its original `fleet.block`, wiping `fleet.hints` and all
+    /// partition superblocks, logs, snapshots, learner move records, and
+    /// tombstones. Returns `false` if [`Self::can_lose_node_disk`] rejects
+    /// `node`.
+    pub fn lose_node_disk(&mut self, node: u16) -> bool {
+        if !self.can_lose_node_disk(node) {
+            return false;
+        }
+        assert!(self.mark_node_damaged(node));
+        self.crash_node(node);
+        let idx = usize::from(node);
+        let old_meta_dir = self.nodes[idx].disk.dir(NODE_META_DIR);
+        let fleet_block = self.nodes[idx].disk.undisturbed(|| {
+            match open_fleet_block(&*old_meta_dir).expect("open fleet block") {
+                FleetOpen::Formatted { block, .. } => block,
+                FleetOpen::Unformatted => panic!("node {node} missing fleet.block"),
+            }
+        });
+        let fresh_disk = SimDisk::new(self.rng.next_u64(), SimClock::new(0));
+        fresh_disk.set_faults(calm_disk_faults());
+        format_fleet_block(&*fresh_disk.dir(NODE_META_DIR), &fleet_block)
+            .expect("formatting fresh fleet block succeeds");
+        fresh_disk.set_faults(self.cfg.disk.clone());
+        self.nodes[idx].disk = fresh_disk;
+
+        self.forgotten_tombstones.retain(|&(n, _), _| n != node);
+        self.learner_records.retain(|&(n, _, _), _| n != node);
+        self.saved_pre_move.retain(|&(n, _), _| n != node);
+
+        self.report.lost_disks += 1;
+        self.mix(0x1057 ^ (u64::from(node) << 8) ^ self.report.lost_disks);
+        self.note(|| {
+            format!(
+                "node {node}: lost disk (fresh empty fleet.block formatted; hints and all partition data wiped)"
+            )
+        });
+        true
+    }
+
+    fn clear_recovered_damaged_nodes(&mut self) {
+        for idx in 0..self.nodes.len() {
+            if !self.nodes[idx].damaged || self.nodes[idx].down {
+                continue;
+            }
+            let node = self.nodes[idx].id;
+            let all_present = self.partitions.iter().all(|po| {
+                let Some(pos) = po.active_record.members.position_of_node(node) else {
+                    return true;
+                };
+                let want_stint = po.active_record.members.stint(pos);
+                matches!(
+                    self.nodes[idx].partitions.get(&po.id),
+                    Some(PartHost::Running { replica, stint, .. })
+                        if *stint == want_stint
+                            && replica.member_role() == MemberRole::Member
+                            && replica.is_anchored()
+                )
+            });
+            if all_present {
+                self.nodes[idx].damaged = false;
+            }
+        }
+    }
+
+    fn pick_wiped_replacement(&self, allow_cut: bool) -> Option<(u32, u16, u16)> {
+        for p in 0..self.cfg.partitions {
+            let active = &self.partitions[p as usize].active_record;
+            for m in active.members.iter() {
+                let from = m.node;
+                let fn_state = &self.nodes[usize::from(from)];
+                if fn_state.down || fn_state.partitions.contains_key(&p) {
+                    continue;
+                }
+                if self
+                    .active_moves
+                    .iter()
+                    .any(|mv| mv.task.partition() == p && mv.task.source_node() == Some(from))
+                {
+                    continue;
+                }
+                let candidates = (0..self.cfg.nodes).filter(|&n| {
+                    !active.members.contains_node(n)
+                        && !self.nodes[usize::from(n)].down
+                        && self.nodes[usize::from(n)].stalled_until.is_none()
+                });
+                let best = candidates
+                    .clone()
+                    .find(|&n| {
+                        !self.nodes[usize::from(n)].damaged
+                            && !self.nodes[usize::from(n)].learners.contains_key(&p)
+                            && self.nodes[usize::from(n)].learners.len() < self.cfg.max_moves
+                            && !self.would_cut_sharing_graph(p, from, n)
+                    })
+                    .or_else(|| {
+                        candidates.clone().find(|&n| {
+                            !self.nodes[usize::from(n)].damaged
+                                && !self.would_cut_sharing_graph(p, from, n)
+                        })
+                    })
+                    .or_else(|| {
+                        if allow_cut {
+                            candidates
+                                .clone()
+                                .find(|&n| {
+                                    !self.nodes[usize::from(n)].damaged
+                                        && !self.nodes[usize::from(n)].learners.contains_key(&p)
+                                        && self.nodes[usize::from(n)].learners.len()
+                                            < self.cfg.max_moves
+                                })
+                                .or_else(|| {
+                                    candidates
+                                        .clone()
+                                        .find(|&n| !self.nodes[usize::from(n)].damaged)
+                                })
+                                .or_else(|| candidates.clone().next())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(to) = best {
+                    return Some((p, from, to));
+                }
+            }
+        }
+        None
+    }
+
     fn all_partitions_healthy_quorum(&self) -> bool {
         self.partitions.iter().all(|po| {
             let max_bad = po
@@ -8835,7 +9181,19 @@ impl FleetWorld {
                 .active_record
                 .members
                 .iter()
-                .filter(|m| self.nodes[usize::from(m.node)].damaged)
+                .filter(|m| {
+                    let n = &self.nodes[usize::from(m.node)];
+                    if !n.damaged {
+                        return false;
+                    }
+                    !matches!(
+                        n.partitions.get(&po.id),
+                        Some(PartHost::Running { replica, stint, .. })
+                            if *stint == m.stint
+                                && replica.member_role() == MemberRole::Member
+                                && replica.is_anchored()
+                    )
+                })
                 .count();
             bad <= max_bad
         })
@@ -9066,6 +9424,7 @@ impl FleetWorld {
         let mut quiet_since: Option<Nanos> = None;
 
         while self.now < until {
+            self.clear_recovered_damaged_nodes();
             // Reclaim any retired replicas that have durable majority adoption
             // and drop any orphaned learners once no active move owns them.
             if self.active_moves.is_empty() {
@@ -9124,6 +9483,65 @@ impl FleetWorld {
                             );
                         }
                     }
+                }
+                if self.active_moves.is_empty() {
+                    for p in 0..self.cfg.partitions {
+                        let Some(lead) = self.primary_node(p) else {
+                            continue;
+                        };
+                        let drop_stale_pending =
+                            match self.nodes[usize::from(lead)].partitions.get(&p) {
+                                Some(PartHost::Running { replica, .. }) => {
+                                    let info = replica.members();
+                                    if info.open_entry.is_none()
+                                        && let Some(pend) = info.pending.as_ref()
+                                        && !pend.handed_out
+                                    {
+                                        let target = match &pend.change {
+                                            MemberChange::Replace { new, .. }
+                                            | MemberChange::Add(new) => Some((new.node, new.stint)),
+                                            _ => None,
+                                        };
+                                        target.is_some_and(|(tn, ts)| {
+                                            !self.nodes[usize::from(tn)].down
+                                                && !matches!(
+                                                    self.nodes[usize::from(tn)].partitions.get(&p),
+                                                    Some(PartHost::Running { stint, .. })
+                                                        if *stint == ts
+                                                )
+                                        })
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            };
+                        if drop_stale_pending {
+                            self.out.clear();
+                            let dropped = match self.nodes[usize::from(lead)].partitions.get_mut(&p)
+                            {
+                                Some(PartHost::Running { replica, .. }) => {
+                                    replica.drop_change(&mut self.out)
+                                }
+                                _ => Ok(false),
+                            };
+                            self.carry_out(lead, p, self.now);
+                            if matches!(dropped, Ok(true)) {
+                                self.partitions[p as usize].registered_owner = None;
+                                self.publish_slot(lead, p);
+                                self.note(|| {
+                                    format!(
+                                        "operator: dropped abandoned pending change for wiped learner on p={p}"
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                if self.active_moves.is_empty()
+                    && let Some((p, from, to)) = self.pick_wiped_replacement(true)
+                {
+                    let _ = self.start_move_with_options(p, from, to, false, false, true);
                 }
             }
 

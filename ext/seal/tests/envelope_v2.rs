@@ -7,7 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zero_rs_seal::envelope::{
-    self, AadContext, ContextError, Header, OVERHEAD, OpenV2Error, SealV2Error, VERSION, VERSION_V2,
+    self, AadContext, ContextError, Header, OVERHEAD, OpenV2Error, SealV2Error, VERSION,
+    VERSION_V2, VERSION_V3,
 };
 use zero_rs_seal::keys::{
     KeyError, KeyLookup, KeyState, KeyStore, RetireError, SealKey, Tombstone, TombstoneError,
@@ -453,7 +454,7 @@ fn v2_refuses_cross_domain_partition_position_key_and_corruption() {
             envelope::open_v2(&ring, f_ctx, &trailing),
             Err(OpenV2Error::Authentication)
         );
-        for bad_ver in [0u8, 3, 255] {
+        for bad_ver in [0u8, 4, 255] {
             let mut bad = f_buf.clone();
             bad[0] = bad_ver;
             assert_eq!(
@@ -1131,5 +1132,233 @@ fn references_count_any_and_sealed_wrapper_v2_methods_work() {
     assert_eq!(
         wrapped.open_snapshot_with_context(SnapshotCtx::new(6, pos(6, 77)), &ss),
         Err(OpenV2Error::Authentication)
+    );
+}
+
+#[test]
+fn v3_record_tamper_duplicate_swap_and_drop_fail_authentication() {
+    use zr_base::crc::crc32c;
+
+    let build_framed_record = |facts: &[&[u8]]| -> Vec<u8> {
+        let mut raw = Vec::new();
+        let mut w = RecordWriter::begin(
+            &mut raw,
+            Timestamp(42),
+            Some(IdemKey(9)),
+            None,
+            b"acme/multi",
+            b"",
+        );
+        for fact in facts {
+            w.fact(|out| out.extend_from_slice(fact));
+        }
+        assert_eq!(w.finish(), facts.len() as u32);
+        // Append a recomputed CRC-32C trailer simulating a rewritten WAL frame.
+        let crc = crc32c(&raw);
+        raw.extend_from_slice(&crc.to_le_bytes());
+        raw
+    };
+
+    let decode_all = |app: &Sealed<DummyApp, CountingNonces>,
+                      framed: &[u8]|
+     -> Result<Vec<Vec<u8>>, CodecError> {
+        let body = &framed[..framed.len() - 4];
+        let stored_crc = u32::from_le_bytes(framed[framed.len() - 4..].try_into().unwrap());
+        assert_eq!(crc32c(body), stored_crc, "recomputed record CRC must match");
+        let view = RecordView::parse(body)?;
+        let base_ctx = CodecCtx::new(3, view.key, pos(3, 55));
+        let count = view.fact_count();
+        let mut out = Vec::with_capacity(count as usize);
+        for (i, fact_bytes) in view.facts().enumerate() {
+            let fact_ctx = base_ctx.with_fact_position(i as u32, count);
+            match app.decode_fact(fact_bytes, &fact_ctx)? {
+                DecodeOutcome::Value(plain) => out.push(plain),
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        Ok(out)
+    };
+
+    for alg in [Algorithm::Aes256Gcm, Algorithm::ChaCha20Poly1305] {
+        let ring = KeyRing::new(1, alg, &KEY_BYTES).unwrap();
+        let app = Sealed::with_nonces(DummyApp, ring.clone(), CountingNonces::seq(32));
+        let base_ctx = CodecCtx::new(3, b"acme/multi", pos(3, 55));
+        let originals = [
+            b"alpha".as_slice(),
+            b"bravo".as_slice(),
+            b"charlie".as_slice(),
+        ];
+        let mut sealed_facts = Vec::new();
+        for (i, plain) in originals.iter().enumerate() {
+            let mut out = Vec::new();
+            let ctx = base_ctx.with_fact_position(i as u32, originals.len() as u32);
+            app.encode_fact(&plain.to_vec(), &ctx, &mut out);
+            assert_eq!(out[0], VERSION_V3);
+            assert_eq!(envelope::header(&out).unwrap().version, VERSION_V3);
+            assert_eq!(envelope::key_id_any(&out), Some(1));
+            assert_eq!(envelope::key_id(&out), None);
+            // Strict open_v2 rejects v3; open_v3 rejects mismatched fact position.
+            assert_eq!(
+                envelope::open_v2(&ring, AadContext::Fact(ctx), &out),
+                Err(OpenV2Error::Version(VERSION_V3))
+            );
+            assert_eq!(
+                envelope::open_v3(
+                    &ring,
+                    AadContext::Fact(base_ctx.with_fact_position(3, 3)),
+                    &out
+                ),
+                Err(OpenV2Error::Context(ContextError::InvalidFactPosition {
+                    index: 3,
+                    count: 3,
+                }))
+            );
+            sealed_facts.push(out);
+        }
+
+        // Authentic record decodes all three facts in order.
+        let good = build_framed_record(&[&sealed_facts[0], &sealed_facts[1], &sealed_facts[2]]);
+        assert_eq!(
+            decode_all(&app, &good).unwrap(),
+            vec![b"alpha".to_vec(), b"bravo".to_vec(), b"charlie".to_vec()]
+        );
+
+        // (1) Duplicate sealed fact inside the record with recomputed length and CRC-32C.
+        let dup = build_framed_record(&[
+            &sealed_facts[0],
+            &sealed_facts[1],
+            &sealed_facts[1],
+            &sealed_facts[2],
+        ]);
+        let err = decode_all(&app, &dup).unwrap_err();
+        assert!(err.0.contains("failed authentication"), "{err}");
+
+        // (2) Swap two sealed facts inside the record with recomputed length and CRC-32C.
+        let swapped = build_framed_record(&[&sealed_facts[1], &sealed_facts[0], &sealed_facts[2]]);
+        let err = decode_all(&app, &swapped).unwrap_err();
+        assert!(err.0.contains("failed authentication"), "{err}");
+
+        // (3) Drop one sealed fact from the record with recomputed length and CRC-32C.
+        let dropped = build_framed_record(&[&sealed_facts[0], &sealed_facts[2]]);
+        let err = decode_all(&app, &dropped).unwrap_err();
+        assert!(err.0.contains("failed authentication"), "{err}");
+
+        // v3 AAD encoding matches documented layout; open_v3 rejects v2.
+        let mut aad_v3 = Vec::new();
+        let fctx = base_ctx.with_fact_position(1, 3);
+        envelope::encode_aad_v3(AadContext::Fact(fctx), 1, &mut aad_v3).unwrap();
+        assert!(aad_v3.starts_with(envelope::DOMAIN_FACT_V3));
+        let mut v2 = Vec::new();
+        envelope::seal_v2(
+            &ring,
+            &CountingNonces::seq(2),
+            AadContext::Fact(fctx),
+            b"x",
+            &mut v2,
+        )
+        .unwrap();
+        assert_eq!(
+            envelope::open_v3(&ring, AadContext::Fact(fctx), &v2),
+            Err(OpenV2Error::Version(VERSION_V2))
+        );
+    }
+}
+
+#[test]
+fn v1_cutoffs_and_strict_mode_are_enforced_without_decryptor_bypass() {
+    use zero_rs_seal::KeyRingPayloadDecryptor;
+    use zr_base::{NamespaceId, PayloadDecryptor};
+
+    let mut ring = KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_BYTES).unwrap();
+    let nonces = CountingNonces::seq(8);
+    let mut v1_fact = Vec::new();
+    envelope::seal(&ring, &nonces, Kind::Fact, b"legacy-fact", &mut v1_fact).unwrap();
+
+    // Configure per-key/per-partition cutoff: key 1 allows v1 on partition 2 through LSN 10.
+    ring.set_v1_cutoff(1, 2, Lsn(10));
+    assert_eq!(ring.v1_cutoff(1, 2), Some(Lsn(10)));
+    assert_eq!(ring.v1_cutoff(1, 3), None);
+    assert!(ring.allows_v1(1, pos(2, 10)));
+    assert!(!ring.allows_v1(1, pos(2, 11)));
+    assert!(!ring.allows_v1(1, pos(3, 1)));
+
+    // Opens at lsn <= cutoff on partition 2.
+    assert_eq!(
+        envelope::open_with_context(&ring, fact_ctx(2, 10, b"k"), &v1_fact),
+        Ok(DecodeOutcome::Value(b"legacy-fact".to_vec()))
+    );
+    // Refused with OpenV2Error::Version(1) at lsn > cutoff and on other partitions.
+    assert_eq!(
+        envelope::open_with_context(&ring, fact_ctx(2, 11, b"k"), &v1_fact),
+        Err(OpenV2Error::Version(VERSION))
+    );
+    assert_eq!(
+        envelope::open_with_context(&ring, fact_ctx(3, 1, b"k"), &v1_fact),
+        Err(OpenV2Error::Version(VERSION))
+    );
+
+    // KeyRingPayloadDecryptor must NOT fall back to context-free envelope::open!
+    let dec = KeyRingPayloadDecryptor::for_partition(ring.clone(), 2);
+    assert!(
+        dec.decrypt_fact_outcome(10, NamespaceId::new(0), b"k", 0, 1, &v1_fact)
+            .is_ok()
+    );
+    let err = dec
+        .decrypt_fact_outcome(11, NamespaceId::new(0), b"k", 0, 1, &v1_fact)
+        .unwrap_err();
+    assert!(err.contains("version 1"), "{err}");
+
+    // Cutoff policy survives tombstoning: disallowed v1 returns Version(1) even when key is erased.
+    let mut tomb_ring = ring.clone();
+    tomb_ring
+        .rotate(2, Algorithm::ChaCha20Poly1305, &KEY_SCOPE)
+        .unwrap();
+    tomb_ring.tombstone(1, pos(2, 20)).unwrap();
+    assert_eq!(
+        envelope::open_with_context(&tomb_ring, fact_ctx(2, 10, b"k"), &v1_fact),
+        Ok(DecodeOutcome::Erased { by: pos(2, 20) })
+    );
+    assert_eq!(
+        envelope::open_with_context(&tomb_ring, fact_ctx(2, 11, b"k"), &v1_fact),
+        Err(OpenV2Error::Version(VERSION))
+    );
+
+    // forbid_key_v1 blocks key 1 everywhere.
+    let mut key_forbidden = KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_BYTES).unwrap();
+    key_forbidden.forbid_key_v1(1);
+    assert_eq!(
+        envelope::open_with_context(&key_forbidden, fact_ctx(2, 1, b"k"), &v1_fact),
+        Err(OpenV2Error::Version(VERSION))
+    );
+
+    // Strict ring / Sealed::seeded_by_os_strict / Sealed::with_nonces_strict refuse v1 everywhere.
+    let strict_ring = KeyRing::new_strict(1, Algorithm::Aes256Gcm, &KEY_BYTES).unwrap();
+    assert_eq!(
+        envelope::open_with_context(&strict_ring, fact_ctx(0, 1, b"k"), &v1_fact),
+        Err(OpenV2Error::Version(VERSION))
+    );
+    let strict_app = Sealed::seeded_by_os_strict(
+        DummyApp,
+        KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_BYTES).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        strict_app.open_fact_with_context(CodecCtx::new(0, b"k", pos(0, 1)), &v1_fact),
+        Err(OpenV2Error::Version(VERSION))
+    );
+    let strict_nonces = Sealed::with_nonces_strict(
+        DummyApp,
+        KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_BYTES).unwrap(),
+        CountingNonces::seq(4),
+    );
+    assert_eq!(
+        strict_nonces.open_fact_with_context(CodecCtx::new(0, b"k", pos(0, 1)), &v1_fact),
+        Err(OpenV2Error::Version(VERSION))
+    );
+    let strict_dec = KeyRingPayloadDecryptor::for_partition(strict_ring, 0);
+    assert!(
+        strict_dec
+            .decrypt_fact_outcome(1, NamespaceId::new(0), b"k", 0, 1, &v1_fact)
+            .is_err()
     );
 }

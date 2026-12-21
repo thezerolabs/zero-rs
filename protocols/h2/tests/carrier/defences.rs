@@ -1142,6 +1142,38 @@ fn only_so_many_closed_streams_are_remembered() {
     s.expect_alive();
 }
 
+#[test]
+fn late_trailers_on_an_evicted_server_reset_stream_reset_and_keep_hpack_in_sync() {
+    let script = Script::with(|stream, _| {
+        if stream <= 599 {
+            vec![HttpOut::Reset { stream }]
+        } else {
+            vec![respond(stream)]
+        }
+    });
+    let mut s = Session::open_with(H2Config::default(), script, &[]);
+    for n in 0..300 {
+        let id = 1 + 2 * n;
+        s.get(id, "/");
+        s.expect_reset(id, code::INTERNAL_ERROR);
+    }
+    // Literal header field with incremental indexing: inserts ("x-trl", "one")
+    // at dynamic table index 62.
+    let trailer = [0x40, 5, b'x', b'-', b't', b'r', b'l', 3, b'o', b'n', b'e'];
+    s.send(&wire::headers(1, &trailer, true));
+    s.expect_reset(1, code::STREAM_CLOSED);
+    s.expect_alive();
+
+    // Stream 601 references dynamic table index 62 (0x80 | 62 = 0xbe), proving
+    // the evicted stream's trailer block was decoded before the reset.
+    let mut block = s.block(&get_fields("/"));
+    block.push(0xbe);
+    s.send(&wire::headers(601, &block, true));
+    assert_eq!(s.exchange(601).status(), 200);
+    let (_, req) = s.script().requests.last().unwrap();
+    assert_eq!(req.headers.get_str("x-trl"), Some("one"));
+}
+
 /// The fields of a POST of 50,000 bytes.
 const POST_50K: [(&str, &str); 5] = [
     (":method", "POST"),

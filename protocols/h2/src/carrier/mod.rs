@@ -235,11 +235,18 @@ impl Stream {
     /// kept while its body arrives and the part of the body that has, tunnel
     /// data the handler has not taken yet, and output that waits to be
     /// sent.
-    fn holds(&self) -> usize {
+    fn holds_with_body(&self, extra: usize) -> usize {
         let request = self.incoming.as_ref().map_or(0, |incoming| {
-            incoming.request.head_bytes() + incoming.body.len()
+            incoming
+                .request
+                .head_bytes()
+                .max(incoming.body.len().saturating_add(extra))
         });
         request + self.held.len() + self.queued
+    }
+
+    fn holds(&self) -> usize {
+        self.holds_with_body(0)
     }
 
     /// Whether anything waits to be sent.
@@ -395,6 +402,9 @@ pub struct H2Carrier<H: HttpHandler> {
     unjudged: Vec<u32>,
     /// The streams closed last, oldest first.
     closed: VecDeque<(u32, Closed)>,
+    /// Ranges of odd stream ids skipped when a higher stream id opened
+    /// (RFC 9113 section 5.1.1), oldest first, capped at `CLOSED_MEMORY`.
+    skipped: VecDeque<(u32, u32)>,
     /// The highest stream id the client has used.
     highest_seen: u32,
     /// The highest stream id that was taken on.
@@ -507,6 +517,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             uncharged: Vec::new(),
             unjudged: Vec::new(),
             closed: VecDeque::new(),
+            skipped: VecDeque::new(),
             highest_seen: 0,
             last_handled: 0,
             goaway: None,
@@ -617,6 +628,22 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// not served.
     fn after_goaway(&self, id: u32) -> bool {
         self.goaway.is_some_and(|last| id > last)
+    }
+
+    /// Whether `id` lies in a range of odd stream ids skipped when a higher
+    /// stream id opened (RFC 9113 section 5.1.1).
+    fn was_skipped(&self, id: u32) -> bool {
+        self.skipped
+            .binary_search_by(|&(lo, hi)| {
+                if id < lo {
+                    std::cmp::Ordering::Greater
+                } else if id > hi {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
     }
 
     /// How a stream that is not open was closed, if that is remembered.

@@ -224,7 +224,7 @@ impl Exchange {
             .head
             .as_ref()
             .map_or(0, |head| head.request.head_bytes());
-        self.block.len() + head + self.body.len() + self.held.len() + self.pending
+        self.block.len() + head.max(self.body.len()) + self.held.len() + self.pending
     }
 
     /// Whether the request is still arriving.

@@ -1207,7 +1207,11 @@ pub struct ServerConfig {
     pub plain: PlainConfig,
     /// The native protocol.
     pub wire: WireConfig,
-    /// MQTT.
+    /// MQTT. Defaults to `idle_timeout = 60 s` (for `keep_alive = 0`) and
+    /// `max_keep_alive = 300 s` (at most `450 s` silence). When the server's
+    /// checks require a credential (`Checks::requires_credential`), `Server`
+    /// sets `mqtt.require_credential = true` automatically unless overridden
+    /// with `ServerBuilder::mqtt_require_credential`.
     pub mqtt: MqttConfig,
     /// SMTP.
     pub smtp: SmtpConfig,

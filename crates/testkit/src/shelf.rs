@@ -586,11 +586,13 @@ mod tests {
                     lsn: Lsn(lsn),
                 },
             );
-            for fact in &facts {
+            let fact_count = facts.len() as u32;
+            for (idx, fact) in facts.iter().enumerate() {
                 let mut bytes = Vec::new();
-                app.encode_fact(fact, &cctx, &mut bytes);
+                let fact_ctx = cctx.with_fact_position(idx as u32, fact_count);
+                app.encode_fact(fact, &fact_ctx, &mut bytes);
                 assert_eq!(
-                    app.decode_fact(&bytes, &cctx).unwrap(),
+                    app.decode_fact(&bytes, &fact_ctx).unwrap(),
                     DecodeOutcome::Value(fact.clone())
                 );
             }

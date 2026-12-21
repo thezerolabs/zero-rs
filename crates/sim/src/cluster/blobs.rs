@@ -1936,8 +1936,10 @@ impl ServedBlobs {
                         lsn,
                     },
                 );
-                for raw in view.facts() {
-                    let Ok(DecodeOutcome::Value(fact)) = self.app.decode_fact(raw, &codec_ctx)
+                let fact_count = view.fact_count();
+                for (idx, raw) in view.facts().enumerate() {
+                    let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
+                    let Ok(DecodeOutcome::Value(fact)) = self.app.decode_fact(raw, &fact_ctx)
                     else {
                         protocol.broke(
                             ClusterRule::Engine(Rule::Diverged),

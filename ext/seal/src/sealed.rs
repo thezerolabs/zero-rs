@@ -25,10 +25,11 @@ use crate::nonce::{CounterNonces, NonceSource, SeedError};
 /// | [`snapshot`](App::snapshot) | [`Kind::Snapshot`] | [`restore`](App::restore) |
 ///
 /// The sealed form is laid out in the [`envelope`] module. `Sealed` writes
-/// version-2 envelopes authenticated against the context the engine passes to
-/// each method (`(partition, position, key)` for facts and replies;
-/// `(partition, position)` for snapshots) and opens both version-1 and
-/// version-2 envelopes. `A` writes each
+/// version-3 envelopes authenticated against the context the engine passes to
+/// each method (`(partition, position, fact_index, fact_count, key)` for
+/// facts; `(partition, position, key)` for replies; `(partition, position)`
+/// for snapshots) and opens version-1 (when permitted by `KeyStore::allows_v1`),
+/// version-2, and version-3 envelopes. `A` writes each
 /// item into an empty buffer, whatever buffer `Sealed` is handed, so that
 /// it reaches no byte outside its own item. The engine hands every buffer
 /// empty: `A` writes into that buffer itself, the header is put in front of
@@ -71,10 +72,11 @@ use crate::nonce::{CounterNonces, NonceSource, SeedError};
 ///
 /// # Seeds chosen by a test
 ///
-/// `Sealed::new` takes the nonce seed from its caller, so that a test can
-/// repeat what it sealed byte for byte. A program that chose its own seed
-/// could repeat nonces under one key, so `new` is there for the tests of
-/// this crate and, with the `testing` feature, for the tests of others:
+/// `Sealed::new` and `Sealed::seeded_by` take nonce randomness from the
+/// caller, so that a test can repeat what it sealed byte for byte. A program
+/// that chose its own seed or RNG could repeat nonces under one key, so both
+/// are built only for the tests of this crate and, with the `testing` feature,
+/// for the tests of others:
 #[cfg_attr(not(feature = "testing"), doc = "```compile_fail,E0599")]
 #[cfg_attr(feature = "testing", doc = "```")]
 /// use zero_rs_seal::nonce::NONCE_LEN;
@@ -83,6 +85,18 @@ use crate::nonce::{CounterNonces, NonceSource, SeedError};
 /// // Without the `testing` feature, this does not compile.
 /// fn repeatable<A: zr_core::App>(app: A, keys: KeyRing) -> Sealed<A> {
 ///     Sealed::new(app, keys, [0x5E; NONCE_LEN])
+/// }
+/// ```
+///
+/// `Sealed::seeded_by` is likewise gated behind `testing`:
+#[cfg_attr(not(feature = "testing"), doc = "```compile_fail,E0599")]
+#[cfg_attr(feature = "testing", doc = "```")]
+/// use zr_base::SimRng;
+/// use zero_rs_seal::{KeyRing, Sealed};
+///
+/// // Without the `testing` feature, this does not compile.
+/// fn repeatable_rng<A: zr_core::App>(app: A, keys: KeyRing) -> Sealed<A> {
+///     Sealed::seeded_by(app, keys, &SimRng::new(1)).unwrap()
 /// }
 /// ```
 ///
@@ -136,13 +150,15 @@ impl<A: App> Sealed<A> {
     /// Wraps `inner`, sealing with the current key of `keys` and taking
     /// nonces from a new [`CounterNonces`] whose seed is drawn from `entropy`.
     ///
-    /// Production callers pass [`zr_base::OsEntropy`] (or call
-    /// [`Sealed::seeded_by_os`]); deterministic simulations pass
-    /// [`zr_base::SimRng`].
+    /// Built only under `cfg(test)` or the `testing` feature so production
+    /// callers cannot supply a weak or fixed entropy source by mistake. Use
+    /// [`Sealed::seeded_by_os`] or [`Sealed::seeded_by_os_strict`] in
+    /// production; deterministic tests pass `zr_base::SimRng`.
     ///
     /// # Errors
     ///
     /// [`SeedError`] if `entropy` fails to produce a seed.
+    #[cfg(any(test, feature = "testing"))]
     pub fn seeded_by(
         inner: A,
         keys: KeyRing,
@@ -170,6 +186,17 @@ impl<A: App> Sealed<A> {
             CounterNonces::seeded_by_os()?,
         ))
     }
+
+    /// Same as [`Sealed::seeded_by_os`], but calls [`KeyRing::forbid_v1`] on
+    /// `keys` so legacy version-1 envelopes are refused everywhere.
+    ///
+    /// # Errors
+    ///
+    /// [`SeedError`] if the generator cannot be read.
+    pub fn seeded_by_os_strict(inner: A, mut keys: KeyRing) -> Result<Sealed<A>, SeedError> {
+        keys.forbid_v1();
+        Sealed::seeded_by_os(inner, keys)
+    }
 }
 
 impl<A: App, N: NonceSource> Sealed<A, N> {
@@ -182,6 +209,13 @@ impl<A: App, N: NonceSource> Sealed<A, N> {
             keys,
             nonces,
         }
+    }
+
+    /// Same as [`Sealed::with_nonces`], but calls [`KeyRing::forbid_v1`] on
+    /// `keys` so legacy version-1 envelopes are refused everywhere.
+    pub fn with_nonces_strict(inner: A, mut keys: KeyRing, nonces: N) -> Sealed<A, N> {
+        keys.forbid_v1();
+        Sealed::with_nonces(inner, keys, nonces)
     }
 
     /// The wrapped application.
@@ -282,17 +316,17 @@ impl<A: App, N: NonceSource> Sealed<A, N> {
 
     /// Runs `encode`, which writes a plaintext into the empty buffer it is
     /// handed and says whether it wrote one, and appends to `out` what it
-    /// wrote, sealed in a version-2 envelope bound to `ctx`. Returns what
+    /// wrote, sealed in a version-3 envelope bound to `ctx`. Returns what
     /// `encode` returned; when that is `false`, or on an error from the cipher
     /// or context validation, `out` is left as it was.
-    fn sealing_v2(
+    fn sealing_v3(
         &self,
         ctx: AadContext<'_>,
         out: &mut Vec<u8>,
         encode: impl FnOnce(&mut Vec<u8>) -> bool,
     ) -> Result<bool, SealV2Error> {
         if out.is_empty() {
-            let draft = envelope::begin_v2_in_front(&self.keys, &self.nonces, ctx)?;
+            let draft = envelope::begin_v3_in_front(&self.keys, &self.nonces, ctx)?;
             if !encode(out) {
                 out.clear();
                 return Ok(false);
@@ -300,7 +334,7 @@ impl<A: App, N: NonceSource> Sealed<A, N> {
             envelope::finish_v2_in_front(draft, out)?;
             return Ok(true);
         }
-        let draft = envelope::begin_v2(&self.keys, &self.nonces, ctx, out)?;
+        let draft = envelope::begin_v3(&self.keys, &self.nonces, ctx, out)?;
         let mut plain = Vec::new();
         if !encode(&mut plain) {
             envelope::abandon_v2(draft, out);
@@ -414,7 +448,7 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
     }
 
     fn encode_fact(&self, fact: &Self::Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
-        let sealed = self.sealing_v2(AadContext::Fact(*ctx), out, |out| {
+        let sealed = self.sealing_v3(AadContext::Fact(*ctx), out, |out| {
             self.inner.encode_fact(fact, ctx, out);
             true
         });
@@ -458,7 +492,7 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
     }
 
     fn encode_reply(&self, reply: &Self::Reply, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
-        let sealed = self.sealing_v2(AadContext::Reply(*ctx), out, |out| {
+        let sealed = self.sealing_v3(AadContext::Reply(*ctx), out, |out| {
             self.inner.encode_reply(reply, ctx, out);
             true
         });
@@ -483,7 +517,7 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
         // The plaintext is written into a buffer that holds nothing else,
         // so sealing fails only on invalid context, missing/erased key,
         // want of a nonce, or length overflow.
-        self.sealing_v2(AadContext::Snapshot(ctx), out, |out| {
+        self.sealing_v3(AadContext::Snapshot(ctx), out, |out| {
             self.inner.snapshot(state, ctx, out)
         })
         .unwrap_or(false)

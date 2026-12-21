@@ -401,3 +401,77 @@ here for review before modifying [GUARANTEES.md](GUARANTEES.md)):
 - **Replica recovery behind `q`:** a member that falls behind an erasure whose
   key was destroyed returns via peer snapshot/checkpoint install at or past `q`
   rather than replaying across the destroyed key.
+
+## 10. Hardening additions: envelope v3, v1 cut-offs, Layer-1 block bound, Layer-2 MACs, and `testing` gating
+
+### 10.1 Envelope version 3 (`fact_index`, `fact_count`)
+
+Version 3 (`0x03`) retains the 33-byte envelope overhead and binds each sealed
+fact to its zero-based position and total count within the enclosing log record:
+
+- **Fact:**
+  `b"zr-seal-fact-v3"` || `key_id: u32 LE` || `partition: u32 LE` || `lsn: u64 LE` || `fact_index: u32 LE` || `fact_count: u32 LE` || `key_len: u32 LE` || `key`
+- **Reply:**
+  `b"zr-seal-reply-v3"` || `key_id: u32 LE` || `partition: u32 LE` || `lsn: u64 LE` || `key_len: u32 LE` || `key`
+- **Snapshot:**
+  `b"zr-seal-snap-v3"` || `key_id: u32 LE` || `partition: u32 LE` || `lsn: u64 LE`
+
+The stack AAD fast path grows from 292 bytes to 300 bytes (still zero heap
+allocations for routing keys up to 256 bytes and all snapshots). `Sealed` writes
+version-3 envelopes by default; `open_with_context` and
+`open_snapshot_with_context` open v3, v2, and (when permitted) v1. Duplicating,
+swapping, or dropping sealed facts inside a multi-fact record fails
+authentication even if record lengths and CRC-32C are recomputed. Contexts where
+`fact_index >= fact_count` fail closed with `ContextError::InvalidFactPosition`.
+
+### 10.2 Per-key / per-partition v1 envelope cut-offs and strict mode
+
+`KeyStore::allows_v1(id, position)` (default `true`) lets deployments bound or
+end acceptance of legacy context-free v1 envelopes without rewriting history:
+
+- `KeyRing::new_strict` / `KeyRing::forbid_v1` refuse v1 across the whole ring.
+- `KeyRing::forbid_key_v1(id)` refuses v1 for key `id` at every position.
+- `KeyRing::set_v1_cutoff(id, partition, max_lsn)` allows v1 under `id` only on
+  configured partitions with `position.lsn <= max_lsn`. Policies persist across
+  key tombstoning.
+- `Sealed::seeded_by_os_strict` and `Sealed::with_nonces_strict` call
+  `forbid_v1` on the ring before constructing the wrapper.
+- `envelope::open_with_context` returns `OpenV2Error::Version(1)` for disallowed
+  v1 items before checking tombstones or decrypting. `KeyRingPayloadDecryptor`
+  never falls back to context-free `envelope::open`.
+
+### 10.3 Authenticated Layer-2 `ZRE1` v2 markers and scope MACs
+
+Layer-2 sealed records now set `FLAG_HAS_SCOPE_MAC` (`1 << 1`) in their header
+flags (bound into AEAD AAD) and append a 32-byte HMAC-SHA256 tag computed with a
+per-`(namespace_id, key_scope, key_gen, alg_id)` key derived once at key
+insertion (`b"zr-seal-rec-mac-v1"`). Compaction and `SealingStateWrite` emit
+81-byte authenticated `ZRE1` v2 markers (`magic(4) || ver=2(1) || ns(16) ||
+scope(16) || key_gen(4) || record_id(8) || mac(32)`), signing
+`(b"zr-seal-erased-v2", ns, scope, key_gen, record_id, extra_aad)` only when
+`salts.resolve_salt(...) == SaltLookup::Erased`.
+
+On open, unauthenticated 45-byte v1 `ZRE1` markers are rejected with
+`SealOpenError::Authentication`, expected scopes are checked before
+withholding, and scope MACs are verified before consulting `SaltResolver` so
+forged markers and rewritten 43-byte frame header scopes fail authentication
+rather than masquerading as erased or withheld records.
+
+### 10.4 Layer-1 per-generation block-seal counter (`2^32` bound)
+
+`MultiScopeKeyRing` maintains an atomic per-generation Layer-1 block-seal
+counter defaulting to `DEFAULT_MAX_BLOCK_SEALS_PER_GEN` (`2^32` blocks, 64 TiB
+at 16 KiB blocks) to stay within the NIST SP 800-38D random-nonce collision
+bound. Once a generation hits the configured limit (`with_max_block_seals_per_gen`
+/ `set_max_block_seals_per_gen`), `BlockSealer::seal_block` fails closed before
+drawing entropy with `BlockSealError::SealLimitReached` until the scope key is
+rotated.
+
+### 10.5 `testing` feature gating for deterministic constructors
+
+`CounterNonces::seeded_by`, `Sealed::seeded_by`, and
+`MultiScopeKeyRing::with_entropy` (alongside `Sealed::new`) are compiled only
+under `#[cfg(any(test, feature = "testing"))]`. Production builds therefore
+construct nonce sources and rings solely from OS entropy
+(`CounterNonces::seeded_by_os`, `Sealed::seeded_by_os`,
+`Sealed::seeded_by_os_strict`, and `MultiScopeKeyRing::new`).

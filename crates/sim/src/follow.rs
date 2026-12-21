@@ -535,8 +535,10 @@ fn replay<A: App>(
             }
         };
         let codec_ctx = CodecCtx::new(partition, record.key, Position { partition, lsn });
-        for bytes in record.facts() {
-            let fact = match app.decode_fact(bytes, &codec_ctx) {
+        let fact_count = record.fact_count();
+        for (idx, bytes) in record.facts().enumerate() {
+            let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
+            let fact = match app.decode_fact(bytes, &fact_ctx) {
                 Ok(DecodeOutcome::Value(fact)) => fact,
                 Ok(DecodeOutcome::Erased { by }) => {
                     bad.push((
