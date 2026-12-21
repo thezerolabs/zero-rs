@@ -78,7 +78,7 @@ use zr_wal::segments::{
 use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
 use crate::batches::files::{record_for, write_part};
-use crate::batches::mark::{DoubtMark, MARK, MarkPolicy};
+use crate::batches::mark::{BULK_MARK, DoubtMark, MARK, MarkPolicy};
 use crate::batches::{
     BATCH_AT, SECTOR, batch_file, batch_of, part_file, part_of, read_all, refuse_legacy,
 };
@@ -907,12 +907,13 @@ enum Io {
     Quiet,
     /// Writes a batch for `first` into `<first>.part` (`sector` at 0 and
     /// `frame` at `BATCH_AT`), then syncs the part, writes `doubt.mark` if
-    /// `mark` is set, and renames it to `<first>.frame`.
+    /// `mark` or `bulk_mark` is set, and renames it to `<first>.frame`.
     ParkPart {
         first: u64,
         sector: [u8; SECTOR],
         frame: Bytes,
         mark: bool,
+        bulk_mark: bool,
     },
     /// One sync of the park directory (bulk P3 or boot, never retried).
     ParkSync,
@@ -1409,12 +1410,19 @@ impl Disk {
                     Spare::None | Spare::Ready(_) => Ok(true),
                 }
             }
-            Io::ParkPart { first, mark, .. } => {
+            Io::ParkPart {
+                first,
+                mark,
+                bulk_mark,
+                ..
+            } => {
                 let mut file = self.parked_parts.remove(first).ok_or_else(|| {
                     io::Error::other("park temporary file handle missing before sync")
                 })?;
                 file.sync()?;
-                if *mark {
+                if *bulk_mark {
+                    self.park_mark.add_bulk(&*self.park)?;
+                } else if *mark {
                     self.park_mark.add(&*self.park, *first)?;
                 }
                 self.park.rename(&part_file(*first), &batch_file(*first))?;
@@ -1426,7 +1434,12 @@ impl Disk {
                 self.parked(*first)?.sync()?;
                 Ok(true)
             }
-            Io::ParkSync | Io::ParkUnlink { .. } => {
+            Io::ParkSync => {
+                self.park.sync()?;
+                self.park_mark.remove_best_effort(&*self.park, BULK_MARK);
+                Ok(true)
+            }
+            Io::ParkUnlink { .. } => {
                 self.park.sync()?;
                 Ok(true)
             }
@@ -2150,7 +2163,10 @@ impl SegmentStore {
         if trusted && state.cluster_id != shape.cluster_id {
             return Err(unsound("the superblock is of another cluster"));
         }
-        let park = log.subdir(PARK)?;
+        let mut park = log.subdir(PARK)?;
+        if park.list()?.is_empty() && log.remove_empty_subdir(PARK).is_ok() {
+            park = log.subdir(PARK)?;
+        }
         let base = if trusted { state.base.0 } else { 0 };
         let layout = shape.layout;
         let unit = shape.unit();
@@ -2257,6 +2273,40 @@ impl SegmentStore {
         // follows them.
         let empty = scans.iter().take_while(|s| s.units == 0).count();
         let passed: Vec<u64> = scans.drain(..empty).map(|s| s.seq).collect();
+        // A failed directory sync during release, truncate, or pool rename can
+        // resurrect empty or all-zero `.rseg` files on the wrong side of a
+        // sequence gap; sweep those before checking sequence contiguity while
+        // keeping any contiguous prepared spare at `last_live + 1`.
+        let is_blank = |s: &Scanned| s.units == 0 || s.is_zero();
+        let mut pre_drop: Vec<(u64, bool)> = Vec::new();
+        let mut post_drop: Vec<(u64, bool)> = Vec::new();
+        if let Some(first_live) = scans.iter().position(|s| !is_blank(s)) {
+            if let Some(gap) = (0..first_live)
+                .rev()
+                .find(|&i| scans[i].seq.checked_add(1) != Some(scans[i + 1].seq))
+            {
+                pre_drop = scans.drain(..=gap).map(|s| (s.seq, s.units > 0)).collect();
+            }
+            if let Some(last_live) = scans.iter().rposition(|s| !is_blank(s))
+                && let Some(gap) = (last_live..scans.len().saturating_sub(1))
+                    .find(|&i| scans[i].seq.checked_add(1) != Some(scans[i + 1].seq))
+            {
+                post_drop = scans
+                    .drain((gap + 1)..)
+                    .rev()
+                    .map(|s| (s.seq, s.units > 0))
+                    .collect();
+            }
+        } else if scans
+            .windows(2)
+            .any(|w| w[0].seq.checked_add(1) != Some(w[1].seq))
+        {
+            post_drop = scans
+                .drain(..)
+                .rev()
+                .map(|s| (s.seq, s.units > 0))
+                .collect();
+        }
         // What the superblock says of the log, where it can be trusted: where
         // the log starts, and, unless it is recovering, the point it was
         // committed through.
@@ -2364,10 +2414,31 @@ impl SegmentStore {
             park_highest: None,
         };
         // What the rule asks for, as steps.
-        let mut ios: Vec<Io> = passed
-            .iter()
-            .map(|&seq| Io::Unlink { seq, spare: false })
-            .collect();
+        let mut ios: Vec<Io> =
+            Vec::with_capacity(passed.len() + post_drop.len() * 2 + pre_drop.len() * 2);
+        for &(seq, non_empty) in &post_drop {
+            if non_empty {
+                ios.push(Io::SetLen {
+                    seq,
+                    units: 0,
+                    spare: false,
+                });
+            }
+            ios.push(Io::Unlink { seq, spare: false });
+        }
+        for &seq in &passed {
+            ios.push(Io::Unlink { seq, spare: false });
+        }
+        for &(seq, non_empty) in &pre_drop {
+            if non_empty {
+                ios.push(Io::SetLen {
+                    seq,
+                    units: 0,
+                    spare: false,
+                });
+            }
+            ios.push(Io::Unlink { seq, spare: false });
+        }
         if !drop_pool.is_empty() {
             let mut drop_seqs = Vec::with_capacity(drop_pool.len());
             for (pseq, non_empty) in drop_pool {
@@ -3088,6 +3159,18 @@ impl SegmentStore {
     /// Whether a prepared spare segment is currently ready for immediate use.
     pub fn spare_ready(&self) -> bool {
         matches!(self.disk.spare, Spare::Ready(_))
+    }
+
+    /// Sequence numbers of active segments containing at least one batch with
+    /// `first <= commit_floor` (excluding unwritten spares, `beyond`, and
+    /// purely uncommitted tail segments above `commit_floor`).
+    #[doc(hidden)]
+    pub fn committed_segment_seqs(&self, commit_floor: u64) -> Vec<u64> {
+        self.segs
+            .iter()
+            .filter(|seg| seg.batches.iter().any(|b| b.first <= commit_floor))
+            .map(|seg| seg.seq)
+            .collect()
     }
 
     /// Whether any grouped appends are queued, in flight, or awaiting their
@@ -4978,11 +5061,13 @@ impl SegmentStore {
                 continue;
             }
             let (sector, frame, entry) = self.read_for_park(seq, batch)?;
+            let bulk_mark = ios.is_empty();
             ios.push(Io::ParkPart {
                 first: batch.first,
                 sector,
                 frame,
                 mark: false,
+                bulk_mark,
             });
             parked.push((batch.first, entry));
         }
@@ -5172,6 +5257,7 @@ impl SegmentStore {
                 sector,
                 frame: frame.clone(),
                 mark,
+                bulk_mark: false,
             },
             Io::ParkSyncSingle {
                 first,
@@ -5263,6 +5349,7 @@ impl SegmentStore {
                 sector,
                 frame: bytes.clone(),
                 mark,
+                bulk_mark: false,
             },
             Io::ParkSyncSingle {
                 first,
@@ -5380,6 +5467,7 @@ impl SegmentStore {
             sector,
             frame: frame.clone(),
             mark,
+            bulk_mark: false,
         }];
         let mut parked = vec![(
             first,
@@ -6765,6 +6853,7 @@ impl SegmentStore {
                                         sector,
                                         frame: frame.clone(),
                                         mark: false,
+                                        bulk_mark: false,
                                     },
                                     Io::ParkSyncSingle {
                                         first,
@@ -6917,7 +7006,12 @@ impl SegmentStore {
                     *checked = true;
                     return Ok(None);
                 }
-                dir.rename(RECEIVED_SNAPSHOT, &FileSnapshotStore::file_name(Lsn(*lsn)))?;
+                let snap_lsn = Lsn(*lsn);
+                let mark_name = FileSnapshotStore::mark_name(snap_lsn);
+                if !dir.exists(&mark_name)? {
+                    drop(dir.create(&mark_name)?);
+                }
+                dir.rename(RECEIVED_SNAPSHOT, &FileSnapshotStore::file_name(snap_lsn))?;
                 for companion in [
                     "pending_erasures.bin",
                     "pending_erasures.bin.staged",
@@ -6928,6 +7022,10 @@ impl SegmentStore {
                     }
                 }
                 dir.sync()?;
+                if dir.exists(&mark_name)? {
+                    dir.remove(&mark_name)?;
+                    dir.sync()?;
+                }
                 self.stats.installed += 1;
                 Ok(Some(DiskDone::Done))
             }

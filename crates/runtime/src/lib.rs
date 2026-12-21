@@ -243,11 +243,15 @@ pub use gossip::{
     NodePlacementSnapshot, PartitionPlacementSnapshot, PlacementGossip, PlacementSnapshot,
     ReplicaLagInfo,
 };
-pub use group::{DEFAULT_MAX_MOVES, GroupConfig, GroupTimeNote};
 #[doc(hidden)]
 pub use group::{
-    GroupPartitionMetrics, MemberDiskSink, MemberDriver, MemberStepSink, send_retired_peer_notice,
+    ActiveBoot, BootedStore, GroupPartitionMetrics, GroupStandby, MemberDiskSink, MemberDriver,
+    MemberStepSink, ReplicaDiskPending, ReplicaDiskQueue, ReplicaDiskStep, ReplicaDiskTrace,
+    ReplicaDiskWorker, ReplicaLogStore, SnapshotNote, StandbyCopied, StandbyCopyOutcome,
+    boot_partition_store, boot_scan_replica_records, format_partition_with_area,
+    record_to_placement_entry, retired_refusal_with_gossip, send_retired_peer_notice,
 };
+pub use group::{DEFAULT_MAX_MOVES, GroupConfig, GroupTimeNote};
 pub use ingress::{
     DEFAULT_INGRESS_MAX_DEPTH, DEFAULT_INGRESS_RETRY_AFTER_MS, IngressCapConfig, IngressGate,
     IngressOverloaded, IngressPermit, IngressStats, OwnedIngressPermit,
@@ -290,6 +294,8 @@ pub use resident::{
     ResidentHandle, ResidentWaker,
 };
 pub use runtime::{BreachWindow, Builder, Handle, Health, Runtime, View};
+#[doc(hidden)]
+pub use shared::ReleaseGate;
 pub use shared::{DroppedMessage, ReleaseHold, Sleeps};
 pub use slot::Call;
 pub use stats::{

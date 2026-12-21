@@ -505,3 +505,140 @@ fn auth_with_the_test_credential_is_taken_and_with_another_is_refused() {
     assert_eq!(code, 250, "{text}");
     exchange(&mut tls, &[("QUIT\r\n", 221)]);
 }
+
+// ---- JMAP over shared ledger state & standalone SMTP STARTTLS ----
+
+/// Sends one HTTP/1.1 request with `Connection: close` and returns `(status, body)`.
+fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &str,
+    body: &str,
+) -> (u16, String) {
+    let mut stream = connect(addr);
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extra_headers}\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    let status = status_of(&text);
+    let resp_body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, resp_body)
+}
+
+#[test]
+fn jmap_endpoints_share_state_with_plain_http_and_round_trip_idempotent_replies() {
+    let ledger = Ledger::start(&["--http", "127.0.0.1:0"], 1);
+    let http = ledger.addr("Http on");
+
+    let (session_status, session_body) = http_request(http, "GET", "/.well-known/jmap", "", "");
+    assert_eq!(session_status, 200, "{session_body}");
+    let session: serde_json::Value = serde_json::from_str(&session_body).unwrap();
+    assert_eq!(session["apiUrl"], "/jmap/api");
+    assert!(session["capabilities"]["urn:ietf:params:jmap:core"].is_object());
+
+    let api_body = serde_json::json!({
+        "using": ["urn:ietf:params:jmap:core"],
+        "methodCalls": [
+            ["Core/echo", { "hello": "world" }, "c0"],
+            ["Balance/deposit", { "accountId": "alice", "amount": 17 }, "c1"],
+            ["Balance/get", { "accountId": "alice" }, "c2"],
+            ["Balance/withdraw", { "accountId": "alice", "amount": 50 }, "c3"],
+            ["Balance/withdraw", { "accountId": "alice", "amount": 5 }, "c4"],
+            ["Balance/total", { "accountId": "alice" }, "c5"],
+            ["Nope/unknown", { "accountId": "alice" }, "c6"]
+        ]
+    })
+    .to_string();
+    let (status, body) = http_request(
+        http,
+        "POST",
+        "/jmap/api",
+        "Content-Type: application/json\r\n",
+        &api_body,
+    );
+    assert_eq!(status, 200, "{body}");
+    let resp: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let calls = resp["methodResponses"].as_array().unwrap();
+    assert_eq!(calls.len(), 7, "{resp}");
+    assert_eq!(
+        calls[0],
+        serde_json::json!(["Core/echo", { "hello": "world" }, "c0"])
+    );
+    assert_eq!(
+        calls[1],
+        serde_json::json!(["Balance/deposit", { "balance": 17 }, "c1"])
+    );
+    assert_eq!(
+        calls[2],
+        serde_json::json!(["Balance/get", { "balance": 17 }, "c2"])
+    );
+    assert_eq!(
+        calls[3],
+        serde_json::json!(["error", { "type": "overdrawn", "balance": 17, "wanted": 50 }, "c3"])
+    );
+    assert_eq!(
+        calls[4],
+        serde_json::json!(["Balance/withdraw", { "balance": 12 }, "c4"])
+    );
+    assert_eq!(
+        calls[5],
+        serde_json::json!(["Balance/total", { "total": 12 }, "c5"])
+    );
+    assert_eq!(calls[6][0], "error");
+    assert_eq!(calls[6][1]["type"], "unknownMethod");
+    assert_eq!(calls[6][2], "c6");
+
+    // Verify idempotent JSON reply round-tripping through encode_reply / decode_reply.
+    let idem_body = serde_json::json!({
+        "using": ["urn:ietf:params:jmap:core"],
+        "methodCalls": [
+            ["Balance/deposit", { "accountId": "alice", "amount": 3 }, "r0"]
+        ]
+    })
+    .to_string();
+    let headers = "Content-Type: application/json\r\nIdempotency-Key: jmap-idem-1\r\n";
+    let (s1, b1) = http_request(http, "POST", "/jmap/api", headers, &idem_body);
+    let (s2, b2) = http_request(http, "POST", "/jmap/api", headers, &idem_body);
+    assert_eq!((s1, s2), (200, 200));
+    let r1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+    let r2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+    assert_eq!(
+        r1["methodResponses"][0],
+        serde_json::json!(["Balance/deposit", { "balance": 15 }, "r0"])
+    );
+    assert_eq!(
+        r2["methodResponses"][0],
+        serde_json::json!(["Balance/deposit", { "balance": 15 }, "r0"])
+    );
+
+    // Cross-protocol read over the plain HTTP binding sees the exact same balance.
+    let (q_status, q_body) = http_request(http, "GET", "/q/balance?key=alice", "", "");
+    assert_eq!(q_status, 200, "{q_body}");
+    assert_eq!(q_body.trim(), "15");
+}
+
+#[test]
+fn standalone_smtp_advertises_and_upgrades_starttls() {
+    let ledger = Ledger::start(&["--smtp", "127.0.0.1:0"], 1);
+    let smtp = ledger.addr("Smtp on");
+
+    let mut plain = connect(smtp);
+    assert_eq!(smtp_reply(&mut plain).0, 220);
+    let ehlo = exchange(&mut plain, &[("EHLO client.test\r\n", 250)]);
+    assert!(
+        ehlo.contains("STARTTLS"),
+        "expected STARTTLS in EHLO: {ehlo:?}"
+    );
+    exchange(&mut plain, &[("QUIT\r\n", 221)]);
+
+    let mut tls = secure_session(smtp);
+    exchange(&mut tls, &[("QUIT\r\n", 221)]);
+}

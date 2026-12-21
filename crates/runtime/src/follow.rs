@@ -2642,41 +2642,36 @@ impl<A: App> PartFollowers<A> {
             return Ok(false);
         };
         let installed = inbox.installed();
-        if installed <= self.restarted {
+        let res = group::standby_sync_installed_shared(
+            begin,
+            &mut self.replica,
+            installed,
+            &mut self.restarted,
+            &mut self.restart_failed,
+        )?;
+        if !res.started {
             return Ok(false);
         }
-        let standby = begin.restart(&mut self.replica)?;
-        if let (Some(tables), Some(version)) = (&mut self.tables, standby.core().tables_version()) {
-            // Restoring published the store at the installed snapshot's
-            // position and cleared its dirty flag: stage that version so the
-            // loader slot and readers move up without waiting for new writes.
-            tables.note_version(version);
+        if let Some(standby) = self.replica.as_ref() {
+            if let (Some(tables), Some(version)) =
+                (&mut self.tables, standby.core().tables_version())
+            {
+                tables.note_version(version);
+            }
+            inbox.set_standby_applied(standby.lag_from());
         }
-        let base = Lsn(begin.first().0.saturating_sub(1));
-        let new_newest = standby.newest();
-        if new_newest > Lsn::ZERO && new_newest >= base {
-            let core = standby.core();
-            let rof = core.read_only_fence();
+        if let Some(note) = res.note {
             inbox.installed_with_fence(
-                new_newest,
-                core.at(),
-                core.incarnations().to_vec(),
-                (rof.current_epoch(), rof.is_fenced()),
+                note.lsn,
+                note.time,
+                note.incarnations,
+                note.read_only_fence,
             );
-            self.restarted = installed;
             part.wake();
-        } else if base > Lsn::ZERO && new_newest < base {
+        } else if res.need_peer {
             inbox.reset_newest(Lsn::ZERO, true);
-            self.restarted = Lsn::ZERO;
-            self.restart_failed = Lsn::ZERO;
             part.wake();
-        } else {
-            self.restarted = installed;
         }
-        inbox.set_standby_applied(standby.lag_from());
-        self.replica = Some(standby);
-        // The new standby watches nothing yet: the feed is handed the
-        // whole set again.
         self.fed = 0;
         Ok(true)
     }
@@ -2723,48 +2718,42 @@ impl<A: App> PartFollowers<A> {
             return Ok(false);
         }
         let chosen = inbox.boundaries();
-        if chosen.is_empty() {
+        let res = group::standby_sync_boundaries_shared(
+            begin,
+            &mut self.replica,
+            &chosen,
+            &mut self.restarted,
+            &mut self.restart_failed,
+            || {
+                inbox.reset_newest(Lsn::ZERO, false);
+                part.wake();
+            },
+        )?;
+        if !res.changed {
             self.boundaries_gen = generation;
             return Ok(false);
         }
-        let pruned = begin.prune_stale_snapshots(&chosen)?;
-        let mem_refusal = self
-            .replica
-            .as_mut()
-            .and_then(|standby| standby.discard_if_past_boundary(&chosen));
-        if pruned.is_empty() && mem_refusal.is_none() {
-            self.boundaries_gen = generation;
-            return Ok(false);
-        }
-        let discards = if pruned.is_empty() { 1 } else { pruned.len() };
-        for _ in 0..discards {
+        for _ in 0..res.discards {
             inbox.note_snapshot_discarded();
         }
-        let base = Lsn(begin.first().0.saturating_sub(1));
-        inbox.reset_newest(Lsn::ZERO, false);
-        part.wake();
-        let standby = begin.restart(&mut self.replica)?;
-        if let (Some(tables), Some(version)) = (&mut self.tables, standby.core().tables_version()) {
-            tables.note_version(version);
-        }
-        let new_newest = standby.newest();
-        let need_peer = base > Lsn::ZERO && new_newest < base;
-        inbox.reset_newest(new_newest, need_peer);
-        if new_newest > Lsn::ZERO {
-            let core = standby.core();
-            let rof = core.read_only_fence();
+        inbox.reset_newest(res.new_newest, res.need_peer);
+        if let Some(note) = res.note {
             inbox.installed_with_fence(
-                new_newest,
-                core.at(),
-                core.incarnations().to_vec(),
-                (rof.current_epoch(), rof.is_fenced()),
+                note.lsn,
+                note.time,
+                note.incarnations,
+                note.read_only_fence,
             );
         }
-        inbox.set_standby_applied(standby.lag_from());
-        self.initial_snapshot = new_newest;
-        self.restarted = self.restarted.min(new_newest);
-        self.restart_failed = self.restart_failed.min(new_newest);
-        self.replica = Some(standby);
+        if let Some(standby) = self.replica.as_ref() {
+            if let (Some(tables), Some(version)) =
+                (&mut self.tables, standby.core().tables_version())
+            {
+                tables.note_version(version);
+            }
+            inbox.set_standby_applied(standby.lag_from());
+        }
+        self.initial_snapshot = res.new_newest;
         self.boundaries_gen = generation;
         self.fed = 0;
         part.wake();

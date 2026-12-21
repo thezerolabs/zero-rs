@@ -3616,13 +3616,13 @@ impl ClusterWorld {
                             }
                         }
                         let s = self.nodes[i].disk.stats();
-                        let lied = s.lost_writes + s.misdirected_writes + s.failed_dir_syncs;
+                        let lied = s.lost_writes + s.misdirected_writes;
                         if r.counters().distrusted_logs > 0 {
                             if lied == 0 {
                                 self.history.broke(
                                     ClusterRule::TrustedLog,
                                     format!(
-                                        "replica {i} did not trust the log beside its superblock, and its disk lost no write, misplaced none and failed no directory sync"
+                                        "replica {i} did not trust the log beside its superblock, and its disk lost no write and misplaced none"
                                     ),
                                 );
                             }
@@ -3753,7 +3753,7 @@ impl ClusterWorld {
         let node = &mut self.nodes[i];
         let s = node.disk.stats();
         let meta = node.disk.stats_in(CLUSTER_META_DIR);
-        let lied = s.lost_writes + s.misdirected_writes + s.failed_dir_syncs > 0;
+        let lied = s.lost_writes + s.misdirected_writes > 0;
         let damaged = node.sb_damaged || meta.rotted_bits > 0 || s.lost_dirs > 0;
         let got_gen = store.superblock_generation();
         let in_flight_r4 = node.r4_write_in_flight.take();

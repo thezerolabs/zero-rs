@@ -191,6 +191,10 @@ impl Dir for ReadOnlyDir {
         self.open_existing_subdir(name)
     }
 
+    fn remove_empty_subdir(&self, _name: &str) -> io::Result<()> {
+        Err(read_only_error())
+    }
+
     fn begin_prepare(&self, _name: &str, _len: u64) -> Box<dyn Pending> {
         Box::new(Ready(Some(Err(read_only_error()))))
     }

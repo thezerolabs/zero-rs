@@ -236,6 +236,8 @@ mod affine;
 pub mod ctl;
 mod group;
 mod inbox;
+#[doc(hidden)]
+pub mod move_state;
 mod promise;
 mod replay;
 mod stream;
@@ -272,6 +274,8 @@ pub use group::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_EXCEPTION_CACHE_MAX_ENTRIES, DEFAULT_EXCEPTION_CACHE_TTL,
     GroupClient,
 };
+#[doc(hidden)]
+pub use group::{apply_refusal_to_routes, decode_refusal_route_entry};
 pub use promise::{ClientError, ClientEvent, OutboundExt, PromisedReply};
 
 /// The TLS library the client is built on, for its root store and its

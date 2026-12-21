@@ -767,11 +767,68 @@ impl PlacementGossip {
     /// this holder by a non-member) disagrees with `own` (arms a primary's
     /// confirmation check).
     pub fn disagrees_with_own(&self, own: &Entry) -> bool {
-        self.table.disagrees(own)
-            || self
-                .offered_disagreement
-                .get(&own.partition())
-                .is_some_and(|offered| offered.disagrees(own))
+        self.disagreement_hash(own).is_some()
+    }
+
+    /// Returns the hash of the highest-ranked disagreeing entry for `own`'s
+    /// partition across the placement table and any bounded offered
+    /// disagreement, or `None` when neither disagrees with `own`.
+    pub fn disagreement_hash(&self, own: &Entry) -> Option<u64> {
+        let p = own.partition();
+        let in_table = self
+            .table
+            .get(p)
+            .map(Slot::entry)
+            .filter(|e| e.disagrees(own));
+        let offered = self
+            .offered_disagreement
+            .get(&p)
+            .filter(|e| e.disagrees(own));
+        match (in_table, offered) {
+            (Some(a), Some(b)) => Some(if b > a { b.hash() } else { a.hash() }),
+            (Some(a), None) => Some(a.hash()),
+            (None, Some(b)) => Some(b.hash()),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns held partitions that currently have an active bounded offered
+    /// disagreement recorded.
+    #[doc(hidden)]
+    pub fn offered_disagreement_partitions(&self) -> Vec<PartitionId> {
+        self.offered_disagreement
+            .keys()
+            .copied()
+            .filter(|p| self.held_partitions.contains(p))
+            .collect()
+    }
+
+    /// Simulation helper merging `entry` into the placement table without
+    /// altering `own_entries`, returning push messages when adopted.
+    #[doc(hidden)]
+    pub fn sim_plant_entry(
+        &mut self,
+        entry: Entry,
+        peers: &[NodeId],
+    ) -> Result<(Merged, Vec<GossipOutbound>), PlacementError> {
+        let merged = self.change_slot(entry.partition(), |table| {
+            table.merge(entry.clone(), Source::Sent)
+        })?;
+        self.record_merged(merged);
+        let outbound = if merged == Merged::Adopted {
+            self.make_push_messages(std::slice::from_ref(&entry), &[], peers, None)
+        } else {
+            Vec::new()
+        };
+        Ok((merged, outbound))
+    }
+
+    /// Simulation helper replacing the underlying placement table and
+    /// rebuilding the named-member index.
+    #[doc(hidden)]
+    pub fn sim_replace_table(&mut self, table: Table) {
+        self.named = named_members(&table);
+        self.table = table;
     }
 
     /// Selects a deterministic feeder peer for an empty node (holding zero
@@ -1262,7 +1319,13 @@ impl PlacementGossip {
             {
                 self.stats.entries_dropped_not_member =
                     self.stats.entries_dropped_not_member.saturating_add(1);
-                self.record_offered_disagreement(p, &own, entry);
+                if let Some(bounded) = self.record_offered_disagreement(p, &own, entry)
+                    && own.leader() != Some(self.node_id)
+                {
+                    let pushes =
+                        self.make_targeted_entry_push(&bounded, own.members(), &linked, from);
+                    outcome.outbound.extend(pushes);
+                }
                 continue;
             }
             let existing = self.table.get(p);
@@ -1286,6 +1349,12 @@ impl PlacementGossip {
             {
                 self.stats.entries_dropped_not_member =
                     self.stats.entries_dropped_not_member.saturating_add(1);
+                let ex_entry = ex.entry().clone();
+                if let Some(bounded) = self.record_offered_disagreement(p, &ex_entry, entry) {
+                    let pushes =
+                        self.make_targeted_entry_push(&bounded, ex_entry.members(), &linked, from);
+                    outcome.outbound.extend(pushes);
+                }
                 continue;
             }
             if let Some(existing) = existing
@@ -1299,6 +1368,12 @@ impl PlacementGossip {
                 Ok(merged) => {
                     self.record_merged(merged);
                     if merged == Merged::Adopted {
+                        if let Some(slot) = self.table.get(p)
+                            && let Some(off) = self.offered_disagreement.get(&p)
+                            && !off.disagrees(slot.entry())
+                        {
+                            self.offered_disagreement.remove(&p);
+                        }
                         adopted_parts.insert(p);
                     }
                 }
@@ -1415,13 +1490,21 @@ impl PlacementGossip {
                 .all(|m| m.node() == self.node_id || linked.binary_search(&m.node()).is_ok())
     }
 
-    /// Records a bounded disagreement offered to a holder by a non-member so
+    /// Records a bounded disagreement offered by a non-member so
     /// `disagrees_with_own` and `correct_own_partition` can still outrank a
     /// poisoned non-holder without adopting the entry into `self.table` or
     /// exhausting correction count headroom.
-    fn record_offered_disagreement(&mut self, p: PartitionId, own: &Entry, entry: &Entry) {
+    ///
+    /// Returns `Some(bounded)` only when the clamped entry strictly raises
+    /// `self.offered_disagreement.get(&p)`.
+    fn record_offered_disagreement(
+        &mut self,
+        p: PartitionId,
+        own: &Entry,
+        entry: &Entry,
+    ) -> Option<Entry> {
         if !entry.disagrees(own) {
-            return;
+            return None;
         }
         let bounded = if entry.count() > MAX_REMOTE_COUNT {
             entry.with_count(MAX_REMOTE_COUNT)
@@ -1429,14 +1512,35 @@ impl PlacementGossip {
             entry.clone()
         };
         if !bounded.disagrees(own) {
-            return;
+            return None;
         }
         match self.offered_disagreement.get(&p) {
-            Some(prev) if prev >= &bounded => {}
+            Some(prev) if prev >= &bounded => None,
             _ => {
-                self.offered_disagreement.insert(p, bounded);
+                self.offered_disagreement.insert(p, bounded.clone());
+                Some(bounded)
             }
         }
+    }
+
+    fn make_targeted_entry_push(
+        &mut self,
+        entry: &Entry,
+        members: &[zr_core::placement::Member],
+        linked: &[NodeId],
+        exclude: NodeId,
+    ) -> Vec<GossipOutbound> {
+        let mut targets = Vec::new();
+        for m in members {
+            let to = m.node();
+            if to != self.node_id && to != exclude && linked.binary_search(&to).is_ok() {
+                targets.push(to);
+            }
+        }
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        self.make_push_messages(std::slice::from_ref(entry), &[], &targets, None)
     }
 
     /// Whether the table keeps an entry for `node`: this node, a peer this

@@ -770,7 +770,12 @@ impl BatchStore {
                     }
                     return Ok(None);
                 }
-                dir.rename(RECEIVED_SNAPSHOT, &FileSnapshotStore::file_name(Lsn(*lsn)))?;
+                let snap_lsn = Lsn(*lsn);
+                let mark_name = FileSnapshotStore::mark_name(snap_lsn);
+                if !dir.exists(&mark_name)? {
+                    drop(dir.create(&mark_name)?);
+                }
+                dir.rename(RECEIVED_SNAPSHOT, &FileSnapshotStore::file_name(snap_lsn))?;
                 for companion in [
                     "pending_erasures.bin",
                     "pending_erasures.bin.staged",
@@ -781,6 +786,10 @@ impl BatchStore {
                     }
                 }
                 dir.sync()?;
+                if dir.exists(&mark_name)? {
+                    dir.remove(&mark_name)?;
+                    dir.sync()?;
+                }
                 self.stats.installed += 1;
                 Ok(Some(DiskDone::Done))
             }

@@ -46,6 +46,45 @@ check "h2spec 2.6.0 JUnit shape (package, classname description, error element)"
   $py "$here/junit_report.py" "$s/h2spec-real.junit.xml" 1 "over cleartext" http2/3.5 "invalid connection preface"
 check "Autobahn comma-separated allowed close codes" autobahn-multicode.expected \
   $py "$here/autobahn_report.py" "$s/autobahn-multicode.json" "9.3.*" "$s/autobahn-multicode-list.txt"
+check "quiche_dump single stream" quiche-single.expected $py "$here/quiche_dump.py" summary "$s/quiche-single.json"
+check "quiche_dump multi stream" quiche-multi.expected $py "$here/quiche_dump.py" summary "$s/quiche-multi.json"
+check "quiche_dump multi-KB body" quiche-large.expected $py "$here/quiche_dump.py" summary "$s/quiche-large.json"
+# quiche_dump malformed JSON must fail non-zero.
+if $py "$here/quiche_dump.py" summary "$s/quiche-malformed.json" > /dev/null 2>&1; then
+  failed=$((failed + 1))
+  echo "conformance: selftest: failed case: quiche_dump malformed JSON did not fail"
+else
+  passed=$((passed + 1))
+fi
+# quiche_dump match finds stream index by :path even out of order.
+match_idx="$($py "$here/quiche_dump.py" match "$s/quiche-multi.json" "/missing" 2> /dev/null || true)"
+if [ "$match_idx" = 2 ]; then
+  passed=$((passed + 1))
+else
+  failed=$((failed + 1))
+  echo "conformance: selftest: failed case: quiche_dump match returned '$match_idx', wanted '2'"
+fi
+# CONFORMANCE_REQUIRE turns a missing tool into a failure (exit 1).
+work="$(mktemp -d)"
+req_out="$(CONF_WORK="$work" CONFORMANCE_RESULTS="$work" CONFORMANCE_REQUIRE="selftest" sh -c '. "$1/lib.sh"; conf_begin selftest; conf_skip "fake-tool"' sh "$here")"
+req_rc=$?
+rm -rf "$work"
+if [ "$req_rc" -eq 1 ] && echo "$req_out" | grep -q "failed: fake-tool missing, and CONFORMANCE_REQUIRE asks for this protocol"; then
+  passed=$((passed + 1))
+else
+  failed=$((failed + 1))
+  echo "conformance: selftest: failed case: CONFORMANCE_REQUIRE missing-tool did not fail (status $req_rc)"
+fi
+# POSIX syntax check across conformance scripts and scripts/interop.sh.
+for sh_file in "$here"/*.sh "$here/../interop.sh"; do
+  [ -f "$sh_file" ] || continue
+  if sh -n "$sh_file" 2> /dev/null; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1))
+    echo "conformance: selftest: failed case: sh -n $(basename "$sh_file")"
+  fi
+done
 # A report in which nothing passed (h2spec-nopass.junit.xml: its one case is the expected failure) goes
 # through the reader and then conf_end, which must fail it by the name "no case passed".
 work="$(mktemp -d)"

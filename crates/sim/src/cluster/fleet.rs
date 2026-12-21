@@ -7,21 +7,27 @@
 //! Every node holds replicas only for the partitions placed on it (never for
 //! unheld partitions), keeps one node-level crash, stall, and network-cut
 //! domain affecting all partitions it hosts simultaneously, and persists its
-//! placement table in `table.hint` across restarts.
+//! fleet block (`fleet.block` / `fleet.block.1`) and placement table in
+//! `fleet.hints` across restarts.
 //!
 //! [`FleetWorld::check`] enforces the seven fleet rules ([`FleetRule::NonHolder`],
 //! [`FleetRule::TableOrder`], [`FleetRule::Corrected`], [`FleetRule::MoveLimit`],
 //! [`FleetRule::Routes`], [`FleetRule::Forgotten`], and [`FleetRule::Returned`])
 //! alongside single-partition [`FleetRule::Agreement`] and [`FleetRule::Liveness`].
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::fmt;
 use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::Rng;
-use zr_base::crc::crc32c;
+use zr_client::move_state::{
+    CombineMoveParams, ObservedActiveSlot, ObservedLearnerMove, ObservedMemberAddr,
+    ObservedMemberEntry, ObservedPendingChange, ObservedSlotSnapshot, SnapshotCombineDefect,
+    choose_transfer_target, combine_move_snapshots_with_defect, move_cuts_sharing_graph,
+};
 use zr_cluster::{
     AddressUse, AreaMark, Body, Boot, ChangeAccepted, ChangeError, Config, DiskDone, DiskOp,
     GroupArea, GroupRecord, JoinDecision, Member as ClusterMember, MemberAddress, MemberChange,
@@ -29,17 +35,35 @@ use zr_cluster::{
     check_join, draw_stint, quorum, retired_notice,
 };
 use zr_core::placement::{
-    Address as PlacementAddress, Change as MoveChange, Digest, Entries, Entry as PlacementEntry,
-    JoinAnswer, Learner, Lists, MAX_HOPS, Marks, Member as PlacementMember, MemberState, Merged,
-    MoveStep, NodeEntry, NodeId, Route, Routes, Source, Step as MoveAction, Table, Target,
-    USE_ADMIN, USE_CLIENT, USE_PEER, answer_limit, plan, preferred_leaders, ring,
+    Address as PlacementAddress, Change as MoveChange, Entry as PlacementEntry, JoinAnswer,
+    Learner, Lists, MAX_HOPS, Marks, Member as PlacementMember, Merged, MoveStep, NodeEntry,
+    NodeId, Route, Routes, Source, Step as MoveAction, Table, Target, USE_ADMIN, USE_CLIENT,
+    USE_PEER, plan, preferred_leaders, ring,
 };
-use zr_core::record::{put_group_record, put_var};
-use zr_core::{LogError, Lsn, Nanos, Records, RefusalCode, Timestamp};
+use zr_core::record::put_group_record;
+use zr_core::{
+    LogError, Lsn, Nanos, PartitionRule, Records, Refusal, RefusalCode, RefusalRoute, RoutingSeed,
+    SnapshotStore, Timestamp,
+};
+use zr_engine::Member as EngineMember;
+use zr_gateway::codec::{decode_outbound, encode_outbound};
+use zr_gateway::{Outbound, Reply};
 use zr_io::{Faults, SimClock, SimDisk};
-use zr_runtime::{
-    ActiveMembers, PartitionMembers, PartitionSlotState, check_forget_quorum, forget_target_record,
+use zr_runtime::fleet::{
+    FLEET_HINTS_NAME, FleetBlock, FleetHintStats, FleetMember, FleetOpen, format_fleet_block,
+    open_fleet_block, save_fleet_hints,
 };
+use zr_runtime::gossip::{
+    GossipConfig, GossipDropReason, GossipOutbound, GossipStats, PlacementGossip,
+};
+use zr_runtime::{
+    ActiveMembers, AdminCommand, AdminCommandStatus, AdminNodeSnapshot, AdminOutcome,
+    ExpectedChange, ForgetResult, JoinResult, KEPT_ADMIN_OUTCOMES, LearnerMove, LearnerMoveInfo,
+    MAX_ADMIN_QUEUE, MembershipError, NodePartitionRole, PartitionMembers, PartitionSlotState,
+    RebuildViewResult, check_forget_quorum, forget_target_record, record_to_placement_entry,
+    retired_refusal_with_gossip,
+};
+use zr_store::FileSnapshotStore;
 use zr_store::batches::{
     BATCH_AT, BatchStore, Held, Pending as BatchPending, batch_file, batch_of,
 };
@@ -62,11 +86,12 @@ const MS: Nanos = 1_000_000;
 const INBOX_CAP: usize = 1 << 13;
 const TRANSCRIPT_CAP: usize = 400;
 const NODE_META_DIR: &str = "node_meta";
-const TABLE_HINT_FILE: &str = "table.hint";
-const TABLE_HINT_TMP: &str = "table.hint.tmp";
-const TABLE_HINT_MAGIC: [u8; 8] = *b"ZRFHNT01";
-const GOSSIP_WIRE_MAGIC: u8 = 0xF0;
 const COUNTER_MAGIC: [u8; 4] = *b"CNTR";
+const COUNTER_SNAP_MAGIC: [u8; 4] = *b"CSNP";
+const COUNTER_VIEW_NAME: &str = "counter";
+const FOLLOWER_BATCHES_PER_TICK: usize = 4;
+const ADMIN_RPC_TIMEOUT: Nanos = 120 * MS;
+const ADMIN_POLL_INTERVAL: Nanos = 5 * MS;
 const LINK_PROTOCOL_VERSION: u16 = 2;
 
 /// How a simulated multi-partition fleet is configured.
@@ -198,7 +223,7 @@ pub struct FleetPlan {
     /// Per-step probability `(num, den)` to plant a wrong placement entry.
     pub plant_wrong_entry: (u64, u64),
     /// Per-step probability `(num, den)` to crash and restart the entire fleet
-    /// while keeping persisted `table.hint` files.
+    /// while keeping persisted `fleet.hints` files.
     pub whole_fleet_restart: (u64, u64),
     /// Per-step probability `(num, den)` to run [`preferred_leaders`] and
     /// initiate a leadership spread transfer.
@@ -420,7 +445,7 @@ pub struct FleetReport {
     pub wrong_entries_corrected: u64,
     /// Entries encountered at the `u64::MAX` count limit.
     pub at_limit_seen: u64,
-    /// Whole-fleet restarts preserving `table.hint` files.
+    /// Whole-fleet restarts preserving `fleet.hints` files.
     pub whole_fleet_restarts: u64,
     /// Node-level gossip push messages sent.
     pub gossip_pushes: u64,
@@ -500,6 +525,10 @@ pub enum FleetDefect {
     /// A returned old-stint replica answers a client command instead of
     /// refusing with `NotLeader`.
     ReturnedReplicaAnswersClient,
+    /// Snapshot combination ignores member `view` and `durable_log_view` checks
+    /// in `durable_view_members`, allowing `MoveStep::cancel` or `give_up` to
+    /// drop a learner without a true durable-view quorum.
+    CombineAcceptsStaleViewSnapshot,
 }
 
 /// Result of a single client route probe against the fleet.
@@ -519,37 +548,57 @@ pub struct RouteProbeResult {
 // Deterministic address & conversion helpers
 // ---------------------------------------------------------------------------
 
-fn peer_addr(node: u16) -> String {
-    format!("127.0.0.1:{}", 10_000u16.saturating_add(node % 15_000))
+fn peer_addr_at(node: u16, addr_gen: u8) -> String {
+    format!(
+        "127.0.{addr_gen}.1:{}",
+        10_000u16.saturating_add(node % 15_000)
+    )
 }
 
-fn client_addr(node: u16) -> String {
-    format!("127.0.0.1:{}", 25_000u16.saturating_add(node % 15_000))
+fn client_addr_at(node: u16, addr_gen: u8) -> String {
+    format!(
+        "127.0.{addr_gen}.1:{}",
+        25_000u16.saturating_add(node % 15_000)
+    )
 }
 
-fn admin_addr(node: u16) -> String {
-    format!("127.0.0.1:{}", 40_000u16.saturating_add(node % 15_000))
+fn admin_addr_at(node: u16, addr_gen: u8) -> String {
+    format!(
+        "127.0.{addr_gen}.1:{}",
+        40_000u16.saturating_add(node % 15_000)
+    )
 }
 
-fn node_from_client_addr(addr: &str) -> Option<u16> {
-    let port_str = addr.strip_prefix("127.0.0.1:")?;
-    let port: u16 = port_str.parse().ok()?;
-    port.checked_sub(25_000)
+fn parse_addr_gen(addr: &str) -> Option<u8> {
+    let rest = addr.strip_prefix("127.0.")?;
+    let (gen_str, _) = rest.split_once(".1:")?;
+    gen_str.parse().ok()
 }
 
-fn cluster_addresses(node: u16) -> Vec<MemberAddress> {
+fn cluster_addresses_at(node: u16, addr_gen: u8) -> Vec<MemberAddress> {
     vec![
-        MemberAddress::new(AddressUse::Peer, peer_addr(node)).expect("valid peer address"),
-        MemberAddress::new(AddressUse::Client, client_addr(node)).expect("valid client address"),
-        MemberAddress::new(AddressUse::Admin, admin_addr(node)).expect("valid admin address"),
+        MemberAddress::new(AddressUse::Peer, peer_addr_at(node, addr_gen))
+            .expect("valid peer address"),
+        MemberAddress::new(AddressUse::Client, client_addr_at(node, addr_gen))
+            .expect("valid client address"),
+        MemberAddress::new(AddressUse::Admin, admin_addr_at(node, addr_gen))
+            .expect("valid admin address"),
     ]
 }
 
-fn cluster_member(node: u16, stint: u64) -> ClusterMember {
+fn cluster_member_at(node: u16, stint: u64, addr_gen: u8) -> ClusterMember {
     ClusterMember {
         node,
         stint,
-        addresses: cluster_addresses(node),
+        addresses: cluster_addresses_at(node, addr_gen),
+    }
+}
+
+fn addr_use_str(use_kind: AddressUse) -> &'static str {
+    match use_kind {
+        AddressUse::Peer => "peer",
+        AddressUse::Client => "client",
+        AddressUse::Admin => "admin",
     }
 }
 
@@ -559,9 +608,11 @@ fn placement_members_from_cluster(members: &ClusterMembers) -> Vec<PlacementMemb
         .map(|m| {
             let addrs: Vec<PlacementAddress> = if m.addresses.is_empty() {
                 vec![
-                    PlacementAddress::new(USE_PEER, &peer_addr(m.node)).expect("valid addr"),
-                    PlacementAddress::new(USE_CLIENT, &client_addr(m.node)).expect("valid addr"),
-                    PlacementAddress::new(USE_ADMIN, &admin_addr(m.node)).expect("valid addr"),
+                    PlacementAddress::new(USE_PEER, &peer_addr_at(m.node, 0)).expect("valid addr"),
+                    PlacementAddress::new(USE_CLIENT, &client_addr_at(m.node, 0))
+                        .expect("valid addr"),
+                    PlacementAddress::new(USE_ADMIN, &admin_addr_at(m.node, 0))
+                        .expect("valid addr"),
                 ]
             } else {
                 m.addresses
@@ -626,22 +677,50 @@ fn decode_counter_payload(rec: &[u8]) -> Option<(u64, u64)> {
     Some((idem, delta))
 }
 
-fn encode_entries_push(entries: &[PlacementEntry], nodes: &[NodeEntry]) -> Bytes {
-    let mut out = Vec::new();
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&u32::MAX.to_le_bytes());
-    put_var(&mut out, 0);
-    put_var(&mut out, entries.len() as u64);
-    for e in entries {
-        put_var(&mut out, e.bytes().len() as u64);
-        out.extend_from_slice(e.bytes());
+fn encode_counter_snap(lsn: u64, sum: u64, idem: &BTreeSet<u64>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28 + idem.len() * 8);
+    out.extend_from_slice(&COUNTER_SNAP_MAGIC);
+    out.extend_from_slice(&lsn.to_le_bytes());
+    out.extend_from_slice(&sum.to_le_bytes());
+    out.extend_from_slice(&(idem.len() as u64).to_le_bytes());
+    for &k in idem {
+        out.extend_from_slice(&k.to_le_bytes());
     }
-    put_var(&mut out, nodes.len() as u64);
-    for n in nodes {
-        put_var(&mut out, n.bytes().len() as u64);
-        out.extend_from_slice(n.bytes());
+    out
+}
+
+fn decode_counter_snap(bytes: &[u8]) -> Option<(u64, u64, BTreeSet<u64>)> {
+    if bytes.len() < 28 || bytes[..4] != COUNTER_SNAP_MAGIC {
+        return None;
     }
-    Bytes::from(out)
+    let lsn = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
+    let sum = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
+    let count = u64::from_le_bytes(bytes[20..28].try_into().ok()?) as usize;
+    let rest = bytes.get(28..)?;
+    if rest.len() != count.checked_mul(8)? {
+        return None;
+    }
+    let mut idem = BTreeSet::new();
+    for chunk in rest.as_chunks::<8>().0 {
+        idem.insert(u64::from_le_bytes(*chunk));
+    }
+    Some((lsn, sum, idem))
+}
+
+fn roundtrip_refusal_wire(refusal: Refusal) -> Refusal {
+    let outbound = Outbound {
+        request: 1,
+        reply: Reply::Refused(refusal),
+        promised: None,
+    };
+    let mut buf = Vec::new();
+    encode_outbound(&outbound, &mut buf);
+    let decoded = decode_outbound(&Bytes::from(buf))
+        .expect("encoded refusal must decode cleanly through zr_gateway::codec");
+    match decoded.reply {
+        Reply::Refused(r) => r,
+        other => panic!("expected Refused reply after gateway codec round-trip, got {other:?}"),
+    }
 }
 
 fn map_member_change(change: &MemberChange) -> Option<MoveChange> {
@@ -666,42 +745,8 @@ fn map_member_change(change: &MemberChange) -> Option<MoveChange> {
     }
 }
 
-fn deduce_open_change(current: &ClusterMembers, proposed: &ClusterMembers) -> Option<MoveChange> {
-    let old = current.as_slice();
-    let new = proposed.as_slice();
-    if old.len() == new.len() {
-        for (a, b) in old.iter().zip(new.iter()) {
-            if a.node != b.node || a.stint != b.stint {
-                return Some(MoveChange::Replace {
-                    from: (a.node, a.stint),
-                    to: (b.node, b.stint),
-                });
-            }
-        }
-        None
-    } else if new.len() == old.len() + 1 {
-        let added = new.last()?;
-        Some(MoveChange::Add {
-            node: added.node,
-            stint: added.stint,
-        })
-    } else if old.len() == new.len() + 1 {
-        for a in old {
-            if proposed.position_of(a.node, a.stint).is_none() {
-                return Some(MoveChange::Remove {
-                    node: a.node,
-                    stint: a.stint,
-                });
-            }
-        }
-        None
-    } else {
-        None
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Per-partition store on a shared node-level SimDisk + table.hint I/O
+// Per-partition store on a shared node-level SimDisk + fleet metadata dir
 // ---------------------------------------------------------------------------
 
 fn part_log_dir(p: u32) -> String {
@@ -803,93 +848,6 @@ fn restore_dir_files(disk: &SimDisk, dir_name: &str, files: &BTreeMap<String, Ve
         }
         let _ = dir.sync();
     });
-}
-
-fn save_table_hint_to_disk(disk: &SimDisk, cluster_id: u64, table: &Table) -> io::Result<()> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&cluster_id.to_le_bytes());
-    body.extend_from_slice(&table.partitions().to_le_bytes());
-    let mut entries = Vec::new();
-    for p in 0..table.partitions() {
-        if let Some(slot) = table.get(p) {
-            entries.push(slot.entry().bytes());
-        }
-    }
-    body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for e in entries {
-        body.extend_from_slice(&(e.len() as u32).to_le_bytes());
-        body.extend_from_slice(e);
-    }
-    let nodes: Vec<&[u8]> = table.nodes().map(|s| s.entry().bytes()).collect();
-    body.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
-    for n in nodes {
-        body.extend_from_slice(&(n.len() as u32).to_le_bytes());
-        body.extend_from_slice(n);
-    }
-    let crc = crc32c(&body);
-    let mut full = Vec::with_capacity(12 + body.len());
-    full.extend_from_slice(&TABLE_HINT_MAGIC);
-    full.extend_from_slice(&crc.to_le_bytes());
-    full.extend_from_slice(&body);
-
-    let dir = disk.dir(NODE_META_DIR);
-    if dir.exists(TABLE_HINT_TMP).unwrap_or(false) {
-        let _ = dir.remove(TABLE_HINT_TMP);
-    }
-    let mut file = dir.create(TABLE_HINT_TMP)?;
-    file.write_at(0, &full)?;
-    file.sync()?;
-    drop(file);
-    dir.rename(TABLE_HINT_TMP, TABLE_HINT_FILE)?;
-    dir.sync()
-}
-
-fn load_table_hint_from_disk(
-    disk: &SimDisk,
-    cluster_id: u64,
-    partitions: u32,
-) -> Option<(Vec<PlacementEntry>, Vec<NodeEntry>)> {
-    let bytes = disk.read_file(NODE_META_DIR, TABLE_HINT_FILE)?;
-    if bytes.len() < 12 + 20 || bytes[..8] != TABLE_HINT_MAGIC {
-        return None;
-    }
-    let expected_crc = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    let body = &bytes[12..];
-    if crc32c(body) != expected_crc {
-        return None;
-    }
-    let mut at = 0usize;
-    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
-        let end = at.checked_add(n)?;
-        let slice = body.get(*at..end)?;
-        *at = end;
-        Some(slice)
-    };
-    let stored_cluster = u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?);
-    let stored_parts = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?);
-    if stored_cluster != cluster_id || stored_parts != partitions {
-        return None;
-    }
-    let entry_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
-    let mut entries = Vec::with_capacity(entry_count.min(partitions as usize));
-    for _ in 0..entry_count {
-        let len = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
-        let raw = take(&mut at, len)?;
-        let e = PlacementEntry::decode(raw).ok()?;
-        entries.push(e);
-    }
-    let node_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
-    let mut nodes = Vec::with_capacity(node_count.min(1024));
-    for _ in 0..node_count {
-        let len = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
-        let raw = take(&mut at, len)?;
-        let n = NodeEntry::decode(raw).ok()?;
-        nodes.push(n);
-    }
-    if at != body.len() {
-        return None;
-    }
-    Some((entries, nodes))
 }
 
 /// Asynchronous phased [`BatchStore`] wrapper for one partition inside a
@@ -1053,10 +1011,188 @@ struct LearnerDropEvent {
     requested_record: Option<(NodeId, u64)>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct PartitionFollowerSim {
+    view_applied_lsn: u64,
+    view_counter_sum: u64,
+    view_seen_idem: BTreeSet<u64>,
+    view_skipped: bool,
+    sink_applied_lsn: u64,
+    sink_counter_sum: u64,
+    sink_seen_idem: BTreeSet<u64>,
+    views_live: bool,
+    sinks_live: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingForgetRpc {
+    cmd_id: u64,
+    forget_id: u64,
+    partition: u32,
+    area: GroupArea,
+    expected: BTreeSet<u16>,
+    snaps: Vec<PartitionMembers>,
+    deadline: Nanos,
+}
+
+#[derive(Clone, Debug)]
+struct PendingRebuildRpc {
+    cmd_id: u64,
+    rebuild_id: u64,
+    partition: u32,
+    name: String,
+    candidates: VecDeque<u16>,
+    awaiting_peer: Option<u16>,
+    deadline: Nanos,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AdminQueueSim {
+    next_cmd_id: u64,
+    queue: VecDeque<(u64, AdminCommand)>,
+    outcomes: BTreeMap<u64, AdminCommandStatus>,
+    order: VecDeque<u64>,
+    in_flight_forget: Option<PendingForgetRpc>,
+    in_flight_rebuild: Option<PendingRebuildRpc>,
+}
+
+impl AdminQueueSim {
+    fn clear(&mut self) {
+        self.queue.clear();
+        self.outcomes.clear();
+        self.order.clear();
+        self.in_flight_forget = None;
+        self.in_flight_rebuild = None;
+    }
+
+    fn enqueue(&mut self, cmd: AdminCommand) -> Result<u64, MembershipError> {
+        if self.queue.len() >= MAX_ADMIN_QUEUE {
+            return Err(MembershipError::Overloaded(
+                "admin command queue full".to_string(),
+            ));
+        }
+        self.next_cmd_id = self.next_cmd_id.saturating_add(1).max(1);
+        let id = self.next_cmd_id;
+        self.queue.push_back((id, cmd));
+        self.outcomes.insert(id, AdminCommandStatus::Pending);
+        Ok(id)
+    }
+
+    fn finish(&mut self, cmd_id: u64, status: AdminCommandStatus) {
+        self.outcomes.insert(cmd_id, status);
+        self.order.push_back(cmd_id);
+        while self.order.len() > KEPT_ADMIN_OUTCOMES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.outcomes.remove(&evicted);
+            }
+        }
+    }
+
+    fn status(&self, cmd_id: u64) -> AdminCommandStatus {
+        if let Some(st) = self.outcomes.get(&cmd_id) {
+            st.clone()
+        } else if cmd_id == 0 || cmd_id > self.next_cmd_id {
+            AdminCommandStatus::Unknown
+        } else {
+            AdminCommandStatus::Gone
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AdminRpcErr {
+    Overloaded,
+}
+
+#[derive(Clone, Debug)]
+enum AdminPayload {
+    GetMembersReq {
+        req_id: u64,
+        op_id: u64,
+        partition: u32,
+    },
+    GetMembersResp {
+        req_id: u64,
+        op_id: u64,
+        from: u16,
+        result: Result<PartitionMembers, AdminRpcErr>,
+    },
+    SubmitReq {
+        req_id: u64,
+        op_id: u64,
+        cmd: AdminCommand,
+    },
+    SubmitResp {
+        req_id: u64,
+        op_id: u64,
+        result: Result<u64, AdminRpcErr>,
+    },
+    PollReq {
+        req_id: u64,
+        op_id: u64,
+        cmd_id: u64,
+    },
+    PollResp {
+        req_id: u64,
+        op_id: u64,
+        cmd_id: u64,
+        result: Result<AdminCommandStatus, AdminRpcErr>,
+    },
+    PeerGetMembersReq {
+        forget_id: u64,
+        partition: u32,
+    },
+    PeerGetMembersResp {
+        forget_id: u64,
+        from: u16,
+        snap: Option<PartitionMembers>,
+    },
+    ViewSnapReq {
+        rebuild_id: u64,
+        partition: u32,
+        #[allow(dead_code)]
+        name: String,
+    },
+    ViewSnapResp {
+        rebuild_id: u64,
+        snap: Option<(u64, u64, BTreeSet<u64>)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct AdminEnvelope {
+    deliver_at: Nanos,
+    seq: u64,
+    from: Option<u16>,
+    to: Option<u16>,
+    payload: AdminPayload,
+}
+
+impl PartialEq for AdminEnvelope {
+    fn eq(&self, other: &Self) -> bool {
+        self.deliver_at == other.deliver_at && self.seq == other.seq
+    }
+}
+
+impl Eq for AdminEnvelope {}
+
+impl PartialOrd for AdminEnvelope {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AdminEnvelope {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.deliver_at, self.seq).cmp(&(other.deliver_at, other.seq))
+    }
+}
+
 enum PartHost {
     Running {
         replica: Box<Replica>,
         store: Box<PartStore>,
+        follower: PartitionFollowerSim,
         stint: u64,
         last_durable_epoch: Option<u32>,
         pending_hand_out: Option<(u32, u64, Bytes)>,
@@ -1071,6 +1207,7 @@ enum PartHost {
 
 struct NodeState {
     id: u16,
+    addr_gen: u8,
     disk: SimDisk,
     clock_base: (Nanos, i128),
     drift_ppm: i64,
@@ -1081,26 +1218,29 @@ struct NodeState {
     /// Partitions hosted on this node (active members, learners, or retired
     /// tombstones). Partitions not placed on this node have no entry here.
     partitions: BTreeMap<u32, PartHost>,
-    /// Per-partition snapshots published by this node for operator reads and
-    /// remote forget-quorum checks.
+    /// Per-partition snapshots published by this node for async admin reads
+    /// and remote forget-quorum checks.
     published: BTreeMap<u32, PartitionMembers>,
+    /// Node-level published snapshot matching `GET /admin/node`.
+    published_node: AdminNodeSnapshot,
+    /// Per-node asynchronous administration command queue.
+    admin: AdminQueueSim,
     /// Active learners hosted on this node with their move records.
     learners: BTreeMap<u32, Learner>,
-    /// Shipped placement table for this node.
-    table: Table,
+    /// Shipped placement gossip coordinator and placement [`Table`].
+    gossip: PlacementGossip,
     /// Last entry observed per partition while running (cleared on restart)
     /// for enforcing [`FleetRule::TableOrder`] monotonicity.
     last_table_entry: BTreeMap<u32, PlacementEntry>,
-    last_hint_version: u64,
-    last_hint_flush: Nanos,
-    next_digest_at: Nanos,
-    digest_resume: BTreeMap<u16, u32>,
-    last_digest_answered: BTreeMap<u16, Nanos>,
+    next_gossip_tick_at: Nanos,
+    prev_gossip_at_limit: u64,
+    prev_gossip_stats: GossipStats,
     /// Peers currently subscribed to receive pushes from this node as a feeder
     /// (for empty nodes holding zero partitions).
     feed_subscribers: BTreeSet<u16>,
-    /// Current feeder nodes chosen by this node when it holds zero partitions.
-    feeder_peers: Vec<u16>,
+    /// Single feeder peer chosen by `gossip.pick_feeder` when this node holds
+    /// zero partitions.
+    feeder_peer: Option<u16>,
     node_version: u64,
     node_counter: u64,
     damaged: bool,
@@ -1134,7 +1274,7 @@ impl PartitionOracle {
     fn new(id: u32, formation_nodes: &[u16]) -> PartitionOracle {
         let formation_members: Vec<ClusterMember> = formation_nodes
             .iter()
-            .map(|&n| cluster_member(n, 0))
+            .map(|&n| cluster_member_at(n, 0, 0))
             .collect();
         let members = ClusterMembers::from_vec(formation_members.clone()).expect("valid members");
         let rec = GroupRecord::formation(members);
@@ -1212,15 +1352,118 @@ struct PlantedWrong {
 }
 
 #[derive(Clone, Debug)]
+enum OperatorTask {
+    Replace {
+        step: MoveStep,
+        rebuilt_views: BTreeSet<String>,
+    },
+    AddMember {
+        partition: u32,
+        to: u16,
+        to_stint: Option<u64>,
+        keep_learner: bool,
+        rebuilt_views: BTreeSet<String>,
+    },
+    RemoveMember {
+        partition: u32,
+        from: u16,
+        from_stint: u64,
+        keep: bool,
+    },
+    RotateAddress {
+        partition: u32,
+        node: u16,
+        stint: u64,
+        new_gen: u8,
+    },
+}
+
+impl OperatorTask {
+    fn partition(&self) -> u32 {
+        match self {
+            OperatorTask::Replace { step, .. } => step.partition(),
+            OperatorTask::AddMember { partition, .. }
+            | OperatorTask::RemoveMember { partition, .. }
+            | OperatorTask::RotateAddress { partition, .. } => *partition,
+        }
+    }
+
+    fn source_node(&self) -> Option<u16> {
+        match self {
+            OperatorTask::Replace { step, .. } => Some(step.from()),
+            OperatorTask::RemoveMember { from, .. } => Some(*from),
+            OperatorTask::AddMember { .. } | OperatorTask::RotateAddress { .. } => None,
+        }
+    }
+
+    fn to_node(&self) -> Option<u16> {
+        match self {
+            OperatorTask::Replace { step, .. } => Some(step.to()),
+            OperatorTask::AddMember { to, .. } => Some(*to),
+            OperatorTask::RemoveMember { .. } | OperatorTask::RotateAddress { .. } => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OpActionKind {
+    Join,
+    Change,
+    DropChange,
+    DropLearner,
+    Transfer,
+    Forget,
+    RebuildView,
+}
+
+#[derive(Clone, Debug)]
+enum OpPhase {
+    Idle {
+        next_poll_at: Nanos,
+    },
+    FetchPrimary {
+        req_ids: BTreeMap<u64, u16>,
+        snaps: BTreeMap<u16, PartitionMembers>,
+        deadline: Nanos,
+    },
+    FetchTargetAndPeers {
+        primary_node: u16,
+        primary_snap: PartitionMembers,
+        req_ids: BTreeMap<u64, u16>,
+        snaps: BTreeMap<u16, PartitionMembers>,
+        deadline: Nanos,
+    },
+    CombineAndDispatch {
+        primary_node: u16,
+        primary_snap: PartitionMembers,
+        snaps: BTreeMap<u16, PartitionMembers>,
+    },
+    AwaitSubmit {
+        target: u16,
+        req_id: u64,
+        action: OpActionKind,
+        deadline: Nanos,
+    },
+    AwaitCmd {
+        target: u16,
+        cmd_id: u64,
+        req_id: Option<u64>,
+        action: OpActionKind,
+        next_poll_at: Nanos,
+        deadline: Nanos,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct OperatorMove {
     id: u64,
-    step: MoveStep,
+    task: OperatorTask,
+    phase: OpPhase,
     started_at: Nanos,
     cancelling: bool,
     cancel_refused: bool,
-    views_seeded: bool,
-    last_action_at: Nanos,
     wait_other_since: Option<Nanos>,
+    last_leader_admin: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1244,6 +1487,11 @@ pub struct FleetWorld {
     rng: Rng,
     now: Nanos,
     net: SimNet,
+    admin_wire: BinaryHeap<Reverse<AdminEnvelope>>,
+    next_admin_seq: u64,
+    next_admin_req_id: u64,
+    next_forget_id: u64,
+    next_rebuild_id: u64,
     nodes: Vec<NodeState>,
     partitions: Vec<PartitionOracle>,
     clients: Vec<SimClient>,
@@ -1256,6 +1504,9 @@ pub struct FleetWorld {
     planted_hashes: BTreeSet<u64>,
     planted_entries: Vec<PlacementEntry>,
     learner_drops: Vec<LearnerDropEvent>,
+    /// Every `(partition, target, stint, active_epoch_at_drop)` removed via
+    /// `DropPartition`, audited in `check()` so no committed member is wiped.
+    dropped_learners: Vec<(u32, u16, u64, u32)>,
     used_stints: BTreeSet<u64>,
     next_move_id: u64,
     next_read_id: u64,
@@ -1308,10 +1559,27 @@ impl FleetWorld {
             .map(|(p, list)| PartitionOracle::new(p as u32, list))
             .collect();
 
-        let formation_entries: Vec<PlacementEntry> = partitions
+        let formation: Vec<Vec<FleetMember>> = ring_lists
             .iter()
-            .map(|po| entry_from_record(po.id, 0, &po.active_record, None, None))
+            .map(|list| {
+                list.iter()
+                    .map(|&id| {
+                        FleetMember::new(
+                            id,
+                            peer_addr_at(id, 0),
+                            Some(client_addr_at(id, 0)),
+                            Some(admin_addr_at(id, 0)),
+                        )
+                        .expect("valid fleet member")
+                    })
+                    .collect()
+            })
             .collect();
+        let gossip_cfg = GossipConfig {
+            table_interval_ns: cfg.table_interval,
+            hint_flush_interval_ns: cfg.table_interval.saturating_mul(3),
+            ..GossipConfig::default()
+        };
 
         let drift = cfg.max_drift_ppm.min(900_000) as i64;
         let mut nodes = Vec::with_capacity(usize::from(cfg.nodes));
@@ -1319,13 +1587,27 @@ impl FleetWorld {
             let disk = SimDisk::new(rng.next_u64(), SimClock::new(0));
             disk.set_faults(calm_disk_faults());
 
-            let mut table = Table::new(cfg.partitions).expect("valid table");
-            for entry in &formation_entries {
-                table
-                    .merge(entry.clone(), Source::Formation)
-                    .expect("formation entry merges");
-            }
-            let _ = save_table_hint_to_disk(&disk, FLEET_CLUSTER, &table);
+            let fleet_block = FleetBlock {
+                generation: 1,
+                cluster_id: FLEET_CLUSTER,
+                node_id,
+                partitions: cfg.partitions,
+                routing_seed: RoutingSeed::NONE,
+                partition_rule: PartitionRule::WholeKey,
+                formatted_at_ms: 0,
+                formation: formation.clone(),
+            };
+            format_fleet_block(&*disk.dir(NODE_META_DIR), &fleet_block)
+                .expect("formatting fleet block succeeds");
+            let gossip = PlacementGossip::from_fleet(
+                node_id,
+                &fleet_block,
+                Vec::new(),
+                None,
+                None,
+                gossip_cfg,
+            )
+            .expect("initial PlacementGossip succeeds");
 
             for po in &partitions {
                 if po.active_record.members.contains_node(node_id) {
@@ -1362,9 +1644,10 @@ impl FleetWorld {
             } else {
                 0
             };
-            let version = table.version();
+            let prev_gossip_stats = gossip.stats();
             nodes.push(NodeState {
                 id: node_id,
+                addr_gen: 0,
                 disk,
                 clock_base: (0, i128::from(offset)),
                 drift_ppm,
@@ -1374,16 +1657,20 @@ impl FleetWorld {
                 inbox: VecDeque::new(),
                 partitions: BTreeMap::new(),
                 published: BTreeMap::new(),
+                published_node: AdminNodeSnapshot {
+                    node: node_id,
+                    cluster_id: FLEET_CLUSTER,
+                    partitions: Vec::new(),
+                },
+                admin: AdminQueueSim::default(),
                 learners: BTreeMap::new(),
-                table,
+                gossip,
                 last_table_entry: BTreeMap::new(),
-                last_hint_version: version,
-                last_hint_flush: 0,
-                next_digest_at: stagger.max(MS),
-                digest_resume: BTreeMap::new(),
-                last_digest_answered: BTreeMap::new(),
+                next_gossip_tick_at: stagger.max(MS),
+                prev_gossip_at_limit: 0,
+                prev_gossip_stats,
                 feed_subscribers: BTreeSet::new(),
-                feeder_peers: Vec::new(),
+                feeder_peer: None,
                 node_version: 0,
                 node_counter: 0,
                 damaged: false,
@@ -1397,7 +1684,7 @@ impl FleetWorld {
             // Give each client a single distinct seed node (including empty
             // nodes if present) to exercise single-seed routing.
             let seed_node = (c as u16) % cfg.nodes;
-            let routes = Routes::new(cfg.partitions, vec![client_addr(seed_node)]);
+            let routes = Routes::new(cfg.partitions, vec![client_addr_at(seed_node, 0)]);
             clients.push(SimClient {
                 routes,
                 legacy: false,
@@ -1415,6 +1702,11 @@ impl FleetWorld {
             rng,
             now: 0,
             net,
+            admin_wire: BinaryHeap::new(),
+            next_admin_seq: 1,
+            next_admin_req_id: 1,
+            next_forget_id: 1,
+            next_rebuild_id: 1,
             nodes,
             partitions,
             clients,
@@ -1425,6 +1717,7 @@ impl FleetWorld {
             planted_hashes: BTreeSet::new(),
             planted_entries: Vec::new(),
             learner_drops: Vec::new(),
+            dropped_learners: Vec::new(),
             used_stints: BTreeSet::new(),
             next_move_id: 1,
             next_read_id: 1,
@@ -1448,7 +1741,13 @@ impl FleetWorld {
         world.refresh_all_feeders();
         let now = world.now;
         for n in 0..node_count {
-            world.send_digests_from(n, now);
+            let stagger = if world.cfg.table_interval > 0 {
+                world.rng.below(world.cfg.table_interval)
+            } else {
+                0
+            };
+            world.nodes[usize::from(n)].next_gossip_tick_at = now.saturating_add(stagger.max(MS));
+            world.emit_link_up_digests(n, now);
         }
         world
     }
@@ -1500,7 +1799,59 @@ impl FleetWorld {
 
     /// Placement table held by `node`.
     pub fn table(&self, node: u16) -> &Table {
-        &self.nodes[usize::from(node)].table
+        self.nodes[usize::from(node)].gossip.table()
+    }
+
+    /// Current address generation of `node`.
+    pub fn node_addr_gen(&self, node: u16) -> u8 {
+        self.nodes[usize::from(node)].addr_gen
+    }
+
+    /// Current peer-link address of `node`.
+    pub fn node_peer_addr(&self, node: u16) -> String {
+        peer_addr_at(node, self.nodes[usize::from(node)].addr_gen)
+    }
+
+    /// Current client-facing address of `node`.
+    pub fn node_client_addr(&self, node: u16) -> String {
+        client_addr_at(node, self.nodes[usize::from(node)].addr_gen)
+    }
+
+    /// Current administration address of `node`.
+    pub fn node_admin_addr(&self, node: u16) -> String {
+        admin_addr_at(node, self.nodes[usize::from(node)].addr_gen)
+    }
+
+    /// Latest published membership snapshot for `partition` on `node`.
+    pub fn node_published(&self, node: u16, partition: u32) -> Option<&PartitionMembers> {
+        self.nodes[usize::from(node)].published.get(&partition)
+    }
+
+    /// Latest published node-level snapshot on `node` (`GET /admin/node`).
+    pub fn node_published_node(&self, node: u16) -> &AdminNodeSnapshot {
+        &self.nodes[usize::from(node)].published_node
+    }
+
+    /// Whether `node`'s D380 view follower for `partition` is currently marked skipped.
+    pub fn node_view_skipped(&self, node: u16, partition: u32) -> bool {
+        matches!(
+            self.nodes[usize::from(node)].partitions.get(&partition),
+            Some(PartHost::Running { follower, .. }) if follower.view_skipped
+        )
+    }
+
+    fn resolve_client_addr(&self, addr: &str) -> Option<u16> {
+        self.nodes
+            .iter()
+            .find(|n| client_addr_at(n.id, n.addr_gen) == addr)
+            .map(|n| n.id)
+    }
+
+    fn resolve_admin_addr(&self, addr: &str) -> Option<u16> {
+        self.nodes
+            .iter()
+            .find(|n| admin_addr_at(n.id, n.addr_gen) == addr)
+            .map(|n| n.id)
     }
 
     /// Highest committed group record observed for `partition`.
@@ -1593,9 +1944,43 @@ impl FleetWorld {
         }
     }
 
+    fn publish_node_snapshot(&mut self, node_id: u16) {
+        let idx = usize::from(node_id);
+        let partitions = self.nodes[idx]
+            .partitions
+            .iter()
+            .map(|(&partition, host)| {
+                let role = match host {
+                    PartHost::Tombstone { .. } => "retired",
+                    PartHost::Running { replica, .. } => match replica.member_role() {
+                        MemberRole::Member => "member",
+                        MemberRole::Learner => "learner",
+                        MemberRole::Retired => "retired",
+                    },
+                };
+                NodePartitionRole { partition, role }
+            })
+            .collect();
+        self.nodes[idx].published_node = AdminNodeSnapshot {
+            node: node_id,
+            cluster_id: FLEET_CLUSTER,
+            partitions,
+        };
+    }
+
     fn publish_slot(&mut self, node_id: u16, partition: u32) {
         let idx = usize::from(node_id);
+        let addr_gen = self.nodes[idx].addr_gen;
         let defect_mem_epoch = self.defect == Some(FleetDefect::OperatorForgetCountsMemoryEpoch);
+        let learner_move = self.nodes[idx]
+            .learners
+            .get(&partition)
+            .map(|l| LearnerMoveInfo {
+                move_for: LearnerMove {
+                    replace: l.record(),
+                },
+                joined_at_ms: 0,
+            });
         let state = match self.nodes[idx].partitions.get(&partition) {
             None => None,
             Some(PartHost::Tombstone { area, forgotten }) => Some(PartitionSlotState::Retired {
@@ -1606,6 +1991,7 @@ impl FleetWorld {
             }),
             Some(PartHost::Running {
                 replica,
+                follower,
                 last_durable_epoch,
                 ..
             }) => {
@@ -1615,21 +2001,33 @@ impl FleetWorld {
                 } else {
                     *last_durable_epoch
                 };
+                let leader = replica.leader();
+                let leader_admin = leader.and_then(|l| {
+                    info.record
+                        .members
+                        .address_of(l, AddressUse::Admin)
+                        .map(str::to_owned)
+                });
+                let skipped_views = if follower.view_skipped {
+                    vec![COUNTER_VIEW_NAME.to_string()]
+                } else {
+                    Vec::new()
+                };
                 Some(PartitionSlotState::Active(Box::new(ActiveMembers {
                     info,
                     durable_epoch,
                     consensus_role: replica.role(),
                     view: replica.view(),
-                    leader: replica.leader(),
-                    leader_admin: None,
-                    learner_move: None,
+                    leader,
+                    leader_admin,
+                    learner_move,
                     commit: replica.commit().0,
                     readable: replica.readable().0,
                     held: replica.held().0,
-                    addresses: Vec::new(),
-                    views_live: false,
-                    skipped_views: Vec::new(),
-                    sinks_live: false,
+                    addresses: cluster_addresses_at(node_id, addr_gen),
+                    views_live: follower.views_live,
+                    skipped_views,
+                    sinks_live: follower.sinks_live,
                 })))
             }
         };
@@ -1649,6 +2047,7 @@ impl FleetWorld {
                 self.nodes[idx].published.remove(&partition);
             }
         }
+        self.publish_node_snapshot(node_id);
     }
 
     /// Clears any armed test defect.
@@ -1762,30 +2161,10 @@ impl FleetWorld {
         self.nodes[idx].inbox.clear();
         self.nodes[idx].partitions.clear();
         self.nodes[idx].published.clear();
+        self.nodes[idx].published_node.partitions.clear();
+        self.nodes[idx].admin.clear();
         self.nodes[idx].learners.clear();
         self.nodes[idx].last_table_entry.clear();
-        self.nodes[idx].digest_resume.clear();
-        self.nodes[idx].last_digest_answered.clear();
-
-        // Rebuild placement table on restart: formation < hint file.
-        let mut table = Table::new(self.cfg.partitions).expect("valid table");
-        for po in &self.partitions {
-            let f_entry = entry_from_record(po.id, 0, &po.committed_records[&0], None, None);
-            let _ = table.merge(f_entry, Source::Formation);
-        }
-        if let Some((entries, node_entries)) =
-            load_table_hint_from_disk(&self.nodes[idx].disk, FLEET_CLUSTER, self.cfg.partitions)
-        {
-            for e in entries {
-                let _ = table.merge(e, Source::Hint);
-            }
-            for ne in node_entries {
-                let _ = table.merge_node(ne, Source::Hint);
-            }
-        }
-        self.nodes[idx].last_hint_version = table.version();
-        self.nodes[idx].table = table;
-        self.record_table_snapshot(node_id);
 
         // Scan node's disk for partition meta directories that exist and boot
         // ONLY the partitions physically present on this node. Stage booted
@@ -1870,20 +2249,45 @@ impl FleetWorld {
                     .or_else(|| {
                         self.active_moves
                             .iter()
-                            .find(|m| {
-                                m.step.partition() == p
-                                    && m.step.to() == node_id
-                                    && m.step.to_stint() == Some(stint)
+                            .find_map(|m| match &m.task {
+                                OperatorTask::Replace { step, .. }
+                                    if step.partition() == p
+                                        && step.to() == node_id
+                                        && step.to_stint() == Some(stint) =>
+                                {
+                                    Some(Some((step.from(), step.from_stint())))
+                                }
+                                OperatorTask::AddMember {
+                                    partition,
+                                    to,
+                                    to_stint,
+                                    ..
+                                } if *partition == p
+                                    && *to == node_id
+                                    && *to_stint == Some(stint) =>
+                                {
+                                    Some(None)
+                                }
+                                _ => None,
                             })
-                            .map(|m| (m.step.from(), m.step.from_stint()))
+                            .flatten()
                     });
                 Some(Learner::new(stint, rec))
             } else {
                 None
             };
+            let mut follower = PartitionFollowerSim::default();
+            if replica.base().0 > 0
+                && let Some((snap_lsn, sum, idem)) = self.load_counter_snapshot(node_id, p)
+            {
+                follower.sink_applied_lsn = snap_lsn;
+                follower.sink_counter_sum = sum;
+                follower.sink_seen_idem = idem;
+            }
             let host = PartHost::Running {
                 replica: Box::new(replica),
                 store: Box::new(store),
+                follower,
                 stint,
                 last_durable_epoch: durable_epoch,
                 pending_hand_out: None,
@@ -1936,6 +2340,64 @@ impl FleetWorld {
             booted_parts.push(p);
             pending_outs.push((p, s.boot_out));
         }
+
+        // Seed per-node PlacementGossip from fleet.block, fleet.hints, and own
+        // committed member records (`Own > Hint > Formation`).
+        let meta_dir = self.nodes[idx].disk.dir(NODE_META_DIR);
+        let fleet_block = match open_fleet_block(&*meta_dir).expect("open fleet block") {
+            FleetOpen::Formatted { block, .. } => block,
+            FleetOpen::Unformatted => panic!("node {node_id} missing fleet.block"),
+        };
+        let own_addrs = cluster_addresses_at(node_id, self.nodes[idx].addr_gen);
+        let own_entries: Vec<PlacementEntry> = self.nodes[idx]
+            .partitions
+            .iter()
+            .filter_map(|(&p, host)| {
+                let PartHost::Running { replica, .. } = host else {
+                    return None;
+                };
+                if replica.member_role() != MemberRole::Member {
+                    return None;
+                }
+                let is_normal = matches!(replica.role(), Role::Primary | Role::Backup)
+                    && !replica.is_healing()
+                    && !replica.is_crossing()
+                    && replica.is_anchored();
+                let leader = if is_normal { replica.leader() } else { None };
+                record_to_placement_entry(
+                    p,
+                    replica.group_record(),
+                    replica.view(),
+                    leader,
+                    node_id,
+                    &own_addrs,
+                    |peer| Some(self.node_peer_addr(peer)),
+                )
+            })
+            .collect();
+        let gossip_cfg = GossipConfig {
+            table_interval_ns: self.cfg.table_interval,
+            hint_flush_interval_ns: self.cfg.table_interval.saturating_mul(3),
+            ..GossipConfig::default()
+        };
+        let hint_stats = FleetHintStats::new();
+        let gossip = PlacementGossip::from_fleet(
+            node_id,
+            &fleet_block,
+            own_entries,
+            Some(&*meta_dir),
+            Some(&hint_stats),
+            gossip_cfg,
+        )
+        .expect("PlacementGossip::from_fleet succeeds");
+        let prev_stats = gossip.stats();
+        self.nodes[idx].gossip = gossip;
+        self.nodes[idx].prev_gossip_stats = prev_stats;
+        self.nodes[idx].prev_gossip_at_limit = prev_stats
+            .entries_at_limit
+            .saturating_add(prev_stats.entries_dropped_count_limit);
+        self.record_table_snapshot(node_id);
+
         for (p, boot_out) in pending_outs {
             self.out = boot_out;
             self.carry_out(node_id, p, now);
@@ -1976,9 +2438,30 @@ impl FleetWorld {
         }
 
         self.refresh_feeders_for(node_id);
-        // Send link-up digest immediately on boot to repair from peers/feeders.
-        self.send_digests_from(node_id, now);
-        self.nodes[idx].next_digest_at = now.saturating_add(self.cfg.table_interval);
+        let init_peers = self.gossip_peers_of(node_id);
+        let next_ver = self.nodes[idx].node_version.max(
+            self.nodes[idx]
+                .gossip
+                .own_version_offered()
+                .saturating_add(1),
+        );
+        self.nodes[idx].node_version = next_ver;
+        self.nodes[idx].node_counter = self.nodes[idx].node_counter.saturating_add(1);
+        if let Ok(ne) = NodeEntry::new(
+            node_id,
+            self.nodes[idx].node_version,
+            self.nodes[idx].node_counter,
+            false,
+            true,
+            Vec::new(),
+        ) {
+            let (_, outbound) = self.nodes[idx].gossip.note_own_node(ne, false, &init_peers);
+            self.sync_gossip_stats(node_id);
+            self.send_gossip_outbound(node_id, outbound, now);
+        }
+        // Send link-up digests immediately on boot to repair from peers/feeders.
+        self.emit_link_up_digests(node_id, now);
+        self.nodes[idx].next_gossip_tick_at = now.saturating_add(self.cfg.table_interval);
         self.mix(0xb007 ^ (u64::from(node_id) << 16) ^ (booted_parts.len() as u64));
     }
 
@@ -1995,12 +2478,14 @@ impl FleetWorld {
         self.nodes[idx].inbox.clear();
         self.nodes[idx].partitions.clear();
         self.nodes[idx].published.clear();
+        self.nodes[idx].published_node.partitions.clear();
+        self.nodes[idx].admin.clear();
         self.nodes[idx].learners.clear();
         self.nodes[idx].disk.crash();
         self.net.drop_in_flight_for(node);
         self.report.node_crashes += 1;
         // Fail any client commands currently waiting on this crashed node.
-        let addr = client_addr(node);
+        let addr = self.node_client_addr(node);
         let now = self.now;
         for c in &mut self.clients {
             if let Some(cmd) = c.pending.as_mut()
@@ -2016,8 +2501,8 @@ impl FleetWorld {
         self.note(|| format!("node {node}: crashed (all hosted partitions down)"));
     }
 
-    /// Restarts a crashed node immediately, loading its partition superblocks
-    /// and persisted `table.hint`.
+    /// Restarts a crashed node immediately, loading its partition superblocks,
+    /// `fleet.block`, and persisted `fleet.hints`.
     pub fn restart_node(&mut self, node: u16) {
         if !self.nodes[usize::from(node)].down {
             return;
@@ -2031,21 +2516,18 @@ impl FleetWorld {
         self.nodes[usize::from(node)].restart_at = Some(self.now.saturating_add(after));
     }
 
-    /// Flushes `node`'s current placement table to `table.hint` on its disk.
+    /// Flushes `node`'s current placement table to `fleet.hints` on its disk.
     pub fn flush_hints(&mut self, node: u16) {
         let idx = usize::from(node);
         if self.nodes[idx].down {
             return;
         }
-        if save_table_hint_to_disk(&self.nodes[idx].disk, FLEET_CLUSTER, &self.nodes[idx].table)
-            .is_ok()
-        {
-            self.nodes[idx].last_hint_version = self.nodes[idx].table.version();
-            self.nodes[idx].last_hint_flush = self.now;
-        }
+        let meta_dir = self.nodes[idx].disk.dir(NODE_META_DIR);
+        let _ = self.nodes[idx].gossip.flush_hints_now(&*meta_dir, self.now);
+        self.sync_gossip_stats(node);
     }
 
-    /// Flushes every running node's placement table to its `table.hint` file.
+    /// Flushes every running node's placement table to its `fleet.hints` file.
     pub fn flush_all_hints(&mut self) {
         for n in 0..self.cfg.nodes {
             self.flush_hints(n);
@@ -2053,15 +2535,13 @@ impl FleetWorld {
     }
 
     /// Crashes and immediately restarts every node in the fleet while keeping
-    /// their persisted `table.hint` files intact. Only dirty placement tables
-    /// (`version > last_hint_version`) are flushed before crashing so poisoned
-    /// hint-only files stay intact across the restart.
+    /// their persisted `fleet.hints` files intact. Only dirty placement tables
+    /// (`gossip.is_dirty()`) are flushed before crashing so poisoned hint-only
+    /// files stay intact across the restart.
     pub fn crash_and_restart_all_keeping_hints(&mut self) {
         for n in 0..self.cfg.nodes {
             let idx = usize::from(n);
-            if !self.nodes[idx].down
-                && self.nodes[idx].table.version() > self.nodes[idx].last_hint_version
-            {
+            if !self.nodes[idx].down && self.nodes[idx].gossip.is_dirty() {
                 self.flush_hints(n);
             }
         }
@@ -2074,10 +2554,10 @@ impl FleetWorld {
         self.refresh_all_feeders();
         let now = self.now;
         for n in 0..self.cfg.nodes {
-            self.send_digests_from(n, now);
+            self.emit_link_up_digests(n, now);
         }
         self.report.whole_fleet_restarts += 1;
-        self.note(|| "whole fleet restarted keeping table.hint files".to_string());
+        self.note(|| format!("whole fleet restarted keeping {FLEET_HINTS_NAME} files"));
     }
 
     /// Temporarily stalls `node` for `duration`, buffering arriving messages
@@ -2117,22 +2597,21 @@ impl FleetWorld {
             self.report.asymmetric_cuts += 1;
             self.note(|| format!("link {from} -> {to} cut"));
         } else if !cut && was_cut {
-            // Link healed: clear digest rate limit and trigger link-up digest.
-            self.nodes[usize::from(to)]
-                .last_digest_answered
-                .remove(&from);
-            self.nodes[usize::from(from)]
-                .last_digest_answered
-                .remove(&to);
+            // Link healed: emit immediate link-up digests via PlacementGossip.
+            let now = self.now;
             if !self.nodes[usize::from(from)].down
                 && self.nodes[usize::from(from)].stalled_until.is_none()
             {
-                self.send_digest_to(from, to, self.now);
+                let out = self.nodes[usize::from(from)].gossip.on_link_up(to);
+                self.sync_gossip_stats(from);
+                self.send_gossip_outbound(from, vec![out], now);
             }
             if !self.nodes[usize::from(to)].down
                 && self.nodes[usize::from(to)].stalled_until.is_none()
             {
-                self.send_digest_to(to, from, self.now);
+                let out = self.nodes[usize::from(to)].gossip.on_link_up(from);
+                self.sync_gossip_stats(to);
+                self.send_gossip_outbound(to, vec![out], now);
             }
             self.note(|| format!("link {from} -> {to} healed"));
         }
@@ -2153,14 +2632,12 @@ impl FleetWorld {
         let was_part = self.net.partitioned();
         self.net.heal();
         if was_part {
-            for n in 0..self.cfg.nodes {
-                self.nodes[usize::from(n)].last_digest_answered.clear();
-            }
+            let now = self.now;
             for n in 0..self.cfg.nodes {
                 if !self.nodes[usize::from(n)].down
                     && self.nodes[usize::from(n)].stalled_until.is_none()
                 {
-                    self.send_digests_from(n, self.now);
+                    self.emit_link_up_digests(n, now);
                 }
             }
         }
@@ -2200,7 +2677,7 @@ impl FleetWorld {
             || self
                 .active_moves
                 .iter()
-                .any(|m| m.step.partition() == partition && m.step.to() == node)
+                .any(|m| m.task.partition() == partition && m.task.to_node() == Some(node))
             || read_tombstone_area(&self.nodes[usize::from(node)].disk, partition)
                 .is_some_and(|a| a.role == MemberRole::Learner)
         {
@@ -2343,11 +2820,25 @@ impl FleetWorld {
         self.send_consensus_wire_unchecked(from, to, t, message)
     }
 
-    fn send_gossip_wire(&mut self, from: u16, to: u16, t: Nanos, body: Body) -> bool {
+    fn sync_gossip_stats(&mut self, node_id: u16) {
+        let n = &mut self.nodes[usize::from(node_id)];
+        let cur = n.gossip.stats();
+        let prev = n.prev_gossip_stats;
+        self.report.gossip_pushes += cur.pushes_sent.saturating_sub(prev.pushes_sent);
+        self.report.gossip_digests += cur.digests_sent.saturating_sub(prev.digests_sent);
+        self.report.gossip_diffs += cur.diffs_sent.saturating_sub(prev.diffs_sent);
+        let cur_at_limit = cur
+            .entries_at_limit
+            .saturating_add(cur.entries_dropped_count_limit);
+        self.report.at_limit_seen += cur_at_limit.saturating_sub(n.prev_gossip_at_limit);
+        n.prev_gossip_at_limit = cur_at_limit;
+        n.prev_gossip_stats = cur;
+    }
+
+    fn send_gossip_message(&mut self, from: u16, to: u16, t: Nanos, msg: &Message) -> bool {
         if usize::from(to) >= self.nodes.len() || to == from || to == NO_NODE {
             return false;
         }
-        let msg = Message::in_epoch(FLEET_CLUSTER, 0, from, 0, 0, 0, body);
         self.encoded.clear();
         if msg
             .encode_at(LINK_PROTOCOL_VERSION, &mut self.encoded)
@@ -2355,22 +2846,41 @@ impl FleetWorld {
         {
             return false;
         }
-        let crc = crc32c(&self.encoded);
-        let mut framed = Vec::with_capacity(5 + self.encoded.len());
-        framed.push(GOSSIP_WIRE_MAGIC);
-        framed.extend_from_slice(&crc.to_le_bytes());
-        framed.extend_from_slice(&self.encoded);
         if self
             .rng
             .chance(self.gossip_corrupt.0, self.gossip_corrupt.1)
-            && framed.len() > 6
+            && !self.encoded.is_empty()
         {
-            let pos = 5 + (self.rng.below((framed.len() - 5) as u64) as usize);
-            framed[pos] ^= 1 << self.rng.below(8);
+            if self.rng.chance(1, 2) && self.encoded.len() > 2 {
+                let cut = self.rng.range(1, (self.encoded.len() - 1) as u64) as usize;
+                self.encoded.truncate(cut);
+            } else {
+                self.encoded[0] ^= 0x80;
+            }
         }
-        self.net
-            .send(t, from, to, LINK_PROTOCOL_VERSION, Bytes::from(framed));
+        let bytes = Bytes::copy_from_slice(&self.encoded);
+        self.net.send(t, from, to, LINK_PROTOCOL_VERSION, bytes);
         true
+    }
+
+    fn send_gossip_outbound(&mut self, from: u16, outbound: Vec<GossipOutbound>, t: Nanos) {
+        for item in outbound {
+            let _ = self.send_gossip_message(from, item.to, t, &item.message);
+        }
+    }
+
+    fn emit_link_up_digests(&mut self, node_id: u16, t: Nanos) {
+        let idx = usize::from(node_id);
+        if self.nodes[idx].down || self.nodes[idx].stalled_until.is_some() {
+            return;
+        }
+        let peers = self.gossip_peers_of(node_id);
+        let mut outbound = Vec::with_capacity(peers.len());
+        for peer in peers {
+            outbound.push(self.nodes[idx].gossip.on_link_up(peer));
+        }
+        self.sync_gossip_stats(node_id);
+        self.send_gossip_outbound(node_id, outbound, t);
     }
 
     /// Directly sends a raw consensus [`Message`] from `from` to `to` over the
@@ -2395,13 +2905,62 @@ impl FleetWorld {
     }
 
     fn receive_wire(&mut self, from: u16, to: u16, version: u16, bytes: &Bytes, t: Nanos) {
-        if bytes.first() == Some(&GOSSIP_WIRE_MAGIC) {
-            self.receive_gossip_wire(from, to, bytes, t);
-            return;
-        }
         let Ok(msg) = Message::decode_at(version, bytes) else {
+            self.report.gossip_crc_errors += 1;
+            self.mix(0xc4c0 ^ u64::from(to));
             return;
         };
+        if matches!(
+            msg.body,
+            Body::GossipPush { .. } | Body::GossipDigest { .. } | Body::GossipDiff { .. }
+        ) {
+            if msg.cluster_id != FLEET_CLUSTER || msg.from == to || msg.from == NO_NODE {
+                return;
+            }
+            if matches!(msg.body, Body::GossipDigest { .. })
+                && usize::from(msg.from) < self.nodes.len()
+                && self.node_partition_count(msg.from) == 0
+            {
+                self.nodes[usize::from(to)]
+                    .feed_subscribers
+                    .insert(msg.from);
+            }
+            let local_now = self.local(to, t);
+            let peers = self.gossip_peers_of(to);
+            let outcome = self.nodes[usize::from(to)]
+                .gossip
+                .handle_peer_message(&msg, local_now, &peers);
+            if matches!(outcome.rejected, Some(GossipDropReason::Malformed(_))) {
+                self.report.gossip_crc_errors += 1;
+                self.mix(0xc4c0 ^ u64::from(to));
+            }
+            self.sync_gossip_stats(to);
+            let idx = usize::from(to);
+            for &p in &outcome.adopted_partitions {
+                let before = self.nodes[idx].last_table_entry.get(&p).cloned();
+                if let Some(after) = self.nodes[idx]
+                    .gossip
+                    .table()
+                    .get(p)
+                    .map(|s| s.entry().clone())
+                {
+                    self.verify_table_transition(to, p, before.as_ref(), &after, false, false);
+                }
+            }
+            self.send_gossip_outbound(to, outcome.outbound, t);
+            let mut touched: BTreeSet<u32> = outcome.adopted_partitions.into_iter().collect();
+            touched.extend(
+                self.nodes[usize::from(to)]
+                    .gossip
+                    .offered_disagreement_partitions(),
+            );
+            for p in touched {
+                if self.nodes[usize::from(to)].partitions.contains_key(&p) {
+                    self.publish_own_entry(to, p, t);
+                }
+            }
+            return;
+        }
         if msg.cluster_id != FLEET_CLUSTER {
             return;
         }
@@ -2506,28 +3065,6 @@ impl FleetWorld {
         self.carry_out(to, p, t);
     }
 
-    fn receive_gossip_wire(&mut self, _from: u16, to: u16, bytes: &Bytes, t: Nanos) {
-        if bytes.len() < 6 {
-            self.report.gossip_crc_errors += 1;
-            return;
-        }
-        let expected_crc = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-        let payload = bytes.slice(5..);
-        if crc32c(&payload) != expected_crc {
-            self.report.gossip_crc_errors += 1;
-            self.mix(0xc4c0 ^ u64::from(to));
-            return;
-        }
-        let Ok(msg) = Message::decode_at(LINK_PROTOCOL_VERSION, &payload) else {
-            self.report.gossip_crc_errors += 1;
-            return;
-        };
-        if msg.cluster_id != FLEET_CLUSTER || msg.from == to || msg.from == NO_NODE {
-            return;
-        }
-        self.handle_gossip_message(msg.from, to, msg.body, t);
-    }
-
     // -----------------------------------------------------------------------
     // Disk stepping & Replica Output handling
     // -----------------------------------------------------------------------
@@ -2585,6 +3122,7 @@ impl FleetWorld {
             replica.disk_done(local_now, done, &mut self.out);
         }
         self.carry_out(node_id, partition, t);
+        self.publish_slot(node_id, partition);
         self.try_submit_hand_out(node_id, partition, t);
     }
 
@@ -2626,6 +3164,7 @@ impl FleetWorld {
                     }
                 }
                 Output::Committed { lsn } => {
+                    should_publish_slot = true;
                     self.mix((u64::from(partition) << 32) ^ (lsn.0 << 8) ^ u64::from(node_id));
                     self.on_committed(node_id, partition, lsn);
                 }
@@ -2716,6 +3255,22 @@ impl FleetWorld {
                     should_publish_slot = true;
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.record_committed_group_record(partition, node_id, &rec);
+                        if let Some(addr) = rec.members.address_of(node_id, AddressUse::Client)
+                            && let Some(new_gen) = parse_addr_gen(addr)
+                            && new_gen != self.nodes[idx].addr_gen
+                        {
+                            self.nodes[idx].addr_gen = new_gen;
+                            let other_parts: Vec<u32> =
+                                self.nodes[idx].partitions.keys().copied().collect();
+                            for op in other_parts {
+                                self.publish_slot(node_id, op);
+                            }
+                            self.note(|| {
+                                format!(
+                                    "node {node_id}: rotated listener addresses to gen {new_gen}"
+                                )
+                            });
+                        }
                     }
                     if role == MemberRole::Member {
                         self.nodes[idx].learners.remove(&partition);
@@ -2726,7 +3281,9 @@ impl FleetWorld {
                         format!("node {node_id} p={partition}: members epoch {epoch} role {role:?}")
                     });
                 }
-                Output::Proposed { .. } => {}
+                Output::Proposed { .. } => {
+                    should_publish_slot = true;
+                }
                 Output::HandOut { epoch, body } => {
                     let local_now = self.local(node_id, t);
                     let view = match self.nodes[idx].partitions.get(&partition) {
@@ -2748,9 +3305,26 @@ impl FleetWorld {
                         self.record_committed_group_record(partition, node_id, &rec);
                     }
                     self.nodes[idx].learners.remove(&partition);
+                    let mut held = self.nodes[idx].gossip.held_partitions().clone();
+                    held.remove(&partition);
+                    self.nodes[idx].gossip.set_held_partitions(held);
                     self.note(|| format!("node {node_id} p={partition}: retired at epoch {epoch}"));
                 }
-                Output::Installed { .. } => {}
+                Output::Installed { lsn } => {
+                    should_publish_slot = true;
+                    // Seed sink state from the installed counter snapshot while
+                    // leaving `view_applied_lsn` untouched so D380 detects
+                    // `base_lsn > view_applied_lsn + 1` and marks the view skipped.
+                    if let Some((snap_lsn, sum, idem)) =
+                        self.load_counter_snapshot(node_id, partition)
+                        && let Some(PartHost::Running { follower, .. }) =
+                            self.nodes[idx].partitions.get_mut(&partition)
+                    {
+                        follower.sink_applied_lsn = snap_lsn.max(lsn.0);
+                        follower.sink_counter_sum = sum;
+                        follower.sink_seen_idem = idem;
+                    }
+                }
             }
         }
         if self.out.is_empty() {
@@ -3035,7 +3609,7 @@ impl FleetWorld {
         let idx = usize::from(node_id);
         let mut snap = BTreeMap::new();
         for p in 0..self.cfg.partitions {
-            if let Some(slot) = self.nodes[idx].table.get(p) {
+            if let Some(slot) = self.nodes[idx].gossip.table().get(p) {
                 snap.insert(p, slot.entry().clone());
             }
         }
@@ -3123,7 +3697,11 @@ impl FleetWorld {
                 continue;
             }
             for p in 0..part_count {
-                let cur = self.nodes[idx].table.get(p).map(|s| s.entry().clone());
+                let cur = self.nodes[idx]
+                    .gossip
+                    .table()
+                    .get(p)
+                    .map(|s| s.entry().clone());
                 let prev = self.nodes[idx].last_table_entry.get(&p).cloned();
                 match (prev, cur) {
                     (Some(prev_e), Some(cur_e)) => {
@@ -3199,9 +3777,8 @@ impl FleetWorld {
     }
 
     fn own_entry_if_normal(&self, node_id: u16, partition: u32) -> Option<PlacementEntry> {
-        let host = self.nodes[usize::from(node_id)]
-            .partitions
-            .get(&partition)?;
+        let idx = usize::from(node_id);
+        let host = self.nodes[idx].partitions.get(&partition)?;
         let PartHost::Running { replica, .. } = host else {
             return None;
         };
@@ -3214,13 +3791,16 @@ impl FleetWorld {
             return None;
         }
         let leader = replica.leader()?;
-        Some(entry_from_record(
+        let own_addrs = cluster_addresses_at(node_id, self.nodes[idx].addr_gen);
+        record_to_placement_entry(
             partition,
-            0,
             replica.group_record(),
-            Some(replica.view()),
+            replica.view(),
             Some(leader),
-        ))
+            node_id,
+            &own_addrs,
+            |peer| Some(self.node_peer_addr(peer)),
+        )
     }
 
     fn publish_own_entry(&mut self, node_id: u16, partition: u32, t: Nanos) {
@@ -3228,54 +3808,19 @@ impl FleetWorld {
             return;
         };
         let idx = usize::from(node_id);
+        let peers = self.gossip_peers_of(node_id);
         let before = self.nodes[idx]
-            .table
+            .gossip
+            .table()
             .get(partition)
             .map(|s| s.entry().clone());
-        let merged = self.nodes[idx].table.write_own(own);
-        if let Ok(Merged::Adopted) = merged
-            && let Some(after) = self.nodes[idx]
-                .table
-                .get(partition)
-                .map(|s| s.entry().clone())
-        {
-            self.verify_table_transition(node_id, partition, before.as_ref(), &after, false, false);
-            self.push_entries_from(node_id, &[after], &[], None, t);
-        }
-        // Level trigger: if this node is primary and slot still disagrees, arm check.
-        self.maybe_start_correction_read(node_id, partition, t);
-    }
-
-    fn maybe_start_correction_read(&mut self, node_id: u16, partition: u32, t: Nanos) {
-        let idx = usize::from(node_id);
-        if self.nodes[idx].down || self.nodes[idx].stalled_until.is_some() {
-            return;
-        }
-        let Some(own) = self.own_entry_if_normal(node_id, partition) else {
-            return;
-        };
-        if !self.nodes[idx].table.disagrees(&own) {
-            return;
-        }
-        // Check AtLimit (u64::MAX cannot be passed; count defect and do nothing).
-        if self.nodes[idx]
-            .table
-            .get(partition)
-            .is_some_and(|s| s.entry().count() == u64::MAX)
-        {
-            self.report.at_limit_seen += 1;
-            return;
-        }
-
-        // Planted defect: raise count immediately without waiting for ReadReady.
-        if self.defect == Some(FleetDefect::TableOrderUnconfirmedCountRaise) {
-            let before = self.nodes[idx]
-                .table
-                .get(partition)
-                .map(|s| s.entry().clone());
-            if let Ok(Merged::Adopted) = self.nodes[idx].table.correct(own)
+        let res = self.nodes[idx].gossip.note_own_partition(own, &peers);
+        self.sync_gossip_stats(node_id);
+        if let Ok((merged, outbound)) = res {
+            if merged == Merged::Adopted
                 && let Some(after) = self.nodes[idx]
-                    .table
+                    .gossip
+                    .table()
                     .get(partition)
                     .map(|s| s.entry().clone())
             {
@@ -3287,7 +3832,62 @@ impl FleetWorld {
                     false,
                     false,
                 );
-                self.push_entries_from(node_id, &[after], &[], None, t);
+            }
+            self.send_gossip_outbound(node_id, outbound, t);
+        }
+        // Level trigger: if this node is primary and slot or offered entry still disagrees, arm check.
+        self.maybe_start_correction_read(node_id, partition, t);
+    }
+
+    fn maybe_start_correction_read(&mut self, node_id: u16, partition: u32, t: Nanos) {
+        let idx = usize::from(node_id);
+        if self.nodes[idx].down || self.nodes[idx].stalled_until.is_some() {
+            return;
+        }
+        let Some(own) = self.own_entry_if_normal(node_id, partition) else {
+            return;
+        };
+        let Some(target_hash) = self.nodes[idx].gossip.disagreement_hash(&own) else {
+            return;
+        };
+        // Check AtLimit (u64::MAX cannot be passed; count defect and do nothing).
+        if self.nodes[idx]
+            .gossip
+            .table()
+            .get(partition)
+            .is_some_and(|s| s.entry().count() == u64::MAX)
+        {
+            self.report.at_limit_seen += 1;
+            return;
+        }
+
+        // Planted defect: raise count immediately without waiting for ReadReady.
+        if self.defect == Some(FleetDefect::TableOrderUnconfirmedCountRaise) {
+            let peers = self.gossip_peers_of(node_id);
+            let before = self.nodes[idx]
+                .gossip
+                .table()
+                .get(partition)
+                .map(|s| s.entry().clone());
+            let res = self.nodes[idx].gossip.correct_own_partition(own, &peers);
+            self.sync_gossip_stats(node_id);
+            if let Ok((Merged::Adopted, outbound)) = res {
+                if let Some(after) = self.nodes[idx]
+                    .gossip
+                    .table()
+                    .get(partition)
+                    .map(|s| s.entry().clone())
+                {
+                    self.verify_table_transition(
+                        node_id,
+                        partition,
+                        before.as_ref(),
+                        &after,
+                        false,
+                        false,
+                    );
+                }
+                self.send_gossip_outbound(node_id, outbound, t);
             }
             return;
         }
@@ -3320,13 +3920,6 @@ impl FleetWorld {
         if !is_primary || !can_start {
             return;
         }
-        let Some(target_hash) = self.nodes[idx]
-            .table
-            .get(partition)
-            .map(|s| s.entry().hash())
-        else {
-            return;
-        };
         let po = &self.partitions[partition as usize];
         let deposed_at_start = po.active_record.epoch > epoch
             || po
@@ -3415,31 +4008,28 @@ impl FleetWorld {
             );
             return;
         }
-        // Only correct the exact disagreeing entry that armed this read; if a
-        // newer entry already replaced the slot in the meantime, do not raise
-        // count over it using an earlier read barrier.
-        if !self.nodes[idx]
-            .table
-            .get(partition)
-            .is_some_and(|s| s.entry().hash() == c.target_hash)
-        {
-            return;
-        }
-
         let Some(own) = self.own_entry_if_normal(node_id, partition) else {
             return;
         };
-        if !self.nodes[idx].table.disagrees(&own) {
+        // Only correct the exact disagreeing entry that armed this read; if a
+        // newer entry already replaced the slot/offer in the meantime, do not
+        // raise count over it using an earlier read barrier.
+        if self.nodes[idx].gossip.disagreement_hash(&own) != Some(c.target_hash) {
             return;
         }
+        let peers = self.gossip_peers_of(node_id);
         let before = self.nodes[idx]
-            .table
+            .gossip
+            .table()
             .get(partition)
             .map(|s| s.entry().clone());
-        match self.nodes[idx].table.correct(own) {
-            Ok(Merged::Adopted) => {
+        let res = self.nodes[idx].gossip.correct_own_partition(own, &peers);
+        self.sync_gossip_stats(node_id);
+        match res {
+            Ok((Merged::Adopted, outbound)) => {
                 if let Some(after) = self.nodes[idx]
-                    .table
+                    .gossip
+                    .table()
                     .get(partition)
                     .map(|s| s.entry().clone())
                 {
@@ -3461,10 +4051,10 @@ impl FleetWorld {
                             after.count()
                         )
                     });
-                    self.push_entries_from(node_id, &[after], &[], None, t);
                 }
+                self.send_gossip_outbound(node_id, outbound, t);
             }
-            Ok(Merged::AtLimit) => {
+            Ok((Merged::AtLimit, _)) => {
                 self.report.at_limit_seen += 1;
             }
             _ => {}
@@ -3473,48 +4063,43 @@ impl FleetWorld {
 
     fn refresh_feeders_single(&mut self, node_id: u16) {
         let idx = usize::from(node_id);
-        let holds_any = self.nodes[idx]
-            .partitions
-            .values()
-            .any(|h| matches!(h, PartHost::Running { .. }));
-        // Remove previous feeder subscriptions made by `node_id`.
-        let old = std::mem::take(&mut self.nodes[idx].feeder_peers);
-        for f in old {
-            if usize::from(f) < self.nodes.len() {
-                self.nodes[usize::from(f)].feed_subscribers.remove(&node_id);
-            }
+        let holds_any = !self.nodes[idx].gossip.held_partitions().is_empty();
+        // Remove previous feeder subscription made by `node_id`.
+        if let Some(old) = self.nodes[idx].feeder_peer.take()
+            && usize::from(old) < self.nodes.len()
+        {
+            self.nodes[usize::from(old)]
+                .feed_subscribers
+                .remove(&node_id);
         }
         if holds_any {
             return;
         }
-        // Empty node: pick up to 2 deterministic non-empty feeder peers.
+        // Empty node: pick one deterministic feeder peer via PlacementGossip.
         let mut candidates: Vec<u16> = (0..self.cfg.nodes)
             .filter(|&other| {
                 other != node_id
-                    && self.nodes[usize::from(other)]
-                        .partitions
-                        .values()
-                        .any(|h| matches!(h, PartHost::Running { .. }))
+                    && !self.nodes[usize::from(other)]
+                        .gossip
+                        .held_partitions()
+                        .is_empty()
             })
             .collect();
         if candidates.is_empty() {
             candidates = (0..self.cfg.nodes).filter(|&o| o != node_id).collect();
         }
-        candidates.truncate(2);
-        for &f in &candidates {
-            self.nodes[usize::from(f)].feed_subscribers.insert(node_id);
+        if let Some(feeder) = self.nodes[idx].gossip.pick_feeder(&candidates) {
+            self.nodes[usize::from(feeder)]
+                .feed_subscribers
+                .insert(node_id);
+            self.nodes[idx].feeder_peer = Some(feeder);
         }
-        self.nodes[idx].feeder_peers = candidates;
     }
 
     fn refresh_feeders_for(&mut self, node_id: u16) {
         self.refresh_feeders_single(node_id);
         let idx = usize::from(node_id);
-        let holds_any = self.nodes[idx]
-            .partitions
-            .values()
-            .any(|h| matches!(h, PartHost::Running { .. }));
-        if !holds_any {
+        if self.nodes[idx].gossip.held_partitions().is_empty() {
             // Re-wire any empty nodes that were subscribed to `node_id` now
             // that `node_id` holds zero partitions itself.
             let displaced: Vec<u16> = std::mem::take(&mut self.nodes[idx].feed_subscribers)
@@ -3543,7 +4128,7 @@ impl FleetWorld {
                         peers.insert(m.node);
                     }
                 }
-                if let Some(slot) = self.nodes[idx].table.get(p) {
+                if let Some(slot) = self.nodes[idx].gossip.table().get(p) {
                     for m in slot.entry().members() {
                         if m.node() != node_id && usize::from(m.node()) < self.nodes.len() {
                             peers.insert(m.node());
@@ -3554,21 +4139,25 @@ impl FleetWorld {
         }
         // 2. Active learners on this node or targeting partitions held by this node.
         for m in &self.active_moves {
-            let p = m.step.partition();
+            let p = m.task.partition();
             if self.nodes[idx].partitions.contains_key(&p) {
-                if m.step.to() != node_id {
-                    peers.insert(m.step.to());
+                if let Some(to) = m.task.to_node()
+                    && to != node_id
+                {
+                    peers.insert(to);
                 }
-                if m.step.from() != node_id {
-                    peers.insert(m.step.from());
+                if let Some(from) = m.task.source_node()
+                    && from != node_id
+                {
+                    peers.insert(from);
                 }
             }
         }
-        // 3. Feeder links (for empty nodes) and feed subscribers (empty nodes fed by us).
-        for &f in &self.nodes[idx].feeder_peers {
-            if f != node_id {
-                peers.insert(f);
-            }
+        // 3. Single feeder link (for empty nodes) and feed subscribers (empty nodes fed by us).
+        if let Some(f) = self.nodes[idx].feeder_peer
+            && f != node_id
+        {
+            peers.insert(f);
         }
         for &s in &self.nodes[idx].feed_subscribers {
             if s != node_id {
@@ -3578,201 +4167,14 @@ impl FleetWorld {
         peers.into_iter().collect()
     }
 
-    fn push_entries_from(
-        &mut self,
-        from: u16,
-        entries: &[PlacementEntry],
-        nodes: &[NodeEntry],
-        exclude: Option<u16>,
-        t: Nanos,
-    ) {
-        if entries.is_empty() && nodes.is_empty() {
-            return;
-        }
-        let payload = encode_entries_push(entries, nodes);
-        let peers = self.gossip_peers_of(from);
-        for peer in peers {
-            if exclude == Some(peer) {
-                continue;
-            }
-            if self.send_gossip_wire(
-                from,
-                peer,
-                t,
-                Body::GossipPush {
-                    payload: payload.clone(),
-                },
-            ) {
-                self.report.gossip_pushes += 1;
-            }
-        }
-    }
-
-    fn send_digest_to(&mut self, from: u16, to: u16, t: Nanos) {
-        if from == to || self.nodes[usize::from(from)].down {
-            return;
-        }
-        let resume = self.nodes[usize::from(from)]
-            .digest_resume
-            .get(&to)
-            .copied()
-            .unwrap_or(0);
-        let digest = self.nodes[usize::from(from)].table.digest(resume);
-        let bytes = Bytes::from(digest.encode());
-        if self.send_gossip_wire(
-            from,
-            to,
-            t,
-            Body::GossipDigest {
-                partitions: self.cfg.partitions,
-                digest: bytes,
-            },
-        ) {
-            self.report.gossip_digests += 1;
-        }
-    }
-
-    fn send_digests_from(&mut self, from: u16, t: Nanos) {
-        let peers = self.gossip_peers_of(from);
-        for peer in peers {
-            self.send_digest_to(from, peer, t);
-        }
-    }
-
-    fn handle_gossip_message(&mut self, from: u16, to: u16, body: Body, t: Nanos) {
-        let idx = usize::from(to);
-        match body {
-            Body::GossipPush { payload } => {
-                let Ok(batch) = Entries::decode(&payload) else {
-                    return;
-                };
-                self.apply_gossip_entries(from, to, &batch, true, t);
-            }
-            Body::GossipDigest { partitions, digest } => {
-                if partitions != self.cfg.partitions {
-                    return;
-                }
-                // If an empty node digests us, register it as a feed subscriber
-                // so future pushes reach it immediately.
-                if self.node_partition_count(from) == 0 {
-                    self.nodes[idx].feed_subscribers.insert(from);
-                }
-                // Rate limit: at most 1 answer per peer per table_interval.
-                if let Some(&last) = self.nodes[idx].last_digest_answered.get(&from)
-                    && t < last.saturating_add(self.cfg.table_interval)
-                {
-                    return;
-                }
-                let Ok(d) = Digest::decode(&digest, partitions) else {
-                    return;
-                };
-                let ans = self.nodes[idx].table.answer(&d);
-                let encoded = ans.encode();
-                if encoded.len() > answer_limit(partitions) {
-                    return;
-                }
-                self.nodes[idx].last_digest_answered.insert(from, t);
-                if (!ans.entries().is_empty() || !ans.nodes().is_empty() || !ans.spans().is_empty())
-                    && self.send_gossip_wire(
-                        to,
-                        from,
-                        t,
-                        Body::GossipDiff {
-                            payload: Bytes::from(encoded),
-                        },
-                    )
-                {
-                    self.report.gossip_diffs += 1;
-                }
-            }
-            Body::GossipDiff { payload } => {
-                if payload.len() > answer_limit(self.cfg.partitions) {
-                    return;
-                }
-                let Ok(diff) = Entries::decode(&payload) else {
-                    return;
-                };
-                // Update resume cursor if this diff was cut.
-                if let Some(cut) = diff.cut() {
-                    self.nodes[idx].digest_resume.insert(from, cut);
-                } else if !diff.spans().is_empty() {
-                    self.nodes[idx].digest_resume.insert(from, 0);
-                }
-                self.apply_gossip_entries(from, to, &diff, true, t);
-                // If the diff carries differing spans (answer to our digest),
-                // send back any higher entries we hold in those spans.
-                if !diff.spans().is_empty() {
-                    let back = self.nodes[idx].table.back(&diff);
-                    if !back.entries().is_empty() || !back.nodes().is_empty() {
-                        let back_bytes = back.encode();
-                        if back_bytes.len() <= answer_limit(self.cfg.partitions)
-                            && self.send_gossip_wire(
-                                to,
-                                from,
-                                t,
-                                Body::GossipDiff {
-                                    payload: Bytes::from(back_bytes),
-                                },
-                            )
-                        {
-                            self.report.gossip_diffs += 1;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn apply_gossip_entries(&mut self, from: u16, to: u16, batch: &Entries, relay: bool, t: Nanos) {
-        let idx = usize::from(to);
-        let mut adopted_entries = Vec::new();
-        let mut adopted_nodes = Vec::new();
-        let mut touched_parts = Vec::new();
-
-        for e in batch.entries() {
-            let p = e.partition();
-            if p >= self.cfg.partitions {
-                continue;
-            }
-            if e.count() == u64::MAX {
-                self.report.at_limit_seen += 1;
-            }
-            let before = self.nodes[idx].table.get(p).map(|s| s.entry().clone());
-            if let Ok(Merged::Adopted) = self.nodes[idx].table.merge(e.clone(), Source::Sent)
-                && let Some(after) = self.nodes[idx].table.get(p).map(|s| s.entry().clone())
-            {
-                self.verify_table_transition(to, p, before.as_ref(), &after, false, false);
-                adopted_entries.push(after);
-                touched_parts.push(p);
-            }
-        }
-        for ne in batch.nodes() {
-            if self.nodes[idx].table.merge_node(ne.clone(), Source::Sent) == Merged::Adopted {
-                adopted_nodes.push(ne.clone());
-            }
-        }
-        if relay && (!adopted_entries.is_empty() || !adopted_nodes.is_empty()) {
-            self.push_entries_from(to, &adopted_entries, &adopted_nodes, Some(from), t);
-        }
-        for p in touched_parts {
-            if self.nodes[idx].partitions.contains_key(&p) {
-                // Holder adopts raised count if its own (epoch, view) is >= slot,
-                // and primary arms read-confirmed correction if slot disagrees.
-                self.publish_own_entry(to, p, t);
-            }
-        }
-    }
-
     fn tick_node_gossip(&mut self, node_id: u16, t: Nanos) {
         let idx = usize::from(node_id);
         if self.nodes[idx].down || self.nodes[idx].stalled_until.is_some() {
             return;
         }
-        // Periodic digest + node heartbeat mark + level-triggered correction re-check.
-        if t >= self.nodes[idx].next_digest_at {
-            self.nodes[idx].next_digest_at = t.saturating_add(self.cfg.table_interval);
-            // Refresh node mark (counter + unheard peers).
+        // Periodic digest (one peer round-robin) + node heartbeat mark + level-triggered correction re-check.
+        if t >= self.nodes[idx].next_gossip_tick_at {
+            self.nodes[idx].next_gossip_tick_at = t.saturating_add(self.cfg.table_interval);
             let peers = self.gossip_peers_of(node_id);
             let unheard: Vec<u16> = peers
                 .iter()
@@ -3782,14 +4184,20 @@ impl FleetWorld {
                 })
                 .collect();
             self.nodes[idx].node_counter += 1;
+            let offered = self.nodes[idx].gossip.own_version_offered();
             let prev_unheard = self.nodes[idx]
-                .table
+                .gossip
+                .table()
                 .node(node_id)
                 .map(|s| s.entry().unheard().to_vec())
                 .unwrap_or_default();
-            if prev_unheard != unheard {
-                self.nodes[idx].node_version += 1;
+            if self.nodes[idx].node_version <= offered {
+                self.nodes[idx].node_version = offered.saturating_add(1);
             }
+            if prev_unheard != unheard {
+                self.nodes[idx].node_version = self.nodes[idx].node_version.saturating_add(1);
+            }
+            let mut outbound = Vec::new();
             if let Ok(ne) = NodeEntry::new(
                 node_id,
                 self.nodes[idx].node_version,
@@ -3798,26 +4206,27 @@ impl FleetWorld {
                 true,
                 unheard,
             ) {
-                let _ = self.nodes[idx].table.merge_node(ne, Source::Own);
+                let (_, note_out) = self.nodes[idx].gossip.note_own_node(ne, true, &peers);
+                outbound.extend(note_out);
             }
-            self.send_digests_from(node_id, t);
+            if let Some(digest_out) = self.nodes[idx].gossip.next_digest_peer(&peers) {
+                outbound.push(digest_out);
+            }
+            self.sync_gossip_stats(node_id);
+            self.send_gossip_outbound(node_id, outbound, t);
 
             // Re-evaluate primary correction check for every held partition
-            // whose slot still disagrees.
+            // whose slot or offered disagreement still disagrees.
             let held_parts: Vec<u32> = self.nodes[idx].partitions.keys().copied().collect();
             for p in held_parts {
                 self.publish_own_entry(node_id, p, t);
                 self.maybe_start_correction_read(node_id, p, t);
             }
         }
-        // Throttled table.hint flush.
-        if self.nodes[idx].table.version() > self.nodes[idx].last_hint_version
-            && t >= self.nodes[idx]
-                .last_hint_flush
-                .saturating_add(self.cfg.table_interval.saturating_mul(3))
-        {
-            self.flush_hints(node_id);
-        }
+        // Throttled fleet.hints flush via PlacementGossip.
+        let meta_dir = self.nodes[idx].disk.dir(NODE_META_DIR);
+        let _ = self.nodes[idx].gossip.flush_hints(&*meta_dir, t);
+        self.sync_gossip_stats(node_id);
     }
 
     // -----------------------------------------------------------------------
@@ -3829,13 +4238,13 @@ impl FleetWorld {
         let cur_max_count = self
             .nodes
             .iter()
-            .filter_map(|n| n.table.get(partition).map(|s| s.entry().count()))
+            .filter_map(|n| n.gossip.table().get(partition).map(|s| s.entry().count()))
             .max()
             .unwrap_or(0);
         let cur_best = self
             .nodes
             .iter()
-            .filter_map(|n| n.table.get(partition).map(|s| s.entry().clone()))
+            .filter_map(|n| n.gossip.table().get(partition).map(|s| s.entry().clone()))
             .max();
         let bogus_members = || -> Vec<PlacementMember> {
             // Pick members differing from active (rotate node numbers).
@@ -3844,10 +4253,14 @@ impl FleetWorld {
             let want = active.members.len().min(usize::from(total));
             let mut candidate = (active.members.node(0) + 1) % total;
             while list.len() < want {
+                let addr_gen = self.nodes[usize::from(candidate)].addr_gen;
                 let addrs = vec![
-                    PlacementAddress::new(USE_PEER, &peer_addr(candidate)).expect("addr"),
-                    PlacementAddress::new(USE_CLIENT, &client_addr(candidate)).expect("addr"),
-                    PlacementAddress::new(USE_ADMIN, &admin_addr(candidate)).expect("addr"),
+                    PlacementAddress::new(USE_PEER, &peer_addr_at(candidate, addr_gen))
+                        .expect("addr"),
+                    PlacementAddress::new(USE_CLIENT, &client_addr_at(candidate, addr_gen))
+                        .expect("addr"),
+                    PlacementAddress::new(USE_ADMIN, &admin_addr_at(candidate, addr_gen))
+                        .expect("addr"),
                 ];
                 list.push(
                     PlacementMember::new(candidate, 9_999 + u64::from(candidate), addrs)
@@ -3970,10 +4383,20 @@ impl FleetWorld {
             return false;
         }
         let p = entry.partition();
-        let before = self.nodes[idx].table.get(p).map(|s| s.entry().clone());
-        let Ok(Merged::Adopted) = self.nodes[idx].table.merge(entry.clone(), Source::Sent) else {
+        let peers = self.gossip_peers_of(node);
+        let before = self.nodes[idx]
+            .gossip
+            .table()
+            .get(p)
+            .map(|s| s.entry().clone());
+        let Ok((Merged::Adopted, outbound)) = self.nodes[idx]
+            .gossip
+            .sim_plant_entry(entry.clone(), &peers)
+        else {
+            self.sync_gossip_stats(node);
             return false;
         };
+        self.sync_gossip_stats(node);
         let hash = entry.hash();
         let count = entry.count();
         self.planted_hashes.insert(hash);
@@ -4008,7 +4431,7 @@ impl FleetWorld {
             )
         });
         let now = self.now;
-        self.push_entries_from(node, &[entry], &[], None, now);
+        self.send_gossip_outbound(node, outbound, now);
         if self.nodes[idx].partitions.contains_key(&p) {
             self.maybe_start_correction_read(node, p, now);
         }
@@ -4016,7 +4439,7 @@ impl FleetWorld {
     }
 
     /// Writes a planted wrong placement entry directly into `node`'s persisted
-    /// `table.hint` file on disk without pushing it over the network yet, so
+    /// `fleet.hints` file on disk without pushing it over the network yet, so
     /// a subsequent whole-fleet restart loads the poisoned hint file.
     pub fn plant_wrong_entry_in_hint_only(
         &mut self,
@@ -4026,13 +4449,12 @@ impl FleetWorld {
     ) -> Option<PlacementEntry> {
         let entry = self.build_wrong_entry(partition, kind)?;
         let idx = usize::from(node);
-        let mut copy = self.nodes[idx].table.clone();
+        let mut copy = self.nodes[idx].gossip.table().clone();
         if !matches!(copy.merge(entry.clone(), Source::Hint), Ok(Merged::Adopted)) {
             return None;
         }
-        save_table_hint_to_disk(&self.nodes[idx].disk, FLEET_CLUSTER, &copy).ok()?;
-        self.nodes[idx].last_hint_version = self.nodes[idx].table.version();
-        self.nodes[idx].last_hint_flush = self.now;
+        let meta_dir = self.nodes[idx].disk.dir(NODE_META_DIR);
+        save_fleet_hints(&*meta_dir, FLEET_CLUSTER, &copy).ok()?;
         let hash = entry.hash();
         let count = entry.count();
         self.planted_hashes.insert(hash);
@@ -4061,7 +4483,7 @@ impl FleetWorld {
         self.report.wrong_entries_planted += 1;
         self.note(|| {
             format!(
-                "planted wrong entry in table.hint on node {node} for p={partition} (count={}, epoch={})",
+                "planted wrong entry in {FLEET_HINTS_NAME} on node {node} for p={partition} (count={}, epoch={})",
                 entry.count(),
                 entry.epoch()
             )
@@ -4095,7 +4517,7 @@ impl FleetWorld {
             let mut first_bytes: Option<&[u8]> = None;
             let mut all_healed = true;
             for n in &self.nodes {
-                let Some(slot) = n.table.get(p) else {
+                let Some(slot) = n.gossip.table().get(p) else {
                     all_healed = false;
                     break;
                 };
@@ -4169,54 +4591,302 @@ impl FleetWorld {
     // Simulated operator: MoveStep, join, plan, preferred_leaders, forget
     // -----------------------------------------------------------------------
 
-    fn sharing_graph_components(&self, override_part: Option<(u32, u16, u16)>) -> usize {
-        let mut adj: BTreeMap<u16, BTreeSet<u16>> = BTreeMap::new();
-        for po in &self.partitions {
-            let mut members: Vec<u16> = po.active_record.members.iter().map(|m| m.node).collect();
-            if let Some((op_p, from, to)) = override_part
-                && po.id == op_p
-            {
-                for m in &mut members {
-                    if *m == from {
-                        *m = to;
+    fn load_counter_snapshot(
+        &self,
+        node_id: u16,
+        partition: u32,
+    ) -> Option<(u64, u64, BTreeSet<u64>)> {
+        let dir = self.nodes[usize::from(node_id)]
+            .disk
+            .dir(&part_snap_dir(partition));
+        let mut snap_store = FileSnapshotStore::new(dir).ok()?;
+        let (_lsn, bytes) = zr_core::SnapshotStore::latest(&mut snap_store).ok()??;
+        decode_counter_snap(&bytes)
+    }
+
+    fn replay_local_counter_upto(
+        &self,
+        node_id: u16,
+        partition: u32,
+        max_lsn: u64,
+    ) -> Option<(u64, u64, BTreeSet<u64>)> {
+        let idx = usize::from(node_id);
+        let (base, batches) = match self.nodes[idx].partitions.get(&partition) {
+            Some(PartHost::Running { replica, .. }) => {
+                let b_list: Vec<(u64, u64, bool)> = replica
+                    .batches()
+                    .filter(|b| b.first.0 > replica.base().0 && b.last.0 <= max_lsn)
+                    .map(|b| (b.first.0, b.last.0, b.intact))
+                    .collect();
+                (replica.base().0, b_list)
+            }
+            _ => return None,
+        };
+        let (mut covered, mut sum, mut idem) = if base > 0 {
+            let (s_lsn, s_sum, s_idem) = self.load_counter_snapshot(node_id, partition)?;
+            (s_lsn.max(base), s_sum, s_idem)
+        } else {
+            (0, 0, BTreeSet::new())
+        };
+        let log_dir = part_log_dir(partition);
+        let mut last_lsn = covered;
+        for (first, last, intact) in batches {
+            if !intact || first > last_lsn.saturating_add(1) {
+                break;
+            }
+            let file_bytes = self.nodes[idx]
+                .disk
+                .undisturbed(|| self.nodes[idx].disk.read_file(&log_dir, &batch_file(first)));
+            let Some(frame_bytes) = file_bytes
+                .as_deref()
+                .and_then(|bytes| bytes.get(BATCH_AT as usize..))
+            else {
+                break;
+            };
+            let Ok((_hdr, mark)) = check_replica_batch_mark(frame_bytes) else {
+                break;
+            };
+            if mark == BatchMark::Plain {
+                for rec in batch_records(frame_bytes) {
+                    if let Some((k, delta)) = decode_counter_payload(rec)
+                        && idem.insert(k)
+                    {
+                        sum = sum.saturating_add(delta);
                     }
                 }
             }
-            for &a in &members {
-                adj.entry(a).or_default();
-                for &b in &members {
-                    if a != b {
-                        adj.entry(a).or_default().insert(b);
+            last_lsn = last;
+            covered = last;
+        }
+        if covered == 0 {
+            return None;
+        }
+        Some((covered, sum, idem))
+    }
+
+    /// Saves a durable counter snapshot on `node` for `partition` and releases
+    /// committed log batches up to that snapshot via `Replica::release`,
+    /// advancing `replica.base()` to exercise D380 skipped-view detection and
+    /// `AdminCommand::RebuildView`.
+    pub fn compact_partition_log(&mut self, node: u16, partition: u32) -> bool {
+        let idx = usize::from(node);
+        if idx >= self.nodes.len() || self.nodes[idx].down || partition >= self.cfg.partitions {
+            return false;
+        }
+        let (old_base, target) = match self.nodes[idx].partitions.get(&partition) {
+            Some(PartHost::Running { replica, .. }) => (
+                replica.base().0,
+                replica.readable().0.min(replica.commit().0),
+            ),
+            _ => return false,
+        };
+        if target <= old_base {
+            return false;
+        }
+        let Some((snap_lsn, sum, idem)) = self.replay_local_counter_upto(node, partition, target)
+        else {
+            return false;
+        };
+        if snap_lsn <= old_base {
+            return false;
+        }
+        let payload = encode_counter_snap(snap_lsn, sum, &idem);
+        let snap_dir = self.nodes[idx].disk.dir(&part_snap_dir(partition));
+        let Ok(mut snap_store) = FileSnapshotStore::new(snap_dir) else {
+            return false;
+        };
+        if snap_store.save(Lsn(snap_lsn), &payload).is_err() {
+            return false;
+        }
+        let now = self.now;
+        let local_now = self.local(node, now);
+        self.out.clear();
+        let new_base = match self.nodes[idx].partitions.get_mut(&partition) {
+            Some(PartHost::Running { replica, .. }) => {
+                replica.set_wall(local_now / MS);
+                replica.snapshot_saved(Lsn(snap_lsn));
+                replica.release(local_now, Lsn(snap_lsn), &mut self.out);
+                replica.base().0
+            }
+            _ => return false,
+        };
+        self.carry_out(node, partition, now);
+        self.publish_slot(node, partition);
+        new_base > old_base
+    }
+
+    fn step_follower(&mut self, node_id: u16, partition: u32) {
+        let idx = usize::from(node_id);
+        let (base_lsn, commit_lsn, is_healing, batches, view_state, sink_state) =
+            match self.nodes[idx].partitions.get(&partition) {
+                Some(PartHost::Running {
+                    replica, follower, ..
+                }) => {
+                    let b_list: Vec<(u64, u64, bool)> = replica
+                        .batches()
+                        .filter(|b| b.last.0 <= replica.commit().0)
+                        .map(|b| (b.first.0, b.last.0, b.intact))
+                        .collect();
+                    (
+                        replica.base().0,
+                        replica.commit().0,
+                        replica.is_healing(),
+                        b_list,
+                        (
+                            follower.view_applied_lsn,
+                            follower.view_skipped,
+                            follower.views_live,
+                        ),
+                        (follower.sink_applied_lsn, follower.sinks_live),
+                    )
+                }
+                _ => return,
+            };
+        let log_dir = part_log_dir(partition);
+        let (mut view_applied, mut view_skipped, prev_views_live) = view_state;
+        let (mut sink_applied, prev_sinks_live) = sink_state;
+        let mut view_updates: Vec<(u64, u64)> = Vec::new();
+        let mut sink_updates: Vec<(u64, u64)> = Vec::new();
+
+        // Advance view asynchronously (bounded batches per tick), marking
+        // `view_skipped` under D380 whenever `base_lsn > view_applied + 1`.
+        if !view_skipped {
+            if base_lsn > view_applied.saturating_add(1) {
+                view_skipped = true;
+            } else {
+                let mut applied_now = 0usize;
+                for &(first, last, intact) in &batches {
+                    if last <= view_applied {
+                        continue;
                     }
+                    if !intact || first > view_applied.saturating_add(1) {
+                        break;
+                    }
+                    if applied_now >= FOLLOWER_BATCHES_PER_TICK {
+                        break;
+                    }
+                    let file_bytes = self.nodes[idx].disk.undisturbed(|| {
+                        self.nodes[idx].disk.read_file(&log_dir, &batch_file(first))
+                    });
+                    let Some(frame_bytes) = file_bytes
+                        .as_deref()
+                        .and_then(|bytes| bytes.get(BATCH_AT as usize..))
+                    else {
+                        break;
+                    };
+                    let Ok((_hdr, mark)) = check_replica_batch_mark(frame_bytes) else {
+                        break;
+                    };
+                    if mark == BatchMark::Plain {
+                        for rec in batch_records(frame_bytes) {
+                            if let Some((idem, delta)) = decode_counter_payload(rec) {
+                                view_updates.push((idem, delta));
+                            }
+                        }
+                    }
+                    view_applied = last;
+                    applied_now += 1;
                 }
             }
         }
-        let mut seen = BTreeSet::new();
-        let mut comps = 0usize;
-        for &start in adj.keys() {
-            if !seen.insert(start) {
-                continue;
-            }
-            comps += 1;
-            let mut q = VecDeque::new();
-            q.push_back(start);
-            while let Some(u) = q.pop_front() {
-                if let Some(neighbors) = adj.get(&u) {
-                    for &v in neighbors {
-                        if seen.insert(v) {
-                            q.push_back(v);
+
+        // Advance sink asynchronously; if compaction moved `base_lsn` ahead of
+        // `sink_applied + 1`, load the durable counter snapshot written prior to
+        // log release.
+        let mut sink_snap: Option<(u64, u64, BTreeSet<u64>)> = None;
+        if base_lsn > sink_applied.saturating_add(1)
+            && let Some((snap_lsn, sum, idem)) = self.load_counter_snapshot(node_id, partition)
+        {
+            sink_applied = snap_lsn;
+            sink_snap = Some((snap_lsn, sum, idem));
+        }
+        if base_lsn <= sink_applied.saturating_add(1) {
+            let mut applied_now = 0usize;
+            for &(first, last, intact) in &batches {
+                if last <= sink_applied {
+                    continue;
+                }
+                if !intact || first > sink_applied.saturating_add(1) {
+                    break;
+                }
+                if applied_now >= FOLLOWER_BATCHES_PER_TICK {
+                    break;
+                }
+                let file_bytes = self.nodes[idx]
+                    .disk
+                    .undisturbed(|| self.nodes[idx].disk.read_file(&log_dir, &batch_file(first)));
+                let Some(frame_bytes) = file_bytes
+                    .as_deref()
+                    .and_then(|bytes| bytes.get(BATCH_AT as usize..))
+                else {
+                    break;
+                };
+                let Ok((_hdr, mark)) = check_replica_batch_mark(frame_bytes) else {
+                    break;
+                };
+                if mark == BatchMark::Plain {
+                    for rec in batch_records(frame_bytes) {
+                        if let Some((idem, delta)) = decode_counter_payload(rec) {
+                            sink_updates.push((idem, delta));
                         }
                     }
                 }
+                sink_applied = last;
+                applied_now += 1;
             }
         }
-        comps
+
+        let new_views_live = !is_healing && !view_skipped && view_applied >= commit_lsn;
+        let new_sinks_live = !is_healing && sink_applied >= commit_lsn;
+        let changed = view_skipped != view_state.1
+            || view_applied != view_state.0
+            || sink_applied != sink_state.0
+            || new_views_live != prev_views_live
+            || new_sinks_live != prev_sinks_live
+            || sink_snap.is_some();
+
+        if let Some(PartHost::Running { follower, .. }) =
+            self.nodes[idx].partitions.get_mut(&partition)
+        {
+            follower.view_skipped = view_skipped;
+            if !view_skipped {
+                for (idem, delta) in view_updates {
+                    if follower.view_seen_idem.insert(idem) {
+                        follower.view_counter_sum = follower.view_counter_sum.saturating_add(delta);
+                    }
+                }
+                follower.view_applied_lsn = view_applied;
+            }
+            if let Some((snap_lsn, sum, idem)) = sink_snap {
+                follower.sink_applied_lsn = snap_lsn;
+                follower.sink_counter_sum = sum;
+                follower.sink_seen_idem = idem;
+            }
+            for (idem, delta) in sink_updates {
+                if follower.sink_seen_idem.insert(idem) {
+                    follower.sink_counter_sum = follower.sink_counter_sum.saturating_add(delta);
+                }
+            }
+            follower.sink_applied_lsn = sink_applied;
+            follower.views_live = new_views_live;
+            follower.sinks_live = new_sinks_live;
+        }
+        if changed {
+            self.publish_slot(node_id, partition);
+        }
+    }
+
+    fn lists_from_fleet_table(&self) -> Option<Lists> {
+        let ref_node = self
+            .nodes
+            .iter()
+            .find(|n| !n.down && n.stalled_until.is_none())?;
+        Some(Lists::from_table(ref_node.gossip.table()))
     }
 
     fn would_cut_sharing_graph(&self, partition: u32, from: u16, to: u16) -> bool {
-        let before = self.sharing_graph_components(None);
-        let after = self.sharing_graph_components(Some((partition, from, to)));
-        after > before
+        self.lists_from_fleet_table()
+            .is_some_and(|lists| move_cuts_sharing_graph(&lists, partition, from, to))
     }
 
     fn join_learner_for_move(
@@ -4362,6 +5032,7 @@ impl FleetWorld {
             PartHost::Running {
                 replica: Box::new(replica),
                 store: Box::new(store),
+                follower: PartitionFollowerSim::default(),
                 stint,
                 last_durable_epoch: Some(area.record.epoch),
                 pending_hand_out: None,
@@ -4491,6 +5162,16 @@ impl FleetWorld {
         target: u16,
         expected_record: Option<(NodeId, u64)>,
     ) -> bool {
+        self.drop_learner_checked(partition, target, None, expected_record)
+    }
+
+    fn drop_learner_checked(
+        &mut self,
+        partition: u32,
+        target: u16,
+        expected_stint_opt: Option<u64>,
+        expected_record: Option<(NodeId, u64)>,
+    ) -> bool {
         let idx = usize::from(target);
         if self.nodes[idx].down || self.nodes[idx].stalled_until.is_some() {
             return false;
@@ -4498,6 +5179,11 @@ impl FleetWorld {
         let Some(&learner) = self.nodes[idx].learners.get(&partition) else {
             return false;
         };
+        if let Some(expected_stint) = expected_stint_opt
+            && learner.stint() != expected_stint
+        {
+            return false;
+        }
         if learner.record() != expected_record {
             if self.defect != Some(FleetDefect::DropOtherMoveLearner) {
                 return false;
@@ -4520,6 +5206,9 @@ impl FleetWorld {
         }
         self.nodes[idx].partitions.remove(&partition);
         self.nodes[idx].learners.remove(&partition);
+        let mut held = self.nodes[idx].gossip.held_partitions().clone();
+        held.remove(&partition);
+        self.nodes[idx].gossip.set_held_partitions(held);
         self.publish_slot(target, partition);
         let disk = &self.nodes[idx].disk;
         for d in [
@@ -4529,6 +5218,9 @@ impl FleetWorld {
         ] {
             disk.wipe(&d);
         }
+        let active_epoch = self.partitions[partition as usize].active_record.epoch;
+        self.dropped_learners
+            .push((partition, target, learner.stint(), active_epoch));
         self.learner_drops.push(LearnerDropEvent {
             partition,
             target,
@@ -4674,6 +5366,9 @@ impl FleetWorld {
             },
         );
         self.nodes[idx].learners.remove(&partition);
+        let mut held = self.nodes[idx].gossip.held_partitions().clone();
+        held.remove(&partition);
+        self.nodes[idx].gossip.set_held_partitions(held);
         self.publish_slot(node, partition);
         self.forgotten_tombstones
             .insert((node, partition), retired_epoch);
@@ -4689,189 +5384,1956 @@ impl FleetWorld {
         true
     }
 
-    fn build_member_state(&self, op: &OperatorMove) -> Option<MemberState> {
-        let p = op.step.partition();
-        let from = op.step.from();
-        let to = op.step.to();
-        // Derive the target record and durable member set strictly from
-        // published per-node `PartitionMembers` snapshots (not the oracle).
-        let snaps: Vec<PartitionMembers> = (0..self.cfg.nodes)
-            .filter_map(|peer| {
-                let pn = &self.nodes[usize::from(peer)];
-                if pn.down || pn.stalled_until.is_some() {
-                    return None;
-                }
-                pn.published.get(&p).cloned()
-            })
-            .collect();
-        let seed_rec = snaps.iter().find_map(|snap| match &snap.state {
-            PartitionSlotState::Active(a) => Some(&a.info.record),
-            PartitionSlotState::Retired { .. } | PartitionSlotState::Empty => None,
-        })?;
-        let rec = forget_target_record(seed_rec, &snaps);
+    fn admin_delay(&mut self) -> Nanos {
+        let (lo, hi) = self.cfg.net.latency;
+        let lo = lo.max(1);
+        let hi = hi.max(lo);
+        self.rng.range(lo, hi)
+    }
 
-        // Read primary state directly via `Replica::members()`, including
-        // `info.settling` while crossing/adopting or loading an open entry.
-        let primary_rep = rec
-            .members
-            .iter()
-            .filter_map(|m| {
-                let n = &self.nodes[usize::from(m.node)];
-                if n.down || n.stalled_until.is_some() {
-                    return None;
+    fn send_admin_env(
+        &mut self,
+        from: Option<u16>,
+        to: Option<u16>,
+        to_addr: Option<&str>,
+        payload: AdminPayload,
+    ) -> bool {
+        let now = self.now;
+        let resolved_to = match (to, to_addr) {
+            (_, Some(addr)) => {
+                let Some(nid) = self.resolve_admin_addr(addr) else {
+                    return false;
+                };
+                Some(nid)
+            }
+            (Some(nid), None) => {
+                if usize::from(nid) >= self.nodes.len() {
+                    return false;
                 }
-                match n.partitions.get(&p) {
-                    Some(PartHost::Running { replica, .. })
-                        if replica.role() == Role::Primary
-                            && replica.member_role() == MemberRole::Member
-                            && replica.stint() == m.stint
-                            && replica.epoch() == rec.epoch =>
+                Some(nid)
+            }
+            (None, None) => None,
+        };
+        if let Some(dst) = resolved_to {
+            if self.nodes[usize::from(dst)].down {
+                return false;
+            }
+            if let Some(src) = from
+                && src != dst
+                && (self.net.is_cut(src, dst) || self.net.is_cut(dst, src))
+            {
+                return false;
+            }
+        }
+        let faults = self.net.faults().clone();
+        if !self.calmed && faults.drop.0 > 0 && self.rng.chance(faults.drop.0, faults.drop.1) {
+            return true;
+        }
+        let mut delay = self.admin_delay();
+        if !self.calmed
+            && faults.hold.0 > 0
+            && faults.max_hold > 0
+            && self.rng.chance(faults.hold.0, faults.hold.1)
+        {
+            delay = delay.saturating_add(self.rng.below(faults.max_hold + 1));
+        }
+        let seq = self.next_admin_seq;
+        self.next_admin_seq += 1;
+        self.admin_wire.push(Reverse(AdminEnvelope {
+            deliver_at: now.saturating_add(delay),
+            seq,
+            from,
+            to: resolved_to,
+            payload,
+        }));
+        true
+    }
+
+    fn deliver_admin_env(&mut self, env: AdminEnvelope, t: Nanos) {
+        let prev_now = self.now;
+        self.now = t;
+        if let Some(dst) = env.to {
+            let idx = usize::from(dst);
+            if self.nodes[idx].down || self.nodes[idx].stalled_until.is_some() {
+                self.now = prev_now;
+                return;
+            }
+        }
+        match env.payload {
+            AdminPayload::GetMembersReq {
+                req_id,
+                op_id,
+                partition,
+            } => {
+                let Some(dst) = env.to else {
+                    self.now = prev_now;
+                    return;
+                };
+                // Sample published state strictly at arrival time `t_arrive`.
+                let snap = self.nodes[usize::from(dst)]
+                    .published
+                    .get(&partition)
+                    .cloned()
+                    .unwrap_or(PartitionMembers {
+                        partition,
+                        cluster_id: FLEET_CLUSTER,
+                        node: dst,
+                        state: PartitionSlotState::Empty,
+                    });
+                let _ = self.send_admin_env(
+                    Some(dst),
+                    None,
+                    None,
+                    AdminPayload::GetMembersResp {
+                        req_id,
+                        op_id,
+                        from: dst,
+                        result: Ok(snap),
+                    },
+                );
+            }
+            AdminPayload::SubmitReq { req_id, op_id, cmd } => {
+                let Some(dst) = env.to else {
+                    self.now = prev_now;
+                    return;
+                };
+                let result = self.nodes[usize::from(dst)]
+                    .admin
+                    .enqueue(cmd)
+                    .map_err(|_| AdminRpcErr::Overloaded);
+                let _ = self.send_admin_env(
+                    Some(dst),
+                    None,
+                    None,
+                    AdminPayload::SubmitResp {
+                        req_id,
+                        op_id,
+                        result,
+                    },
+                );
+            }
+            AdminPayload::PollReq {
+                req_id,
+                op_id,
+                cmd_id,
+            } => {
+                let Some(dst) = env.to else {
+                    self.now = prev_now;
+                    return;
+                };
+                let status = self.nodes[usize::from(dst)].admin.status(cmd_id);
+                let _ = self.send_admin_env(
+                    Some(dst),
+                    None,
+                    None,
+                    AdminPayload::PollResp {
+                        req_id,
+                        op_id,
+                        cmd_id,
+                        result: Ok(status),
+                    },
+                );
+            }
+            AdminPayload::PeerGetMembersReq {
+                forget_id,
+                partition,
+            } => {
+                let Some(dst) = env.to else {
+                    self.now = prev_now;
+                    return;
+                };
+                let Some(src) = env.from else {
+                    self.now = prev_now;
+                    return;
+                };
+                let snap = self.nodes[usize::from(dst)]
+                    .published
+                    .get(&partition)
+                    .cloned();
+                let _ = self.send_admin_env(
+                    Some(dst),
+                    Some(src),
+                    None,
+                    AdminPayload::PeerGetMembersResp {
+                        forget_id,
+                        from: dst,
+                        snap,
+                    },
+                );
+            }
+            AdminPayload::PeerGetMembersResp {
+                forget_id,
+                from,
+                snap,
+            } => {
+                let Some(dst) = env.to else {
+                    self.now = prev_now;
+                    return;
+                };
+                if let Some(pf) = self.nodes[usize::from(dst)].admin.in_flight_forget.as_mut()
+                    && pf.forget_id == forget_id
+                    && pf.expected.remove(&from)
+                    && let Some(s) = snap
+                {
+                    pf.snaps.push(s);
+                }
+            }
+            AdminPayload::ViewSnapReq {
+                rebuild_id,
+                partition,
+                ..
+            } => {
+                let Some(dst) = env.to else {
+                    self.now = prev_now;
+                    return;
+                };
+                let Some(src) = env.from else {
+                    self.now = prev_now;
+                    return;
+                };
+                let snap = match self.nodes[usize::from(dst)].partitions.get(&partition) {
+                    Some(PartHost::Running {
+                        replica, follower, ..
+                    }) if replica.member_role() == MemberRole::Member
+                        && !follower.view_skipped
+                        && follower.view_applied_lsn >= replica.base().0 =>
                     {
-                        Some((replica.view(), m.node, replica.as_ref()))
+                        Some((
+                            follower.view_applied_lsn,
+                            follower.view_counter_sum,
+                            follower.view_seen_idem.clone(),
+                        ))
                     }
                     _ => None,
-                }
-            })
-            .max_by_key(|&(v, node, _)| (v, node));
-
-        let (
-            primary,
-            leader_settling,
-            change,
-            handed_out,
-            primary_commit,
-            primary_view,
-            primary_epoch,
-        ) = if let Some((pv, lead, replica)) = primary_rep {
-            let info = replica.members();
-            let (ch, ho) = if let Some(pend) = info.pending {
-                (map_member_change(&pend.change), pend.handed_out)
-            } else if let Some(open) = info.open_entry {
-                (
-                    deduce_open_change(&info.record.members, &open.proposed),
-                    true,
-                )
-            } else {
-                (None, false)
-            };
-            (
-                Some(lead),
-                info.settling,
-                ch,
-                ho,
-                replica.commit().0,
-                pv,
-                replica.epoch(),
-            )
-        } else {
-            (None, false, None, false, 0, 0, rec.epoch)
-        };
-
-        let view_durable = if primary.is_some() && !leader_settling {
-            rec.members
-                .iter()
-                .filter_map(|m| {
-                    let n = &self.nodes[usize::from(m.node)];
-                    if n.down || n.stalled_until.is_some() {
-                        return None;
+                };
+                let _ = self.send_admin_env(
+                    Some(dst),
+                    Some(src),
+                    None,
+                    AdminPayload::ViewSnapResp { rebuild_id, snap },
+                );
+            }
+            AdminPayload::ViewSnapResp { rebuild_id, snap } => {
+                let Some(dst) = env.to else {
+                    self.now = prev_now;
+                    return;
+                };
+                let idx = usize::from(dst);
+                let mut completed: Option<(u64, u32, String, u64)> = None;
+                let mut failed_attempt = false;
+                let matched = self.nodes[idx]
+                    .admin
+                    .in_flight_rebuild
+                    .as_ref()
+                    .filter(|pr| pr.rebuild_id == rebuild_id)
+                    .map(|pr| (pr.cmd_id, pr.partition, pr.name.clone()));
+                if let Some((cmd_id, p, name)) = matched {
+                    if let Some((lsn, sum, idem)) = snap {
+                        let ok = match self.nodes[idx].partitions.get_mut(&p) {
+                            Some(PartHost::Running {
+                                replica, follower, ..
+                            }) if lsn >= replica.base().0 => {
+                                follower.view_applied_lsn = lsn;
+                                follower.view_counter_sum = sum;
+                                follower.view_seen_idem = idem;
+                                follower.view_skipped = false;
+                                follower.views_live =
+                                    !replica.is_healing() && lsn >= replica.commit().0;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if ok {
+                            completed = Some((cmd_id, p, name, lsn));
+                        } else {
+                            failed_attempt = true;
+                        }
+                    } else {
+                        failed_attempt = true;
                     }
-                    let Some(PartHost::Running {
-                        replica,
-                        last_durable_epoch,
-                        ..
-                    }) = n.partitions.get(&p)
-                    else {
-                        return None;
-                    };
-                    let info = replica.members();
-                    (info.role == MemberRole::Member
-                        && info.stint == m.stint
-                        && info.record.epoch == primary_epoch
-                        && *last_durable_epoch == Some(primary_epoch)
-                        && !info.settling
-                        && replica.view() == primary_view
-                        && info.durable_log_view == Some(primary_view))
-                    .then_some(m.node)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let to_node = &self.nodes[usize::from(to)];
-        let from_still_member = rec
-            .members
-            .position_of(op.step.from(), op.step.from_stint())
-            .is_some();
-        if from_still_member && (to_node.down || to_node.stalled_until.is_some()) {
-            return None;
+                }
+                if let Some((cmd_id, p, name, lsn)) = completed {
+                    self.nodes[idx].admin.in_flight_rebuild = None;
+                    self.publish_slot(dst, p);
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Done(AdminOutcome::RebuiltView(RebuildViewResult {
+                            partition: p,
+                            name,
+                            checkpoint: Lsn(lsn),
+                        })),
+                    );
+                } else if failed_attempt
+                    && let Some(pr) = self.nodes[idx].admin.in_flight_rebuild.as_mut()
+                {
+                    pr.awaiting_peer = None;
+                    pr.deadline = t;
+                }
+            }
+            AdminPayload::GetMembersResp {
+                req_id,
+                op_id,
+                from,
+                result,
+            } => {
+                self.on_op_get_members_resp(op_id, req_id, from, result, t);
+            }
+            AdminPayload::SubmitResp {
+                req_id,
+                op_id,
+                result,
+            } => {
+                self.on_op_submit_resp(op_id, req_id, result, t);
+            }
+            AdminPayload::PollResp {
+                req_id,
+                op_id,
+                cmd_id,
+                result,
+            } => {
+                self.on_op_poll_resp(op_id, req_id, cmd_id, result, t);
+            }
         }
-        let (learner, caught_up) = if to_node.down || to_node.stalled_until.is_some() {
-            (None, false)
-        } else {
-            let l = to_node.learners.get(&p).copied();
-            let cu = l.is_some()
-                && match to_node.partitions.get(&p) {
+        self.step_admin_queues(t);
+        self.now = prev_now;
+    }
+
+    fn step_admin_queues(&mut self, t: Nanos) {
+        let node_count = self.nodes.len() as u16;
+        for node_id in 0..node_count {
+            let idx = usize::from(node_id);
+            if self.nodes[idx].down || self.nodes[idx].stalled_until.is_some() {
+                continue;
+            }
+            // Complete any in-flight async `AdminCommand::Forget` once all peers
+            // replied or its RPC timeout expires.
+            let finish_forget = self.nodes[idx]
+                .admin
+                .in_flight_forget
+                .as_ref()
+                .is_some_and(|pf| pf.expected.is_empty() || t >= pf.deadline);
+            if finish_forget && let Some(pf) = self.nodes[idx].admin.in_flight_forget.take() {
+                let res =
+                    self.complete_forget_with_snaps(node_id, pf.partition, pf.area, &pf.snaps);
+                let status = match res {
+                    Ok(fr) => AdminCommandStatus::Done(AdminOutcome::Forgotten(fr)),
+                    Err(err) => AdminCommandStatus::Refused(err),
+                };
+                self.nodes[idx].admin.finish(pf.cmd_id, status);
+            }
+
+            // Advance any in-flight async `AdminCommand::RebuildView` candidate list.
+            let need_next_rebuild = self.nodes[idx]
+                .admin
+                .in_flight_rebuild
+                .as_ref()
+                .is_some_and(|pr| pr.awaiting_peer.is_none() || t >= pr.deadline);
+            if need_next_rebuild {
+                let mut fail_cmd: Option<(u64, u32)> = None;
+                let mut next_send: Option<(u16, u64, u32, String)> = None;
+                if let Some(pr) = self.nodes[idx].admin.in_flight_rebuild.as_mut() {
+                    if let Some(cand) = pr.candidates.pop_front() {
+                        pr.awaiting_peer = Some(cand);
+                        pr.deadline = t.saturating_add(ADMIN_RPC_TIMEOUT);
+                        next_send = Some((cand, pr.rebuild_id, pr.partition, pr.name.clone()));
+                    } else {
+                        fail_cmd = Some((pr.cmd_id, pr.partition));
+                    }
+                }
+                if let Some((cand, rebuild_id, p, name)) = next_send {
+                    let sent = self.send_admin_env(
+                        Some(node_id),
+                        Some(cand),
+                        None,
+                        AdminPayload::ViewSnapReq {
+                            rebuild_id,
+                            partition: p,
+                            name,
+                        },
+                    );
+                    if !sent && let Some(pr) = self.nodes[idx].admin.in_flight_rebuild.as_mut() {
+                        pr.awaiting_peer = None;
+                        pr.deadline = t;
+                    }
+                } else if let Some((cmd_id, _p)) = fail_cmd {
+                    self.nodes[idx].admin.in_flight_rebuild = None;
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Refused(MembershipError::Busy(
+                            "no reachable member served view snapshot".to_string(),
+                        )),
+                    );
+                }
+            }
+
+            // Dequeue and run one waiting admin command when no async Forget/Rebuild
+            // is holding this worker slot.
+            if self.nodes[idx].admin.in_flight_forget.is_some()
+                || self.nodes[idx].admin.in_flight_rebuild.is_some()
+            {
+                continue;
+            }
+            let Some((cmd_id, cmd)) = self.nodes[idx].admin.queue.pop_front() else {
+                continue;
+            };
+            self.exec_admin_command(node_id, cmd_id, cmd, t);
+        }
+    }
+
+    fn exec_admin_command(&mut self, node_id: u16, cmd_id: u64, cmd: AdminCommand, t: Nanos) {
+        let idx = usize::from(node_id);
+        match cmd {
+            AdminCommand::Join {
+                partition,
+                move_for,
+                ..
+            } => match self.join_learner_for_move(partition, node_id, move_for.replace) {
+                Ok(stint) => {
+                    let addresses = cluster_addresses_at(node_id, self.nodes[idx].addr_gen);
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Done(AdminOutcome::Joined(JoinResult {
+                            partition,
+                            node: node_id,
+                            stint,
+                            addresses,
+                            already_learner: false,
+                            move_for,
+                        })),
+                    );
+                }
+                Err(JoinAnswer::Refused(l)) => {
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Refused(MembershipError::ConflictingMove {
+                            partition,
+                            node: node_id,
+                            existing_stint: l.stint(),
+                            existing_replace: l.record(),
+                            joined_at_ms: 0,
+                        }),
+                    );
+                }
+                Err(JoinAnswer::Overloaded) => {
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Refused(MembershipError::Overloaded(
+                            "max_moves exceeded or node busy".to_string(),
+                        )),
+                    );
+                }
+                Err(_) => {
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Refused(MembershipError::Busy(
+                            "join refused".to_string(),
+                        )),
+                    );
+                }
+            },
+            AdminCommand::Change {
+                partition,
+                change,
+                hold,
+            } => {
+                let local_now = self.local(node_id, t);
+                self.out.clear();
+                let (res, leader_admin) = match self.nodes[idx].partitions.get_mut(&partition) {
                     Some(PartHost::Running { replica, .. }) => {
-                        replica.member_role() == MemberRole::Learner
-                            && replica.role() == Role::Backup
-                            && !replica.is_crossing()
-                            && replica.epoch() == primary_epoch
-                            && replica.held().0 >= primary_commit
-                            && (primary_view == 0 || replica.view() >= primary_view)
+                        replica.set_wall(local_now / MS);
+                        let r = replica.change(local_now, change.clone(), hold, &mut self.out);
+                        let la = replica.leader().and_then(|l| {
+                            replica
+                                .group_record()
+                                .members
+                                .address_of(l, AddressUse::Admin)
+                                .map(str::to_owned)
+                        });
+                        (r, la)
+                    }
+                    _ => (Err(ChangeError::NotPrimary { leader: None }), None),
+                };
+                self.carry_out(node_id, partition, t);
+                match res {
+                    Ok(accepted) => {
+                        if matches!(accepted, ChangeAccepted::UnderWay)
+                            && let Some(mc) = map_member_change(&change)
+                        {
+                            self.partitions[partition as usize].registered_owner = Some(mc);
+                        }
+                        self.publish_slot(node_id, partition);
+                        self.nodes[idx].admin.finish(
+                            cmd_id,
+                            AdminCommandStatus::Done(AdminOutcome::Changed(accepted)),
+                        );
+                    }
+                    Err(error) => {
+                        self.nodes[idx].admin.finish(
+                            cmd_id,
+                            AdminCommandStatus::Refused(MembershipError::Change {
+                                error,
+                                leader_admin,
+                            }),
+                        );
+                    }
+                }
+            }
+            AdminCommand::DropChange {
+                partition,
+                expected,
+            } => {
+                let matches_expected = match self.nodes[idx].partitions.get(&partition) {
+                    Some(PartHost::Running { replica, .. }) => {
+                        match (expected.as_ref(), replica.members().pending) {
+                            (Some(exp), Some(pend)) => exp.matches(&pend.change),
+                            (None, Some(_)) => true,
+                            _ => false,
+                        }
                     }
                     _ => false,
                 };
-            (l, cu)
+                if !matches_expected {
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Refused(MembershipError::ChangeMismatch {
+                            detail: "pending change did not match expected change".to_string(),
+                        }),
+                    );
+                    return;
+                }
+                if let Some(exp) = expected.as_ref()
+                    && let Some(owner) = self.partitions[partition as usize].registered_owner
+                    && let Some(mc) = match exp {
+                        ExpectedChange::Replace {
+                            old_node,
+                            old_stint,
+                            new_node,
+                            new_stint,
+                        } => Some(MoveChange::Replace {
+                            from: (*old_node, *old_stint),
+                            to: (*new_node, *new_stint),
+                        }),
+                        ExpectedChange::Add { node, stint } => Some(MoveChange::Add {
+                            node: *node,
+                            stint: *stint,
+                        }),
+                        ExpectedChange::Remove { node, stint } => Some(MoveChange::Remove {
+                            node: *node,
+                            stint: *stint,
+                        }),
+                        _ => None,
+                    }
+                    && owner != mc
+                {
+                    self.broke(
+                        FleetRule::MoveLimit,
+                        Some(partition),
+                        Some(node_id),
+                        format!(
+                            "DropChange attempted to drop registered change owned by another move ({owner:?} != {mc:?})"
+                        ),
+                    );
+                }
+                self.out.clear();
+                let (res, leader_admin) = match self.nodes[idx].partitions.get_mut(&partition) {
+                    Some(PartHost::Running { replica, .. }) => {
+                        let r = replica.drop_change(&mut self.out);
+                        let la = replica.leader().and_then(|l| {
+                            replica
+                                .group_record()
+                                .members
+                                .address_of(l, AddressUse::Admin)
+                                .map(str::to_owned)
+                        });
+                        (r, la)
+                    }
+                    _ => (Err(ChangeError::NotPrimary { leader: None }), None),
+                };
+                self.carry_out(node_id, partition, t);
+                match res {
+                    Ok(dropped) => {
+                        if dropped {
+                            self.partitions[partition as usize].registered_owner = None;
+                        }
+                        self.publish_slot(node_id, partition);
+                        self.nodes[idx].admin.finish(
+                            cmd_id,
+                            AdminCommandStatus::Done(AdminOutcome::DroppedChange(dropped)),
+                        );
+                    }
+                    Err(error) => {
+                        self.nodes[idx].admin.finish(
+                            cmd_id,
+                            AdminCommandStatus::Refused(MembershipError::Change {
+                                error,
+                                leader_admin,
+                            }),
+                        );
+                    }
+                }
+            }
+            AdminCommand::DropPartition {
+                partition,
+                stint,
+                expected_move,
+            } => {
+                let expected_replace = expected_move.and_then(|lm| lm.replace);
+                let dropped =
+                    self.drop_learner_checked(partition, node_id, stint, expected_replace);
+                if dropped {
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Done(AdminOutcome::DroppedPartition(true)),
+                    );
+                } else {
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Refused(MembershipError::DropRefused(
+                            "learner drop refused".to_string(),
+                        )),
+                    );
+                }
+            }
+            AdminCommand::TransferLeadership { partition, target } => {
+                let local_now = self.local(node_id, t);
+                self.out.clear();
+                let (res, leader, leader_admin) =
+                    match self.nodes[idx].partitions.get_mut(&partition) {
+                        Some(PartHost::Running { replica, .. }) => {
+                            replica.set_wall(local_now / MS);
+                            let r = replica.transfer_leadership(target, local_now, &mut self.out);
+                            let l = replica.leader();
+                            let la = l.and_then(|ln| {
+                                replica
+                                    .group_record()
+                                    .members
+                                    .address_of(ln, AddressUse::Admin)
+                                    .map(str::to_owned)
+                            });
+                            (r, l, la)
+                        }
+                        _ => (Err(TransferError::NotPrimary), None, None),
+                    };
+                self.carry_out(node_id, partition, t);
+                match res {
+                    Ok(status) => {
+                        self.partitions[partition as usize].last_transfer_at = t;
+                        self.report.leader_transfers += 1;
+                        self.nodes[idx].admin.finish(
+                            cmd_id,
+                            AdminCommandStatus::Done(AdminOutcome::TransferredLeadership {
+                                partition,
+                                status,
+                            }),
+                        );
+                    }
+                    Err(error) => {
+                        self.nodes[idx].admin.finish(
+                            cmd_id,
+                            AdminCommandStatus::Refused(MembershipError::Transfer {
+                                error,
+                                leader,
+                                leader_admin,
+                            }),
+                        );
+                    }
+                }
+            }
+            AdminCommand::Forget { partition } => {
+                let area = match self.nodes[idx].partitions.get(&partition) {
+                    Some(PartHost::Running {
+                        replica,
+                        last_durable_epoch,
+                        ..
+                    }) if replica.member_role() == MemberRole::Retired
+                        && last_durable_epoch.is_some_and(|ep| ep >= replica.epoch()) =>
+                    {
+                        GroupArea::decode(&replica.area_bytes()).ok()
+                    }
+                    Some(PartHost::Tombstone {
+                        area,
+                        forgotten: true,
+                    }) => {
+                        let epoch = area.record.epoch;
+                        self.nodes[idx].admin.finish(
+                            cmd_id,
+                            AdminCommandStatus::Done(AdminOutcome::Forgotten(ForgetResult {
+                                partition,
+                                deleted_data: false,
+                                kept_tombstone: true,
+                                epoch: Some(epoch),
+                            })),
+                        );
+                        return;
+                    }
+                    Some(PartHost::Tombstone {
+                        area,
+                        forgotten: false,
+                    }) => Some(area.clone()),
+                    _ => None,
+                };
+                let Some(area) = area else {
+                    self.nodes[idx].admin.finish(
+                        cmd_id,
+                        AdminCommandStatus::Refused(MembershipError::Busy(
+                            "partition not durably retired".to_string(),
+                        )),
+                    );
+                    return;
+                };
+                let forget_id = self.next_forget_id;
+                self.next_forget_id += 1;
+                let mut snaps = Vec::new();
+                if let Some(own_snap) = self.nodes[idx].published.get(&partition).cloned() {
+                    snaps.push(own_snap);
+                }
+                let mut expected = BTreeSet::new();
+                for peer in 0..self.cfg.nodes {
+                    if peer == node_id {
+                        continue;
+                    }
+                    if self.send_admin_env(
+                        Some(node_id),
+                        Some(peer),
+                        None,
+                        AdminPayload::PeerGetMembersReq {
+                            forget_id,
+                            partition,
+                        },
+                    ) {
+                        expected.insert(peer);
+                    }
+                }
+                self.nodes[idx].admin.in_flight_forget = Some(PendingForgetRpc {
+                    cmd_id,
+                    forget_id,
+                    partition,
+                    area,
+                    expected,
+                    snaps,
+                    deadline: t.saturating_add(ADMIN_RPC_TIMEOUT),
+                });
+            }
+            AdminCommand::RebuildView { partition, name } => {
+                let candidates: VecDeque<u16> = self.nodes[idx]
+                    .published
+                    .get(&partition)
+                    .and_then(|pm| pm.active())
+                    .map(|a| {
+                        a.info
+                            .record
+                            .members
+                            .iter()
+                            .map(|m| m.node)
+                            .filter(|&n| n != node_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rebuild_id = self.next_rebuild_id;
+                self.next_rebuild_id += 1;
+                self.nodes[idx].admin.in_flight_rebuild = Some(PendingRebuildRpc {
+                    cmd_id,
+                    rebuild_id,
+                    partition,
+                    name,
+                    candidates,
+                    awaiting_peer: None,
+                    deadline: t,
+                });
+            }
+            _ => {
+                self.nodes[idx].admin.finish(
+                    cmd_id,
+                    AdminCommandStatus::Refused(MembershipError::Invalid(
+                        "unsupported admin command".to_string(),
+                    )),
+                );
+            }
+        }
+    }
+
+    fn complete_forget_with_snaps(
+        &mut self,
+        node: u16,
+        partition: u32,
+        area: GroupArea,
+        snaps: &[PartitionMembers],
+    ) -> Result<ForgetResult, MembershipError> {
+        let idx = usize::from(node);
+        let retired_epoch = area.record.epoch;
+        let target = forget_target_record(&area.record, snaps);
+        let majority_durable = check_forget_quorum(&target, snaps).is_ok();
+        if !majority_durable && self.defect != Some(FleetDefect::ForgetBeforeMajority) {
+            return Err(MembershipError::Busy(
+                "forget quorum not yet durable".to_string(),
+            ));
+        }
+        let disk = &self.nodes[idx].disk;
+        disk.wipe(&part_log_dir(partition));
+        disk.wipe(&part_snap_dir(partition));
+        if self.defect == Some(FleetDefect::ForgetWipesTombstone) {
+            disk.wipe(&part_meta_dir(partition));
+        }
+        self.nodes[idx].partitions.insert(
+            partition,
+            PartHost::Tombstone {
+                area,
+                forgotten: true,
+            },
+        );
+        self.nodes[idx].learners.remove(&partition);
+        let mut held = self.nodes[idx].gossip.held_partitions().clone();
+        held.remove(&partition);
+        self.nodes[idx].gossip.set_held_partitions(held);
+        self.publish_slot(node, partition);
+        self.forgotten_tombstones
+            .insert((node, partition), retired_epoch);
+        self.refresh_feeders_for(node);
+        self.report.retired_forgotten += 1;
+        self.audit_forget_event(node, partition, retired_epoch);
+        self.mix(0xF046 ^ (u64::from(partition) << 16) ^ u64::from(node));
+        self.note(|| {
+            format!(
+                "operator: forgot retired p={partition} on node {node} (epoch {retired_epoch}, tombstone kept)"
+            )
+        });
+        Ok(ForgetResult {
+            partition,
+            deleted_data: true,
+            kept_tombstone: true,
+            epoch: Some(retired_epoch),
+        })
+    }
+
+    fn to_observed_slot(snap: Option<&PartitionMembers>) -> ObservedSlotSnapshot {
+        let Some(pm) = snap else {
+            return ObservedSlotSnapshot::Empty;
+        };
+        match &pm.state {
+            PartitionSlotState::Empty => ObservedSlotSnapshot::Empty,
+            PartitionSlotState::Retired {
+                stint, forgotten, ..
+            } => ObservedSlotSnapshot::Retired {
+                stint: Some(*stint),
+                forgotten: *forgotten,
+            },
+            PartitionSlotState::Active(a) => {
+                let record = a
+                    .info
+                    .record
+                    .members
+                    .iter()
+                    .map(|m| ObservedMemberEntry {
+                        node: m.node,
+                        stint: m.stint,
+                        addresses: m
+                            .addresses
+                            .iter()
+                            .map(|addr| ObservedMemberAddr {
+                                use_kind: addr_use_str(addr.use_kind).to_string(),
+                                address: addr.address.clone(),
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                let pending = a.info.pending.as_ref().and_then(|pend| {
+                    map_member_change(&pend.change).map(|change| ObservedPendingChange {
+                        change,
+                        handed_out: pend.handed_out,
+                    })
+                });
+                let open_entry_proposed = a
+                    .info
+                    .open_entry
+                    .as_ref()
+                    .map(|open| open.proposed.iter().map(|m| (m.node, m.stint)).collect());
+                let learner_move = a.learner_move.map(|lm| match lm.move_for.replace {
+                    Some((node, stint)) => ObservedLearnerMove::Replace { node, stint },
+                    None => ObservedLearnerMove::Add,
+                });
+                ObservedSlotSnapshot::Active(Box::new(ObservedActiveSlot {
+                    partition: Some(pm.partition),
+                    cluster: Some(pm.cluster_id),
+                    node: Some(pm.node),
+                    is_member: a.info.role == MemberRole::Member,
+                    is_learner: a.info.role == MemberRole::Learner,
+                    is_primary_consensus: a.consensus_role == Role::Primary,
+                    stint: Some(a.info.stint),
+                    leader: a.leader,
+                    leader_admin: a.leader_admin.clone(),
+                    epoch: Some(a.info.record.epoch),
+                    durable_epoch: a.durable_epoch,
+                    view: Some(a.view),
+                    durable_log_view: a.info.durable_log_view,
+                    settling: Some(a.info.settling),
+                    commit: a.commit,
+                    held: a.held,
+                    wait_reason: a.info.wait_reason.map(str::to_owned),
+                    learner_move,
+                    views_live: Some(a.views_live),
+                    sinks_live: Some(a.sinks_live),
+                    skipped_views: Some(a.skipped_views.clone()),
+                    record: Some(record),
+                    pending,
+                    open_entry_proposed,
+                }))
+            }
+        }
+    }
+
+    fn begin_fetch_primary(&mut self, op_idx: usize, t: Nanos) {
+        if op_idx >= self.active_moves.len() {
+            return;
+        }
+        let op_id = self.active_moves[op_idx].id;
+        let partition = self.active_moves[op_idx].task.partition();
+        let mut req_ids = BTreeMap::new();
+        for node_id in 0..self.cfg.nodes {
+            let addr = self.node_admin_addr(node_id);
+            let req_id = self.next_admin_req_id;
+            self.next_admin_req_id += 1;
+            if self.send_admin_env(
+                None,
+                None,
+                Some(&addr),
+                AdminPayload::GetMembersReq {
+                    req_id,
+                    op_id,
+                    partition,
+                },
+            ) {
+                req_ids.insert(req_id, node_id);
+            }
+        }
+        if req_ids.is_empty() {
+            self.active_moves[op_idx].phase = OpPhase::Idle {
+                next_poll_at: t.saturating_add(10 * MS),
+            };
+        } else {
+            self.active_moves[op_idx].phase = OpPhase::FetchPrimary {
+                req_ids,
+                snaps: BTreeMap::new(),
+                deadline: t.saturating_add(ADMIN_RPC_TIMEOUT),
+            };
+        }
+    }
+
+    fn finish_fetch_primary(&mut self, op_idx: usize, t: Nanos) {
+        let snaps = match &mut self.active_moves[op_idx].phase {
+            OpPhase::FetchPrimary { snaps, .. } => std::mem::take(snaps),
+            _ => return,
+        };
+        let mut best_primary: Option<(u32, u64, u16, PartitionMembers)> = None;
+        let mut best_any: Option<(u32, u64, u16, PartitionMembers)> = None;
+        for (node, pm) in &snaps {
+            if let Some(a) = pm.active() {
+                let key = (a.info.record.epoch, a.view, *node);
+                if a.consensus_role == Role::Primary
+                    && a.leader == Some(*node)
+                    && best_primary
+                        .as_ref()
+                        .is_none_or(|b| (key.0, key.1) > (b.0, b.1))
+                {
+                    best_primary = Some((key.0, key.1, key.2, pm.clone()));
+                }
+                if best_any
+                    .as_ref()
+                    .is_none_or(|b| (key.0, key.1) > (b.0, b.1))
+                {
+                    best_any = Some((key.0, key.1, key.2, pm.clone()));
+                }
+            }
+        }
+        let Some((_, _, primary_node, primary_snap)) = best_primary.or(best_any) else {
+            self.active_moves[op_idx].phase = OpPhase::Idle {
+                next_poll_at: t.saturating_add(10 * MS),
+            };
+            return;
+        };
+        if let Some(la) = primary_snap.active().and_then(|a| a.leader_admin.clone()) {
+            self.active_moves[op_idx].last_leader_admin = Some(la);
+        }
+        let op_id = self.active_moves[op_idx].id;
+        let partition = self.active_moves[op_idx].task.partition();
+        let mut targets: BTreeMap<u16, String> = BTreeMap::new();
+        if let Some(a) = primary_snap.active() {
+            for m in a.info.record.members.iter() {
+                let addr = m
+                    .address(AddressUse::Admin)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.node_admin_addr(m.node));
+                targets.insert(m.node, addr);
+            }
+        }
+        if let Some(to) = self.active_moves[op_idx].task.to_node() {
+            targets
+                .entry(to)
+                .or_insert_with(|| self.node_admin_addr(to));
+        }
+        if let Some(from) = self.active_moves[op_idx].task.source_node() {
+            targets
+                .entry(from)
+                .or_insert_with(|| self.node_admin_addr(from));
+        }
+        let mut req_ids = BTreeMap::new();
+        let mut collected = BTreeMap::new();
+        for (nid, addr) in targets {
+            let req_id = self.next_admin_req_id;
+            self.next_admin_req_id += 1;
+            if self.send_admin_env(
+                None,
+                None,
+                Some(&addr),
+                AdminPayload::GetMembersReq {
+                    req_id,
+                    op_id,
+                    partition,
+                },
+            ) {
+                req_ids.insert(req_id, nid);
+            } else if let Some(prev) = snaps.get(&nid) {
+                collected.insert(nid, prev.clone());
+            }
+        }
+        if req_ids.is_empty() {
+            self.active_moves[op_idx].phase = OpPhase::CombineAndDispatch {
+                primary_node,
+                primary_snap,
+                snaps: collected,
+            };
+        } else {
+            self.active_moves[op_idx].phase = OpPhase::FetchTargetAndPeers {
+                primary_node,
+                primary_snap,
+                req_ids,
+                snaps: collected,
+                deadline: t.saturating_add(ADMIN_RPC_TIMEOUT),
+            };
+        }
+    }
+
+    fn on_op_get_members_resp(
+        &mut self,
+        op_id: u64,
+        req_id: u64,
+        from: u16,
+        result: Result<PartitionMembers, AdminRpcErr>,
+        t: Nanos,
+    ) {
+        let Some(op_idx) = self.active_moves.iter().position(|m| m.id == op_id) else {
+            return;
+        };
+        let mut advance_phase = false;
+        match &mut self.active_moves[op_idx].phase {
+            OpPhase::FetchPrimary { req_ids, snaps, .. } => {
+                if req_ids.remove(&req_id).is_some() {
+                    if let Ok(pm) = result {
+                        snaps.insert(from, pm);
+                    }
+                    if req_ids.is_empty() {
+                        advance_phase = true;
+                    }
+                }
+            }
+            OpPhase::FetchTargetAndPeers {
+                primary_node,
+                primary_snap,
+                req_ids,
+                snaps,
+                ..
+            } => {
+                if req_ids.remove(&req_id).is_some() {
+                    if let Ok(pm) = result {
+                        snaps.insert(from, pm);
+                    }
+                    if req_ids.is_empty() {
+                        let pn = *primary_node;
+                        let ps = primary_snap.clone();
+                        let sn = std::mem::take(snaps);
+                        self.active_moves[op_idx].phase = OpPhase::CombineAndDispatch {
+                            primary_node: pn,
+                            primary_snap: ps,
+                            snaps: sn,
+                        };
+                        self.dispatch_combined_op(op_idx, t);
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if advance_phase {
+            self.finish_fetch_primary(op_idx, t);
+        }
+    }
+
+    fn submit_op_admin(
+        &mut self,
+        op_idx: usize,
+        target: u16,
+        target_addr: &str,
+        action: OpActionKind,
+        cmd: AdminCommand,
+        t: Nanos,
+    ) -> bool {
+        let op_id = self.active_moves[op_idx].id;
+        let req_id = self.next_admin_req_id;
+        self.next_admin_req_id += 1;
+        if self.send_admin_env(
+            None,
+            None,
+            Some(target_addr),
+            AdminPayload::SubmitReq { req_id, op_id, cmd },
+        ) {
+            self.active_moves[op_idx].phase = OpPhase::AwaitSubmit {
+                target,
+                req_id,
+                action,
+                deadline: t.saturating_add(ADMIN_RPC_TIMEOUT),
+            };
+            true
+        } else {
+            self.active_moves[op_idx].phase = OpPhase::Idle {
+                next_poll_at: t.saturating_add(10 * MS),
+            };
+            false
+        }
+    }
+
+    fn on_op_submit_resp(
+        &mut self,
+        op_id: u64,
+        req_id: u64,
+        result: Result<u64, AdminRpcErr>,
+        t: Nanos,
+    ) {
+        let Some(op_idx) = self.active_moves.iter().position(|m| m.id == op_id) else {
+            return;
+        };
+        let (target, action) = match &self.active_moves[op_idx].phase {
+            OpPhase::AwaitSubmit {
+                target,
+                req_id: want,
+                action,
+                ..
+            } if *want == req_id => (*target, *action),
+            _ => return,
+        };
+        match result {
+            Ok(cmd_id) => {
+                let poll_req = self.next_admin_req_id;
+                self.next_admin_req_id += 1;
+                let addr = self.node_admin_addr(target);
+                let sent = self.send_admin_env(
+                    None,
+                    None,
+                    Some(&addr),
+                    AdminPayload::PollReq {
+                        req_id: poll_req,
+                        op_id,
+                        cmd_id,
+                    },
+                );
+                self.active_moves[op_idx].phase = OpPhase::AwaitCmd {
+                    target,
+                    cmd_id,
+                    req_id: sent.then_some(poll_req),
+                    action,
+                    next_poll_at: t.saturating_add(ADMIN_POLL_INTERVAL),
+                    deadline: t.saturating_add(ADMIN_RPC_TIMEOUT.saturating_mul(2)),
+                };
+            }
+            Err(_) => {
+                self.active_moves[op_idx].phase = OpPhase::Idle {
+                    next_poll_at: t.saturating_add(10 * MS),
+                };
+            }
+        }
+    }
+
+    fn on_op_poll_resp(
+        &mut self,
+        op_id: u64,
+        req_id: u64,
+        cmd_id: u64,
+        result: Result<AdminCommandStatus, AdminRpcErr>,
+        t: Nanos,
+    ) {
+        let Some(op_idx) = self.active_moves.iter().position(|m| m.id == op_id) else {
+            return;
+        };
+        let (target, action) = match &self.active_moves[op_idx].phase {
+            OpPhase::AwaitCmd {
+                target,
+                cmd_id: want_cmd,
+                req_id: Some(want_req),
+                action,
+                ..
+            } if *want_cmd == cmd_id && *want_req == req_id => (*target, *action),
+            _ => return,
+        };
+        let mut finished = false;
+        match result {
+            Ok(AdminCommandStatus::Pending) => {
+                self.active_moves[op_idx].phase = OpPhase::AwaitCmd {
+                    target,
+                    cmd_id,
+                    req_id: None,
+                    action,
+                    next_poll_at: t.saturating_add(ADMIN_POLL_INTERVAL),
+                    deadline: t.saturating_add(ADMIN_RPC_TIMEOUT.saturating_mul(2)),
+                };
+                return;
+            }
+            Ok(AdminCommandStatus::Done(outcome)) => match (action, outcome) {
+                (OpActionKind::Join, AdminOutcome::Joined(jr)) => {
+                    match &mut self.active_moves[op_idx].task {
+                        OperatorTask::Replace { step, .. } => {
+                            *step = step.clone().with_to_stint(jr.stint);
+                        }
+                        OperatorTask::AddMember { to_stint, .. } => {
+                            *to_stint = Some(jr.stint);
+                        }
+                        _ => {}
+                    }
+                }
+                (OpActionKind::RebuildView, AdminOutcome::RebuiltView(rv)) => {
+                    match &mut self.active_moves[op_idx].task {
+                        OperatorTask::Replace { rebuilt_views, .. }
+                        | OperatorTask::AddMember { rebuilt_views, .. } => {
+                            rebuilt_views.insert(rv.name);
+                        }
+                        _ => {}
+                    }
+                }
+                (OpActionKind::DropLearner, AdminOutcome::DroppedPartition(true)) => {
+                    if self.active_moves[op_idx].cancelling {
+                        self.report.moves_cancelled += 1;
+                    } else {
+                        self.report.moves_stopped += 1;
+                    }
+                    finished = true;
+                }
+                _ => {}
+            },
+            Ok(AdminCommandStatus::Refused(err)) => match (action, err) {
+                (OpActionKind::Join, MembershipError::ConflictingMove { .. }) => {
+                    self.report.moves_stopped += 1;
+                    finished = true;
+                }
+                (OpActionKind::Join, MembershipError::Overloaded(_)) => {
+                    if t >= self.active_moves[op_idx]
+                        .started_at
+                        .saturating_add(3_000 * MS)
+                    {
+                        self.report.moves_stopped += 1;
+                        finished = true;
+                    } else {
+                        self.active_moves[op_idx].phase = OpPhase::Idle {
+                            next_poll_at: t.saturating_add(25 * MS),
+                        };
+                        return;
+                    }
+                }
+                (
+                    OpActionKind::DropChange,
+                    MembershipError::Change {
+                        error: ChangeError::HandedOut | ChangeError::EntryOpen,
+                        ..
+                    },
+                ) => {
+                    self.active_moves[op_idx].cancel_refused = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if finished {
+            self.active_moves.remove(op_idx);
+        } else {
+            self.begin_fetch_primary(op_idx, t);
+        }
+    }
+
+    fn dispatch_combined_op(&mut self, op_idx: usize, t: Nanos) {
+        let (primary_node, primary_snap, snaps) = match std::mem::replace(
+            &mut self.active_moves[op_idx].phase,
+            OpPhase::Idle {
+                next_poll_at: t.saturating_add(10 * MS),
+            },
+        ) {
+            OpPhase::CombineAndDispatch {
+                primary_node,
+                primary_snap,
+                snaps,
+            } => (primary_node, primary_snap, snaps),
+            other => {
+                self.active_moves[op_idx].phase = other;
+                return;
+            }
         };
 
-        let durable: Vec<u16> = rec
-            .members
+        let op_snapshot = self.active_moves[op_idx].clone();
+        let combine_defect = (self.defect == Some(FleetDefect::CombineAcceptsStaleViewSnapshot))
+            .then_some(SnapshotCombineDefect::AcceptStaleMemberView);
+        let primary_obs = Self::to_observed_slot(Some(&primary_snap));
+        let mut member_obs: BTreeMap<NodeId, ObservedSlotSnapshot> = BTreeMap::new();
+        for (&nid, pm) in &snaps {
+            member_obs.insert(nid, Self::to_observed_slot(Some(pm)));
+        }
+        let lists_opt = self.lists_from_fleet_table();
+        let marks_opt = self
+            .nodes
             .iter()
-            .filter(|m| {
-                snaps.iter().any(|snap| {
-                    snap.node == m.node
-                        && matches!(
-                            &snap.state,
-                            PartitionSlotState::Active(a)
-                                if a.info.role == MemberRole::Member
-                                    && a.info.stint == m.stint
-                                    && a.durable_epoch.is_some_and(|de| de >= rec.epoch)
-                        )
-                })
-            })
-            .map(|m| m.node)
-            .collect();
-        let from_node = &self.nodes[usize::from(from)];
-        let forgotten = !from_node.down
-            && from_node.stalled_until.is_none()
-            && match from_node.partitions.get(&p) {
-                None => true,
-                Some(PartHost::Tombstone { forgotten, area }) => {
-                    *forgotten || area.stint != op.step.from_stint()
-                }
-                Some(PartHost::Running { replica, .. }) => replica.stint() != op.step.from_stint(),
-            };
-        let cuts_graph = self.would_cut_sharing_graph(p, from, to);
+            .find(|n| !n.down && n.stalled_until.is_none())
+            .map(|n| Marks::from_table(n.gossip.table(), &[]));
 
-        let mut state = MemberState::default();
-        state.members = rec.members.iter().map(|m| (m.node, m.stint)).collect();
-        state.leader = primary;
-        state.leader_settling = leader_settling;
-        state.change = change;
-        state.handed_out = handed_out;
-        state.learner = learner;
-        state.caught_up = caught_up;
-        state.views_live = op.views_seeded;
-        state.durable = durable;
-        state.view_durable = view_durable;
-        state.forgotten = forgotten;
-        state.cuts_graph = cuts_graph;
-        Some(state)
+        let p = op_snapshot.task.partition();
+        let other_froms: Vec<u16> = self
+            .active_moves
+            .iter()
+            .filter(|m| m.task.partition() == p)
+            .filter_map(|m| m.task.source_node())
+            .collect();
+        let pick_transfer = |from: u16, member_nodes: &[u16]| -> Option<u16> {
+            let mut adjusted_marks = marks_opt.clone().unwrap_or_else(Marks::new);
+            for &other_from in &other_froms {
+                if other_from != from
+                    && let Ok(draining) =
+                        NodeEntry::new(other_from, 100, 100, true, true, Vec::new())
+                {
+                    adjusted_marks.insert(draining);
+                }
+            }
+            let placement = lists_opt.as_ref().map(|l| (l, &adjusted_marks));
+            choose_transfer_target(FLEET_CLUSTER, p, from, member_nodes, placement)
+        };
+
+        match &op_snapshot.task {
+            OperatorTask::Replace {
+                step,
+                rebuilt_views,
+            } => {
+                let from = step.from();
+                let from_stint = step.from_stint();
+                let to = step.to();
+                let target_obs = snaps.get(&to).map(|pm| Self::to_observed_slot(Some(pm)));
+                let from_obs = snaps.get(&from).map(|pm| Self::to_observed_slot(Some(pm)));
+                let cuts_graph = lists_opt
+                    .as_ref()
+                    .is_some_and(|l| move_cuts_sharing_graph(l, p, from, to));
+                let requested = Vec::new();
+                let params = CombineMoveParams {
+                    partition: p,
+                    expected_cluster: Some(FLEET_CLUSTER),
+                    from,
+                    from_stint,
+                    to,
+                    cuts_graph,
+                    cancel: op_snapshot.cancelling,
+                    yes: false,
+                    requested_views: &requested,
+                    rebuilt_views,
+                };
+                let Some(combined) = combine_move_snapshots_with_defect(
+                    &params,
+                    &primary_obs,
+                    target_obs.as_ref(),
+                    &member_obs,
+                    from_obs.as_ref(),
+                    combine_defect,
+                ) else {
+                    return;
+                };
+                let state = &combined.state;
+                let action = if op_snapshot.cancelling {
+                    step.cancel(state, op_snapshot.cancel_refused)
+                } else {
+                    let next = step.next(state);
+                    if matches!(next, MoveAction::Wait(_)) {
+                        let since = *self.active_moves[op_idx].wait_other_since.get_or_insert(t);
+                        if t >= since.saturating_add(2_000 * MS) {
+                            step.give_up(state)
+                        } else {
+                            next
+                        }
+                    } else {
+                        self.active_moves[op_idx].wait_other_since = None;
+                        next
+                    }
+                };
+                match action {
+                    MoveAction::Join => {
+                        let Some(record) = primary_snap.active().map(|a| a.info.record.clone())
+                        else {
+                            return;
+                        };
+                        let addr = self.node_admin_addr(to);
+                        self.submit_op_admin(
+                            op_idx,
+                            to,
+                            &addr,
+                            OpActionKind::Join,
+                            AdminCommand::Join {
+                                partition: p,
+                                record,
+                                move_for: LearnerMove {
+                                    replace: Some((from, from_stint)),
+                                },
+                            },
+                            t,
+                        );
+                    }
+                    MoveAction::CatchUp => {
+                        // Never forge `Body::Commit`; wait for real replica catch-up.
+                    }
+                    MoveAction::ViewsAndSinks => {
+                        let skipped = target_obs
+                            .as_ref()
+                            .and_then(|s| s.as_active())
+                            .and_then(|a| a.skipped_views.as_ref())
+                            .and_then(|v| v.first())
+                            .cloned();
+                        if let Some(name) = skipped {
+                            let addr = self.node_admin_addr(to);
+                            self.submit_op_admin(
+                                op_idx,
+                                to,
+                                &addr,
+                                OpActionKind::RebuildView,
+                                AdminCommand::RebuildView { partition: p, name },
+                                t,
+                            );
+                        }
+                    }
+                    MoveAction::Transfer => {
+                        if let Some(lead) = state.leader
+                            && lead == from
+                            && t >= self.partitions[p as usize]
+                                .last_transfer_at
+                                .saturating_add(120 * MS)
+                        {
+                            let member_nodes: Vec<u16> =
+                                state.members.iter().map(|&(n, _)| n).collect();
+                            if let Some(target_lead) = pick_transfer(from, &member_nodes) {
+                                let addr = self.node_admin_addr(lead);
+                                self.submit_op_admin(
+                                    op_idx,
+                                    lead,
+                                    &addr,
+                                    OpActionKind::Transfer,
+                                    AdminCommand::TransferLeadership {
+                                        partition: p,
+                                        target: target_lead,
+                                    },
+                                    t,
+                                );
+                            }
+                        }
+                    }
+                    MoveAction::Register => {
+                        if let Some(lead) = state.leader
+                            && let Some(ts) =
+                                step.to_stint().or_else(|| state.learner.map(|l| l.stint()))
+                        {
+                            let addr = combined
+                                .primary_leader_admin
+                                .clone()
+                                .unwrap_or_else(|| self.node_admin_addr(lead));
+                            let new_gen = self.nodes[usize::from(to)].addr_gen;
+                            self.submit_op_admin(
+                                op_idx,
+                                lead,
+                                &addr,
+                                OpActionKind::Change,
+                                AdminCommand::Change {
+                                    partition: p,
+                                    change: MemberChange::Replace {
+                                        old_node: from,
+                                        old_stint: from_stint,
+                                        new: cluster_member_at(to, ts, new_gen),
+                                    },
+                                    hold: 100 * MS,
+                                },
+                                t,
+                            );
+                        }
+                    }
+                    MoveAction::Commit => {}
+                    MoveAction::Forget => {
+                        let addr = self.node_admin_addr(from);
+                        self.submit_op_admin(
+                            op_idx,
+                            from,
+                            &addr,
+                            OpActionKind::Forget,
+                            AdminCommand::Forget { partition: p },
+                            t,
+                        );
+                    }
+                    MoveAction::DropChange => {
+                        if let Some(lead) = state.leader
+                            && let Some(c) = state.change.as_ref()
+                            && step.owns(c, state)
+                            && let Some(ts) =
+                                step.to_stint().or_else(|| state.learner.map(|l| l.stint()))
+                        {
+                            let addr = combined
+                                .primary_leader_admin
+                                .clone()
+                                .unwrap_or_else(|| self.node_admin_addr(lead));
+                            self.submit_op_admin(
+                                op_idx,
+                                lead,
+                                &addr,
+                                OpActionKind::DropChange,
+                                AdminCommand::DropChange {
+                                    partition: p,
+                                    expected: Some(ExpectedChange::Replace {
+                                        old_node: from,
+                                        old_stint: from_stint,
+                                        new_node: to,
+                                        new_stint: ts,
+                                    }),
+                                },
+                                t,
+                            );
+                        }
+                    }
+                    MoveAction::DropLearner => {
+                        let already_gone = snaps.get(&to).is_some_and(|pm| {
+                            !pm.active()
+                                .is_some_and(|a| a.info.role == MemberRole::Learner)
+                        });
+                        if op_snapshot.cancelling && already_gone {
+                            self.report.moves_cancelled += 1;
+                            self.active_moves.remove(op_idx);
+                        } else {
+                            let addr = self.node_admin_addr(to);
+                            self.submit_op_admin(
+                                op_idx,
+                                to,
+                                &addr,
+                                OpActionKind::DropLearner,
+                                AdminCommand::DropPartition {
+                                    partition: p,
+                                    stint: step.to_stint(),
+                                    expected_move: Some(LearnerMove {
+                                        replace: Some((from, from_stint)),
+                                    }),
+                                },
+                                t,
+                            );
+                        }
+                    }
+                    MoveAction::Wait(_) => {}
+                    MoveAction::Done => {
+                        if op_snapshot.cancelling {
+                            self.report.moves_cancelled += 1;
+                        } else {
+                            self.report.moves_completed += 1;
+                        }
+                        self.note(|| {
+                            format!(
+                                "operator: move #{} p={p} ({from} -> {to}) finished (cancelling={})",
+                                op_snapshot.id, op_snapshot.cancelling
+                            )
+                        });
+                        self.active_moves.remove(op_idx);
+                    }
+                    MoveAction::Stop(stop) => {
+                        if op_snapshot.cancelling {
+                            self.report.moves_cancelled += 1;
+                        } else {
+                            self.report.moves_stopped += 1;
+                        }
+                        self.note(|| {
+                            format!(
+                                "operator: move #{} p={p} ({from} -> {to}) stopped: {stop:?}",
+                                op_snapshot.id
+                            )
+                        });
+                        self.active_moves.remove(op_idx);
+                    }
+                    _ => {
+                        self.active_moves.remove(op_idx);
+                    }
+                }
+            }
+            OperatorTask::AddMember {
+                to,
+                to_stint,
+                keep_learner,
+                rebuilt_views,
+                ..
+            } => {
+                let target_obs = snaps.get(to).map(|pm| Self::to_observed_slot(Some(pm)));
+                let requested = Vec::new();
+                let params = CombineMoveParams {
+                    partition: p,
+                    expected_cluster: Some(FLEET_CLUSTER),
+                    from: NO_NODE,
+                    from_stint: 0,
+                    to: *to,
+                    cuts_graph: false,
+                    cancel: op_snapshot.cancelling,
+                    yes: false,
+                    requested_views: &requested,
+                    rebuilt_views,
+                };
+                let Some(combined) = combine_move_snapshots_with_defect(
+                    &params,
+                    &primary_obs,
+                    target_obs.as_ref(),
+                    &member_obs,
+                    None,
+                    combine_defect,
+                ) else {
+                    return;
+                };
+                let state = &combined.state;
+                let in_members = combined.members.iter().any(|m| m.node == *to);
+                if in_members {
+                    let need = quorum(combined.members.len());
+                    if state.durable.len() >= need {
+                        self.report.moves_completed += 1;
+                        self.note(|| {
+                            format!(
+                                "operator: add #{id} p={p} (+{to}) finished",
+                                id = op_snapshot.id
+                            )
+                        });
+                        self.active_moves.remove(op_idx);
+                    }
+                    return;
+                }
+                if op_snapshot.cancelling {
+                    if let Some(ch) = state.change
+                        && matches!(ch, MoveChange::Add { node, .. } if node == *to)
+                        && let Some(lead) = state.leader
+                        && let Some(ts) = to_stint.or_else(|| state.learner.map(|l| l.stint()))
+                    {
+                        let addr = combined
+                            .primary_leader_admin
+                            .clone()
+                            .unwrap_or_else(|| self.node_admin_addr(lead));
+                        self.submit_op_admin(
+                            op_idx,
+                            lead,
+                            &addr,
+                            OpActionKind::DropChange,
+                            AdminCommand::DropChange {
+                                partition: p,
+                                expected: Some(ExpectedChange::Add {
+                                    node: *to,
+                                    stint: ts,
+                                }),
+                            },
+                            t,
+                        );
+                    } else if state.learner.is_some() && !*keep_learner {
+                        let addr = self.node_admin_addr(*to);
+                        self.submit_op_admin(
+                            op_idx,
+                            *to,
+                            &addr,
+                            OpActionKind::DropLearner,
+                            AdminCommand::DropPartition {
+                                partition: p,
+                                stint: *to_stint,
+                                expected_move: Some(LearnerMove { replace: None }),
+                            },
+                            t,
+                        );
+                    } else {
+                        self.report.moves_cancelled += 1;
+                        self.active_moves.remove(op_idx);
+                    }
+                    return;
+                }
+                let Some(learner) = state.learner else {
+                    if state.change.is_some() {
+                        return;
+                    }
+                    let Some(record) = primary_snap.active().map(|a| a.info.record.clone()) else {
+                        return;
+                    };
+                    let addr = self.node_admin_addr(*to);
+                    self.submit_op_admin(
+                        op_idx,
+                        *to,
+                        &addr,
+                        OpActionKind::Join,
+                        AdminCommand::Join {
+                            partition: p,
+                            record,
+                            move_for: LearnerMove { replace: None },
+                        },
+                        t,
+                    );
+                    return;
+                };
+                if learner.record().is_some() {
+                    self.report.moves_stopped += 1;
+                    self.active_moves.remove(op_idx);
+                    return;
+                }
+                if !state.caught_up {
+                    return;
+                }
+                if !state.views_live {
+                    if let Some(name) = target_obs
+                        .as_ref()
+                        .and_then(|s| s.as_active())
+                        .and_then(|a| a.skipped_views.as_ref())
+                        .and_then(|v| v.first())
+                        .cloned()
+                    {
+                        let addr = self.node_admin_addr(*to);
+                        self.submit_op_admin(
+                            op_idx,
+                            *to,
+                            &addr,
+                            OpActionKind::RebuildView,
+                            AdminCommand::RebuildView { partition: p, name },
+                            t,
+                        );
+                    }
+                    return;
+                }
+                if state.change.is_some() || state.leader_settling {
+                    return;
+                }
+                if let Some(lead) = state.leader {
+                    let ts = to_stint.unwrap_or(learner.stint());
+                    let new_gen = self.nodes[usize::from(*to)].addr_gen;
+                    let addr = combined
+                        .primary_leader_admin
+                        .clone()
+                        .unwrap_or_else(|| self.node_admin_addr(lead));
+                    self.submit_op_admin(
+                        op_idx,
+                        lead,
+                        &addr,
+                        OpActionKind::Change,
+                        AdminCommand::Change {
+                            partition: p,
+                            change: MemberChange::Add(cluster_member_at(*to, ts, new_gen)),
+                            hold: 100 * MS,
+                        },
+                        t,
+                    );
+                }
+            }
+            OperatorTask::RemoveMember {
+                from,
+                from_stint,
+                keep,
+                ..
+            } => {
+                let from_obs = snaps.get(from).map(|pm| Self::to_observed_slot(Some(pm)));
+                let requested = Vec::new();
+                let empty_rebuilt = BTreeSet::new();
+                let params = CombineMoveParams {
+                    partition: p,
+                    expected_cluster: Some(FLEET_CLUSTER),
+                    from: *from,
+                    from_stint: *from_stint,
+                    to: NO_NODE,
+                    cuts_graph: false,
+                    cancel: op_snapshot.cancelling,
+                    yes: false,
+                    requested_views: &requested,
+                    rebuilt_views: &empty_rebuilt,
+                };
+                let Some(combined) = combine_move_snapshots_with_defect(
+                    &params,
+                    &primary_obs,
+                    None,
+                    &member_obs,
+                    from_obs.as_ref(),
+                    combine_defect,
+                ) else {
+                    return;
+                };
+                let state = &combined.state;
+                let still_member = combined
+                    .members
+                    .iter()
+                    .any(|m| m.node == *from && m.stint == *from_stint);
+                if !still_member {
+                    let need = quorum(combined.members.len());
+                    let durable = zr_client::move_state::durable_members_for_epoch(
+                        p,
+                        Some(FLEET_CLUSTER),
+                        combined.effective_epoch.unwrap_or(0),
+                        &combined.members,
+                        &member_obs,
+                        None,
+                    );
+                    if durable.len() < need {
+                        return;
+                    }
+                    let forgotten = from_obs.as_ref().is_some_and(|s| {
+                        zr_client::move_state::slot_is_forgotten_for_stint(s, *from_stint)
+                    });
+                    if *keep || forgotten {
+                        self.report.moves_completed += 1;
+                        self.note(|| {
+                            format!(
+                                "operator: remove #{id} p={p} (-{from}) finished",
+                                id = op_snapshot.id
+                            )
+                        });
+                        self.active_moves.remove(op_idx);
+                    } else {
+                        let addr = self.node_admin_addr(*from);
+                        self.submit_op_admin(
+                            op_idx,
+                            *from,
+                            &addr,
+                            OpActionKind::Forget,
+                            AdminCommand::Forget { partition: p },
+                            t,
+                        );
+                    }
+                    return;
+                }
+                if combined.members.len() <= 1 || state.change.is_some() || state.leader_settling {
+                    if combined.members.len() <= 1 {
+                        self.report.moves_stopped += 1;
+                        self.active_moves.remove(op_idx);
+                    }
+                    return;
+                }
+                if let Some(lead) = state.leader {
+                    if lead == *from {
+                        if t >= self.partitions[p as usize]
+                            .last_transfer_at
+                            .saturating_add(120 * MS)
+                        {
+                            let member_nodes: Vec<u16> =
+                                combined.members.iter().map(|m| m.node).collect();
+                            if let Some(target_lead) = pick_transfer(*from, &member_nodes) {
+                                let addr = self.node_admin_addr(lead);
+                                self.submit_op_admin(
+                                    op_idx,
+                                    lead,
+                                    &addr,
+                                    OpActionKind::Transfer,
+                                    AdminCommand::TransferLeadership {
+                                        partition: p,
+                                        target: target_lead,
+                                    },
+                                    t,
+                                );
+                            }
+                        }
+                    } else {
+                        let addr = combined
+                            .primary_leader_admin
+                            .clone()
+                            .unwrap_or_else(|| self.node_admin_addr(lead));
+                        self.submit_op_admin(
+                            op_idx,
+                            lead,
+                            &addr,
+                            OpActionKind::Change,
+                            AdminCommand::Change {
+                                partition: p,
+                                change: MemberChange::Remove {
+                                    node: *from,
+                                    stint: *from_stint,
+                                },
+                                hold: 100 * MS,
+                            },
+                            t,
+                        );
+                    }
+                }
+            }
+            OperatorTask::RotateAddress {
+                node,
+                stint,
+                new_gen,
+                ..
+            } => {
+                let target_client = client_addr_at(*node, *new_gen);
+                let requested = Vec::new();
+                let empty_rebuilt = BTreeSet::new();
+                let params = CombineMoveParams {
+                    partition: p,
+                    expected_cluster: Some(FLEET_CLUSTER),
+                    from: NO_NODE,
+                    from_stint: 0,
+                    to: NO_NODE,
+                    cuts_graph: false,
+                    cancel: op_snapshot.cancelling,
+                    yes: false,
+                    requested_views: &requested,
+                    rebuilt_views: &empty_rebuilt,
+                };
+                let Some(combined) = combine_move_snapshots_with_defect(
+                    &params,
+                    &primary_obs,
+                    None,
+                    &member_obs,
+                    None,
+                    combine_defect,
+                ) else {
+                    return;
+                };
+                let already_rotated = combined.members.iter().any(|m| {
+                    m.node == *node
+                        && m.stint == *stint
+                        && m.addr("client") == Some(target_client.as_str())
+                });
+                if already_rotated {
+                    self.report.moves_completed += 1;
+                    self.note(|| {
+                        format!(
+                            "operator: rotate-address #{id} p={p} node {node} -> gen {new_gen} finished",
+                            id = op_snapshot.id
+                        )
+                    });
+                    self.active_moves.remove(op_idx);
+                    return;
+                }
+                let state = &combined.state;
+                if state.change.is_some() || state.leader_settling {
+                    return;
+                }
+                if let Some(lead) = state.leader {
+                    let addr = combined
+                        .primary_leader_admin
+                        .clone()
+                        .unwrap_or_else(|| self.node_admin_addr(lead));
+                    self.submit_op_admin(
+                        op_idx,
+                        lead,
+                        &addr,
+                        OpActionKind::Change,
+                        AdminCommand::Change {
+                            partition: p,
+                            change: MemberChange::NewAddress {
+                                node: *node,
+                                stint: *stint,
+                                addresses: cluster_addresses_at(*node, *new_gen),
+                            },
+                            hold: 100 * MS,
+                        },
+                        t,
+                    );
+                } else {
+                    let _ = primary_node;
+                }
+            }
+        }
     }
 
     /// Starts a move of `partition` from `from` to `to` driven by shipped
-    /// [`MoveStep`], returning its move ID if started.
+    /// [`MoveStep`] over simulated async administration RPCs, returning its
+    /// move ID if started.
     pub fn start_move(&mut self, partition: u32, from: u16, to: u16) -> Option<u64> {
         self.start_move_with_options(partition, from, to, false, false, false)
     }
@@ -4907,16 +7369,22 @@ impl FleetWorld {
             .with_keep(keep)
             .with_keep_learner(keep_learner)
             .with_yes(yes);
+        let now = self.now;
         self.active_moves.push(OperatorMove {
             id,
-            step,
-            started_at: self.now,
+            task: OperatorTask::Replace {
+                step,
+                rebuilt_views: BTreeSet::new(),
+            },
+            phase: OpPhase::Idle { next_poll_at: now },
+            started_at: now,
             cancelling: false,
             cancel_refused: false,
-            views_seeded: false,
-            last_action_at: 0,
             wait_other_since: None,
+            last_leader_admin: None,
         });
+        let op_idx = self.active_moves.len() - 1;
+        self.begin_fetch_primary(op_idx, now);
         self.report.moves_started += 1;
         self.mix(0x400E ^ (u64::from(partition) << 16) ^ (u64::from(from) << 8) ^ u64::from(to));
         self.note(|| {
@@ -4925,310 +7393,255 @@ impl FleetWorld {
         Some(id)
     }
 
-    /// Requests cancellation (`--cancel`) of active move `move_id` (and any
-    /// duplicate handle targeting the exact same `(partition, from, from_stint, to)`).
-    pub fn cancel_move(&mut self, move_id: u64) -> bool {
-        let Some(key) = self.active_moves.iter().find(|m| m.id == move_id).map(|m| {
-            (
-                m.step.partition(),
-                m.step.from(),
-                m.step.from_stint(),
-                m.step.to(),
+    /// Starts adding non-member `to` to `partition` via async `AdminCommand::Join`
+    /// and `MemberChange::Add`.
+    pub fn start_add_member(&mut self, partition: u32, to: u16) -> Option<u64> {
+        if partition >= self.cfg.partitions || usize::from(to) >= self.nodes.len() {
+            return None;
+        }
+        if self.partitions[partition as usize]
+            .active_record
+            .members
+            .contains_node(to)
+        {
+            return None;
+        }
+        let id = self.next_move_id;
+        self.next_move_id += 1;
+        let now = self.now;
+        self.active_moves.push(OperatorMove {
+            id,
+            task: OperatorTask::AddMember {
+                partition,
+                to,
+                to_stint: None,
+                keep_learner: false,
+                rebuilt_views: BTreeSet::new(),
+            },
+            phase: OpPhase::Idle { next_poll_at: now },
+            started_at: now,
+            cancelling: false,
+            cancel_refused: false,
+            wait_other_since: None,
+            last_leader_admin: None,
+        });
+        let op_idx = self.active_moves.len() - 1;
+        self.begin_fetch_primary(op_idx, now);
+        self.report.moves_started += 1;
+        self.note(|| format!("operator: started add #{id} p={partition} (+{to})"));
+        Some(id)
+    }
+
+    /// Starts removing active member `from` from `partition` via async
+    /// `MemberChange::Remove` and `AdminCommand::Forget`.
+    pub fn start_remove_member(&mut self, partition: u32, from: u16) -> Option<u64> {
+        if partition >= self.cfg.partitions || usize::from(from) >= self.nodes.len() {
+            return None;
+        }
+        let active = &self.partitions[partition as usize].active_record;
+        if active.members.len() <= 1 {
+            return None;
+        }
+        let pos = active.members.position_of_node(from)?;
+        let from_stint = active.members.stint(pos);
+        self.snapshot_pre_move_disk(from, partition);
+        let id = self.next_move_id;
+        self.next_move_id += 1;
+        let now = self.now;
+        self.active_moves.push(OperatorMove {
+            id,
+            task: OperatorTask::RemoveMember {
+                partition,
+                from,
+                from_stint,
+                keep: false,
+            },
+            phase: OpPhase::Idle { next_poll_at: now },
+            started_at: now,
+            cancelling: false,
+            cancel_refused: false,
+            wait_other_since: None,
+            last_leader_admin: None,
+        });
+        let op_idx = self.active_moves.len() - 1;
+        self.begin_fetch_primary(op_idx, now);
+        self.report.moves_started += 1;
+        self.note(|| {
+            format!("operator: started remove #{id} p={partition} (-{from}:{from_stint})")
+        });
+        Some(id)
+    }
+
+    /// Starts rotating `node`'s advertised peer/client/admin addresses on
+    /// `partition` via async `MemberChange::NewAddress`. Calling this for
+    /// multiple partitions holding `node` concurrently shares the same next
+    /// address generation.
+    pub fn start_rotate_address(&mut self, partition: u32, node: u16) -> Option<u64> {
+        if partition >= self.cfg.partitions || usize::from(node) >= self.nodes.len() {
+            return None;
+        }
+        let active = &self.partitions[partition as usize].active_record;
+        let pos = active.members.position_of_node(node)?;
+        let stint = active.members.stint(pos);
+        let new_gen = self
+            .active_moves
+            .iter()
+            .find_map(|m| match m.task {
+                OperatorTask::RotateAddress {
+                    node: n, new_gen, ..
+                } if n == node => Some(new_gen),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.nodes[usize::from(node)].addr_gen.wrapping_add(1));
+        let id = self.next_move_id;
+        self.next_move_id += 1;
+        let now = self.now;
+        self.active_moves.push(OperatorMove {
+            id,
+            task: OperatorTask::RotateAddress {
+                partition,
+                node,
+                stint,
+                new_gen,
+            },
+            phase: OpPhase::Idle { next_poll_at: now },
+            started_at: now,
+            cancelling: false,
+            cancel_refused: false,
+            wait_other_since: None,
+            last_leader_admin: None,
+        });
+        let op_idx = self.active_moves.len() - 1;
+        self.begin_fetch_primary(op_idx, now);
+        self.report.moves_started += 1;
+        self.note(|| {
+            format!(
+                "operator: started rotate-address #{id} p={partition} node {node} -> gen {new_gen}"
             )
-        }) else {
+        });
+        Some(id)
+    }
+
+    /// Requests cancellation (`--cancel`) of active move `move_id` (and any
+    /// duplicate handle targeting the exact same replace move).
+    pub fn cancel_move(&mut self, move_id: u64) -> bool {
+        let Some(pos) = self.active_moves.iter().position(|m| m.id == move_id) else {
             return false;
         };
-        for op in &mut self.active_moves {
-            if (
-                op.step.partition(),
-                op.step.from(),
-                op.step.from_stint(),
-                op.step.to(),
-            ) == key
-            {
-                op.cancelling = true;
+        let replace_key = match &self.active_moves[pos].task {
+            OperatorTask::Replace { step, .. } => {
+                Some((step.partition(), step.from(), step.from_stint(), step.to()))
             }
+            _ => None,
+        };
+        let now = self.now;
+        let mut restart_indices = Vec::new();
+        for (idx, op) in self.active_moves.iter_mut().enumerate() {
+            let matches = idx == pos
+                || matches!(
+                    (&op.task, replace_key),
+                    (OperatorTask::Replace { step, .. }, Some(key))
+                        if (step.partition(), step.from(), step.from_stint(), step.to()) == key
+                );
+            if matches {
+                op.cancelling = true;
+                if matches!(
+                    op.phase,
+                    OpPhase::AwaitCmd {
+                        action: OpActionKind::Forget,
+                        ..
+                    }
+                ) {
+                    restart_indices.push(idx);
+                }
+            }
+        }
+        for idx in restart_indices {
+            self.begin_fetch_primary(idx, now);
         }
         self.note(|| format!("operator: cancelling move #{move_id}"));
         true
     }
 
-    /// Advances every active operator move by one [`MoveStep`] evaluation.
+    /// Advances every active operator task's async RPC state machine (polling
+    /// due commands, retrying timed-out requests, and dispatching combined
+    /// snapshot decisions).
     pub fn step_operators(&mut self) {
         let now = self.now;
         let mut i = 0;
         while i < self.active_moves.len() {
-            if now < self.active_moves[i].last_action_at.saturating_add(15 * MS) {
-                i += 1;
-                continue;
-            }
-            let op_snapshot = self.active_moves[i].clone();
-            let Some(state) = self.build_member_state(&op_snapshot) else {
-                i += 1;
-                continue;
-            };
-            self.active_moves[i].last_action_at = now;
-            let p = op_snapshot.step.partition();
-            let from = op_snapshot.step.from();
-            let from_stint = op_snapshot.step.from_stint();
-            let to = op_snapshot.step.to();
-
-            // Check give_up timeout while waiting on another change.
-            let action = if op_snapshot.cancelling {
-                op_snapshot.step.cancel(&state, op_snapshot.cancel_refused)
-            } else {
-                let next = op_snapshot.step.next(&state);
-                if matches!(next, MoveAction::Wait(_)) {
-                    let since = *self.active_moves[i].wait_other_since.get_or_insert(now);
-                    if now >= since.saturating_add(2_000 * MS) {
-                        op_snapshot.step.give_up(&state)
-                    } else {
-                        next
-                    }
-                } else {
-                    self.active_moves[i].wait_other_since = None;
-                    next
-                }
-            };
-
-            let mut finished = false;
-            match action {
-                MoveAction::Join => {
-                    // Check if target is down/stalled before calling join.
-                    if !self.nodes[usize::from(to)].down
-                        && self.nodes[usize::from(to)].stalled_until.is_none()
-                    {
-                        match self.join_learner_for_move(p, to, Some((from, from_stint))) {
-                            Ok(stint) => {
-                                self.active_moves[i].step =
-                                    self.active_moves[i].step.clone().with_to_stint(stint);
-                            }
-                            Err(JoinAnswer::Refused(_)) => {
-                                // Another move's learner occupies `to`: stop cleanly without
-                                // dropping the other move's learner.
-                                self.report.moves_stopped += 1;
-                                finished = true;
-                            }
-                            Err(JoinAnswer::Overloaded) => {
-                                // Retry later once capacity frees up or give up if old.
-                                if now >= op_snapshot.started_at.saturating_add(3_000 * MS) {
-                                    self.report.moves_stopped += 1;
-                                    finished = true;
-                                }
-                            }
-                            Err(_) => {}
-                        }
+            let op_id = self.active_moves[i].id;
+            match self.active_moves[i].phase.clone() {
+                OpPhase::Idle { next_poll_at } => {
+                    if now >= next_poll_at {
+                        self.begin_fetch_primary(i, now);
                     }
                 }
-                MoveAction::CatchUp => {
-                    // Prompt primary to send a Commit heartbeat to the learner
-                    // so recovery/catch-up starts promptly.
-                    if let Some(lead) = state.leader
-                        && let Some(PartHost::Running { replica, .. }) =
-                            self.nodes[usize::from(lead)].partitions.get(&p)
-                    {
-                        let msg = Message::in_epoch(
-                            FLEET_CLUSTER,
-                            p,
-                            lead,
-                            replica.epoch(),
-                            replica.stint(),
-                            replica.view(),
-                            Body::Commit {
-                                commit: replica.commit().0,
-                                commit_mem: replica.commit().0,
-                                head: replica.head().0,
-                                round: 0,
+                OpPhase::FetchPrimary { deadline, .. } => {
+                    if now >= deadline {
+                        self.finish_fetch_primary(i, now);
+                    }
+                }
+                OpPhase::FetchTargetAndPeers {
+                    primary_node,
+                    primary_snap,
+                    snaps,
+                    deadline,
+                    ..
+                } => {
+                    if now >= deadline {
+                        self.active_moves[i].phase = OpPhase::CombineAndDispatch {
+                            primary_node,
+                            primary_snap,
+                            snaps,
+                        };
+                        self.dispatch_combined_op(i, now);
+                    }
+                }
+                OpPhase::CombineAndDispatch { .. } => {
+                    self.dispatch_combined_op(i, now);
+                }
+                OpPhase::AwaitSubmit { deadline, .. } => {
+                    if now >= deadline {
+                        self.begin_fetch_primary(i, now);
+                    }
+                }
+                OpPhase::AwaitCmd {
+                    target,
+                    cmd_id,
+                    req_id,
+                    action,
+                    next_poll_at,
+                    deadline,
+                } => {
+                    if now >= deadline {
+                        self.begin_fetch_primary(i, now);
+                    } else if req_id.is_none() && now >= next_poll_at {
+                        let poll_req = self.next_admin_req_id;
+                        self.next_admin_req_id += 1;
+                        let addr = self.node_admin_addr(target);
+                        let sent = self.send_admin_env(
+                            None,
+                            None,
+                            Some(&addr),
+                            AdminPayload::PollReq {
+                                req_id: poll_req,
+                                op_id,
+                                cmd_id,
                             },
                         );
-                        let _ = self.send_consensus_wire(lead, to, now, &msg);
+                        self.active_moves[i].phase = OpPhase::AwaitCmd {
+                            target,
+                            cmd_id,
+                            req_id: sent.then_some(poll_req),
+                            action,
+                            next_poll_at: now.saturating_add(ADMIN_POLL_INTERVAL),
+                            deadline,
+                        };
                     }
-                }
-                MoveAction::ViewsAndSinks => {
-                    self.active_moves[i].views_seeded = true;
-                }
-                MoveAction::Transfer => {
-                    if let Some(lead) = state.leader
-                        && lead == from
-                        && now
-                            >= self.partitions[p as usize]
-                                .last_transfer_at
-                                .saturating_add(120 * MS)
-                    {
-                        // Prefer a healthy staying member that is not itself
-                        // being moved off `p` by a concurrent operator move,
-                        // avoiding symmetric transfer ping-pong.
-                        let target = state
-                            .members
-                            .iter()
-                            .map(|&(n, _)| n)
-                            .find(|&n| {
-                                n != from
-                                    && !self.nodes[usize::from(n)].down
-                                    && self.nodes[usize::from(n)].stalled_until.is_none()
-                                    && !self
-                                        .active_moves
-                                        .iter()
-                                        .any(|m| m.step.partition() == p && m.step.from() == n)
-                            })
-                            .or_else(|| {
-                                state.members.iter().map(|&(n, _)| n).find(|&n| {
-                                    n != from
-                                        && !self.nodes[usize::from(n)].down
-                                        && self.nodes[usize::from(n)].stalled_until.is_none()
-                                })
-                            });
-                        if let Some(target_lead) = target {
-                            let local_now = self.local(lead, now);
-                            self.out.clear();
-                            let ok = match self.nodes[usize::from(lead)].partitions.get_mut(&p) {
-                                Some(PartHost::Running { replica, .. }) => {
-                                    replica.set_wall(local_now / MS);
-                                    replica
-                                        .transfer_leadership(target_lead, local_now, &mut self.out)
-                                        .is_ok()
-                                }
-                                _ => false,
-                            };
-                            if ok {
-                                self.partitions[p as usize].last_transfer_at = now;
-                                self.report.leader_transfers += 1;
-                                self.carry_out(lead, p, now);
-                            }
-                        }
-                    }
-                }
-                MoveAction::Register => {
-                    if let Some(lead) = state.leader {
-                        let to_stint = op_snapshot
-                            .step
-                            .to_stint()
-                            .or_else(|| state.learner.map(|l| l.stint()));
-                        if let Some(ts) = to_stint {
-                            let mc = MemberChange::Replace {
-                                old_node: from,
-                                old_stint: from_stint,
-                                new: cluster_member(to, ts),
-                            };
-                            let local_now = self.local(lead, now);
-                            self.out.clear();
-                            let res = match self.nodes[usize::from(lead)].partitions.get_mut(&p) {
-                                Some(PartHost::Running { replica, .. }) => {
-                                    replica.set_wall(local_now / MS);
-                                    replica.change(local_now, mc, 100 * MS, &mut self.out)
-                                }
-                                _ => Err(ChangeError::NotPrimary { leader: None }),
-                            };
-                            if matches!(res, Ok(ChangeAccepted::UnderWay)) {
-                                self.partitions[p as usize].registered_owner =
-                                    Some(MoveChange::Replace {
-                                        from: (from, from_stint),
-                                        to: (to, ts),
-                                    });
-                            }
-                            self.carry_out(lead, p, now);
-                        }
-                    }
-                }
-                MoveAction::Commit => {
-                    // Wait for both-majority commit & durable epoch adoption.
-                }
-                MoveAction::Forget => {
-                    let _ = self.forget_retired_node(from, p);
-                }
-                MoveAction::DropChange => {
-                    if let Some(lead) = state.leader {
-                        // Enforce MoveLimit ownership check before dropping.
-                        let owned = state
-                            .change
-                            .as_ref()
-                            .is_some_and(|c| op_snapshot.step.owns(c, &state));
-                        if owned {
-                            if let Some(owner_change) = self.partitions[p as usize].registered_owner
-                                && !op_snapshot.step.owns(&owner_change, &state)
-                            {
-                                self.broke(
-                                    FleetRule::MoveLimit,
-                                    Some(p),
-                                    Some(lead),
-                                    format!(
-                                        "move #{} attempted to drop registered change owned by another move ({owner_change:?})",
-                                        op_snapshot.id
-                                    ),
-                                );
-                            }
-                            self.out.clear();
-                            let res = match self.nodes[usize::from(lead)].partitions.get_mut(&p) {
-                                Some(PartHost::Running { replica, .. }) => {
-                                    replica.drop_change(&mut self.out)
-                                }
-                                _ => Err(ChangeError::NotPrimary { leader: None }),
-                            };
-                            self.carry_out(lead, p, now);
-                            match res {
-                                Ok(true) => {
-                                    self.partitions[p as usize].registered_owner = None;
-                                }
-                                Err(ChangeError::HandedOut | ChangeError::EntryOpen) => {
-                                    self.active_moves[i].cancel_refused = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                MoveAction::DropLearner => {
-                    let dropped = self.drop_learner_for_move(p, to, Some((from, from_stint)));
-                    let to_node = &self.nodes[usize::from(to)];
-                    let learner_already_gone = !to_node.down
-                        && to_node.stalled_until.is_none()
-                        && !to_node.learners.contains_key(&p);
-                    if dropped || (op_snapshot.cancelling && learner_already_gone) {
-                        if op_snapshot.cancelling {
-                            self.report.moves_cancelled += 1;
-                        } else {
-                            self.report.moves_stopped += 1;
-                        }
-                        finished = true;
-                    }
-                }
-                MoveAction::Wait(_) => {}
-                MoveAction::Done => {
-                    if op_snapshot.cancelling {
-                        self.report.moves_cancelled += 1;
-                    } else {
-                        self.report.moves_completed += 1;
-                    }
-                    self.note(|| {
-                        format!(
-                            "operator: move #{} p={p} ({from} -> {to}) finished (cancelling={})",
-                            op_snapshot.id, op_snapshot.cancelling
-                        )
-                    });
-                    finished = true;
-                }
-                MoveAction::Stop(stop) => {
-                    if op_snapshot.cancelling {
-                        self.report.moves_cancelled += 1;
-                    } else {
-                        self.report.moves_stopped += 1;
-                    }
-                    self.note(|| {
-                        format!(
-                            "operator: move #{} p={p} ({from} -> {to}) stopped: {stop:?}",
-                            op_snapshot.id
-                        )
-                    });
-                    finished = true;
-                }
-                _ => {
-                    finished = true;
                 }
             }
-
-            if finished {
-                self.active_moves.remove(i);
-            } else {
+            if i < self.active_moves.len() && self.active_moves[i].id == op_id {
                 i += 1;
             }
         }
@@ -5322,8 +7735,8 @@ impl FleetWorld {
         else {
             return 0;
         };
-        let lists = Lists::from_table(&ref_node.table);
-        let marks = Marks::from_table(&ref_node.table, &[]);
+        let lists = Lists::from_table(ref_node.gossip.table());
+        let marks = Marks::from_table(ref_node.gossip.table(), &[]);
         let chosen = preferred_leaders(FLEET_CLUSTER, &lists, &marks);
         let now = self.now;
         let mut started = 0usize;
@@ -5365,8 +7778,8 @@ impl FleetWorld {
             .nodes
             .iter()
             .find(|n| !n.down && n.stalled_until.is_none())?;
-        let lists = Lists::from_table(&ref_node.table);
-        let marks = Marks::from_table(&ref_node.table, &[]);
+        let lists = Lists::from_table(ref_node.gossip.table());
+        let marks = Marks::from_table(ref_node.gossip.table(), &[]);
         let fleet_ids: Vec<u16> = (0..self.cfg.nodes).collect();
         let planned = plan(FLEET_CLUSTER, &lists, &fleet_ids, without, &marks).ok()?;
         for mv in planned.moves() {
@@ -5421,23 +7834,84 @@ impl FleetWorld {
         self.clients.get(client_idx)?.routes.route(partition)
     }
 
-    fn build_non_holder_hint(&self, node_id: u16, partition: u32) -> Option<PlacementEntry> {
-        if self.defect == Some(FleetDefect::CorruptNotLeaderHint) {
-            // Return a bogus hint pointing at another node that does not lead p.
+    fn build_wire_refusal(
+        &self,
+        node_id: u16,
+        partition: u32,
+        legacy: bool,
+        is_member_host: bool,
+        fallback_code: RefusalCode,
+    ) -> Refusal {
+        let idx = usize::from(node_id);
+        let raw = if self.defect == Some(FleetDefect::CorruptNotLeaderHint) {
             let bogus_node = (node_id + 1) % self.cfg.nodes;
-            let addrs = vec![
-                PlacementAddress::new(USE_PEER, &peer_addr(bogus_node)).expect("addr"),
-                PlacementAddress::new(USE_CLIENT, &client_addr(bogus_node)).expect("addr"),
-                PlacementAddress::new(USE_ADMIN, &admin_addr(bogus_node)).expect("addr"),
-            ];
-            let m = PlacementMember::new(bogus_node, 777, addrs).expect("member");
-            return PlacementEntry::new(partition, 999, 999, Some(0), Some(bogus_node), vec![m])
-                .ok();
-        }
-        self.nodes[usize::from(node_id)]
-            .table
-            .get(partition)
-            .map(|s| s.entry().clone())
+            let bogus_addr = self.node_client_addr(bogus_node);
+            let route = RefusalRoute::default()
+                .with_address(bogus_addr.clone())
+                .with_epoch(999)
+                .with_view(0)
+                .with_members(vec![(bogus_node, bogus_addr)])
+                .with_own(false)
+                .with_count(999);
+            Refusal::not_leader(Some(bogus_node), "corrupted leader hint")
+                .with_partition(partition)
+                .with_route(route)
+        } else if is_member_host {
+            let member_refusal = match self.nodes[idx].partitions.get(&partition) {
+                Some(PartHost::Running { replica, .. }) => {
+                    let route = EngineMember::<zr_testkit::Ledger, u64>::committed_route(replica);
+                    if route.own {
+                        Some(
+                            Refusal::not_leader(
+                                replica.leader(),
+                                format!("not leader for partition {partition}"),
+                            )
+                            .with_partition(partition)
+                            .with_route(route),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            match member_refusal {
+                Some(r) => r,
+                None => self.nodes[idx]
+                    .gossip
+                    .refusal_for_unheld_partition(partition, &BTreeMap::new()),
+            }
+        } else if legacy {
+            self.nodes[idx]
+                .gossip
+                .refusal_for_legacy_client(partition, &BTreeMap::new())
+        } else {
+            let gossip_refusal = self.nodes[idx]
+                .gossip
+                .refusal_for_unheld_partition(partition, &BTreeMap::new());
+            match self.nodes[idx].partitions.get(&partition) {
+                Some(PartHost::Tombstone { area, .. }) => {
+                    retired_refusal_with_gossip(partition, &area.record, gossip_refusal)
+                }
+                Some(PartHost::Running { replica, .. })
+                    if replica.member_role() == MemberRole::Retired =>
+                {
+                    retired_refusal_with_gossip(partition, replica.group_record(), gossip_refusal)
+                }
+                _ => gossip_refusal,
+            }
+        };
+        let raw = if raw.code != fallback_code && !is_member_host && legacy {
+            raw
+        } else if is_member_host
+            && fallback_code != RefusalCode::NotLeader
+            && self.defect != Some(FleetDefect::CorruptNotLeaderHint)
+        {
+            Refusal::new(fallback_code, raw.detail)
+        } else {
+            raw
+        };
+        roundtrip_refusal_wire(raw)
     }
 
     /// Runs a single-shot client route probe from `seed_node` for `partition`
@@ -5448,7 +7922,7 @@ impl FleetWorld {
         partition: u32,
         legacy: bool,
     ) -> RouteProbeResult {
-        let mut routes = Routes::new(self.cfg.partitions, vec![client_addr(seed_node)]);
+        let mut routes = Routes::new(self.cfg.partitions, vec![self.node_client_addr(seed_node)]);
         self.probe_with_routes(&mut routes, partition, legacy)
     }
 
@@ -5541,7 +8015,13 @@ impl FleetWorld {
                     }
                 }
             };
-            let Some(node_id) = target_node_opt.or_else(|| node_from_client_addr(&addr)) else {
+            let Some(node_id) = target_node_opt
+                .filter(|&nid| {
+                    usize::from(nid) < self.nodes.len()
+                        && self.resolve_client_addr(&addr) == Some(nid)
+                })
+                .or_else(|| self.resolve_client_addr(&addr))
+            else {
                 routes.failed(partition, target_node_opt, &addr);
                 if hops >= max_hops {
                     return RouteProbeResult {
@@ -5598,30 +8078,50 @@ impl FleetWorld {
                     };
                 }
                 1 => {
-                    let code = RefusalCode::NotLeader;
-                    self.observe_client_response(node_id, partition, ClientOutcome::Refused(code));
-                    refusals.push(code);
-                    let own_entry = self.own_entry_if_normal(node_id, partition);
-                    let (entry, own) = match own_entry {
-                        Some(e) => (Some(e), true),
-                        None => (self.build_non_holder_hint(node_id, partition), false),
-                    };
-                    hinted_hop = routes.refused(partition, node_id, &addr, entry.as_ref(), own);
+                    let wire_refusal = self.build_wire_refusal(
+                        node_id,
+                        partition,
+                        legacy,
+                        true,
+                        RefusalCode::NotLeader,
+                    );
+                    self.observe_client_response(
+                        node_id,
+                        partition,
+                        ClientOutcome::Refused(wire_refusal.code),
+                    );
+                    refusals.push(wire_refusal.code);
+                    hinted_hop = zr_client::apply_refusal_to_routes(
+                        routes,
+                        partition,
+                        node_id,
+                        &addr,
+                        &wire_refusal,
+                        &[],
+                    );
                 }
                 _ => {
-                    let code = if legacy {
+                    let expected_code = if legacy {
                         RefusalCode::Stopped
                     } else {
                         RefusalCode::NotLeader
                     };
-                    self.observe_client_response(node_id, partition, ClientOutcome::Refused(code));
-                    refusals.push(code);
-                    let hint = if legacy {
-                        None
-                    } else {
-                        self.build_non_holder_hint(node_id, partition)
-                    };
-                    hinted_hop = routes.refused(partition, node_id, &addr, hint.as_ref(), false);
+                    let wire_refusal =
+                        self.build_wire_refusal(node_id, partition, legacy, false, expected_code);
+                    self.observe_client_response(
+                        node_id,
+                        partition,
+                        ClientOutcome::Refused(wire_refusal.code),
+                    );
+                    refusals.push(wire_refusal.code);
+                    hinted_hop = zr_client::apply_refusal_to_routes(
+                        routes,
+                        partition,
+                        node_id,
+                        &addr,
+                        &wire_refusal,
+                        &[],
+                    );
                 }
             }
             if hops >= max_hops {
@@ -5700,7 +8200,13 @@ impl FleetWorld {
                     }
                 }
             };
-            let Some(node_id) = target_node_opt.or_else(|| node_from_client_addr(&addr)) else {
+            let Some(node_id) = target_node_opt
+                .filter(|&nid| {
+                    usize::from(nid) < self.nodes.len()
+                        && self.resolve_client_addr(&addr) == Some(nid)
+                })
+                .or_else(|| self.resolve_client_addr(&addr))
+            else {
                 self.clients[ci]
                     .routes
                     .failed(partition, target_node_opt, &addr);
@@ -5743,27 +8249,25 @@ impl FleetWorld {
                     self.observe_client_response(node_id, partition, ClientOutcome::Accepted);
                     return;
                 }
-                let refusal_code = if legacy {
+                let expected_code = if legacy {
                     RefusalCode::Stopped
                 } else {
                     RefusalCode::NotLeader
                 };
+                let wire_refusal =
+                    self.build_wire_refusal(node_id, partition, legacy, false, expected_code);
                 self.observe_client_response(
                     node_id,
                     partition,
-                    ClientOutcome::Refused(refusal_code),
+                    ClientOutcome::Refused(wire_refusal.code),
                 );
-                let hint = if legacy {
-                    None
-                } else {
-                    self.build_non_holder_hint(node_id, partition)
-                };
-                hinted_hop = self.clients[ci].routes.refused(
+                hinted_hop = zr_client::apply_refusal_to_routes(
+                    &mut self.clients[ci].routes,
                     partition,
                     node_id,
                     &addr,
-                    hint.as_ref(),
-                    false,
+                    &wire_refusal,
+                    &[],
                 );
             } else {
                 // Local member replica (whether active or a returned old-epoch
@@ -5822,22 +8326,20 @@ impl FleetWorld {
                             );
                             return;
                         }
+                        let wire_refusal =
+                            self.build_wire_refusal(node_id, partition, legacy, true, refusal.code);
                         self.observe_client_response(
                             node_id,
                             partition,
-                            ClientOutcome::Refused(refusal.code),
+                            ClientOutcome::Refused(wire_refusal.code),
                         );
-                        let own_entry = self.own_entry_if_normal(node_id, partition);
-                        let (entry, own) = match own_entry {
-                            Some(e) => (Some(e), true),
-                            None => (self.build_non_holder_hint(node_id, partition), false),
-                        };
-                        hinted_hop = self.clients[ci].routes.refused(
+                        hinted_hop = zr_client::apply_refusal_to_routes(
+                            &mut self.clients[ci].routes,
                             partition,
                             node_id,
                             &addr,
-                            entry.as_ref(),
-                            own,
+                            &wire_refusal,
+                            &[],
                         );
                     }
                     (Ok(_), None) => {
@@ -5888,21 +8390,38 @@ impl FleetWorld {
         loop {
             let net_due = self.net.next_due().filter(|&t| t <= end);
             let disk_due = self.next_disk_due(end);
-            match (net_due, disk_due) {
-                (None, None) => break,
-                (Some(nt), Some((dt, _, _))) if nt <= dt => {
+            let admin_due = self
+                .admin_wire
+                .peek()
+                .map(|Reverse(e)| e.deliver_at)
+                .filter(|&t| t <= end);
+            let next_kind = [
+                net_due.map(|t| (t, 0u8)),
+                disk_due.map(|(t, _, _)| (t, 1u8)),
+                admin_due.map(|t| (t, 2u8)),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            match next_kind {
+                None => break,
+                Some((nt, 0)) => {
                     if let Some((from, to, ver, bytes)) = self.net.take_due(nt) {
                         self.deliver_net(nt, from, to, ver, bytes);
                     }
                 }
-                (Some(nt), None) => {
-                    if let Some((from, to, ver, bytes)) = self.net.take_due(nt) {
-                        self.deliver_net(nt, from, to, ver, bytes);
+                Some(_) if disk_due.is_some_and(|(dt, _, _)| next_kind == Some((dt, 1))) => {
+                    if let Some((dt, node_id, partition)) = disk_due {
+                        self.disk_step(node_id, partition, dt);
                     }
                 }
-                (_, Some((dt, node_id, partition))) => {
-                    self.disk_step(node_id, partition, dt);
+                Some((_, 2)) => {
+                    if let Some(Reverse(env)) = self.admin_wire.pop() {
+                        let t = env.deliver_at;
+                        self.deliver_admin_env(env, t);
+                    }
                 }
+                _ => break,
             }
         }
     }
@@ -5963,9 +8482,11 @@ impl FleetWorld {
                 }
                 self.carry_out(n, p, end);
                 self.try_submit_hand_out(n, p, end);
+                self.step_follower(n, p);
             }
             self.tick_node_gossip(n, end);
         }
+        self.step_admin_queues(end);
 
         // Exercise planted TableOrder downgrade defect if armed: actually
         // replace a running node's live placement table with a downgraded slot
@@ -5977,7 +8498,7 @@ impl FleetWorld {
                 if self.nodes[idx].down {
                     continue;
                 }
-                if let Some(slot) = self.nodes[idx].table.get(0)
+                if let Some(slot) = self.nodes[idx].gossip.table().get(0)
                     && slot.entry().view().is_some()
                 {
                     let lower = entry_from_record(
@@ -5991,14 +8512,14 @@ impl FleetWorld {
                         let mut downgraded = Table::new(self.cfg.partitions).expect("valid table");
                         let _ = downgraded.merge(lower, Source::Formation);
                         for q in 1..self.cfg.partitions {
-                            if let Some(s) = self.nodes[idx].table.get(q) {
+                            if let Some(s) = self.nodes[idx].gossip.table().get(q) {
                                 let _ = downgraded.merge(s.entry().clone(), Source::Sent);
                             }
                         }
-                        for ns in self.nodes[idx].table.nodes() {
+                        for ns in self.nodes[idx].gossip.table().nodes() {
                             let _ = downgraded.merge_node(ns.entry().clone(), Source::Sent);
                         }
-                        self.nodes[idx].table = downgraded;
+                        self.nodes[idx].gossip.sim_replace_table(downgraded);
                         break;
                     }
                 }
@@ -6027,7 +8548,6 @@ impl FleetWorld {
         for n in 0..self.cfg.nodes {
             let idx = usize::from(n);
             self.nodes[idx].disk.set_faults(calm_disk_faults());
-            self.nodes[idx].last_digest_answered.clear();
             if self.nodes[idx].stalled_until.is_some() {
                 self.wake_node(n);
             }
@@ -6039,7 +8559,7 @@ impl FleetWorld {
         // Send link-up digests across the healed fleet.
         let now = self.now;
         for n in 0..self.cfg.nodes {
-            self.send_digests_from(n, now);
+            self.emit_link_up_digests(n, now);
         }
         self.note(|| "calm_down: all faults stopped and links healed".to_string());
     }
@@ -6107,7 +8627,9 @@ impl FleetWorld {
                 };
                 if let Some((p, from, to)) = picked
                     && !self.active_moves.iter().any(|m| {
-                        m.step.partition() == p && m.step.from() == from && m.step.to() == to
+                        m.task.partition() == p
+                            && m.task.source_node() == Some(from)
+                            && m.task.to_node() == Some(to)
                     })
                 {
                     let _ = self.start_move(p, from, to);
@@ -6120,32 +8642,40 @@ impl FleetWorld {
                 && self.rng.chance(plan.dual_operator.0, plan.dual_operator.1)
             {
                 let idx = self.rng.below(self.active_moves.len() as u64) as usize;
-                let p = self.active_moves[idx].step.partition();
-                let from1 = self.active_moves[idx].step.from();
-                let to1 = self.active_moves[idx].step.to();
-                let active = self.partitions[p as usize].active_record.clone();
-                let same_target = self.rng.chance(1, 2);
-                if same_target {
-                    // Pick a distinct `from2 != from1` to the SAME target `to1` (tests join refusal).
-                    if let Some(from2) = active.members.iter().map(|m| m.node).find(|&n| n != from1)
-                        && !self.active_moves.iter().any(|m| {
-                            m.step.partition() == p && m.step.from() == from2 && m.step.to() == to1
-                        })
-                        && self.start_move(p, from2, to1).is_some()
-                    {
-                        self.report.dual_operator_races += 1;
-                    }
-                } else {
-                    // Different target `to2` on the same partition!
-                    let to2 =
-                        (0..self.cfg.nodes).find(|&n| n != to1 && !active.members.contains_node(n));
-                    if let Some(t2) = to2
-                        && !self.active_moves.iter().any(|m| {
-                            m.step.partition() == p && m.step.from() == from1 && m.step.to() == t2
-                        })
-                        && self.start_move(p, from1, t2).is_some()
-                    {
-                        self.report.dual_operator_races += 1;
+                let p = self.active_moves[idx].task.partition();
+                if let (Some(from1), Some(to1)) = (
+                    self.active_moves[idx].task.source_node(),
+                    self.active_moves[idx].task.to_node(),
+                ) {
+                    let active = self.partitions[p as usize].active_record.clone();
+                    let same_target = self.rng.chance(1, 2);
+                    if same_target {
+                        // Pick a distinct `from2 != from1` to the SAME target `to1` (tests join refusal).
+                        if let Some(from2) =
+                            active.members.iter().map(|m| m.node).find(|&n| n != from1)
+                            && !self.active_moves.iter().any(|m| {
+                                m.task.partition() == p
+                                    && m.task.source_node() == Some(from2)
+                                    && m.task.to_node() == Some(to1)
+                            })
+                            && self.start_move(p, from2, to1).is_some()
+                        {
+                            self.report.dual_operator_races += 1;
+                        }
+                    } else {
+                        // Different target `to2` on the same partition!
+                        let to2 = (0..self.cfg.nodes)
+                            .find(|&n| n != to1 && !active.members.contains_node(n));
+                        if let Some(t2) = to2
+                            && !self.active_moves.iter().any(|m| {
+                                m.task.partition() == p
+                                    && m.task.source_node() == Some(from1)
+                                    && m.task.to_node() == Some(t2)
+                            })
+                            && self.start_move(p, from1, t2).is_some()
+                        {
+                            self.report.dual_operator_races += 1;
+                        }
                     }
                 }
             }
@@ -6164,12 +8694,20 @@ impl FleetWorld {
                 let victim = if !self.active_moves.is_empty() && self.rng.chance(1, 2) {
                     let m =
                         &self.active_moves[self.rng.below(self.active_moves.len() as u64) as usize];
+                    let p = m.task.partition();
                     match self.rng.below(3) {
-                        0 => m.step.from(),
-                        1 => m.step.to(),
+                        0 => m
+                            .task
+                            .source_node()
+                            .unwrap_or_else(|| self.rng.below(u64::from(self.cfg.nodes)) as u16),
+                        1 => m
+                            .task
+                            .to_node()
+                            .unwrap_or_else(|| self.rng.below(u64::from(self.cfg.nodes)) as u16),
                         _ => self
-                            .primary_node(m.step.partition())
-                            .unwrap_or(m.step.from()),
+                            .primary_node(p)
+                            .or_else(|| m.task.source_node())
+                            .unwrap_or_else(|| self.rng.below(u64::from(self.cfg.nodes)) as u16),
                     }
                 } else {
                     self.rng.below(u64::from(self.cfg.nodes)) as u16
@@ -6237,7 +8775,7 @@ impl FleetWorld {
                 let _ = self.plant_wrong_entry(target, p, kind);
             }
 
-            // 10. Whole-fleet restart keeping `table.hint` files.
+            // 10. Whole-fleet restart keeping `fleet.hints` files.
             if self
                 .rng
                 .chance(plan.whole_fleet_restart.0, plan.whole_fleet_restart.1)
@@ -6317,31 +8855,30 @@ impl FleetWorld {
         }
         if !self.active_moves.is_empty() {
             let op = &self.active_moves[0];
-            let p = op.step.partition();
-            let from = op.step.from();
-            let to = op.step.to();
-            let state = self.build_member_state(op);
-            let action = state.as_ref().map(|s| {
-                if op.cancelling {
-                    op.step.cancel(s, op.cancel_refused)
-                } else {
-                    op.step.next(s)
+            let p = op.task.partition();
+            let to_diag = op.task.to_node().map(|to| {
+                match self.nodes[usize::from(to)].partitions.get(&p) {
+                    Some(PartHost::Running {
+                        replica, follower, ..
+                    }) => format!(
+                        "to={to}(role={:?} mrole={:?} ep={} v={} held={} cross={} vlive={} slive={} vskip={} drop={:?})",
+                        replica.role(),
+                        replica.member_role(),
+                        replica.epoch(),
+                        replica.view(),
+                        replica.held().0,
+                        replica.is_crossing(),
+                        follower.views_live,
+                        follower.sinks_live,
+                        follower.view_skipped,
+                        replica.can_drop_partition()
+                    ),
+                    Some(PartHost::Tombstone { forgotten, .. }) => {
+                        format!("to={to}(tomb f={forgotten})")
+                    }
+                    None => format!("to={to}(none)"),
                 }
             });
-            let to_diag = match self.nodes[usize::from(to)].partitions.get(&p) {
-                Some(PartHost::Running { replica, .. }) => format!(
-                    "role={:?} mrole={:?} ep={} v={} held={} cross={} drop={:?}",
-                    replica.role(),
-                    replica.member_role(),
-                    replica.epoch(),
-                    replica.view(),
-                    replica.held().0,
-                    replica.is_crossing(),
-                    replica.can_drop_partition()
-                ),
-                Some(PartHost::Tombstone { forgotten, .. }) => format!("tomb(f={forgotten})"),
-                None => "none".to_string(),
-            };
             let lead_diag = self.primary_node(p).map(|lead| {
                 match self.nodes[usize::from(lead)].partitions.get(&p) {
                     Some(PartHost::Running { replica, .. }) => {
@@ -6362,10 +8899,11 @@ impl FleetWorld {
                 }
             });
             return Some(format!(
-                "{} active move(s) [first: #{} p={p} {from}->{} cancel={} action={action:?} state={state:?} {lead_diag:?} to=({to_diag})]",
+                "{} active move(s) [first: #{} task={:?} phase={:?} cancel={} {lead_diag:?} {to_diag:?}]",
                 self.active_moves.len(),
                 op.id,
-                to,
+                op.task,
+                op.phase,
                 op.cancelling
             ));
         }
@@ -6386,6 +8924,7 @@ impl FleetWorld {
                 let Some(PartHost::Running {
                     replica,
                     store,
+                    follower,
                     last_durable_epoch,
                     ..
                 }) = n.partitions.get(&p)
@@ -6402,9 +8941,12 @@ impl FleetWorld {
                     || replica.members().open_entry.is_some()
                     || replica.members().pending.is_some()
                     || replica.leader() != Some(lead)
+                    || follower.view_skipped
+                    || !follower.views_live
+                    || !follower.sinks_live
                 {
                     return Some(format!(
-                        "p={p} member {} unsettled (role={:?}, mrole={:?}, ep={}/{}, durable={:?}, crossing={}, settled={}, open={}, pending={}, lead={:?}/{lead}, disk={})",
+                        "p={p} member {} unsettled (role={:?}, mrole={:?}, ep={}/{}, durable={:?}, crossing={}, settled={}, open={}, pending={}, lead={:?}/{lead}, disk={}, vlive={}, slive={}, vskip={})",
                         m.node,
                         replica.role(),
                         replica.member_role(),
@@ -6416,7 +8958,10 @@ impl FleetWorld {
                         replica.members().open_entry.is_some(),
                         replica.members().pending.is_some(),
                         replica.leader(),
-                        store.has_pending_ops()
+                        store.has_pending_ops(),
+                        follower.views_live,
+                        follower.sinks_live,
+                        follower.view_skipped
                     ));
                 }
                 let state = (
@@ -6468,7 +9013,7 @@ impl FleetWorld {
             if !has_at_limit {
                 let mut table_bytes: Option<&[u8]> = None;
                 for n in &self.nodes {
-                    let Some(slot) = n.table.get(p) else {
+                    let Some(slot) = n.gossip.table().get(p) else {
                         return Some(format!("p={p} node {} missing table slot", n.id));
                     };
                     let e = slot.entry();
@@ -6551,6 +9096,32 @@ impl FleetWorld {
                     for (p, l) in orphan_learners {
                         if self.can_sweep_orphan_learner(p, n, l.stint()) {
                             let _ = self.drop_learner_for_move(p, n, l.record());
+                        }
+                    }
+                    let skipped_parts: Vec<u32> = self.nodes[usize::from(n)]
+                        .partitions
+                        .iter()
+                        .filter_map(|(&p, h)| match h {
+                            PartHost::Running {
+                                replica, follower, ..
+                            } if replica.member_role() == MemberRole::Member
+                                && follower.view_skipped =>
+                            {
+                                Some(p)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if self.nodes[usize::from(n)].admin.in_flight_rebuild.is_none()
+                        && self.nodes[usize::from(n)].admin.queue.is_empty()
+                    {
+                        for p in skipped_parts {
+                            let _ = self.nodes[usize::from(n)].admin.enqueue(
+                                AdminCommand::RebuildView {
+                                    partition: p,
+                                    name: COUNTER_VIEW_NAME.to_string(),
+                                },
+                            );
                         }
                     }
                 }
@@ -6819,7 +9390,12 @@ impl FleetWorld {
                     if let Some(PartHost::Running { replica, .. }) = pnode.partitions.get(&p) {
                         let base = replica.base().0;
                         let commit = replica.commit().0;
-                        if base > 0 {
+                        let snap_opt = if base > 0 {
+                            self.load_counter_snapshot(primary_id, p)
+                        } else {
+                            None
+                        };
+                        if base > 0 && snap_opt.is_none() {
                             replay_errs.push((
                                 Some(primary_id),
                                 p,
@@ -6828,8 +9404,10 @@ impl FleetWorld {
                                 ),
                             ));
                         } else {
-                            let mut replayed_idem = BTreeSet::new();
-                            let mut replayed_sum = 0u64;
+                            let (mut replayed_idem, mut replayed_sum) = match snap_opt {
+                                Some((_snap_lsn, sum, idem)) => (idem, sum),
+                                None => (BTreeSet::new(), 0u64),
+                            };
                             let mut covered_to = base;
                             let log_dir = part_log_dir(p);
                             let mut replay_ok = true;
@@ -6963,6 +9541,34 @@ impl FleetWorld {
                         }
                     }
                 }
+                if self.fleet_settled() {
+                    for m in active.members.iter() {
+                        let n = &self.nodes[usize::from(m.node)];
+                        if let Some(PartHost::Running { follower, .. }) = n.partitions.get(&p)
+                            && (follower.view_skipped
+                                || !follower.views_live
+                                || !follower.sinks_live
+                                || follower.view_counter_sum != po.committed_sum
+                                || follower.sink_counter_sum != po.committed_sum)
+                        {
+                            replay_errs.push((
+                                Some(m.node),
+                                p,
+                                format!(
+                                    "settled member {} follower mismatch on p={p}: view_sum={}/{}, sink_sum={}/{}, skipped={}, vlive={}, slive={}",
+                                    m.node,
+                                    follower.view_counter_sum,
+                                    po.committed_sum,
+                                    follower.sink_counter_sum,
+                                    po.committed_sum,
+                                    follower.view_skipped,
+                                    follower.views_live,
+                                    follower.sinks_live
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
             for (node, p, detail) in replay_errs {
                 self.broke(FleetRule::Agreement, Some(p), node, detail);
@@ -7045,6 +9651,31 @@ impl FleetWorld {
                 Some(node),
                 format!(
                     "settled node {node} (stint {stint}) outside active record still reported Primary for p={p}"
+                ),
+            );
+        }
+
+        // 5b. Verify no active committed member `(node, stint)` had its slot
+        //     wiped to `Empty` by `DropPartition`.
+        let dropped_committed: Vec<(u32, u16, u64, u32)> = self
+            .dropped_learners
+            .iter()
+            .copied()
+            .filter(|&(p, target, stint, _)| {
+                self.partitions[p as usize]
+                    .active_record
+                    .members
+                    .position_of(target, stint)
+                    .is_some()
+            })
+            .collect();
+        for (p, target, stint, epoch_at_drop) in dropped_committed {
+            self.broke(
+                FleetRule::Agreement,
+                Some(p),
+                Some(target),
+                format!(
+                    "active committed member (node={target}, stint={stint}) for p={p} (epoch at drop {epoch_at_drop}) had its slot wiped to Empty by DropPartition"
                 ),
             );
         }

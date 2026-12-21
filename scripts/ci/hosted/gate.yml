@@ -24,6 +24,10 @@ jobs:
           rustup default "$ZR_TOOLCHAIN"
       - name: Install cargo-deny, for the deny step
         run: cargo install --locked cargo-deny
+      - name: Install aioquic, for the interop step
+        run: |
+          python3 -m venv "$HOME/.local/conformance"
+          "$HOME/.local/conformance/bin/pip" install --disable-pip-version-check aioquic
       - name: Run the gate
         run: scripts/gate.sh
       - name: Keep the logs of a gate that failed

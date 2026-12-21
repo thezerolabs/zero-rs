@@ -1,14 +1,56 @@
 protocol: http3
-date: 2026-12-07T01:57:08Z
-commit: 744b1191
-tool: curl 8.2.1-DEV aioquic 1.9.3 quiche-client unknown
-result: passed 9, failed 0
+date: 2026-12-21T07:04:51Z
+commit: a97c3f90
+tool: curl 8.2.1-DEV quiche-client unknown aioquic 1.9.3
+result: passed 51, failed 0
 pass: curl: GET /healthz
-pass: curl: POST /c/deposit answers the balance
-pass: curl: GET /q/balance shows the command applied
-pass: aioquic: GET /healthz
-pass: aioquic: POST /c/deposit answers the balance
-pass: aioquic: GET /q/balance shows the command applied
+pass: curl: POST /c/touch empty body
+pass: curl: POST /c/deposit 5
+pass: curl: POST /c/deposit 7
+pass: curl: POST /c/memo 8 KiB
+pass: curl: GET /q/balance
+pass: curl: GET /no-such-path returns 404
+pass: curl: GET /q/balance?after=bad returns 400
+pass: curl: DELETE /healthz returns 405
+pass: curl: POST /c/withdraw overdraw returns 422
+pass: curl: GET /.well-known/jmap
+pass: curl: POST /c/deposit with zr-key header
+pass: curl: Idempotency-Key deduplicates deposit
+pass: curl: GET /q/balance?after=zr-position
+pass: curl: HEAD /q/balance
+pass: curl: POST /jmap/api Core/echo
+pass: curl: concurrent multi-URL HTTP/3 streams
 pass: quiche: GET /healthz
-pass: quiche: POST /c/deposit answers the balance
-pass: quiche: GET /q/balance shows the command applied
+pass: quiche: POST /c/touch empty body
+pass: quiche: POST /c/deposit 5
+pass: quiche: POST /c/deposit 7
+pass: quiche: POST /c/memo 8 KiB
+pass: quiche: GET /q/balance
+pass: quiche: GET /no-such-path returns 404
+pass: quiche: GET /q/balance?after=bad returns 400
+pass: quiche: DELETE /healthz returns 405
+pass: quiche: POST /c/withdraw overdraw returns 422
+pass: quiche: GET /.well-known/jmap
+pass: quiche: POST /c/deposit with zr-key header
+pass: quiche: Idempotency-Key deduplicates deposit
+pass: quiche: GET /q/balance?after=zr-position
+pass: quiche: HEAD /q/balance
+pass: quiche: POST /jmap/api Core/echo
+pass: quiche: concurrent multi-URL HTTP/3 streams
+pass: aioquic: GET /healthz
+pass: aioquic: POST /c/touch empty body
+pass: aioquic: POST /c/deposit 5
+pass: aioquic: POST /c/deposit 7
+pass: aioquic: POST /c/memo 8 KiB
+pass: aioquic: GET /q/balance
+pass: aioquic: GET /no-such-path returns 404
+pass: aioquic: GET /q/balance?after=bad returns 400
+pass: aioquic: DELETE /healthz returns 405
+pass: aioquic: POST /c/withdraw overdraw returns 422
+pass: aioquic: GET /.well-known/jmap
+pass: aioquic: POST /c/deposit with zr-key header
+pass: aioquic: zr-position header present
+pass: aioquic: Idempotency-Key deduplicates deposit (first=(200,b'7') second=(200,b'7'))
+pass: aioquic: GET /q/balance?after=zr-position
+pass: aioquic: POST /jmap/api Core/echo
+pass: aioquic: concurrent multi-URL HTTP/3 streams (statuses=(200,200,200) b2=b'7')

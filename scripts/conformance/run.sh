@@ -26,14 +26,15 @@
 # with `command -v` and prints the skipped line if it is not there. A tool that is there and
 # fails a case makes the run fail. The scripts, what each runs and which tools they need:
 #
+#   http1.sh       curl --http1.1 plus Python http.client / raw socket RFC 9112 checks
 #   http2.sh       h2spec (2.6.0 is the version of the run recorded in the decisions)
-#   http3.sh       two independent HTTP/3 clients: curl built with HTTP/3, aioquic's
-#                  http3_client.py, quiche-client
+#   http3.sh       independent HTTP/3 clients: curl built with HTTP/3, aioquic, quiche-client
 #   websocket.sh   the Autobahn test suite (wstest) in its fuzzingclient mode, against the echo endpoint
 #                  that the sample server opens under --ws-echo
 #   mqtt.sh        the MQTT interoperability tests of Eclipse Paho (paho.mqtt.testing)
 #   smtp.sh        python3 and its smtplib, against the plain and SMTPS listeners (which refuse mail) and the
 #                  listener that takes mail, which the sample server opens under --mail-accept
+#   jmap.sh        curl and Python urllib.request/http.client RFC 8620 checks against /jmap/* and /.well-known/jmap
 #
 # What sets a run:
 #   CONFORMANCE_LEDGER         a built zr-ledger to use instead of building one (default: build it)
@@ -52,7 +53,7 @@
 set -u
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 here="$root/scripts/conformance"
-PROTOCOLS="http2 http3 websocket mqtt smtp"
+PROTOCOLS="http1 http2 http3 websocket mqtt smtp jmap"
 host=127.0.0.1
 
 if [ "${1:-}" = selftest ]; then
