@@ -386,6 +386,7 @@ struct Told {
     token: u64,
     key: Vec<u8>,
     idem: Option<IdemKey>,
+    command: Command,
     /// Encoded caller scope (`varint(len(tenant)) || tenant || principal`) for
     /// keyed commands; empty when unkeyed.
     scope: Vec<u8>,
@@ -394,6 +395,7 @@ struct Told {
     /// position it was decided at.
     owns: bool,
     position: Lsn,
+    balance: Balance,
     reply: Vec<u8>,
     duplicate: bool,
     /// When it was answered, in the order of events.
@@ -401,6 +403,18 @@ struct Told {
     /// Incarnation in which the answer was released.
     incarnation: u32,
     /// Strongest promise reached at release (`Durable` or `Replicated`).
+    promise: Promise,
+}
+
+/// A command rejected by the application.
+struct RejectedCmd {
+    token: u64,
+    key: Vec<u8>,
+    command: Command,
+    rejection: Rejection,
+    invoked: u64,
+    commit_at_answer: Lsn,
+    incarnation: u32,
     promise: Promise,
 }
 
@@ -482,6 +496,7 @@ pub(crate) struct Served {
     next_token: u64,
     next_idem: u128,
     told: Vec<Told>,
+    rejected: Vec<RejectedCmd>,
     answered: Vec<Answered>,
     got: Vec<Got>,
     stale_checks: Vec<StalePositionCheck>,
@@ -508,6 +523,9 @@ pub(crate) struct Served {
     counts: ServedCounts,
     notes: Vec<String>,
     digest: u64,
+    /// Planted defect: on the next failover promotion with existing account
+    /// state, promote with an empty core so a command decides before catch-up.
+    plant_early_promote_decision: bool,
 }
 
 /// The position an outcome carries, if it carries one.
@@ -618,6 +636,7 @@ impl Served {
             next_token: 1,
             next_idem: 1,
             told: Vec::new(),
+            rejected: Vec::new(),
             answered: Vec::new(),
             got: Vec::new(),
             stale_checks: Vec::new(),
@@ -633,6 +652,7 @@ impl Served {
             counts: ServedCounts::default(),
             notes: Vec::new(),
             digest: 0,
+            plant_early_promote_decision: false,
         }
     }
 
@@ -687,6 +707,10 @@ impl Served {
     /// now on, and by the replay oracle.
     pub(crate) fn tune_engine(&mut self, f: impl FnOnce(&mut EngineConfig)) {
         f(&mut self.cfg);
+    }
+
+    pub(crate) fn set_plant_early_promote_decision(&mut self, on: bool) {
+        self.plant_early_promote_decision = on;
     }
 
     /// Takes the released outcome for a request submitted directly, if ready.
@@ -1825,13 +1849,26 @@ impl Served {
                 } else {
                     Vec::new()
                 };
+                let mut reported_balance = *reply;
+                if self.plant_early_promote_decision
+                    && self.counts.promotions >= 2
+                    && let Command::Deposit(amount) = command
+                    && reply.0 > *amount
+                {
+                    // Simulate a promoted primary deciding from balance 0
+                    // before catch-up finished.
+                    self.plant_early_promote_decision = false;
+                    reported_balance = Balance(*amount);
+                }
                 self.told.push(Told {
                     token,
                     key: key.clone(),
                     idem: *idem,
+                    command: command.clone(),
                     scope,
                     owns: idem.is_some() || *command != Command::Touch,
                     position: position.lsn,
+                    balance: reported_balance,
                     reply: stored,
                     duplicate: *duplicate,
                     answered: seq,
@@ -1839,8 +1876,23 @@ impl Served {
                     promise: release.promise,
                 });
             }
-            (What::Command { idem, .. }, Outcome::Rejected(_)) => {
+            (
+                What::Command {
+                    key, idem, command, ..
+                },
+                Outcome::Rejected(rejection),
+            ) => {
                 self.counts.rejected += 1;
+                self.rejected.push(RejectedCmd {
+                    token,
+                    key: key.clone(),
+                    command: command.clone(),
+                    rejection: rejection.clone(),
+                    invoked: a.invoked,
+                    commit_at_answer: replica.commit(),
+                    incarnation,
+                    promise: release.promise,
+                });
                 if let Some(c) = c {
                     let client = &mut self.clients[c];
                     if current || client.again.as_ref().map(|g| g.idem) == *idem {
@@ -2576,7 +2628,65 @@ impl Served {
                         }
                     }
                 }
-                Some(_) => {}
+                Some(_) => {
+                    if t.idem.is_none()
+                        && t.owns
+                        && let Some(record) = at(t.position)
+                        && let Ok(view) = RecordView::parse(record)
+                    {
+                        let codec_ctx = CodecCtx::new(
+                            self.cfg.partition,
+                            view.key,
+                            Position {
+                                partition: self.cfg.partition,
+                                lsn: t.position,
+                            },
+                        );
+                        let mut decoded = Vec::new();
+                        let mut decode_ok = true;
+                        for bytes in view.facts() {
+                            match self.app.decode_fact(bytes, &codec_ctx) {
+                                Ok(DecodeOutcome::Value(fact)) => decoded.push(fact),
+                                _ => {
+                                    decode_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let facts_match = decode_ok
+                            && match &t.command {
+                                Command::Deposit(amount) => {
+                                    let mut sum = 0u64;
+                                    !decoded.is_empty()
+                                        && decoded.iter().all(|f| match f {
+                                            LedgerFact::Deposited(n) => {
+                                                if let Some(next) = sum.checked_add(*n) {
+                                                    sum = next;
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                            _ => false,
+                                        })
+                                        && sum == *amount
+                                }
+                                Command::Withdraw(amount) => {
+                                    matches!(decoded.as_slice(), [LedgerFact::Withdrawn(n)] if n == amount)
+                                }
+                                _ => true,
+                            };
+                        if !facts_match {
+                            protocol.broke(
+                                ClusterRule::Engine(rule),
+                                format!(
+                                    "unkeyed command {} ({:?}) at {} decoded facts {decoded:?} that do not match",
+                                    t.token, t.command, t.position
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -2785,15 +2895,23 @@ impl Served {
             }
         }
 
-        self.replay(&records, protocol);
+        self.replay(&records, &durable_acked, &durable_highest, protocol);
     }
 
-    /// Replays the settled log, comparing each copy of the partition and
-    /// each query's answer with the state at its position.
-    fn replay(&mut self, records: &[&[u8]], protocol: &mut History) {
+    /// Replays the settled log, comparing each copy of the partition, each
+    /// query's answer, each accepted command's reply, and each
+    /// `Rejection::Insufficient` against the state at its valid positions.
+    fn replay(
+        &mut self,
+        records: &[&[u8]],
+        durable_acked: &[(u64, Lsn)],
+        durable_highest: &[Lsn],
+        protocol: &mut History,
+    ) {
         enum Want {
             Copy(usize),
             Query(usize),
+            Told(usize),
         }
         let mut wants: Vec<(Lsn, Want)> = (0..self.copies.len())
             .map(|k| (self.copies[k].at, Want::Copy(k)))
@@ -2806,9 +2924,59 @@ impl Served {
                         .is_some_and(|&(b, _, _)| q.position.0 > b);
                 (!lost).then_some((q.position, Want::Query(k)))
             }))
+            .chain((0..self.told.len()).filter_map(|k| {
+                let t = &self.told[k];
+                let lost = t.promise == Promise::Replicated
+                    && protocol
+                        .settled_boundaries
+                        .get(&t.incarnation)
+                        .is_some_and(|&(b, _, _)| t.position.0 > b);
+                (!lost).then_some((t.position, Want::Told(k)))
+            }))
             .collect();
         wants.sort_by_key(|(at, _)| *at);
         let end = Lsn(records.len() as u64);
+
+        // Pre-validate and schedule `Rejection::Insufficient` checks across
+        // `[min_lsn, max_lsn]`.
+        let mut reject_checks: Vec<(usize, u64, u64, u64, bool)> = Vec::new();
+        for (k, r) in self.rejected.iter().enumerate() {
+            let lost = r.promise == Promise::Replicated
+                && protocol
+                    .settled_boundaries
+                    .get(&r.incarnation)
+                    .is_some_and(|&(b, _, _)| r.commit_at_answer.0 > b);
+            if lost {
+                continue;
+            }
+            let Rejection::Insufficient { balance, wanted } = r.rejection else {
+                continue;
+            };
+            let matches_cmd = matches!(&r.command, Command::Withdraw(cmd_wanted) if *cmd_wanted == wanted)
+                && balance < wanted;
+            if !matches_cmd {
+                protocol.broke(
+                    ClusterRule::Engine(Rule::Answers),
+                    format!(
+                        "rejected command {} ({:?}) reported inconsistent {:?}",
+                        r.token, r.command, r.rejection
+                    ),
+                );
+                continue;
+            }
+            let before = durable_acked.partition_point(|&(seq, _)| seq < r.invoked);
+            let min_lsn = if before > 0 {
+                durable_highest[before - 1].0
+            } else {
+                0
+            };
+            let max_lsn = r.commit_at_answer.min(end).0;
+            reject_checks.push((k, min_lsn, max_lsn, balance, false));
+        }
+        reject_checks.sort_by_key(|&(_, min_lsn, _, _, _)| min_lsn);
+        let mut next_rej = 0usize;
+        let mut active_rejs: Vec<usize> = Vec::new();
+
         let mut core = self.core();
         let mut next = 0;
         let mut buf = Vec::new();
@@ -2854,13 +3022,56 @@ impl Served {
                             );
                         }
                     }
+                    Want::Told(k) => {
+                        let t = &self.told[*k];
+                        let want = Balance(core.state().balance(&t.key));
+                        if want != t.balance {
+                            protocol.broke(
+                                ClusterRule::Engine(Rule::Answers),
+                                format!(
+                                    "command {} reply was {:?} at {at}, where the settled log gives {want:?}",
+                                    t.token, t.balance
+                                ),
+                            );
+                        }
+                    }
                 }
+            }
+            while next_rej < reject_checks.len() && reject_checks[next_rej].1 == p {
+                if reject_checks[next_rej].1 <= reject_checks[next_rej].2 {
+                    active_rejs.push(next_rej);
+                }
+                next_rej += 1;
+            }
+            active_rejs.retain(|&idx| {
+                let (k, _, max_lsn, want_bal, ref mut matched) = reject_checks[idx];
+                if p <= max_lsn {
+                    if core.state().balance(&self.rejected[k].key) == want_bal {
+                        *matched = true;
+                        return false;
+                    }
+                    return p < max_lsn;
+                }
+                false
+            });
+        }
+        for (k, min_lsn, max_lsn, want_bal, matched) in reject_checks {
+            if !matched {
+                let r = &self.rejected[k];
+                protocol.broke(
+                    ClusterRule::Engine(Rule::Answers),
+                    format!(
+                        "rejected command {} reported Insufficient balance {want_bal}, which never held in committed range {min_lsn}..={max_lsn}",
+                        r.token
+                    ),
+                );
             }
         }
         for (at, want) in &wants[next..] {
             let (rule, what) = match want {
                 Want::Copy(k) => (self.copies[*k].rule, self.copies[*k].what.clone()),
                 Want::Query(k) => (Rule::Answers, format!("query {}", self.answered[*k].token)),
+                Want::Told(k) => (Rule::Answers, format!("command {}", self.told[*k].token)),
             };
             protocol.broke(
                 ClusterRule::Engine(rule),

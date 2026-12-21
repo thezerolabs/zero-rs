@@ -6,8 +6,10 @@
 use std::process::Command;
 use std::time::Duration;
 
+use zero_rs_bench::drive::{RemoteGroup, drive_open_loop};
 use zero_rs_bench::{
-    Caller, Counted, Listeners, Load, LocalGroup, closed_loop, group_loop, h3, network, open_loop,
+    Caller, Counted, Listeners, Load, LocalGroup, closed_loop, group_loop, group_open_loop, h3,
+    h3_open_loop, network, network_open_loop, open_loop,
 };
 use zr_runtime::{Handle, Outcome, Runtime};
 use zr_server::{Protocol, Server, TlsSettings};
@@ -630,4 +632,240 @@ fn accepted_only_metrics_exclude_refused_commands_and_mark_report_not_comparable
     server.shutdown();
     drop(handle);
     runtime.shutdown();
+}
+
+#[test]
+fn open_loop_network_h3_cluster_and_drive_schedule_exact_counts_and_keep_accepted_only_latency() {
+    use zr_core::{Refusal, RefusalCode};
+    use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
+
+    struct RefuseK1Slowly;
+
+    impl Check for RefuseK1Slowly {
+        fn name(&self) -> &'static str {
+            "refuse-k1-slowly"
+        }
+
+        fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+            if message.key.as_ref() == b"k1" {
+                std::thread::sleep(Duration::from_millis(60));
+                return Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "refused"));
+            }
+            Verdict::Pass
+        }
+    }
+
+    // 1. network --rate (including batch > 1, refused separation, and exact schedule count)
+    let runtime = runtime(2);
+    let handle = runtime.handle();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
+        .configure(|c| c.edges = 2)
+        .checks(|_| Checks::new().with(Slot::Authorize, Box::new(RefuseK1Slowly)))
+        .start()
+        .expect("the server did not start");
+    let addr = server.addr(Protocol::Native).expect("a native listener");
+    // 1a. network --rate accepted-only latency separation (1 client, 10/s over
+    // 600ms = 6 commands alternating k1 refused in >=60ms and k0 accepted fast,
+    // spaced 100ms apart so open-loop k0 does not queue behind k1's edge sleep).
+    let net_ref = network_open_loop(
+        addr,
+        1,
+        10,
+        &Load::deposits(2),
+        Duration::from_millis(600),
+        1,
+        0,
+    );
+    assert!(net_ref.at_most.is_none(), "{net_ref}");
+    assert_eq!(net_ref.ops + net_ref.failed, 6, "{net_ref}");
+    assert_eq!((net_ref.ops, net_ref.failed), (3, 3), "{net_ref}");
+    assert_eq!(net_ref.latency.count(), 3, "{net_ref}");
+    assert_eq!(net_ref.refused_latency.count(), 3, "{net_ref}");
+    assert_eq!(net_ref.refused.get("Forbidden"), Some(&3), "{net_ref}");
+    assert!(
+        net_ref.refused_latency.quantile(0.5) >= 60_000_000,
+        "refused p50 {} ns should include 60ms delay: {net_ref}",
+        net_ref.refused_latency.quantile(0.5)
+    );
+    assert!(
+        net_ref.latency.quantile(0.5) < 30_000_000,
+        "accepted p50 {} ns should exclude 60ms refusals: {net_ref}",
+        net_ref.latency.quantile(0.5)
+    );
+    assert!(!net_ref.comparable(), "{net_ref}");
+
+    // 1b. Multi-client and batched network open-loop (batch = 4, only already-due
+    // commands batched immediately). Use key k0 via 1 key so all succeed fast.
+    let net_open = network_open_loop(
+        addr,
+        2,
+        200,
+        &Load::deposits(1),
+        Duration::from_millis(100),
+        1,
+        0,
+    );
+    assert!(net_open.at_most.is_none(), "{net_open}");
+    assert_eq!(net_open.ops + net_open.failed, 20, "{net_open}");
+    assert_eq!((net_open.ops, net_open.failed), (20, 0), "{net_open}");
+    assert_eq!(net_open.latency.count(), 20, "{net_open}");
+
+    let net_batched = network_open_loop(
+        addr,
+        2,
+        200,
+        &Load::deposits(1),
+        Duration::from_millis(100),
+        4,
+        4,
+    );
+    assert!(net_batched.at_most.is_none(), "{net_batched}");
+    assert_eq!(net_batched.ops + net_batched.failed, 20, "{net_batched}");
+    assert_eq!(
+        (net_batched.ops, net_batched.failed),
+        (20, 0),
+        "{net_batched}"
+    );
+    assert_eq!(net_batched.latency.count(), 20, "{net_batched}");
+
+    // 2. drive_open_loop against the same native server (1-node RemoteGroup).
+    let remote = RemoteGroup::new(vec![addr], 2);
+    remote.wait_ready(PATIENCE).expect("remote ready");
+    let drv_ref = drive_open_loop(
+        &remote,
+        10,
+        &Load::deposits(2),
+        Duration::from_millis(600),
+        1,
+    );
+    assert!(drv_ref.at_most.is_none(), "{drv_ref}");
+    assert_eq!(drv_ref.ops + drv_ref.failed, 6, "{drv_ref}");
+    assert_eq!((drv_ref.ops, drv_ref.failed), (3, 3), "{drv_ref}");
+    assert_eq!(drv_ref.latency.count(), 3, "{drv_ref}");
+    assert_eq!(drv_ref.refused_latency.count(), 3, "{drv_ref}");
+    assert_eq!(drv_ref.refused.get("Forbidden"), Some(&3), "{drv_ref}");
+    assert!(
+        drv_ref.refused_latency.quantile(0.5) >= 60_000_000,
+        "{drv_ref}"
+    );
+    assert!(drv_ref.latency.quantile(0.5) < 30_000_000, "{drv_ref}");
+
+    let drv_open = drive_open_loop(
+        &remote,
+        200,
+        &Load::deposits(1),
+        Duration::from_millis(100),
+        2,
+    );
+    assert!(drv_open.at_most.is_none(), "{drv_open}");
+    assert_eq!(drv_open.ops + drv_open.failed, 20, "{drv_open}");
+    assert_eq!((drv_open.ops, drv_open.failed), (20, 0), "{drv_open}");
+    assert_eq!(drv_open.latency.count(), 20, "{drv_open}");
+    server.shutdown();
+    drop(handle);
+    runtime.shutdown();
+
+    // 3. h3_open_loop
+    let h3_rt = self::runtime(2);
+    let handle = h3_rt.handle();
+    let h3_server = Server::builder(&h3_rt)
+        .tls(TlsSettings::self_signed(&["localhost"]).expect("a certificate"))
+        .listen(Protocol::Http3, "127.0.0.1:0".parse().expect("address"))
+        .start()
+        .expect("the HTTP/3 server did not start");
+    let h3_addr = h3_server.addr(Protocol::Http3).expect("an HTTP/3 listener");
+    let h3_open = h3_open_loop(
+        h3_addr,
+        2,
+        100,
+        &Load::deposits(7),
+        Duration::from_millis(200),
+    );
+    assert!(h3_open.at_most.is_none(), "{h3_open}");
+    assert_eq!(h3_open.ops + h3_open.failed, 20, "{h3_open}");
+    assert_eq!((h3_open.ops, h3_open.failed), (20, 0), "{h3_open}");
+    assert_eq!(h3_open.latency.count(), 20, "{h3_open}");
+    assert_eq!(balances(&handle, 7), 20, "{h3_open}");
+    h3_server.shutdown();
+    drop(handle);
+    h3_rt.shutdown();
+
+    // 4. group_open_loop
+    let group = LocalGroup::start(2, &[]).expect("the group did not start");
+    group.wait_ready(PATIENCE).expect("the group became ready");
+    let grp_open = group_open_loop(
+        &group,
+        100,
+        &Load::deposits(7),
+        Duration::from_millis(200),
+        2,
+    );
+    assert!(grp_open.at_most.is_none(), "{grp_open}");
+    assert_eq!(grp_open.ops + grp_open.failed, 20, "{grp_open}");
+    assert_eq!(grp_open.latency.count(), grp_open.ops, "{grp_open}");
+    assert_eq!(
+        grp_open.refused_latency.count(),
+        grp_open.failed,
+        "{grp_open}"
+    );
+    assert!(!group.breakdown().is_empty());
+    group.shutdown();
+}
+
+#[test]
+fn cli_rate_selects_open_loop_for_network_and_cluster_but_keeps_all_network_closed_loop() {
+    let (net_text, ok, err) = bench(&[
+        "network",
+        "--rate",
+        "100",
+        "--seconds",
+        "0.1",
+        "--clients",
+        "2",
+        "--partitions",
+        "2",
+    ]);
+    assert!(ok, "{net_text}\n{err}");
+    assert!(
+        net_text.contains("network open loop: 100/s across 1 native clients"),
+        "{net_text}"
+    );
+    assert!(
+        net_text.contains("network open loop: 100/s across 2 native clients"),
+        "{net_text}"
+    );
+    assert!(!net_text.contains("of at most"), "{net_text}");
+
+    let (cluster_text, ok, err) = bench(&[
+        "cluster",
+        "--rate",
+        "100",
+        "--seconds",
+        "0.1",
+        "--senders",
+        "2",
+        "--partitions",
+        "2",
+    ]);
+    assert!(ok, "{cluster_text}\n{err}");
+    assert!(
+        cluster_text.contains(
+            "cluster open loop: a group of 3 on the loopback interface, 100/s from 2 threads"
+        ),
+        "{cluster_text}"
+    );
+    assert!(!cluster_text.contains("of at most"), "{cluster_text}");
+
+    let (all_text, ok, err) =
+        bench(&["all", "--rate", "100", "--seconds", "0.1", "--clients", "2"]);
+    assert!(ok, "{all_text}\n{err}");
+    assert!(
+        all_text.contains("network: 1 native clients, one command each on its way"),
+        "{all_text}"
+    );
+    assert!(
+        all_text.contains("network: 2 native clients, one command each on its way"),
+        "{all_text}"
+    );
 }

@@ -59,7 +59,7 @@ use zr_wire::WireCarrier;
 
 use crate::backend::{Delivery, EdgeBackend, delivery};
 use crate::config::{EdgeFailure, Protocol};
-use crate::conn::{Choice, Conn, Flush, Held, Phase, READ_CHUNK, Upgrade};
+use crate::conn::{Choice, Conn, Flush, Held, Phase, READ_BUDGET, READ_CHUNK, Upgrade};
 use crate::dock::{DockedConn, PlaceGuard, ResidentBlock, ReturnQueue, ReturnTicket};
 use crate::door::{Full, Source, Sources};
 use crate::server::{Change, Shared};
@@ -991,9 +991,16 @@ pub(crate) struct Edge<A: App> {
     pool: BlockPool,
     /// Whole-pool charge held against the server's memory budget.
     _pool_charge: Charge,
-    /// FIFO queue of TCP connection ids waiting for a pool block to resume reading.
+    /// Per-edge cap on unpooled TCP/TLS link buffer bytes (`ServerConfig::link_cap`).
+    link_cap: usize,
+    /// Total bytes currently tracked across all TCP links on this edge (pooled
+    /// and unpooled).
+    link_bytes: usize,
+    /// Total bytes currently tracked across unpooled TCP/TLS links on this edge.
+    unpooled_link_bytes: usize,
+    /// FIFO queue of TCP connection ids waiting for a pool block or link room to resume reading.
     pool_read_waiters: VecDeque<u64>,
-    /// FIFO queue of TCP connection ids waiting for a pool block to resume writing or flushing.
+    /// FIFO queue of TCP connection ids waiting for a pool block or link room to resume writing or flushing.
     pool_write_waiters: VecDeque<u64>,
     shared: Arc<Shared>,
     buf: Vec<u8>,
@@ -1095,14 +1102,18 @@ pub(crate) struct Edge<A: App> {
 /// The body of an edge thread: runs the edge until the server stops, and
 /// speaks for an edge that ended in any other way (DX11109).
 ///
-/// An edge runs the application's checks and bindings and the carriers of
-/// every protocol, so a panic in any of them unwinds its thread, and a poll
-/// that fails ends its loop. Either way the edge is over: what it held is
-/// dropped, so its connections are closed and its listeners with them. This
-/// writes why into the server's health, marks the edge dead in its counts,
-/// and then does what [`ServerConfig::on_edge_failure`] says. `wakers` are
-/// the wakers of every edge, for stopping them.
+/// Panics inside a single connection's carrier, checks, bindings, or outcome
+/// encoding are caught per connection inside [`Edge`], closing only that
+/// connection and incrementing [`EdgeStats::connection_panics`] (and
+/// `zr_edge_connection_panics_total`). A panic outside any single connection
+/// (such as in `Check::change`) unwinds here, and a poll that fails ends the
+/// loop. Either way the edge is over: what it held is dropped, so its
+/// connections are closed and its listeners with them. This writes why into
+/// the server's health, marks the edge dead in its counts, and then does what
+/// [`ServerConfig::on_edge_failure`] says. `wakers` are the wakers of every
+/// edge, for stopping them.
 ///
+/// [`EdgeStats::connection_panics`]: crate::EdgeStats::connection_panics
 /// [`ServerConfig::on_edge_failure`]: crate::ServerConfig::on_edge_failure
 pub(crate) fn guarded<A: App>(parts: EdgeParts<A>, wakers: Arc<[Arc<Waker>]>) {
     let index = parts.index;
@@ -1366,6 +1377,7 @@ impl<A: App> Edge<A> {
         } else {
             None
         };
+        let link_cap = shared.config.link_cap();
         let edge = Edge {
             poll,
             listeners,
@@ -1394,6 +1406,9 @@ impl<A: App> Edge<A> {
             subscriptions_dropped_total: 0,
             pool,
             _pool_charge: pool_charge,
+            link_cap,
+            link_bytes: 0,
+            unpooled_link_bytes: 0,
             pool_read_waiters: VecDeque::new(),
             pool_write_waiters: VecDeque::new(),
             shared,
@@ -1461,6 +1476,7 @@ impl<A: App> Edge<A> {
         .with_budget(shared.budget.clone());
         let conns = Slab::new(table_limit(shared.config.max_attached));
         let trusted_at = shared.certificates.trusted();
+        let link_cap = shared.config.link_cap();
         Edge {
             poll,
             listeners: Vec::new(),
@@ -1489,6 +1505,9 @@ impl<A: App> Edge<A> {
             subscriptions_dropped_total: 0,
             pool: BlockPool::disabled(),
             _pool_charge: Charge::new(),
+            link_cap,
+            link_bytes: 0,
+            unpooled_link_bytes: 0,
             pool_read_waiters: VecDeque::new(),
             pool_write_waiters: VecDeque::new(),
             shared,
@@ -1617,6 +1636,138 @@ impl<A: App> Edge<A> {
         self.gateway.backend().foreign_routed
     }
 
+    pub(crate) fn link_bytes(&self) -> usize {
+        self.link_bytes
+    }
+
+    /// Resets per-connection scratch state after catching a panic inside a
+    /// connection's carrier, check, binding, or outcome encoder, freeing any
+    /// reserved attach dock place and recording the isolated panic.
+    fn reset_after_conn_panic(&mut self) {
+        {
+            let backend = self.gateway.backend_mut();
+            backend.allow_attach = false;
+            backend.can_attach_conn = false;
+            #[cfg(feature = "latency-breakdown")]
+            {
+                backend.current_read_at = None;
+            }
+            drop(backend.take_pending_attach());
+        }
+        self.finished.clear();
+        self.reply_buf.clear();
+        self.counts.connection_panics += 1;
+        if let Some(partition) = self.resident_partition {
+            self.shared.resident_stats[partition as usize].record_connection_panic();
+        }
+    }
+
+    fn sync_link_bytes(&mut self, id: u64) {
+        if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+            sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
+        }
+    }
+
+    fn push_pool_write_waiter(&mut self, id: u64) {
+        let cap = self.conns.len().saturating_mul(2).max(64);
+        if self.pool_write_waiters.len() > cap {
+            let conns = &self.conns;
+            self.pool_write_waiters
+                .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
+        }
+        self.pool_write_waiters.push_back(id);
+    }
+
+    fn push_pool_read_waiter(&mut self, id: u64) {
+        let cap = self.conns.len().saturating_mul(2).max(64);
+        if self.pool_read_waiters.len() > cap {
+            let conns = &self.conns;
+            self.pool_read_waiters
+                .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
+        }
+        self.pool_read_waiters.push_back(id);
+    }
+
+    fn uring_unpooled_slack(&self) -> usize {
+        if self.uring_recv.is_some() {
+            self.shared.uring_buf_ring.total_bytes().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    fn has_unpooled_uring_armed(&self) -> bool {
+        !self.uring_armed.is_empty()
+            && self
+                .uring_armed
+                .iter()
+                .any(|&id| matches!(self.conns.get(id), Some(Entry::Tcp(c)) if !c.link.is_pooled()))
+    }
+
+    fn uring_unpooled_full(&self) -> bool {
+        self.unpooled_link_bytes
+            .saturating_add(self.uring_unpooled_slack())
+            >= self.link_cap
+    }
+
+    fn reserve_unpooled_uring_for(&mut self, id: u64, now: Nanos) -> usize {
+        let mut slack = if matches!(self.conns.get(id), Some(Entry::Tcp(c)) if !c.link.is_pooled())
+            && self.has_unpooled_uring_armed()
+        {
+            self.uring_unpooled_slack()
+        } else {
+            0
+        };
+        if slack > 0 && self.unpooled_link_bytes.saturating_add(slack) >= self.link_cap {
+            self.disarm_unpooled_uring(now);
+            slack = 0;
+        }
+        slack
+    }
+
+    fn disarm_unpooled_uring(&mut self, now: Nanos) {
+        if !self.uring_unpooled_full() || self.uring_armed.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = self
+            .uring_armed
+            .iter()
+            .copied()
+            .filter(|&id| matches!(self.conns.get(id), Some(Entry::Tcp(c)) if !c.link.is_pooled()))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.disarm_uring_for_conn(id, false, true, now, false);
+            let push_read = if self.unpooled_link_bytes >= self.link_cap
+                && let Some(Entry::Tcp(conn)) = self.conns.get_mut(id)
+                && conn.readable()
+                && !conn.read_eof()
+                && !matches!(conn.upgrade, Upgrade::Asked(_))
+                && (matches!(conn.phase, Phase::Sniff(_)) || !conn.link.read_paused())
+                && !conn.read_waiting()
+            {
+                conn.set_read_waiting(true);
+                true
+            } else {
+                false
+            };
+            if push_read {
+                self.push_pool_read_waiter(id);
+            }
+        }
+        // Replenish provided buffers only after every unpooled receive is
+        // cancelled so still-armed peers cannot consume newly returned slots
+        // past `link_cap`.
+        if let Some(uring) = self.uring_recv.as_mut()
+            && let Ok(rep) = uring.replenish()
+            && rep > 0
+        {
+            self.uring_replenishes_total += rep as u64;
+        }
+    }
+
     fn close_gateway_state(&mut self, state: &mut ConnState) {
         let subs = state.subscriptions() as u64;
         self.gateway.closed(state);
@@ -1681,13 +1832,21 @@ impl<A: App> Edge<A> {
                     if !armed_uring
                         && (event.is_readable() || event.is_read_closed() || event.is_error())
                     {
-                        conn.readable = true;
+                        conn.set_readable(true);
                     }
                     if !armed_uring && (event.is_read_closed() || event.is_error()) {
                         conn.mark_read_closed();
                     }
                     if event.is_writable() || event.is_write_closed() || event.is_error() {
-                        conn.writable = true;
+                        conn.set_writable(true);
+                        if conn.link_write_blocked()
+                            && !conn.link.is_pooled()
+                            && !conn.link.has_output()
+                            && conn.link.can_write_stream()
+                        {
+                            conn.set_link_write_blocked(false);
+                            conn.set_budget_writable(true);
+                        }
                         if track_write_ready
                             && (!conn.flushed() || conn.budget_writable())
                             && !conn.write_queued()
@@ -1696,15 +1855,19 @@ impl<A: App> Edge<A> {
                             self.write_ready.push_back(id);
                         }
                     }
+                    let pool_read_stalled = self.pool.is_enabled()
+                        && !self.pool.has_free()
+                        && conn.link.recv_tail_room(&self.pool) == 0;
+                    let link_read_stalled =
+                        !conn.link.is_pooled() && self.unpooled_link_bytes >= self.link_cap;
                     let deferred_read_only = conn.read_waiting()
                         && !event.is_writable()
                         && !event.is_write_closed()
+                        && !event.is_read_closed()
                         && !event.is_error()
-                        && self.pool.is_enabled()
-                        && !self.pool.has_free()
-                        && conn.link.recv_tail_room(&self.pool) == 0;
-                    if !conn.queued && !deferred_read_only {
-                        conn.queued = true;
+                        && (pool_read_stalled || link_read_stalled);
+                    if !conn.queued() && !deferred_read_only {
+                        conn.set_queued(true);
                         self.ready.push_back(id);
                     }
                 }
@@ -2052,6 +2215,11 @@ impl<A: App> Edge<A> {
             self.returns.close();
         }
         debug_assert_eq!(self.pool.in_use(), 0, "pool blocks leaked on edge shutdown");
+        debug_assert_eq!(self.link_bytes, 0, "link bytes leaked on edge shutdown");
+        debug_assert_eq!(
+            self.unpooled_link_bytes, 0,
+            "unpooled link bytes leaked on edge shutdown"
+        );
         self.send_quic(now);
         self.publish(now);
     }
@@ -2135,6 +2303,7 @@ impl<A: App> Edge<A> {
         counts.steering_dropped = self.steer.as_ref().map_or(0, Steer::dropped);
         counts.pool_blocks_in_use = self.pool.in_use() as u64;
         counts.pool_blocks_peak = self.pool.peak() as u64;
+        counts.link_bytes = self.link_bytes as u64;
         if counts != self.published {
             self.shared.edge_stats[self.index].store(&counts);
             self.published = counts;
@@ -2294,7 +2463,14 @@ impl<A: App> Edge<A> {
         (conn_uring_tag(cur) == conn_tag).then_some(cur)
     }
 
-    fn disarm_uring_for_conn(&mut self, id: u64, discard: bool, queue_if_data: bool, now: Nanos) {
+    fn disarm_uring_for_conn(
+        &mut self,
+        id: u64,
+        discard: bool,
+        queue_if_data: bool,
+        now: Nanos,
+        replenish: bool,
+    ) {
         if !self.uring_armed.remove(&id) {
             return;
         }
@@ -2319,8 +2495,9 @@ impl<A: App> Edge<A> {
                             self.last_read_at.insert(id, stamp_now());
                         }
                         conn.feed_uring_data(data, now, &mut self.pool);
-                        if queue_if_data && !conn.queued {
-                            conn.queued = true;
+                        sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
+                        if queue_if_data && !conn.queued() {
+                            conn.set_queued(true);
                             self.ready.push_back(id);
                         }
                     }
@@ -2329,8 +2506,8 @@ impl<A: App> Edge<A> {
                 zr_io::uring_buf_ring::RecvCompletion::Eof { .. } => {
                     if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
                         conn.feed_uring_eof();
-                        if queue_if_data && !conn.queued {
-                            conn.queued = true;
+                        if queue_if_data && !conn.queued() {
+                            conn.set_queued(true);
                             self.ready.push_back(id);
                         }
                     }
@@ -2346,15 +2523,25 @@ impl<A: App> Edge<A> {
                         {
                             if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
                                 let _ = conn.drain_ktls_control(&mut self.buf, &mut self.pool, now);
-                                if queue_if_data && !conn.queued {
-                                    conn.queued = true;
+                                sync_conn_link(
+                                    conn,
+                                    &mut self.link_bytes,
+                                    &mut self.unpooled_link_bytes,
+                                );
+                                if queue_if_data && !conn.queued() {
+                                    conn.set_queued(true);
                                     self.ready.push_back(id);
                                 }
                             }
                         } else if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
                             conn.feed_uring_error(&error.to_string(), &mut self.pool);
-                            if queue_if_data && !conn.queued {
-                                conn.queued = true;
+                            sync_conn_link(
+                                conn,
+                                &mut self.link_bytes,
+                                &mut self.unpooled_link_bytes,
+                            );
+                            if queue_if_data && !conn.queued() {
+                                conn.set_queued(true);
                                 self.ready.push_back(id);
                             }
                         }
@@ -2362,7 +2549,9 @@ impl<A: App> Edge<A> {
                 }
             }
         }
-        if let Some(uring) = self.uring_recv.as_mut()
+        if replenish
+            && (!self.uring_unpooled_full() || !self.has_unpooled_uring_armed())
+            && let Some(uring) = self.uring_recv.as_mut()
             && let Ok(rep) = uring.replenish()
             && rep > 0
         {
@@ -2374,7 +2563,7 @@ impl<A: App> Edge<A> {
                 conn_token(id),
                 Interest::READABLE | Interest::WRITABLE,
             );
-            conn.readable = true;
+            conn.set_readable(true);
         }
     }
 
@@ -2402,6 +2591,7 @@ impl<A: App> Edge<A> {
                     if async_slack > 0 {
                         conn.link.set_async_recv_slack(async_slack);
                     }
+                    sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
                     self.ktls_conns.insert(id);
                     self.ktls_offloaded_total += 1;
                     if conn.link.buffered() > 0 {
@@ -2409,10 +2599,13 @@ impl<A: App> Edge<A> {
                     }
                 }
             }
-            let paused_or_closing = conn.closing
+            let link_read_full = !conn.link.is_pooled()
+                && self.unpooled_link_bytes.saturating_add(async_slack) >= self.link_cap;
+            let paused_or_closing = conn.closing()
                 || conn.read_eof()
                 || conn.link.wants_shutdown()
                 || conn.link.read_paused()
+                || link_read_full
                 || !matches!(conn.phase, Phase::Running(_))
                 || !matches!(conn.upgrade, Upgrade::No)
                 || attachable_native;
@@ -2422,8 +2615,8 @@ impl<A: App> Edge<A> {
                 }
             } else if self.uring_recv.is_some()
                 && !paused_or_closing
-                && !conn.readable
-                && !conn.queued
+                && !conn.readable()
+                && !conn.queued()
             {
                 let tls_ready = conn.link.info().transport != Transport::Tls
                     || conn.link.is_ktls()
@@ -2432,13 +2625,13 @@ impl<A: App> Edge<A> {
                     can_arm = true;
                 }
             }
-            if upgraded_with_buffered && !conn.queued {
-                conn.queued = true;
+            if upgraded_with_buffered && !conn.queued() {
+                conn.set_queued(true);
                 self.ready.push_back(id);
             }
         }
         if should_disarm {
-            self.disarm_uring_for_conn(id, false, true, now);
+            self.disarm_uring_for_conn(id, false, true, now, true);
             return;
         }
         if can_arm {
@@ -2456,7 +2649,7 @@ impl<A: App> Edge<A> {
             {
                 return;
             }
-            conn.readable = false;
+            conn.set_readable(false);
             match uring.arm_recv_multishot(conn.socket.as_raw_fd(), conn_uring_tag(id)) {
                 Ok(()) => {
                     self.uring_armed.insert(id);
@@ -2470,9 +2663,50 @@ impl<A: App> Edge<A> {
                         conn_token(id),
                         Interest::READABLE | Interest::WRITABLE,
                     );
-                    conn.readable = true;
+                    conn.set_readable(true);
                 }
             }
+        }
+    }
+
+    /// Restores `Interest::READABLE | Interest::WRITABLE` on `epoll` when the
+    /// kernel terminates a multishot `io_uring` receive (`!more`, such as on
+    /// `NoBuffers` or buffer exhaustion) and `maybe_offload_and_arm` does not
+    /// immediately re-arm it (because `read_paused()`, `uring_unpooled_full()`,
+    /// or `queued()` holds). Queues the connection or parks it on
+    /// `pool_read_waiters` so buffered socket data cannot be orphaned.
+    fn restore_epoll_after_uring_end(&mut self, id: u64) {
+        let mut push_read = false;
+        if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+            let _ = self.poll.registry().reregister(
+                &mut conn.socket,
+                conn_token(id),
+                Interest::READABLE | Interest::WRITABLE,
+            );
+            conn.set_readable(true);
+            let wants_read = !conn.read_eof()
+                && !conn.link.wants_shutdown()
+                && !matches!(conn.upgrade, Upgrade::Asked(_))
+                && (matches!(conn.phase, Phase::Sniff(_)) || !conn.link.read_paused());
+            if wants_read {
+                let pool_stalled = self.pool.is_enabled()
+                    && !self.pool.has_free()
+                    && conn.link.recv_tail_room(&self.pool) == 0;
+                let link_stalled =
+                    !conn.link.is_pooled() && self.unpooled_link_bytes >= self.link_cap;
+                if pool_stalled || link_stalled {
+                    if !conn.read_waiting() {
+                        conn.set_read_waiting(true);
+                        push_read = true;
+                    }
+                } else if !conn.queued() {
+                    conn.set_queued(true);
+                    self.ready.push_back(id);
+                }
+            }
+        }
+        if push_read {
+            self.push_pool_read_waiter(id);
         }
     }
 
@@ -2504,6 +2738,7 @@ impl<A: App> Edge<A> {
                             self.uring_armed.remove(&id);
                             rearm.push(id);
                         }
+                        let uring_slack = self.uring_unpooled_slack();
                         if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
                             let data = lease.as_slice();
                             let n = data.len();
@@ -2512,17 +2747,25 @@ impl<A: App> Edge<A> {
                                 self.last_read_at.insert(id, stamp_now());
                             }
                             conn.feed_uring_data(data, now, &mut self.pool);
+                            sync_conn_link(
+                                conn,
+                                &mut self.link_bytes,
+                                &mut self.unpooled_link_bytes,
+                            );
                             report.bytes_read = report.bytes_read.saturating_add(n);
                             if more
                                 && (conn.link.read_paused()
-                                    || conn.closing
+                                    || (!conn.link.is_pooled()
+                                        && self.unpooled_link_bytes.saturating_add(uring_slack)
+                                            >= self.link_cap)
+                                    || conn.closing()
                                     || conn.read_eof()
                                     || conn.link.wants_shutdown())
                             {
                                 rearm.push(id);
                             }
-                            if !conn.queued {
-                                conn.queued = true;
+                            if !conn.queued() {
+                                conn.set_queued(true);
                                 self.ready.push_back(id);
                             }
                         }
@@ -2536,8 +2779,8 @@ impl<A: App> Edge<A> {
                         }
                         if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
                             conn.feed_uring_eof();
-                            if !conn.queued {
-                                conn.queued = true;
+                            if !conn.queued() {
+                                conn.set_queued(true);
                                 self.ready.push_back(id);
                             }
                         }
@@ -2570,9 +2813,14 @@ impl<A: App> Edge<A> {
                             if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
                                 let got =
                                     conn.drain_ktls_control(&mut self.buf, &mut self.pool, now);
+                                sync_conn_link(
+                                    conn,
+                                    &mut self.link_bytes,
+                                    &mut self.unpooled_link_bytes,
+                                );
                                 report.bytes_read = report.bytes_read.saturating_add(got);
-                                if !conn.queued {
-                                    conn.queued = true;
+                                if !conn.queued() {
+                                    conn.set_queued(true);
                                     self.ready.push_back(id);
                                 }
                                 if !more && !conn.read_eof() && !conn.link.wants_shutdown() {
@@ -2583,14 +2831,22 @@ impl<A: App> Edge<A> {
                         }
                         if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
                             conn.feed_uring_error(&error.to_string(), &mut self.pool);
-                            if !conn.queued {
-                                conn.queued = true;
+                            sync_conn_link(
+                                conn,
+                                &mut self.link_bytes,
+                                &mut self.unpooled_link_bytes,
+                            );
+                            if !conn.queued() {
+                                conn.set_queued(true);
                                 self.ready.push_back(id);
                             }
                         }
                     }
                 }
             }
+        }
+        if self.uring_unpooled_full() {
+            self.disarm_unpooled_uring(now);
         }
         for &id in &rearm {
             if self.uring_armed.contains(&id) {
@@ -2610,6 +2866,9 @@ impl<A: App> Edge<A> {
         for id in rearm.drain(..) {
             if !self.uring_armed.contains(&id) {
                 self.maybe_offload_and_arm(id, now);
+                if !self.uring_armed.contains(&id) {
+                    self.restore_epoll_after_uring_end(id);
+                }
             }
         }
         self.uring_events = events;
@@ -2815,7 +3074,7 @@ impl<A: App> Edge<A> {
             self.counts.accept_errors += 1;
             return;
         }
-        conn.queued = true;
+        conn.set_queued(true);
         let label = conn.label;
         let taken = self.conns.insert(Entry::Tcp(conn)).ok();
         debug_assert_eq!(taken, Some(id));
@@ -2954,7 +3213,17 @@ impl<A: App> Edge<A> {
                 {
                     ctl.stamps = stamps;
                 }
-                let (id, del) = delivery(&*self.app, event, released, &mut self.reply_buf);
+                let (conn_id, _) = event.target();
+                let delivered = catch_unwind(AssertUnwindSafe(|| {
+                    delivery(&*self.app, event, released, &mut self.reply_buf)
+                }));
+                let Ok((id, del)) = delivered else {
+                    self.reset_after_conn_panic();
+                    self.drop_conn(conn_id, now);
+                    self.drop_shm_conn(conn_id, now);
+                    self.remove_quic(conn_id);
+                    continue;
+                };
                 self.hand(id, now, &mut ctl, |gateway, state| {
                     to_send(gateway, state, del)
                 });
@@ -3000,7 +3269,17 @@ impl<A: App> Edge<A> {
                     polled_dead += 1;
                     continue;
                 }
-                let (id, del) = delivery(&*self.app, event, released, &mut self.reply_buf);
+                let delivered = catch_unwind(AssertUnwindSafe(|| {
+                    delivery(&*self.app, event, released, &mut self.reply_buf)
+                }));
+                let Ok((id, del)) = delivered else {
+                    self.reset_after_conn_panic();
+                    self.drop_conn(conn_id, now);
+                    self.drop_shm_conn(conn_id, now);
+                    self.remove_quic(conn_id);
+                    polled_dead += 1;
+                    continue;
+                };
                 let size = delivery_bytes(&del);
                 (id, del, size, polled_stamps)
             };
@@ -3020,7 +3299,17 @@ impl<A: App> Edge<A> {
                     polled_dead += 1;
                     continue;
                 }
-                let (id, del) = delivery(&*self.app, event, released, &mut self.reply_buf);
+                let delivered = catch_unwind(AssertUnwindSafe(|| {
+                    delivery(&*self.app, event, released, &mut self.reply_buf)
+                }));
+                let Ok((id, del)) = delivered else {
+                    self.reset_after_conn_panic();
+                    self.drop_conn(conn_id, now);
+                    self.drop_shm_conn(conn_id, now);
+                    self.remove_quic(conn_id);
+                    polled_dead += 1;
+                    continue;
+                };
                 let size = delivery_bytes(&del);
                 (id, del, size)
             };
@@ -3127,6 +3416,7 @@ impl<A: App> Edge<A> {
     ) {
         #[cfg(feature = "latency-breakdown")]
         let stamps = ctl.stamps.take();
+        let uring_slack = self.reserve_unpooled_uring_for(id, now);
         let conn = match self.conns.get_mut(id) {
             Some(Entry::Tcp(conn)) => conn,
             Some(Entry::Quic(q)) => {
@@ -3135,17 +3425,24 @@ impl<A: App> Edge<A> {
                 };
                 if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
                     let before = mark(&self.gateway, &self.web);
-                    q.carrier.deliver(
-                        conn,
-                        &mut gate(
-                            &mut self.gateway,
-                            &mut q.state,
-                            &q.share,
-                            &mut self.finished,
-                        ),
-                        out,
-                        now,
-                    );
+                    let ran = catch_unwind(AssertUnwindSafe(|| {
+                        q.carrier.deliver(
+                            conn,
+                            &mut gate(
+                                &mut self.gateway,
+                                &mut q.state,
+                                &q.share,
+                                &mut self.finished,
+                            ),
+                            out,
+                            now,
+                        );
+                    }));
+                    if ran.is_err() {
+                        self.reset_after_conn_panic();
+                        self.remove_quic(id);
+                        return;
+                    }
                     let after = mark(&self.gateway, &self.web);
                     self.counts.routed(Some(Label::H3), before, after);
                     for started in self.finished.drain(..) {
@@ -3164,30 +3461,39 @@ impl<A: App> Edge<A> {
                 };
                 if let ShmPhase::Running { link, carrier, .. } = &mut shm.phase {
                     link.uncharge_buffers();
-                    let mut held = ShmHeld {
-                        link: link.as_mut(),
-                        events: &mut shm.held,
-                        allow_read: !ctl.to_write_ready,
-                        write_budget: ctl.write_remaining.as_mut(),
-                        plaintext_written: 0,
-                        budget_write_blocked: false,
-                        budget_read_blocked: false,
-                    };
                     let before = mark(&self.gateway, &self.web);
-                    carrier.deliver(
-                        &mut held,
-                        &mut gate(
-                            &mut self.gateway,
-                            &mut shm.state,
-                            &shm.share,
-                            &mut self.finished,
-                        ),
-                        out,
-                        now,
-                    );
-                    let plaintext = held.plaintext_written;
-                    let write_blocked = held.budget_write_blocked;
-                    let read_blocked = held.budget_read_blocked;
+                    let ran = catch_unwind(AssertUnwindSafe(|| {
+                        let mut held = ShmHeld {
+                            link: link.as_mut(),
+                            events: &mut shm.held,
+                            allow_read: !ctl.to_write_ready,
+                            write_budget: ctl.write_remaining.as_mut(),
+                            plaintext_written: 0,
+                            budget_write_blocked: false,
+                            budget_read_blocked: false,
+                        };
+                        carrier.deliver(
+                            &mut held,
+                            &mut gate(
+                                &mut self.gateway,
+                                &mut shm.state,
+                                &shm.share,
+                                &mut self.finished,
+                            ),
+                            out,
+                            now,
+                        );
+                        (
+                            held.plaintext_written,
+                            held.budget_write_blocked,
+                            held.budget_read_blocked,
+                        )
+                    }));
+                    let Ok((plaintext, write_blocked, read_blocked)) = ran else {
+                        self.reset_after_conn_panic();
+                        self.drop_shm_conn(id, now);
+                        return;
+                    };
                     let after = mark(&self.gateway, &self.web);
                     self.counts.routed(Some(Label::Zr1), before, after);
                     ctl.report.plaintext_written =
@@ -3240,53 +3546,91 @@ impl<A: App> Edge<A> {
         let mut did_run = false;
         let mut write_failed = false;
         let mut write_blocked = false;
+        let mut link_write_blocked = false;
         let mut read_blocked = false;
         let mut plaintext = 0usize;
+        let mut panicked = false;
+        let mut push_write_waiter = false;
+        let conn_writable = conn.writable();
         if let Phase::Running(carrier) = &mut conn.phase {
             did_run = true;
-            let mut held = Held {
-                socket: &mut conn.socket,
-                writable: &mut conn.writable,
-                write_calls: &mut conn.write_calls,
-                link: &mut *conn.link,
-                events: &mut conn.held,
-                upgrade: &mut conn.upgrade,
-                pool: &mut self.pool,
-                allow_read: !ctl.to_write_ready,
-                write_budget: ctl.write_remaining.as_mut(),
-                plaintext_written: 0,
-                budget_write_blocked: false,
-                budget_read_blocked: false,
-                failed: false,
-            };
+            let link_write_room = (!conn.link.is_pooled()).then(|| {
+                self.link_cap
+                    .saturating_sub(uring_slack)
+                    .saturating_sub(self.unpooled_link_bytes)
+            });
             let before = mark(&self.gateway, &self.web);
-            carrier.deliver(
-                &mut held,
-                &mut gate(
-                    &mut self.gateway,
-                    &mut conn.state,
-                    &conn.share,
-                    &mut self.finished,
-                ),
-                out,
-                now,
-            );
-            write_failed = held.failed;
-            plaintext = held.plaintext_written;
-            write_blocked = held.budget_write_blocked;
-            read_blocked = held.budget_read_blocked;
-            let after = mark(&self.gateway, &self.web);
-            self.counts.routed(conn.label, before, after);
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let mut held = Held {
+                    socket: &mut conn.socket,
+                    writable: conn_writable,
+                    write_calls: &mut conn.write_calls,
+                    link: &mut *conn.link,
+                    events: &mut conn.held,
+                    upgrade: &mut conn.upgrade,
+                    pool: &mut self.pool,
+                    allow_read: !ctl.to_write_ready,
+                    write_budget: ctl.write_remaining.as_mut(),
+                    link_write_room,
+                    plaintext_written: 0,
+                    budget_write_blocked: false,
+                    link_write_blocked: false,
+                    budget_read_blocked: false,
+                    failed: false,
+                };
+                carrier.deliver(
+                    &mut held,
+                    &mut gate(
+                        &mut self.gateway,
+                        &mut conn.state,
+                        &conn.share,
+                        &mut self.finished,
+                    ),
+                    out,
+                    now,
+                );
+                (
+                    held.writable,
+                    held.failed,
+                    held.plaintext_written,
+                    held.budget_write_blocked,
+                    held.link_write_blocked,
+                    held.budget_read_blocked,
+                )
+            }));
+            match ran {
+                Ok((writable, failed, pt, wb, lwb, rb)) => {
+                    conn.set_writable(writable);
+                    write_failed = failed;
+                    plaintext = pt;
+                    write_blocked = wb;
+                    link_write_blocked = lwb;
+                    read_blocked = rb;
+                    let after = mark(&self.gateway, &self.web);
+                    self.counts.routed(conn.label, before, after);
+                }
+                Err(_) => {
+                    panicked = true;
+                }
+            }
+        }
+        if panicked {
+            self.reset_after_conn_panic();
+            self.drop_conn(id, now);
+            return;
         }
         if did_run {
             ctl.report.plaintext_written = ctl.report.plaintext_written.saturating_add(plaintext);
             if write_blocked {
                 conn.set_budget_writable(true);
             }
+            if link_write_blocked {
+                conn.set_link_write_blocked(true);
+            }
             if read_blocked {
                 conn.set_budget_readable(true);
-                if !conn.queued {
-                    conn.queued = true;
+                if !conn.queued() {
+                    conn.set_queued(true);
                     self.ready.push_back(id);
                 }
             }
@@ -3308,15 +3652,30 @@ impl<A: App> Edge<A> {
                     conn.set_write_queued(true);
                     self.write_ready.push_back(id);
                 }
-            } else if !conn.queued {
-                conn.queued = true;
+            } else if !conn.queued() {
+                conn.set_queued(true);
                 self.ready.push_back(id);
             }
+        }
+        sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
+        if conn.link_write_blocked()
+            && !conn.link.is_pooled()
+            && self.unpooled_link_bytes >= self.link_cap
+            && !conn.write_waiting()
+        {
+            conn.set_write_waiting(true);
+            push_write_waiter = true;
         }
         if ctl.to_write_ready {
             // Re-charge link buffers in case budgeted `flush_write_ready` stops
             // before reaching this connection on the current turn.
             conn.charge_buffers();
+        }
+        if push_write_waiter {
+            self.push_pool_write_waiter(id);
+        }
+        if self.uring_unpooled_full() {
+            self.disarm_unpooled_uring(now);
         }
     }
 
@@ -3339,8 +3698,8 @@ impl<A: App> Edge<A> {
             match self.conns.get_mut(id) {
                 Some(Entry::Tcp(conn)) => {
                     conn.filed = None;
-                    if !conn.queued {
-                        conn.queued = true;
+                    if !conn.queued() {
+                        conn.set_queued(true);
                         self.ready.push_back(id);
                     }
                 }
@@ -3424,7 +3783,7 @@ impl<A: App> Edge<A> {
                 };
                 if read_rem == 0 {
                     let can_write_more = conn.budget_writable() && write_rem.is_some_and(|r| r > 0);
-                    let can_flush_more = flush_rem > 0 && conn.writable && !conn.flushed();
+                    let can_flush_more = flush_rem > 0 && conn.writable() && !conn.flushed();
                     let due_now = conn.carrier_due.is_some_and(|at| at <= now)
                         || conn.hard_deadline.is_some_and(|at| at <= now);
                     let need_upgrade = matches!(conn.upgrade, Upgrade::Asked(_)) && conn.flushed();
@@ -3472,9 +3831,7 @@ impl<A: App> Edge<A> {
                 report.connections_served += 1;
             }
         }
-        if self.pool.is_enabled() {
-            self.wake_pool_waiters();
-        }
+        self.wake_pool_waiters();
     }
 
     /// Resident counterpart to [`Edge::serve_ready`]: shares `write_rem`,
@@ -3513,7 +3870,7 @@ impl<A: App> Edge<A> {
             let read_paused = conn_backed_up || read_rem == 0 || frame_budget.exhausted();
             if read_paused {
                 let can_write_more = conn.budget_writable() && write_rem.is_some_and(|r| r > 0);
-                let can_flush_more = *flush_rem > 0 && conn.writable && !conn.flushed();
+                let can_flush_more = *flush_rem > 0 && conn.writable() && !conn.flushed();
                 let due_now = conn.carrier_due.is_some_and(|at| at <= now)
                     || conn.hard_deadline.is_some_and(|at| at <= now);
                 let needs_non_read = conn.is_over(now)
@@ -3594,7 +3951,7 @@ impl<A: App> Edge<A> {
             };
             let w_rem = write_remaining.unwrap_or(usize::MAX);
             let can_drive_write = conn.budget_writable() && w_rem > 0;
-            let can_flush = flush_rem > 0 && conn.writable && !conn.flushed();
+            let can_flush = flush_rem > 0 && conn.writable() && !conn.flushed();
             let need_upgrade = matches!(conn.upgrade, Upgrade::Asked(_)) && conn.flushed();
             let blocked_on_write = w_rem == 0
                 && !can_flush
@@ -3615,9 +3972,7 @@ impl<A: App> Edge<A> {
         }
         self.deferred_queue = deferred;
         report.connections_served += served;
-        if self.pool.is_enabled() {
-            self.wake_pool_waiters();
-        }
+        self.wake_pool_waiters();
     }
 
     /// Drives one connection in write-only mode (`allow_read = false`) and
@@ -3631,6 +3986,7 @@ impl<A: App> Edge<A> {
         report: &mut edge_turn::TurnReport,
     ) {
         let close_at = self.close_deadline(now);
+        let uring_slack = self.reserve_unpooled_uring_for(id, now);
         let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
             return;
         };
@@ -3638,73 +3994,124 @@ impl<A: App> Edge<A> {
         conn.uncharge_buffers();
         let mut write_failed = false;
         let mut write_blocked = false;
+        let mut link_write_blocked = false;
         let mut read_blocked = false;
-        let can_drive_write = !conn.budget_writable() || write_remaining.is_none_or(|r| r > 0);
+        let mut panicked = false;
+        if conn.link_write_blocked()
+            && (conn.link.is_pooled()
+                || self.unpooled_link_bytes < self.link_cap
+                || (!conn.link.has_output() && conn.writable() && conn.link.can_write_stream()))
+        {
+            conn.set_link_write_blocked(false);
+            conn.set_budget_writable(true);
+        }
+        let can_drive_write = (!conn.budget_writable() || write_remaining.is_none_or(|r| r > 0))
+            && (!conn.link_write_blocked()
+                || conn.link.is_pooled()
+                || self.unpooled_link_bytes < self.link_cap
+                || (!conn.link.has_output() && conn.writable() && conn.link.can_write_stream()));
         if can_drive_write && matches!(conn.phase, Phase::Running(_)) && conn.budget_writable() {
             conn.set_budget_writable(false);
             conn.held.push_back(ConnEvent::Writable {
                 stream: StreamId::SINGLE,
             });
         }
+        let conn_writable = conn.writable();
         if can_drive_write && let Phase::Running(carrier) = &mut conn.phase {
             if self.pool.is_enabled()
                 && conn.link.pool_write_blocked()
                 && (self.pool.has_free()
-                    || (conn.link.is_pooled() && conn.writable && !conn.link.has_output()))
+                    || (conn.link.is_pooled() && conn_writable && !conn.link.has_output()))
             {
                 conn.link.notify_pool_writable();
             }
-            let mut held = Held {
-                socket: &mut conn.socket,
-                writable: &mut conn.writable,
-                write_calls: &mut conn.write_calls,
-                link: &mut *conn.link,
-                events: &mut conn.held,
-                upgrade: &mut conn.upgrade,
-                pool: &mut self.pool,
-                allow_read: false,
-                write_budget: write_remaining.as_mut(),
-                plaintext_written: 0,
-                budget_write_blocked: false,
-                budget_read_blocked: false,
-                failed: false,
-            };
+            let link_write_room = (!conn.link.is_pooled()).then(|| {
+                self.link_cap
+                    .saturating_sub(uring_slack)
+                    .saturating_sub(self.unpooled_link_bytes)
+            });
             #[cfg(feature = "latency-breakdown")]
             {
                 self.gateway.backend_mut().current_read_at = self.last_read_at.get(&id).copied();
             }
             let before = mark(&self.gateway, &self.web);
-            carrier.drive(
-                &mut held,
-                &mut gate(
-                    &mut self.gateway,
-                    &mut conn.state,
-                    &conn.share,
-                    &mut self.finished,
-                ),
-                now,
-            );
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let mut held = Held {
+                    socket: &mut conn.socket,
+                    writable: conn_writable,
+                    write_calls: &mut conn.write_calls,
+                    link: &mut *conn.link,
+                    events: &mut conn.held,
+                    upgrade: &mut conn.upgrade,
+                    pool: &mut self.pool,
+                    allow_read: false,
+                    write_budget: write_remaining.as_mut(),
+                    link_write_room,
+                    plaintext_written: 0,
+                    budget_write_blocked: false,
+                    link_write_blocked: false,
+                    budget_read_blocked: false,
+                    failed: false,
+                };
+                carrier.drive(
+                    &mut held,
+                    &mut gate(
+                        &mut self.gateway,
+                        &mut conn.state,
+                        &conn.share,
+                        &mut self.finished,
+                    ),
+                    now,
+                );
+                let is_done = carrier.is_done();
+                let next_timeout = carrier.next_timeout();
+                (
+                    held.writable,
+                    held.failed,
+                    held.budget_write_blocked,
+                    held.link_write_blocked,
+                    held.budget_read_blocked,
+                    held.plaintext_written,
+                    is_done,
+                    next_timeout,
+                )
+            }));
             #[cfg(feature = "latency-breakdown")]
             {
                 self.gateway.backend_mut().current_read_at = None;
             }
-            write_failed = held.failed;
-            write_blocked = held.budget_write_blocked;
-            read_blocked = held.budget_read_blocked;
-            report.plaintext_written = report
-                .plaintext_written
-                .saturating_add(held.plaintext_written);
-            let after = mark(&self.gateway, &self.web);
-            self.counts.routed(conn.label, before, after);
-            if carrier.is_done() && !conn.closing {
-                conn.closing = true;
-                conn.link.close(0, b"");
-                conn.hard_deadline = Some(close_at);
+            match ran {
+                Ok((writable, failed, wb, lwb, rb, pt, is_done, next_timeout)) => {
+                    conn.set_writable(writable);
+                    write_failed = failed;
+                    write_blocked = wb;
+                    link_write_blocked = lwb;
+                    read_blocked = rb;
+                    report.plaintext_written = report.plaintext_written.saturating_add(pt);
+                    let after = mark(&self.gateway, &self.web);
+                    self.counts.routed(conn.label, before, after);
+                    if is_done && !conn.closing() {
+                        conn.set_closing(true);
+                        conn.link.close(0, b"");
+                        conn.hard_deadline = Some(close_at);
+                    }
+                    conn.carrier_due = next_timeout;
+                }
+                Err(_) => {
+                    panicked = true;
+                }
             }
-            conn.carrier_due = carrier.next_timeout();
+        }
+        if panicked {
+            self.reset_after_conn_panic();
+            self.drop_conn(id, now);
+            return;
         }
         if write_blocked {
             conn.set_budget_writable(true);
+        }
+        if link_write_blocked {
+            conn.set_link_write_blocked(true);
         }
         if read_blocked {
             conn.set_budget_readable(true);
@@ -3722,21 +4129,32 @@ impl<A: App> Edge<A> {
         let more_write = flush.taken > 0
             || conn.budget_writable()
             || flush.budget_stopped
-            || (conn.writable && !conn.flushed() && !flush.pool_blocked);
+            || (conn.writable() && !conn.flushed() && !flush.pool_blocked);
         let need_upgrade = matches!(conn.upgrade, Upgrade::Asked(_)) && conn.flushed();
         let need_read_queue = conn.budget_readable() || need_upgrade;
         if !over {
-            if !more_write && conn.flushed() && !conn.readable && !conn.budget_readable() {
+            if !more_write && conn.flushed() && !conn.readable() && !conn.budget_readable() {
                 conn.link.reclaim_idle();
             }
             conn.charge_buffers();
+            sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
         }
+        let link_can_retry = conn.link_write_blocked()
+            && (conn.link.is_pooled()
+                || self.unpooled_link_bytes < self.link_cap
+                || (!conn.link.has_output() && conn.writable() && conn.link.can_write_stream()));
+        let more_write = more_write || link_can_retry;
         let mut push_write_waiter = false;
-        if !over && self.pool.is_enabled() {
-            let need_write = (conn.link.pool_write_blocked()
-                && (conn.writable || !conn.link.has_output()))
-                || flush.pool_blocked;
-            if need_write && !conn.write_waiting() {
+        if !over {
+            let pool_full_write = self.pool.is_enabled()
+                && ((conn.link.pool_write_blocked()
+                    && (conn.writable() || !conn.link.has_output()))
+                    || flush.pool_blocked);
+            let link_full_write = conn.link_write_blocked()
+                && !conn.link.is_pooled()
+                && self.unpooled_link_bytes >= self.link_cap
+                && !link_can_retry;
+            if (pool_full_write || link_full_write) && !conn.write_waiting() {
                 conn.set_write_waiting(true);
                 push_write_waiter = true;
             }
@@ -3759,8 +4177,8 @@ impl<A: App> Edge<A> {
             conn.set_write_queued(true);
             self.write_ready.push_back(id);
         }
-        if !over && (need_read_queue || due.is_some_and(|at| at <= now)) && !conn.queued {
-            conn.queued = true;
+        if !over && (need_read_queue || due.is_some_and(|at| at <= now)) && !conn.queued() {
+            conn.set_queued(true);
             self.ready.push_back(id);
         }
         let target = latency_target(self.resident_partition, self.index, &self.shared);
@@ -3782,61 +4200,118 @@ impl<A: App> Edge<A> {
             return;
         }
         if push_write_waiter {
-            let cap = self.conns.len().saturating_mul(2).max(64);
-            if self.pool_write_waiters.len() > cap {
-                let conns = &self.conns;
-                self.pool_write_waiters
-                    .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
-            }
-            self.pool_write_waiters.push_back(id);
+            self.push_pool_write_waiter(id);
+        }
+        if self.uring_unpooled_full() {
+            self.disarm_unpooled_uring(now);
         }
         self.maybe_offload_and_arm(id, now);
     }
 
     /// Wakes deferred TCP connections in FIFO order (outbound writers before
-    /// readers) as pool blocks become free.
+    /// readers) as pool blocks or unpooled link-buffer room become free.
     fn wake_pool_waiters(&mut self) {
-        let mut budget = self.pool.free();
-        while budget > 0 {
+        if self.pool_write_waiters.is_empty() && self.pool_read_waiters.is_empty() {
+            return;
+        }
+        let mut pool_budget = if self.pool.is_enabled() {
+            self.pool.free()
+        } else {
+            usize::MAX
+        };
+        let link_budget = self.link_cap.saturating_sub(self.unpooled_link_bytes);
+        let mut link_wakes = if link_budget > 0 {
+            link_budget.div_ceil(16 * 1024)
+        } else {
+            0
+        };
+        let mut skipped_write = Vec::new();
+        while !self.pool_write_waiters.is_empty() && (pool_budget > 0 || link_wakes > 0) {
             let Some(id) = self.pool_write_waiters.pop_front() else {
                 break;
             };
             let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
                 continue;
             };
-            conn.set_write_waiting(false);
-            let wants_pool_write = conn.link.pool_write_blocked()
-                || (!conn.link.is_pooled() && conn.writable && conn.link.has_output());
-            if !wants_pool_write {
-                continue;
+            let pooled = conn.link.is_pooled();
+            let link_blocked = conn.link_write_blocked() && !pooled;
+            let pool_blocked = self.pool.is_enabled()
+                && (conn.link.pool_write_blocked()
+                    || (!pooled && conn.writable() && conn.link.has_output()));
+            let mut woke = false;
+            if link_blocked && link_wakes > 0 {
+                conn.set_link_write_blocked(false);
+                conn.set_budget_writable(true);
+                link_wakes -= 1;
+                woke = true;
             }
-            conn.link.notify_pool_writable();
-            if !conn.queued {
-                conn.queued = true;
-                self.ready.push_back(id);
+            if pool_blocked && pool_budget > 0 {
+                conn.link.notify_pool_writable();
+                pool_budget -= 1;
+                woke = true;
             }
-            budget -= 1;
+            let still_link_blocked = conn.link_write_blocked() && !pooled;
+            let still_pool_blocked = self.pool.is_enabled()
+                && (conn.link.pool_write_blocked()
+                    || (!pooled && conn.writable() && conn.link.has_output()));
+            if woke {
+                if !conn.queued() {
+                    conn.set_queued(true);
+                    self.ready.push_back(id);
+                }
+                if self.resident_partition.is_some() && !conn.write_queued() {
+                    conn.set_write_queued(true);
+                    self.write_ready.push_back(id);
+                }
+            }
+            if still_link_blocked || (still_pool_blocked && pool_budget == 0) {
+                skipped_write.push(id);
+            } else {
+                conn.set_write_waiting(false);
+            }
         }
-        while budget > 0 {
+        for id in skipped_write.into_iter().rev() {
+            self.pool_write_waiters.push_front(id);
+        }
+        let mut skipped_read = Vec::new();
+        while !self.pool_read_waiters.is_empty() && (pool_budget > 0 || link_wakes > 0) {
             let Some(id) = self.pool_read_waiters.pop_front() else {
                 break;
             };
             let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
                 continue;
             };
-            conn.set_read_waiting(false);
-            let wants_read = conn.readable
+            let pooled = conn.link.is_pooled();
+            let wants_read = conn.readable()
                 && !conn.read_eof()
                 && !matches!(conn.upgrade, Upgrade::Asked(_))
                 && (matches!(conn.phase, Phase::Sniff(_)) || !conn.link.read_paused());
             if !wants_read {
+                conn.set_read_waiting(false);
                 continue;
             }
-            if !conn.queued {
-                conn.queued = true;
-                self.ready.push_back(id);
+            let need_pool = self.pool.is_enabled() && conn.link.recv_tail_room(&self.pool) == 0;
+            let need_link = !pooled;
+            let can_pool = !need_pool || pool_budget > 0;
+            let can_link = !need_link || link_wakes > 0;
+            if can_pool && can_link {
+                conn.set_read_waiting(false);
+                if need_pool {
+                    pool_budget -= 1;
+                }
+                if need_link {
+                    link_wakes -= 1;
+                }
+                if !conn.queued() {
+                    conn.set_queued(true);
+                    self.ready.push_back(id);
+                }
+            } else {
+                skipped_read.push(id);
             }
-            budget -= 1;
+        }
+        for id in skipped_read.into_iter().rev() {
+            self.pool_read_waiters.push_front(id);
         }
         if self.pool_write_waiters.is_empty() && self.pool_write_waiters.capacity() > 1024 {
             self.pool_write_waiters = VecDeque::new();
@@ -3874,13 +4349,15 @@ impl<A: App> Edge<A> {
             self.serve_shm(id, now, allowance, report);
             return;
         }
+        let uring_slack = self.reserve_unpooled_uring_for(id, now);
         let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
             return;
         };
-        conn.queued = false;
+        conn.set_queued(false);
         let mut again = false;
         let mut flush_pool_blocked = false;
         let mut yield_pool = false;
+        let mut panicked = false;
         let mut hand_over: Option<(PartitionId, PlaceGuard)> = None;
         let mut rollback_code: Option<RefusalCode> = None;
         let handshake = nanos(self.shared.config.handshake_timeout);
@@ -3890,15 +4367,30 @@ impl<A: App> Edge<A> {
                 .as_ref()
                 .and_then(|a| a.frames.as_deref())
                 .is_some_and(FrameAllowance::exhausted);
-            let read_suppressed = frame_paused_before && conn.readable && !conn.read_eof();
+            let read_suppressed = frame_paused_before && conn.readable() && !conn.read_eof();
             let read_limit = if frame_paused_before {
                 Some(0)
+            } else if !conn.link.is_pooled() {
+                let effective_cap = self.link_cap.saturating_sub(uring_slack);
+                let room = effective_cap.saturating_sub(self.unpooled_link_bytes);
+                match allowance.as_ref() {
+                    Some(a) => Some((*a.read).min(room)),
+                    None if room < READ_BUDGET => Some(room),
+                    None => None,
+                }
             } else {
                 allowance.as_ref().map(|a| *a.read)
             };
             #[cfg(feature = "latency-breakdown")]
             let read_at = stamp_now();
             let bytes_read = conn.read_socket(&mut self.buf, &mut self.pool, now, read_limit);
+            sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
+            if uring_slack > 0
+                && !conn.link.is_pooled()
+                && self.unpooled_link_bytes.saturating_add(uring_slack) >= self.link_cap
+            {
+                again = true;
+            }
             #[cfg(feature = "latency-breakdown")]
             if bytes_read > 0 {
                 self.last_read_at.insert(id, read_at);
@@ -4059,6 +4551,7 @@ impl<A: App> Edge<A> {
             conn.uncharge_buffers();
             let mut write_failed = false;
             let mut write_blocked = false;
+            let mut link_write_blocked = false;
             if matches!(conn.phase, Phase::Running(_)) {
                 if !frame_paused_before && conn.budget_readable() {
                     conn.set_budget_readable(false);
@@ -4075,6 +4568,16 @@ impl<A: App> Edge<A> {
                         });
                     }
                 }
+                if conn.link_write_blocked()
+                    && (conn.link.is_pooled()
+                        || self.unpooled_link_bytes < self.link_cap
+                        || (!conn.link.has_output()
+                            && conn.writable()
+                            && conn.link.can_write_stream()))
+                {
+                    conn.set_link_write_blocked(false);
+                    conn.set_budget_writable(true);
+                }
                 let write_room = allowance
                     .as_ref()
                     .and_then(|a| *a.write)
@@ -4087,11 +4590,12 @@ impl<A: App> Edge<A> {
                 }
             }
             let mut pending_attach: Option<(u64, PartitionId, PlaceGuard)> = None;
+            let conn_writable = conn.writable();
             if let Phase::Running(carrier) = &mut conn.phase {
                 if self.pool.is_enabled()
                     && conn.link.pool_write_blocked()
                     && (self.pool.has_free()
-                        || (conn.link.is_pooled() && conn.writable && !conn.link.has_output()))
+                        || (conn.link.is_pooled() && conn_writable && !conn.link.has_output()))
                 {
                     conn.link.notify_pool_writable();
                 }
@@ -4109,37 +4613,61 @@ impl<A: App> Edge<A> {
                         backend.current_read_at = self.last_read_at.get(&id).copied();
                     }
                 }
-                let (write_budget, frame_budget) = match allowance.as_mut() {
-                    Some(a) => (a.write.as_mut(), a.frames.as_deref_mut()),
-                    None => (None, None),
-                };
-                let mut held = Held {
-                    socket: &mut conn.socket,
-                    writable: &mut conn.writable,
-                    write_calls: &mut conn.write_calls,
-                    link: &mut *conn.link,
-                    events: &mut conn.held,
-                    upgrade: &mut conn.upgrade,
-                    pool: &mut self.pool,
-                    allow_read: true,
-                    write_budget,
-                    plaintext_written: 0,
-                    budget_write_blocked: false,
-                    budget_read_blocked: false,
-                    failed: false,
-                };
+                let link_write_room = (!conn.link.is_pooled()).then(|| {
+                    self.link_cap
+                        .saturating_sub(uring_slack)
+                        .saturating_sub(self.unpooled_link_bytes)
+                });
                 let before = mark(&self.gateway, &self.web);
-                carrier.drive(
-                    &mut held,
-                    &mut gate_budgeted(
-                        &mut self.gateway,
-                        &mut conn.state,
-                        &conn.share,
-                        &mut self.finished,
-                        frame_budget,
-                    ),
-                    now,
-                );
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    let (write_budget, frame_budget) = match allowance.as_mut() {
+                        Some(a) => (a.write.as_mut(), a.frames.as_deref_mut()),
+                        None => (None, None),
+                    };
+                    let mut held = Held {
+                        socket: &mut conn.socket,
+                        writable: conn_writable,
+                        write_calls: &mut conn.write_calls,
+                        link: &mut *conn.link,
+                        events: &mut conn.held,
+                        upgrade: &mut conn.upgrade,
+                        pool: &mut self.pool,
+                        allow_read: true,
+                        write_budget,
+                        link_write_room,
+                        plaintext_written: 0,
+                        budget_write_blocked: false,
+                        link_write_blocked: false,
+                        budget_read_blocked: false,
+                        failed: false,
+                    };
+                    carrier.drive(
+                        &mut held,
+                        &mut gate_budgeted(
+                            &mut self.gateway,
+                            &mut conn.state,
+                            &conn.share,
+                            &mut self.finished,
+                            frame_budget,
+                        ),
+                        now,
+                    );
+                    let is_done = carrier.is_done();
+                    let next_timeout = carrier.next_timeout();
+                    (
+                        held.writable,
+                        held.failed,
+                        held.budget_write_blocked,
+                        held.link_write_blocked,
+                        held.plaintext_written,
+                        is_done,
+                        next_timeout,
+                    )
+                }));
+                let Ok((writable, failed, wb, lwb, pt, is_done, next_timeout)) = ran else {
+                    panicked = true;
+                    break;
+                };
                 {
                     let backend = self.gateway.backend_mut();
                     backend.allow_attach = false;
@@ -4150,25 +4678,30 @@ impl<A: App> Edge<A> {
                     }
                     pending_attach = backend.take_pending_attach();
                 }
-                write_failed = held.failed;
-                write_blocked = held.budget_write_blocked;
-                report.plaintext_written = report
-                    .plaintext_written
-                    .saturating_add(held.plaintext_written);
+                conn.set_writable(writable);
+                write_failed = failed;
+                write_blocked = wb;
+                link_write_blocked = lwb;
+                report.plaintext_written = report.plaintext_written.saturating_add(pt);
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(conn.label, before, after);
-                if carrier.is_done() && !conn.closing {
-                    conn.closing = true;
+                if is_done && !conn.closing() {
+                    conn.set_closing(true);
                     conn.link.close(0, b"");
                     conn.hard_deadline = Some(close_at);
                 }
-                conn.carrier_due = carrier.next_timeout();
+                conn.carrier_due = next_timeout;
             }
             if write_blocked {
                 conn.set_budget_writable(true);
             }
+            if link_write_blocked {
+                conn.set_link_write_blocked(true);
+            }
+            sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
             let flush_limit = allowance.as_ref().map(|a| *a.flush);
             let flush = conn.flush(&mut self.pool, flush_limit);
+            sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
             if let Some(a) = allowance.as_mut() {
                 *a.flush = a.flush.saturating_sub(flush.written);
             }
@@ -4214,6 +4747,7 @@ impl<A: App> Edge<A> {
                     break;
                 }
                 conn.charge_buffers();
+                sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
                 hand_over = Some((partition, guard));
                 break;
             }
@@ -4228,22 +4762,30 @@ impl<A: App> Edge<A> {
                     &mut self.pool,
                 )
             {
+                sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
                 if round + 1 == rounds {
                     again = true;
                 }
                 continue;
             }
-            let can_read = !self.pool.is_enabled()
+            let can_read = (!self.pool.is_enabled()
                 || self.pool.has_free()
-                || conn.link.recv_tail_room(&self.pool) > 0;
-            let more_input = conn.readable
+                || conn.link.recv_tail_room(&self.pool) > 0)
+                && (conn.link.is_pooled() || self.unpooled_link_bytes < self.link_cap);
+            let more_input = conn.readable()
                 && !conn.read_eof()
                 && !matches!(conn.upgrade, Upgrade::Asked(_))
                 && !conn.link.read_paused()
                 && can_read;
             let unpaused = paused && !conn.link.read_paused() && can_read;
+            let link_can_retry = conn.link_write_blocked()
+                && (conn.link.is_pooled()
+                    || self.unpooled_link_bytes < self.link_cap
+                    || (!conn.link.has_output()
+                        && conn.writable()
+                        && conn.link.can_write_stream()));
             if self.pool.is_enabled()
-                && !conn.writable
+                && !conn.writable()
                 && self.pool.has_free()
                 && (!self.pool_write_waiters.is_empty() || !self.pool_read_waiters.is_empty())
             {
@@ -4252,6 +4794,7 @@ impl<A: App> Edge<A> {
                     || taken > 0
                     || conn.budget_writable()
                     || conn.budget_readable()
+                    || link_can_retry
                     || flush.budget_stopped
                 {
                     again = true;
@@ -4272,19 +4815,27 @@ impl<A: App> Edge<A> {
                     || frame_stopped
                     || conn.budget_writable()
                     || conn.budget_readable()
+                    || link_can_retry
                     || flush.budget_stopped
-                    || (conn.writable && !conn.flushed() && !flush_pool_blocked)
+                    || (conn.writable() && !conn.flushed() && !flush_pool_blocked)
                 {
                     again = true;
                 }
                 break;
             }
-            if !(read || taken > 0 || unpaused) || !more_input && taken == 0 {
+            if !(read || taken > 0 || unpaused || link_can_retry)
+                || (!more_input && taken == 0 && !link_can_retry)
+            {
                 break;
             }
             if round + 1 == rounds {
                 again = true;
             }
+        }
+        if panicked {
+            self.reset_after_conn_panic();
+            self.drop_conn(id, now);
+            return;
         }
         if let Some((partition, guard)) = hand_over {
             self.hand_over_conn(id, partition, guard, now);
@@ -4300,7 +4851,7 @@ impl<A: App> Edge<A> {
         }
         if !again
             && conn.flushed()
-            && !conn.readable
+            && !conn.readable()
             && !conn.budget_writable()
             && !conn.budget_readable()
         {
@@ -4309,30 +4860,42 @@ impl<A: App> Edge<A> {
         // What the link holds now, and what waits for the socket, is
         // charged until the edge next works on the connection.
         conn.charge_buffers();
+        sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
+        let conn_pooled = conn.link.is_pooled();
+        let link_can_retry = conn.link_write_blocked()
+            && (conn_pooled
+                || self.unpooled_link_bytes < self.link_cap
+                || (!conn.link.has_output() && conn.writable() && conn.link.can_write_stream()));
         let mut push_write = false;
         let mut push_read = false;
-        if self.pool.is_enabled() {
-            let need_write = (conn.link.pool_write_blocked()
-                && (conn.writable || !conn.link.has_output()))
-                || flush_pool_blocked;
-            if need_write && !conn.write_waiting() {
-                conn.set_write_waiting(true);
-                push_write = true;
-            }
-            let need_read = conn.readable
-                && !conn.read_eof()
-                && !matches!(conn.upgrade, Upgrade::Asked(_))
-                && (matches!(conn.phase, Phase::Sniff(_)) || !conn.link.read_paused())
-                && !self.pool.has_free()
-                && conn.link.recv_tail_room(&self.pool) == 0;
-            if need_read && !conn.read_waiting() {
-                conn.set_read_waiting(true);
-                push_read = true;
+        let pool_full_write = self.pool.is_enabled()
+            && ((conn.link.pool_write_blocked() && (conn.writable() || !conn.link.has_output()))
+                || flush_pool_blocked);
+        let link_full_write = conn.link_write_blocked()
+            && !conn_pooled
+            && self.unpooled_link_bytes >= self.link_cap
+            && !link_can_retry;
+        if (pool_full_write || link_full_write) && !conn.write_waiting() {
+            conn.set_write_waiting(true);
+            push_write = true;
+        }
+        let can_read_input = conn.readable()
+            && !conn.read_eof()
+            && !matches!(conn.upgrade, Upgrade::Asked(_))
+            && (matches!(conn.phase, Phase::Sniff(_)) || !conn.link.read_paused());
+        let pool_full_read = self.pool.is_enabled()
+            && !self.pool.has_free()
+            && conn.link.recv_tail_room(&self.pool) == 0;
+        let link_full_read = !conn_pooled && self.unpooled_link_bytes >= self.link_cap;
+        if can_read_input && (pool_full_read || link_full_read) && !conn.read_waiting() {
+            conn.set_read_waiting(true);
+            push_read = true;
+            if pool_full_read {
                 self.counts.pool_read_pauses += 1;
             }
         }
         let due = conn.carrier_due.into_iter().chain(conn.hard_deadline).min();
-        let should_queue = due.is_some_and(|at| at <= now) || again;
+        let should_queue = due.is_some_and(|at| at <= now) || again || link_can_retry;
         if due != conn.filed {
             if let Some(old) = conn.filed.take() {
                 self.timers.remove(&(old, id));
@@ -4342,37 +4905,28 @@ impl<A: App> Edge<A> {
                 conn.filed = Some(at);
             }
         }
-        if !yield_pool && should_queue && !conn.queued {
-            conn.queued = true;
+        if !yield_pool && should_queue && !conn.queued() {
+            conn.set_queued(true);
             self.ready.push_back(id);
         }
         if push_write {
-            let cap = self.conns.len().saturating_mul(2).max(64);
-            if self.pool_write_waiters.len() > cap {
-                let conns = &self.conns;
-                self.pool_write_waiters
-                    .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
-            }
-            self.pool_write_waiters.push_back(id);
+            self.push_pool_write_waiter(id);
         }
         if push_read {
-            let cap = self.conns.len().saturating_mul(2).max(64);
-            if self.pool_read_waiters.len() > cap {
-                let conns = &self.conns;
-                self.pool_read_waiters
-                    .retain(|&wid| matches!(conns.get(wid), Some(Entry::Tcp(_))));
-            }
-            self.pool_read_waiters.push_back(id);
+            self.push_pool_read_waiter(id);
         }
         if yield_pool {
             self.wake_pool_waiters();
             if should_queue
                 && let Some(Entry::Tcp(conn)) = self.conns.get_mut(id)
-                && !conn.queued
+                && !conn.queued()
             {
-                conn.queued = true;
+                conn.set_queued(true);
                 self.ready.push_back(id);
             }
+        }
+        if !conn_pooled && self.uring_unpooled_full() {
+            self.disarm_unpooled_uring(now);
         }
         self.maybe_offload_and_arm(id, now);
     }
@@ -4403,11 +4957,16 @@ impl<A: App> Edge<A> {
         if !matches!(self.conns.get(id), Some(Entry::Tcp(_))) {
             return;
         }
-        self.disarm_uring_for_conn(id, false, false, now);
+        self.disarm_uring_for_conn(id, false, false, now, true);
         self.ktls_conns.remove(&id);
         let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;
         };
+        untrack_conn_link(
+            &mut conn,
+            &mut self.link_bytes,
+            &mut self.unpooled_link_bytes,
+        );
         if let Some(at) = conn.filed.take() {
             self.timers.remove(&(at, id));
         }
@@ -4490,6 +5049,7 @@ impl<A: App> Edge<A> {
                     self.close_gateway_state(&mut conn.state);
                     return;
                 }
+                self.sync_link_bytes(new_id);
                 #[cfg(feature = "latency-breakdown")]
                 if let Some(at) = docked.last_read_at {
                     self.last_read_at.insert(new_id, at);
@@ -4504,56 +5064,95 @@ impl<A: App> Edge<A> {
     /// with `code` and continues serving as an ordinary connection.
     fn rollback_attach_in_place(&mut self, id: u64, code: RefusalCode, now: Nanos) {
         let close_at = self.close_deadline(now);
+        let uring_slack = self.reserve_unpooled_uring_for(id, now);
         let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
             return;
         };
         conn.uncharge_buffers();
         let mut write_failed = false;
+        let mut link_write_blocked = false;
+        let mut panicked = false;
+        let conn_writable = conn.writable();
         if let Phase::Running(carrier) = &mut conn.phase {
-            let mut held = Held {
-                socket: &mut conn.socket,
-                writable: &mut conn.writable,
-                write_calls: &mut conn.write_calls,
-                link: &mut *conn.link,
-                events: &mut conn.held,
-                upgrade: &mut conn.upgrade,
-                pool: &mut self.pool,
-                allow_read: true,
-                write_budget: None,
-                plaintext_written: 0,
-                budget_write_blocked: false,
-                budget_read_blocked: false,
-                failed: false,
-            };
+            let link_write_room = (!conn.link.is_pooled()).then(|| {
+                self.link_cap
+                    .saturating_sub(uring_slack)
+                    .saturating_sub(self.unpooled_link_bytes)
+            });
             #[cfg(feature = "latency-breakdown")]
             {
                 self.gateway.backend_mut().current_read_at = self.last_read_at.get(&id).copied();
             }
             let before = mark(&self.gateway, &self.web);
-            carrier.finish_attach(
-                &mut held,
-                &mut gate(
-                    &mut self.gateway,
-                    &mut conn.state,
-                    &conn.share,
-                    &mut self.finished,
-                ),
-                Err(code),
-                now,
-            );
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let mut held = Held {
+                    socket: &mut conn.socket,
+                    writable: conn_writable,
+                    write_calls: &mut conn.write_calls,
+                    link: &mut *conn.link,
+                    events: &mut conn.held,
+                    upgrade: &mut conn.upgrade,
+                    pool: &mut self.pool,
+                    allow_read: true,
+                    write_budget: None,
+                    link_write_room,
+                    plaintext_written: 0,
+                    budget_write_blocked: false,
+                    link_write_blocked: false,
+                    budget_read_blocked: false,
+                    failed: false,
+                };
+                carrier.finish_attach(
+                    &mut held,
+                    &mut gate(
+                        &mut self.gateway,
+                        &mut conn.state,
+                        &conn.share,
+                        &mut self.finished,
+                    ),
+                    Err(code),
+                    now,
+                );
+                let is_done = carrier.is_done();
+                let next_timeout = carrier.next_timeout();
+                (
+                    held.writable,
+                    held.failed,
+                    held.link_write_blocked,
+                    is_done,
+                    next_timeout,
+                )
+            }));
             #[cfg(feature = "latency-breakdown")]
             {
                 self.gateway.backend_mut().current_read_at = None;
             }
-            write_failed = held.failed;
-            let after = mark(&self.gateway, &self.web);
-            self.counts.routed(conn.label, before, after);
-            if carrier.is_done() && !conn.closing {
-                conn.closing = true;
-                conn.link.close(0, b"");
-                conn.hard_deadline = Some(close_at);
+            match ran {
+                Ok((writable, failed, lwb, is_done, next_timeout)) => {
+                    conn.set_writable(writable);
+                    write_failed = failed;
+                    link_write_blocked = lwb;
+                    let after = mark(&self.gateway, &self.web);
+                    self.counts.routed(conn.label, before, after);
+                    if is_done && !conn.closing() {
+                        conn.set_closing(true);
+                        conn.link.close(0, b"");
+                        conn.hard_deadline = Some(close_at);
+                    }
+                    conn.carrier_due = next_timeout;
+                }
+                Err(_) => {
+                    panicked = true;
+                }
             }
-            conn.carrier_due = carrier.next_timeout();
+        }
+        if panicked {
+            self.reset_after_conn_panic();
+            self.drop_conn(id, now);
+            return;
+        }
+        if link_write_blocked {
+            conn.set_link_write_blocked(true);
         }
         let flush = conn.flush(&mut self.pool, None);
         let flush_state = FlushState {
@@ -4563,8 +5162,18 @@ impl<A: App> Edge<A> {
             write_failed,
         };
         let over = conn.is_over(now);
+        let mut push_write = false;
         if !over {
             conn.charge_buffers();
+            sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
+            if conn.link_write_blocked()
+                && !conn.link.is_pooled()
+                && self.unpooled_link_bytes >= self.link_cap
+                && !conn.write_waiting()
+            {
+                conn.set_write_waiting(true);
+                push_write = true;
+            }
             let due = conn.carrier_due.into_iter().chain(conn.hard_deadline).min();
             if due != conn.filed {
                 if let Some(old) = conn.filed.take() {
@@ -4575,8 +5184,8 @@ impl<A: App> Edge<A> {
                     conn.filed = Some(at);
                 }
             }
-            if !conn.queued {
-                conn.queued = true;
+            if !conn.queued() {
+                conn.set_queued(true);
                 self.ready.push_back(id);
             }
         }
@@ -4596,6 +5205,11 @@ impl<A: App> Edge<A> {
         }
         if over {
             self.drop_conn(id, now);
+        } else if push_write {
+            self.push_pool_write_waiter(id);
+        }
+        if self.uring_unpooled_full() {
+            self.disarm_unpooled_uring(now);
         }
     }
 
@@ -4686,63 +5300,99 @@ impl<A: App> Edge<A> {
         let Some(Entry::Tcp(conn)) = self.conns.get_mut(new_id) else {
             return;
         };
+        sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
         conn.uncharge_buffers();
         let mut write_failed = false;
         let mut write_blocked = false;
+        let mut link_write_blocked = false;
+        let mut panicked = false;
+        let conn_writable = conn.writable();
         if let Phase::Running(carrier) = &mut conn.phase {
-            let mut held = Held {
-                socket: &mut conn.socket,
-                writable: &mut conn.writable,
-                write_calls: &mut conn.write_calls,
-                link: &mut *conn.link,
-                events: &mut conn.held,
-                upgrade: &mut conn.upgrade,
-                pool: &mut self.pool,
-                allow_read: true,
-                write_budget: write_rem.as_mut(),
-                plaintext_written: 0,
-                budget_write_blocked: false,
-                budget_read_blocked: false,
-                failed: false,
-            };
+            let link_write_room = (!conn.link.is_pooled())
+                .then(|| self.link_cap.saturating_sub(self.unpooled_link_bytes));
             #[cfg(feature = "latency-breakdown")]
             {
                 self.gateway.backend_mut().current_read_at =
                     self.last_read_at.get(&new_id).copied();
             }
             let before = mark(&self.gateway, &self.web);
-            carrier.finish_attach(
-                &mut held,
-                &mut gate_budgeted(
-                    &mut self.gateway,
-                    &mut conn.state,
-                    &conn.share,
-                    &mut self.finished,
-                    Some(frame_budget),
-                ),
-                Ok(attached_limits),
-                now,
-            );
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let mut held = Held {
+                    socket: &mut conn.socket,
+                    writable: conn_writable,
+                    write_calls: &mut conn.write_calls,
+                    link: &mut *conn.link,
+                    events: &mut conn.held,
+                    upgrade: &mut conn.upgrade,
+                    pool: &mut self.pool,
+                    allow_read: true,
+                    write_budget: write_rem.as_mut(),
+                    link_write_room,
+                    plaintext_written: 0,
+                    budget_write_blocked: false,
+                    link_write_blocked: false,
+                    budget_read_blocked: false,
+                    failed: false,
+                };
+                carrier.finish_attach(
+                    &mut held,
+                    &mut gate_budgeted(
+                        &mut self.gateway,
+                        &mut conn.state,
+                        &conn.share,
+                        &mut self.finished,
+                        Some(frame_budget),
+                    ),
+                    Ok(attached_limits),
+                    now,
+                );
+                let is_done = carrier.is_done();
+                let next_timeout = carrier.next_timeout();
+                (
+                    held.writable,
+                    held.failed,
+                    held.budget_write_blocked,
+                    held.link_write_blocked,
+                    held.plaintext_written,
+                    is_done,
+                    next_timeout,
+                )
+            }));
             #[cfg(feature = "latency-breakdown")]
             {
                 self.gateway.backend_mut().current_read_at = None;
             }
-            write_failed = held.failed;
-            write_blocked = held.budget_write_blocked;
-            report.plaintext_written = report
-                .plaintext_written
-                .saturating_add(held.plaintext_written);
-            let after = mark(&self.gateway, &self.web);
-            self.counts.routed(conn.label, before, after);
-            if carrier.is_done() && !conn.closing {
-                conn.closing = true;
-                conn.link.close(0, b"");
-                conn.hard_deadline = Some(close_at);
+            match ran {
+                Ok((writable, failed, wb, lwb, pt, is_done, next_timeout)) => {
+                    conn.set_writable(writable);
+                    write_failed = failed;
+                    write_blocked = wb;
+                    link_write_blocked = lwb;
+                    report.plaintext_written = report.plaintext_written.saturating_add(pt);
+                    let after = mark(&self.gateway, &self.web);
+                    self.counts.routed(conn.label, before, after);
+                    if is_done && !conn.closing() {
+                        conn.set_closing(true);
+                        conn.link.close(0, b"");
+                        conn.hard_deadline = Some(close_at);
+                    }
+                    conn.carrier_due = next_timeout;
+                }
+                Err(_) => {
+                    panicked = true;
+                }
             }
-            conn.carrier_due = carrier.next_timeout();
+        }
+        if panicked {
+            self.reset_after_conn_panic();
+            self.drop_conn(new_id, now);
+            return;
         }
         if write_blocked {
             conn.set_budget_writable(true);
+        }
+        if link_write_blocked {
+            conn.set_link_write_blocked(true);
         }
         if frame_budget.exhausted() {
             conn.set_budget_readable(true);
@@ -4757,8 +5407,18 @@ impl<A: App> Edge<A> {
             write_failed,
         };
         let over = conn.is_over(now);
+        let mut push_write = false;
         if !over {
             conn.charge_buffers();
+            sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
+            if conn.link_write_blocked()
+                && !conn.link.is_pooled()
+                && self.unpooled_link_bytes >= self.link_cap
+                && !conn.write_waiting()
+            {
+                conn.set_write_waiting(true);
+                push_write = true;
+            }
             let due = conn.carrier_due.into_iter().chain(conn.hard_deadline).min();
             if let Some(at) = due {
                 self.timers.insert((at, new_id));
@@ -4770,7 +5430,7 @@ impl<A: App> Edge<A> {
                 conn.set_write_queued(true);
                 self.write_ready.push_back(new_id);
             }
-            conn.queued = true;
+            conn.set_queued(true);
             self.ready.push_back(new_id);
         }
         let target = latency_target(self.resident_partition, self.index, &self.shared);
@@ -4790,6 +5450,8 @@ impl<A: App> Edge<A> {
         }
         if over {
             self.drop_conn(new_id, now);
+        } else if push_write {
+            self.push_pool_write_waiter(new_id);
         }
     }
 
@@ -4797,11 +5459,16 @@ impl<A: App> Edge<A> {
         if !matches!(self.conns.get(id), Some(Entry::Tcp(_))) {
             return;
         }
-        self.disarm_uring_for_conn(id, true, false, now);
+        self.disarm_uring_for_conn(id, true, false, now, true);
         self.ktls_conns.remove(&id);
         let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;
         };
+        untrack_conn_link(
+            &mut conn,
+            &mut self.link_bytes,
+            &mut self.unpooled_link_bytes,
+        );
         let guard = self.attached_guards.remove(&id);
         conn.release_pool(&mut self.pool);
         if self.resident_partition.is_none()
@@ -4998,6 +5665,7 @@ impl<A: App> Edge<A> {
         }
 
         let mut drop_now = false;
+        let mut panicked = false;
         if let Some(Entry::Shm(shm)) = self.conns.get_mut(id)
             && let ShmPhase::Running {
                 link,
@@ -5077,50 +5745,61 @@ impl<A: App> Edge<A> {
                 if link.budget_write_blocked() {
                     link.notify_budget_writable();
                 }
-                let mut held = ShmHeld {
-                    link: link.as_mut(),
-                    events: &mut shm.held,
-                    allow_read: true,
-                    write_budget: allowance.as_mut().and_then(|a| a.write.as_mut()),
-                    plaintext_written: 0,
-                    budget_write_blocked: false,
-                    budget_read_blocked: false,
-                };
                 #[cfg(feature = "latency-breakdown")]
                 {
                     self.gateway.backend_mut().current_read_at =
                         self.last_read_at.get(&id).copied();
                 }
                 let before = mark(&self.gateway, &self.web);
-                carrier.drive(
-                    &mut held,
-                    &mut gate(
-                        &mut self.gateway,
-                        &mut shm.state,
-                        &shm.share,
-                        &mut self.finished,
-                    ),
-                    now,
-                );
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    let mut held = ShmHeld {
+                        link: link.as_mut(),
+                        events: &mut shm.held,
+                        allow_read: true,
+                        write_budget: allowance.as_mut().and_then(|a| a.write.as_mut()),
+                        plaintext_written: 0,
+                        budget_write_blocked: false,
+                        budget_read_blocked: false,
+                    };
+                    carrier.drive(
+                        &mut held,
+                        &mut gate(
+                            &mut self.gateway,
+                            &mut shm.state,
+                            &shm.share,
+                            &mut self.finished,
+                        ),
+                        now,
+                    );
+                    let is_done = carrier.is_done();
+                    let next_timeout = carrier.next_timeout();
+                    (
+                        held.budget_write_blocked,
+                        held.plaintext_written,
+                        is_done,
+                        next_timeout,
+                    )
+                }));
                 #[cfg(feature = "latency-breakdown")]
                 {
                     self.gateway.backend_mut().current_read_at = None;
                 }
-                let write_blocked = held.budget_write_blocked;
-                report.plaintext_written = report
-                    .plaintext_written
-                    .saturating_add(held.plaintext_written);
+                let Ok((write_blocked, plaintext, is_done, next_timeout)) = ran else {
+                    panicked = true;
+                    break;
+                };
+                report.plaintext_written = report.plaintext_written.saturating_add(plaintext);
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(Some(Label::Zr1), before, after);
                 if write_blocked {
                     shm.budget_writable = true;
                 }
-                if carrier.is_done() && !shm.closing {
+                if is_done && !shm.closing {
                     shm.closing = true;
                     link.close(0, b"");
                     shm.hard_deadline = Some(close_at);
                 }
-                shm.carrier_due = carrier.next_timeout();
+                shm.carrier_due = next_timeout;
                 let allow_flush =
                     allowance.as_ref().is_none_or(|a| *a.flush > 0) || !link.has_output();
                 let flushed_tx = if allow_flush {
@@ -5226,6 +5905,11 @@ impl<A: App> Edge<A> {
                 }
             }
         }
+        if panicked {
+            self.reset_after_conn_panic();
+            self.drop_shm_conn(id, now);
+            return;
+        }
         if drop_now {
             self.drop_shm_conn(id, now);
         }
@@ -5244,6 +5928,7 @@ impl<A: App> Edge<A> {
     ) {
         let close_at = self.close_deadline(now);
         let mut drop_now = false;
+        let mut panicked = false;
         if let Some(Entry::Shm(shm)) = self.conns.get_mut(id) {
             shm.write_queued = false;
             if let ShmPhase::Running {
@@ -5268,138 +5953,166 @@ impl<A: App> Edge<A> {
                     if link.budget_write_blocked() {
                         link.notify_budget_writable();
                     }
-                    let mut held = ShmHeld {
-                        link: link.as_mut(),
-                        events: &mut shm.held,
-                        allow_read: false,
-                        write_budget: write_remaining.as_mut(),
-                        plaintext_written: 0,
-                        budget_write_blocked: false,
-                        budget_read_blocked: false,
-                    };
                     #[cfg(feature = "latency-breakdown")]
                     {
                         self.gateway.backend_mut().current_read_at =
                             self.last_read_at.get(&id).copied();
                     }
                     let before = mark(&self.gateway, &self.web);
-                    carrier.drive(
-                        &mut held,
-                        &mut gate(
-                            &mut self.gateway,
-                            &mut shm.state,
-                            &shm.share,
-                            &mut self.finished,
-                        ),
-                        now,
-                    );
+                    let ran = catch_unwind(AssertUnwindSafe(|| {
+                        let mut held = ShmHeld {
+                            link: link.as_mut(),
+                            events: &mut shm.held,
+                            allow_read: false,
+                            write_budget: write_remaining.as_mut(),
+                            plaintext_written: 0,
+                            budget_write_blocked: false,
+                            budget_read_blocked: false,
+                        };
+                        carrier.drive(
+                            &mut held,
+                            &mut gate(
+                                &mut self.gateway,
+                                &mut shm.state,
+                                &shm.share,
+                                &mut self.finished,
+                            ),
+                            now,
+                        );
+                        let is_done = carrier.is_done();
+                        let next_timeout = carrier.next_timeout();
+                        (
+                            held.budget_write_blocked,
+                            held.budget_read_blocked,
+                            held.plaintext_written,
+                            is_done,
+                            next_timeout,
+                        )
+                    }));
                     #[cfg(feature = "latency-breakdown")]
                     {
                         self.gateway.backend_mut().current_read_at = None;
                     }
-                    write_blocked = held.budget_write_blocked;
-                    read_blocked = held.budget_read_blocked;
-                    report.plaintext_written = report
-                        .plaintext_written
-                        .saturating_add(held.plaintext_written);
-                    let after = mark(&self.gateway, &self.web);
-                    self.counts.routed(Some(Label::Zr1), before, after);
-                    if carrier.is_done() && !shm.closing {
-                        shm.closing = true;
-                        link.close(0, b"");
-                        shm.hard_deadline = Some(close_at);
+                    match ran {
+                        Ok((wb, rb, pt, is_done, next_timeout)) => {
+                            write_blocked = wb;
+                            read_blocked = rb;
+                            report.plaintext_written = report.plaintext_written.saturating_add(pt);
+                            let after = mark(&self.gateway, &self.web);
+                            self.counts.routed(Some(Label::Zr1), before, after);
+                            if is_done && !shm.closing {
+                                shm.closing = true;
+                                link.close(0, b"");
+                                shm.hard_deadline = Some(close_at);
+                            }
+                            shm.carrier_due = next_timeout;
+                        }
+                        Err(_) => {
+                            panicked = true;
+                        }
                     }
-                    shm.carrier_due = carrier.next_timeout();
                 }
-                if write_blocked {
-                    shm.budget_writable = true;
-                }
-                if read_blocked {
-                    shm.budget_readable = true;
-                }
-                let mut flush_budget_stopped = false;
-                let flushed_tx = if *flush_rem > 0 || !link.has_output() {
-                    let before_buf = link.buffered();
-                    let progressed = link.flush_tx();
-                    let flushed_bytes = if link.is_faulted() {
-                        0
+                if !panicked {
+                    if write_blocked {
+                        shm.budget_writable = true;
+                    }
+                    if read_blocked {
+                        shm.budget_readable = true;
+                    }
+                    let mut flush_budget_stopped = false;
+                    let flushed_tx = if *flush_rem > 0 || !link.has_output() {
+                        let before_buf = link.buffered();
+                        let progressed = link.flush_tx();
+                        let flushed_bytes = if link.is_faulted() {
+                            0
+                        } else {
+                            before_buf.saturating_sub(link.buffered())
+                        };
+                        *flush_rem = flush_rem.saturating_sub(flushed_bytes);
+                        report.socket_written = report.socket_written.saturating_add(flushed_bytes);
+                        progressed
                     } else {
-                        before_buf.saturating_sub(link.buffered())
+                        flush_budget_stopped = true;
+                        false
                     };
-                    *flush_rem = flush_rem.saturating_sub(flushed_bytes);
-                    report.socket_written = report.socket_written.saturating_add(flushed_bytes);
-                    progressed
-                } else {
-                    flush_budget_stopped = true;
-                    false
-                };
-                if link.is_faulted() {
-                    self.finished.clear();
-                    self.pending_writes.drop_conn(id);
-                    #[cfg(feature = "latency-breakdown")]
-                    self.pending_stamps.drop_conn(id);
-                } else if !link.has_output() {
-                    if !self.finished.is_empty() || self.pending_writes.has(id) {
-                        let done = self.shared.clock.now();
-                        let block =
-                            latency_target(self.resident_partition, self.index, &self.shared);
-                        self.pending_writes.record_all(id, done, block);
-                        for started in self.finished.drain(..) {
-                            block.record_latency(done.saturating_sub(started));
+                    if link.is_faulted() {
+                        self.finished.clear();
+                        self.pending_writes.drop_conn(id);
+                        #[cfg(feature = "latency-breakdown")]
+                        self.pending_stamps.drop_conn(id);
+                    } else if !link.has_output() {
+                        if !self.finished.is_empty() || self.pending_writes.has(id) {
+                            let done = self.shared.clock.now();
+                            let block =
+                                latency_target(self.resident_partition, self.index, &self.shared);
+                            self.pending_writes.record_all(id, done, block);
+                            for started in self.finished.drain(..) {
+                                block.record_latency(done.saturating_sub(started));
+                            }
                         }
-                    }
-                    #[cfg(feature = "latency-breakdown")]
-                    if self.pending_stamps.has(id) {
-                        let done = stamp_now();
-                        let bd =
-                            breakdown_target(self.resident_partition, self.index, &self.shared);
-                        self.pending_stamps.record_all(id, done, bd);
-                    }
-                } else {
-                    self.pending_writes.push_in_link(id, &mut self.finished);
-                }
-                let over =
-                    ShmConn::running_is_over(shm.hard_deadline, shm.closing, link, carrier, now);
-                let more_write = flushed_tx || shm.budget_writable || flush_budget_stopped;
-                if over {
-                    drop_now = true;
-                } else {
-                    if !more_write
-                        && !link.has_output()
-                        && link.buffered() == 0
-                        && !shm.budget_readable
-                    {
-                        link.reclaim_idle();
-                    }
-                    link.charge_buffers();
-                    shm.tx_retry = if !spinning
-                        && (link.has_output()
-                            || (link.budget_write_blocked() && shm.share.room() > 0))
-                    {
-                        Some(now.saturating_add(SHM_TX_RETRY_NS))
+                        #[cfg(feature = "latency-breakdown")]
+                        if self.pending_stamps.has(id) {
+                            let done = stamp_now();
+                            let bd =
+                                breakdown_target(self.resident_partition, self.index, &self.shared);
+                            self.pending_stamps.record_all(id, done, bd);
+                        }
                     } else {
-                        None
-                    };
-                    let due = shm.due();
-                    if due != shm.filed {
-                        if let Some(old) = shm.filed.take() {
-                            self.timers.remove(&(old, id));
-                        }
-                        if let Some(at) = due {
-                            self.timers.insert((at, id));
-                            shm.filed = Some(at);
-                        }
+                        self.pending_writes.push_in_link(id, &mut self.finished);
                     }
-                    if more_write && !shm.write_queued {
-                        shm.write_queued = true;
-                        self.write_ready.push_back(id);
-                    }
-                    if (shm.budget_readable || due.is_some_and(|at| at <= now)) && !shm.queued {
-                        shm.queued = true;
-                        self.ready.push_back(id);
+                    let over = ShmConn::running_is_over(
+                        shm.hard_deadline,
+                        shm.closing,
+                        link,
+                        carrier,
+                        now,
+                    );
+                    let more_write = flushed_tx || shm.budget_writable || flush_budget_stopped;
+                    if over {
+                        drop_now = true;
+                    } else {
+                        if !more_write
+                            && !link.has_output()
+                            && link.buffered() == 0
+                            && !shm.budget_readable
+                        {
+                            link.reclaim_idle();
+                        }
+                        link.charge_buffers();
+                        shm.tx_retry = if !spinning
+                            && (link.has_output()
+                                || (link.budget_write_blocked() && shm.share.room() > 0))
+                        {
+                            Some(now.saturating_add(SHM_TX_RETRY_NS))
+                        } else {
+                            None
+                        };
+                        let due = shm.due();
+                        if due != shm.filed {
+                            if let Some(old) = shm.filed.take() {
+                                self.timers.remove(&(old, id));
+                            }
+                            if let Some(at) = due {
+                                self.timers.insert((at, id));
+                                shm.filed = Some(at);
+                            }
+                        }
+                        if more_write && !shm.write_queued {
+                            shm.write_queued = true;
+                            self.write_ready.push_back(id);
+                        }
+                        if (shm.budget_readable || due.is_some_and(|at| at <= now)) && !shm.queued {
+                            shm.queued = true;
+                            self.ready.push_back(id);
+                        }
                     }
                 }
             }
+        }
+        if panicked {
+            self.reset_after_conn_panic();
+            self.drop_shm_conn(id, now);
+            return;
         }
         if drop_now {
             self.drop_shm_conn(id, now);
@@ -5536,7 +6249,7 @@ impl<A: App> Edge<A> {
                     let Some(certs) = &self.shared.recheck[conn.listener] else {
                         continue;
                     };
-                    if conn.closing {
+                    if conn.closing() {
                         continue;
                     }
                     match conn.phase {
@@ -5553,12 +6266,13 @@ impl<A: App> Edge<A> {
                     if verdict(certs, chain) {
                         continue;
                     }
-                    conn.closing = true;
+                    conn.set_closing(true);
                     conn.uncharge_buffers();
                     conn.link.close(0, UNTRUSTED);
+                    sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
                     conn.hard_deadline = Some(close_at);
-                    if !conn.queued {
-                        conn.queued = true;
+                    if !conn.queued() {
+                        conn.set_queued(true);
                         self.ready.push_back(id);
                     }
                     self.counts.closed_untrusted += 1;
@@ -5624,76 +6338,128 @@ impl<A: App> Edge<A> {
         match self.conns.get_mut(id) {
             None => true,
             Some(Entry::Tcp(conn)) => {
-                if conn.closing {
+                if conn.closing() {
                     return true;
                 }
                 // A protocol that can announce or drain a shutdown is told at
                 // once, even while requests are in flight or output is pending.
                 // `linger` begins only once the carrier reports `is_done()`.
                 conn.uncharge_buffers();
+                let mut panicked = false;
+                let conn_writable = conn.writable();
                 let told = match &mut conn.phase {
                     Phase::Running(carrier) => {
-                        let mut held = Held {
-                            socket: &mut conn.socket,
-                            writable: &mut conn.writable,
-                            write_calls: &mut conn.write_calls,
-                            link: &mut *conn.link,
-                            events: &mut conn.held,
-                            upgrade: &mut conn.upgrade,
-                            pool: &mut self.pool,
-                            allow_read: true,
-                            write_budget: None,
-                            plaintext_written: 0,
-                            budget_write_blocked: false,
-                            budget_read_blocked: false,
-                            failed: false,
-                        };
+                        let link_write_room = (!conn.link.is_pooled())
+                            .then(|| self.link_cap.saturating_sub(self.unpooled_link_bytes));
                         let before = mark(&self.gateway, &self.web);
-                        let told = carrier.shutdown(
-                            &mut held,
-                            &mut gate(
-                                &mut self.gateway,
-                                &mut conn.state,
-                                &conn.share,
-                                &mut self.finished,
-                            ),
-                            now,
-                        );
-                        let write_failed = held.failed;
-                        let after = mark(&self.gateway, &self.web);
-                        self.counts.routed(conn.label, before, after);
-                        if write_failed {
-                            self.finished.clear();
-                            self.pending_writes.drop_conn(id);
-                            #[cfg(feature = "latency-breakdown")]
-                            self.pending_stamps.drop_conn(id);
-                        } else {
-                            self.pending_writes.push_in_link(id, &mut self.finished);
+                        let ran = catch_unwind(AssertUnwindSafe(|| {
+                            let mut held = Held {
+                                socket: &mut conn.socket,
+                                writable: conn_writable,
+                                write_calls: &mut conn.write_calls,
+                                link: &mut *conn.link,
+                                events: &mut conn.held,
+                                upgrade: &mut conn.upgrade,
+                                pool: &mut self.pool,
+                                allow_read: true,
+                                write_budget: None,
+                                link_write_room,
+                                plaintext_written: 0,
+                                budget_write_blocked: false,
+                                link_write_blocked: false,
+                                budget_read_blocked: false,
+                                failed: false,
+                            };
+                            let told = carrier.shutdown(
+                                &mut held,
+                                &mut gate(
+                                    &mut self.gateway,
+                                    &mut conn.state,
+                                    &conn.share,
+                                    &mut self.finished,
+                                ),
+                                now,
+                            );
+                            let is_done = told && carrier.is_done();
+                            (
+                                held.writable,
+                                held.failed,
+                                held.link_write_blocked,
+                                told,
+                                is_done,
+                            )
+                        }));
+                        match ran {
+                            Ok((writable, write_failed, lwb, told, is_done)) => {
+                                conn.set_writable(writable);
+                                if lwb {
+                                    conn.set_link_write_blocked(true);
+                                }
+                                let after = mark(&self.gateway, &self.web);
+                                self.counts.routed(conn.label, before, after);
+                                if write_failed {
+                                    self.finished.clear();
+                                    self.pending_writes.drop_conn(id);
+                                    #[cfg(feature = "latency-breakdown")]
+                                    self.pending_stamps.drop_conn(id);
+                                } else {
+                                    self.pending_writes.push_in_link(id, &mut self.finished);
+                                }
+                                if is_done {
+                                    conn.set_closing(true);
+                                    conn.link.close(0, b"");
+                                    conn.hard_deadline = Some(close_at);
+                                }
+                                told
+                            }
+                            Err(_) => {
+                                panicked = true;
+                                true
+                            }
                         }
-                        if told && carrier.is_done() {
-                            conn.closing = true;
-                            conn.link.close(0, b"");
-                            conn.hard_deadline = Some(close_at);
-                        }
-                        told
                     }
                     _ => false,
                 };
+                if panicked {
+                    self.reset_after_conn_panic();
+                    self.drop_conn(id, now);
+                    return true;
+                }
                 if !told {
                     if conn.state.in_flight() != 0 || !conn.flushed() {
                         conn.charge_buffers();
+                        sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
+                        if conn.link_write_blocked()
+                            && !conn.link.is_pooled()
+                            && self.unpooled_link_bytes >= self.link_cap
+                            && !conn.write_waiting()
+                        {
+                            conn.set_write_waiting(true);
+                            self.push_pool_write_waiter(id);
+                        }
                         return false;
                     }
-                    conn.closing = true;
+                    conn.set_closing(true);
                     if !matches!(conn.phase, Phase::Running(_)) {
                         conn.phase = Phase::Closing;
                     }
                     conn.link.close(0, b"the server is shutting down");
                     conn.hard_deadline = Some(close_at);
                 }
-                if !conn.queued {
-                    conn.queued = true;
+                sync_conn_link(conn, &mut self.link_bytes, &mut self.unpooled_link_bytes);
+                let push_write = conn.link_write_blocked()
+                    && !conn.link.is_pooled()
+                    && self.unpooled_link_bytes >= self.link_cap
+                    && !conn.write_waiting();
+                if push_write {
+                    conn.set_write_waiting(true);
+                }
+                if !conn.queued() {
+                    conn.set_queued(true);
                     self.ready.push_back(id);
+                }
+                if push_write {
+                    self.push_pool_write_waiter(id);
                 }
                 true
             }
@@ -5701,27 +6467,49 @@ impl<A: App> Edge<A> {
                 if q.closing {
                     return true;
                 }
+                let mut panicked = false;
                 let told = if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
                     let before = mark(&self.gateway, &self.web);
-                    let told = q.carrier.shutdown(
-                        conn,
-                        &mut gate(
-                            &mut self.gateway,
-                            &mut q.state,
-                            &q.share,
-                            &mut self.finished,
-                        ),
-                        now,
-                    );
-                    let after = mark(&self.gateway, &self.web);
-                    self.counts.routed(Some(Label::H3), before, after);
-                    for started in self.finished.drain(..) {
-                        self.quic_finished[q.side].push((id, started));
+                    let ran = catch_unwind(AssertUnwindSafe(|| {
+                        let told = q.carrier.shutdown(
+                            conn,
+                            &mut gate(
+                                &mut self.gateway,
+                                &mut q.state,
+                                &q.share,
+                                &mut self.finished,
+                            ),
+                            now,
+                        );
+                        let is_done = told && q.carrier.is_done();
+                        (told, is_done)
+                    }));
+                    match ran {
+                        Ok((told, is_done)) => {
+                            let after = mark(&self.gateway, &self.web);
+                            self.counts.routed(Some(Label::H3), before, after);
+                            for started in self.finished.drain(..) {
+                                self.quic_finished[q.side].push((id, started));
+                            }
+                            if is_done {
+                                q.closing = true;
+                                q.hard_deadline = Some(close_at);
+                            }
+                            told
+                        }
+                        Err(_) => {
+                            panicked = true;
+                            true
+                        }
                     }
-                    told
                 } else {
                     true
                 };
+                if panicked {
+                    self.reset_after_conn_panic();
+                    self.remove_quic(id);
+                    return true;
+                }
                 if !told {
                     if q.state.in_flight() != 0 {
                         return false;
@@ -5729,9 +6517,6 @@ impl<A: App> Edge<A> {
                     if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
                         conn.close(0, b"the server is shutting down");
                     }
-                    q.closing = true;
-                    q.hard_deadline = Some(close_at);
-                } else if q.carrier.is_done() {
                     q.closing = true;
                     q.hard_deadline = Some(close_at);
                 }
@@ -5758,16 +6543,25 @@ impl<A: App> Edge<A> {
                     ShmPhase::Running { link, carrier, .. } => {
                         link.uncharge_buffers();
                         let before = mark(&self.gateway, &self.web);
-                        let told = carrier.shutdown(
-                            link.as_mut(),
-                            &mut gate(
-                                &mut self.gateway,
-                                &mut shm.state,
-                                &shm.share,
-                                &mut self.finished,
-                            ),
-                            now,
-                        );
+                        let ran = catch_unwind(AssertUnwindSafe(|| {
+                            let told = carrier.shutdown(
+                                link.as_mut(),
+                                &mut gate(
+                                    &mut self.gateway,
+                                    &mut shm.state,
+                                    &shm.share,
+                                    &mut self.finished,
+                                ),
+                                now,
+                            );
+                            let is_done = told && carrier.is_done();
+                            (told, is_done)
+                        }));
+                        let Ok((told, is_done)) = ran else {
+                            self.reset_after_conn_panic();
+                            self.drop_shm_conn(id, now);
+                            return true;
+                        };
                         let after = mark(&self.gateway, &self.web);
                         self.counts.routed(Some(Label::Zr1), before, after);
                         if link.is_faulted() {
@@ -5778,7 +6572,7 @@ impl<A: App> Edge<A> {
                         } else {
                             self.pending_writes.push_in_link(id, &mut self.finished);
                         }
-                        if told && carrier.is_done() {
+                        if is_done {
                             shm.closing = true;
                             link.close(0, b"");
                             shm.hard_deadline = Some(close_at);
@@ -6031,16 +6825,23 @@ impl<A: App> Edge<A> {
             }
             if !refused && !untrusted {
                 let before = mark(&self.gateway, &self.web);
-                q.carrier.drive(
-                    conn,
-                    &mut gate(
-                        &mut self.gateway,
-                        &mut q.state,
-                        &q.share,
-                        &mut self.finished,
-                    ),
-                    now,
-                );
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    q.carrier.drive(
+                        conn,
+                        &mut gate(
+                            &mut self.gateway,
+                            &mut q.state,
+                            &q.share,
+                            &mut self.finished,
+                        ),
+                        now,
+                    );
+                }));
+                if ran.is_err() {
+                    self.reset_after_conn_panic();
+                    self.remove_quic(id);
+                    return;
+                }
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(Some(Label::H3), before, after);
                 for started in self.finished.drain(..) {
@@ -6062,14 +6863,26 @@ impl<A: App> Edge<A> {
             self.remove_quic(id);
             return;
         }
-        let carrier_due = if q.carrier.is_done() {
+        let queried = catch_unwind(AssertUnwindSafe(|| {
+            if q.carrier.is_done() {
+                (true, None)
+            } else {
+                (false, q.carrier.next_timeout())
+            }
+        }));
+        let Ok((is_done, next_timeout)) = queried else {
+            self.reset_after_conn_panic();
+            self.remove_quic(id);
+            return;
+        };
+        let carrier_due = if is_done {
             if !q.closing {
                 q.closing = true;
                 q.hard_deadline = Some(close_at);
             }
             None
         } else {
-            q.carrier.next_timeout()
+            next_timeout
         };
         let due = carrier_due.into_iter().chain(q.hard_deadline).min();
         if due.is_some_and(|at| at <= now) && !q.queued {
@@ -6189,6 +7002,45 @@ impl<A: App> Edge<A> {
         self.close_gateway_state(&mut q.state);
         self.counts.closed(Label::H3);
     }
+}
+
+/// Updates `link_bytes` and `unpooled_link_bytes` in O(1) to match `conn`'s
+/// current link and sniff buffer bytes, handling pool-state transitions across
+/// STARTTLS and `kTLS` upgrades.
+fn sync_conn_link(conn: &mut Conn, link_bytes: &mut usize, unpooled_link_bytes: &mut usize) {
+    let pooled = conn.link.is_pooled();
+    let sniff = match &conn.phase {
+        Phase::Sniff(bytes) => bytes.len(),
+        _ => 0,
+    };
+    let total = conn.link.buffered().saturating_add(sniff);
+    let was = conn.tracked_link_bytes;
+    let was_unpooled = conn.tracked_unpooled();
+    if was_unpooled {
+        *unpooled_link_bytes = unpooled_link_bytes.saturating_sub(was);
+    }
+    *link_bytes = link_bytes.saturating_sub(was);
+    *link_bytes = link_bytes.saturating_add(total);
+    if !pooled {
+        *unpooled_link_bytes = unpooled_link_bytes.saturating_add(total);
+    }
+    conn.tracked_link_bytes = total;
+    conn.set_tracked_unpooled(!pooled);
+}
+
+/// Removes `conn`'s tracked bytes from `link_bytes` and `unpooled_link_bytes`
+/// when dropping or handing the connection off to a partition resident.
+fn untrack_conn_link(conn: &mut Conn, link_bytes: &mut usize, unpooled_link_bytes: &mut usize) {
+    let was = conn.tracked_link_bytes;
+    if was == 0 && !conn.tracked_unpooled() {
+        return;
+    }
+    *link_bytes = link_bytes.saturating_sub(was);
+    if conn.tracked_unpooled() {
+        *unpooled_link_bytes = unpooled_link_bytes.saturating_sub(was);
+    }
+    conn.tracked_link_bytes = 0;
+    conn.set_tracked_unpooled(false);
 }
 
 /// The gateway for one call to the carrier of the connection whose state

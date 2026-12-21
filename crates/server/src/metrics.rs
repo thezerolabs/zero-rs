@@ -1007,6 +1007,18 @@ pub(crate) fn render(
     for (i, edge) in edges.iter().enumerate() {
         let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.closed_untrusted);
     }
+    let name = "zr_edge_connection_panics_total";
+    let help = "Connections dropped because serving, delivering, closing, or encoding outcomes for them panicked.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.connection_panics);
+    }
+    let name = "zr_edge_link_bytes";
+    let help = "Bytes currently held in TCP transport links on this edge.";
+    header(&mut out, name, GAUGE, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.link_bytes);
+    }
     let name = "zr_edge_died_total";
     let help = "Times the edge's thread died, by a panic or because its poll failed. A dead edge is not started again, so 0 or 1.";
     header(&mut out, name, COUNTER, help);
@@ -1184,6 +1196,8 @@ mod tests {
             pool_blocks_in_use: 0,
             pool_blocks_peak: 0,
             pool_read_pauses: 0,
+            connection_panics: base + 36,
+            link_bytes: base + 37,
             // An edge made from 200 or more is a dead one.
             dead: base >= 200,
             latency: Latency {
@@ -1336,6 +1350,10 @@ mod tests {
             assert_eq!(steering, base + 34);
             let untrusted = e("zr_edge_closed_untrusted_total{edge=\"EDGE\"}");
             assert_eq!(untrusted, base + 35);
+            let conn_panics = e("zr_edge_connection_panics_total{edge=\"EDGE\"}");
+            assert_eq!(conn_panics, base + 36);
+            let link_bytes = e("zr_edge_link_bytes{edge=\"EDGE\"}");
+            assert_eq!(link_bytes, base + 37);
             assert_eq!(e("zr_edge_died_total{edge=\"EDGE\"}"), i);
             assert_eq!(
                 e("zr_edge_request_latency_samples_total{edge=\"EDGE\"}"),
@@ -1420,7 +1438,7 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(families.len(), PARTITION.len() + 27);
+        assert_eq!(families.len(), PARTITION.len() + 29);
     }
 
     #[test]

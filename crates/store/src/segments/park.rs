@@ -13,7 +13,7 @@ use zr_wal::batch::{BatchHeader, BatchMark};
 use super::{Io, unsound};
 #[cfg(test)]
 use crate::batches::files::record_for;
-use crate::batches::files::{classify_frame, copy_into_part, sector_of};
+use crate::batches::files::{classify_frame, copy_into_part, probe_unreadable_frame, sector_of};
 use crate::batches::mark::{DoubtMark, MARK, MarkPolicy, MarkRead, read_mark};
 use crate::batches::{
     BATCH_AT, SECTOR, SPARE_MARK, batch_file, batch_of, part_file, part_of, read_all,
@@ -161,12 +161,20 @@ pub(super) fn has_files(dir: &dyn Dir) -> io::Result<bool> {
 /// If `dir` holds a batch file named `first` with an intact header (from a
 /// whole frame or persist record), returns the last position that header names.
 pub(super) fn headed_end(dir: &dyn Dir, first: u64) -> io::Result<Option<u64>> {
-    let file = match dir.open(&batch_file(first)) {
+    let name = batch_file(first);
+    let file = match dir.open(&name) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+        Err(_) => return Ok(None),
     };
-    let bytes = read_all(&*file)?;
+    let bytes = match read_all(&*file) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            drop(file);
+            let (header, _) = probe_unreadable_frame(dir, first, &name);
+            return Ok(header.map(|h| h.last().0));
+        }
+    };
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -260,12 +268,14 @@ pub(super) fn walk(
     let mut non_empty = Vec::with_capacity(firsts.len());
     for first in firsts {
         let name = batch_file(first);
-        let len = dir.open(&name)?.len()?;
-        if len == 0 {
-            dir.remove(&name)?;
-            walked.empty += 1;
-        } else {
-            non_empty.push(first);
+        match dir.open(&name).and_then(|f| f.len()) {
+            Ok(0) => {
+                dir.remove(&name)?;
+                walked.empty += 1;
+            }
+            Ok(_) => non_empty.push(first),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => non_empty.push(first),
         }
     }
     let mut mark_read = read_mark(dir)?;
@@ -273,23 +283,39 @@ pub(super) fn walk(
         walked.marks_unread += 1;
     }
     let mut entries = Vec::with_capacity(non_empty.len());
+    let mut unreadable: BTreeSet<u64> = BTreeSet::new();
     for first in non_empty {
         let name = batch_file(first);
-        let bytes = read_all(&*dir.open(&name)?)?;
-        if bytes.is_empty() {
-            dir.remove(&name)?;
-            walked.empty += 1;
-            continue;
+        match dir.open(&name).and_then(|f| read_all(&*f)) {
+            Ok(bytes) if bytes.is_empty() => {
+                dir.remove(&name)?;
+                walked.empty += 1;
+            }
+            Ok(bytes) => {
+                let (header, intact, mark) = classify_frame(first, &bytes);
+                entries.push(Entry {
+                    first,
+                    header,
+                    mark,
+                    intact,
+                    bytes: bytes.len() as u64,
+                    relabelled: false,
+                });
+            }
+            Err(_) => {
+                let (header, mark) = probe_unreadable_frame(dir, first, &name);
+                let bytes = dir.open(&name).and_then(|f| f.len()).unwrap_or(0);
+                unreadable.insert(first);
+                entries.push(Entry {
+                    first,
+                    header,
+                    mark,
+                    intact: false,
+                    bytes,
+                    relabelled: false,
+                });
+            }
         }
-        let (header, intact, mark) = classify_frame(first, &bytes);
-        entries.push(Entry {
-            first,
-            header,
-            mark,
-            intact,
-            bytes: bytes.len() as u64,
-            relabelled: false,
-        });
     }
     let highest = entries.last().map(|e| e.first);
     // Where each ends: its header says, or else the next file's name, or
@@ -358,7 +384,17 @@ pub(super) fn walk(
     {
         relabel_kept = true;
         if mark_read.set.contains(&from) || mark_read.set.contains(&after) {
-            let bytes = read_all(&*dir.open(&batch_file(from))?)?;
+            let bytes = if unreadable.contains(&from) {
+                Vec::new()
+            } else {
+                match dir.open(&batch_file(from)).and_then(|f| read_all(&*f)) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        entry.intact = false;
+                        Vec::new()
+                    }
+                }
+            };
             match copy_into_part(dir, after, None, BatchMark::Plain, &bytes) {
                 Ok(copied_len) => {
                     let mut dm = DoubtMark::default();
@@ -434,12 +470,34 @@ pub(super) fn walk(
             continue;
         }
         let name = batch_file(entry.first);
-        let bytes = read_all(&*dir.open(&name)?)?;
-        let (header, intact, mark) = classify_frame(entry.first, &bytes);
-        entry.header = header;
-        entry.mark = mark;
-        entry.intact = intact;
-        match copy_into_part(dir, entry.first, entry.header.as_ref(), entry.mark, &bytes) {
+        let bytes_opt = if unreadable.contains(&entry.first) {
+            None
+        } else {
+            match dir.open(&name).and_then(|f| read_all(&*f)) {
+                Ok(bytes) => {
+                    let (header, intact, mark) = classify_frame(entry.first, &bytes);
+                    entry.header = header;
+                    entry.mark = mark;
+                    entry.intact = intact;
+                    Some(bytes)
+                }
+                Err(_) => {
+                    let (header, mark) = probe_unreadable_frame(dir, entry.first, &name);
+                    entry.header = header;
+                    entry.mark = mark;
+                    entry.intact = false;
+                    None
+                }
+            }
+        };
+        let copy_bytes = bytes_opt.as_deref().unwrap_or(&[]);
+        match copy_into_part(
+            dir,
+            entry.first,
+            entry.header.as_ref(),
+            entry.mark,
+            copy_bytes,
+        ) {
             Ok(copied_len) => {
                 dir.rename(&part_file(entry.first), &name)?;
                 entry.bytes = copied_len;

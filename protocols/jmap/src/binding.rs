@@ -795,8 +795,32 @@ impl HttpBinding for JmapBinding {
         match self.route(head) {
             Route::Respond(response) => Err(response),
             Route::Api => Self::api_head(head),
-            Route::Upload => Ok(Some(head_message(head))),
+            Route::Upload => {
+                if head.early {
+                    return Err(too_early());
+                }
+                Ok(Some(head_message(head)))
+            }
             Route::Session | Route::Events | Route::Download => Ok(None),
+        }
+    }
+
+    fn head_caller(&self, head: &HttpRequest, conn: &ConnInfo) -> Option<Message> {
+        if head.early
+            || (conn.verified_name.is_some() && has_malformed_authorization(&head.headers))
+        {
+            return None;
+        }
+        match self.route(head) {
+            Route::Api => Some(head_message(head)),
+            Route::Upload => {
+                let account = upload_account(head.path_str())?;
+                let mut msg = Message::store_blob(0).with_credential(bearer_token(&head.headers));
+                msg.key = Bytes::copy_from_slice(account.as_bytes());
+                msg.early = head.early;
+                Some(msg)
+            }
+            _ => None,
         }
     }
 

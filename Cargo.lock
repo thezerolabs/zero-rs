@@ -1435,6 +1435,7 @@ dependencies = [
  "zero-rs-base",
  "zero-rs-core",
  "zero-rs-io",
+ "zero-rs-testkit",
 ]
 
 [[package]]

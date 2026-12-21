@@ -1592,15 +1592,21 @@ fn background_measure_stays_idle_or_abandons_when_nonzero_partition_flushes() {
     }
 
     // 2. Now let BOTH partitions sit genuinely quiet for >= 60 simulated seconds:
-    //    background measurement starts on the shared device.
-    thread::sleep(Duration::from_millis(12));
-    clock.advance(65_000_000_000);
+    //    advance the simulated clock in 2 s steps so follower threads observe
+    //    post-flush quiet before the 60 s quiet window elapses even under heavy
+    //    OS scheduling load, while staying well within the 60 s measurement run.
     wait_until(
         "background measurement starts during device-wide quiet",
         || {
-            rt.disk_store_health(0)
+            let started = rt
+                .disk_store_health(0)
                 .is_some_and(|h| h.device_record.background_bytes > 0)
-                && state_device.exists(MEASURE_TEMP_NAME).unwrap_or(false)
+                && state_device.exists(MEASURE_TEMP_NAME).unwrap_or(false);
+            if !started {
+                clock.advance(2_000_000_000);
+                thread::sleep(Duration::from_millis(3));
+            }
+            started
         },
     );
 

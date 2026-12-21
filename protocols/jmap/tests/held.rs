@@ -510,3 +510,207 @@ fn with_min_share_keeps_the_smallest_share_given() {
         10_000
     );
 }
+
+#[test]
+fn chunked_jmap_api_and_upload_reject_before_buffering_and_count_token_auth_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zero_rs_jmap::{API_PATH, REQUEST_NAME};
+    use zr_core::{IdemDomain, IdemKey, PartitionId, Refusal, RefusalCode};
+    use zr_gateway::{
+        BLOB_STORE, Backend, Check, CheckCtx, Checks, ConnInfo, Gateway, Limits, Message, Slot,
+        Verdict,
+    };
+
+    struct NoopBackend;
+    impl Backend for NoopBackend {
+        fn partition_of(&self, _key: &[u8]) -> PartitionId {
+            0
+        }
+        fn derive_idem(&self, _domain: IdemDomain, _input: &[u8]) -> IdemKey {
+            IdemKey(0)
+        }
+        fn route(&mut self, _conn: u64, _msg: Message) -> Result<(), Refusal> {
+            Ok(())
+        }
+        fn store_blob(
+            &mut self,
+            _conn: u64,
+            _req: u64,
+            _tenant: Bytes,
+            _data: Bytes,
+        ) -> Result<(), Refusal> {
+            Ok(())
+        }
+        fn load_blob(
+            &mut self,
+            _conn: u64,
+            _req: u64,
+            _tenant: Bytes,
+            _blob: zr_core::BlobRef,
+        ) -> Result<(), Refusal> {
+            Ok(())
+        }
+        fn drop_subscription(&mut self, _conn: u64, _req: u64, _key: Bytes) {}
+    }
+
+    struct CountingTokenAuth {
+        calls: Arc<AtomicUsize>,
+        failures: Arc<AtomicUsize>,
+    }
+    impl Check for CountingTokenAuth {
+        fn name(&self) -> &'static str {
+            "counting-token-auth"
+        }
+        fn credential_only(&self) -> bool {
+            true
+        }
+        fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if message.credential.as_ref() == b"good" {
+                message.principal = Bytes::from_static(b"alice");
+                Verdict::Pass
+            } else {
+                self.failures.fetch_add(1, Ordering::Relaxed);
+                Verdict::Refuse(Refusal::new(RefusalCode::Unauthorized, "bad token"))
+            }
+        }
+    }
+
+    struct AccountAuthz;
+    impl Check for AccountAuthz {
+        fn name(&self) -> &'static str {
+            "account-authz"
+        }
+        fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+            if message.name_str() == BLOB_STORE && message.key.as_ref() == b"acct-denied" {
+                return Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "wrong account"));
+            }
+            Verdict::Pass
+        }
+    }
+
+    let make_gateway = |calls: Arc<AtomicUsize>, failures: Arc<AtomicUsize>| {
+        let checks = Checks::new()
+            .with(
+                Slot::Authenticate,
+                Box::new(CountingTokenAuth { calls, failures }),
+            )
+            .with(Slot::Authorize, Box::new(AccountAuthz));
+        Gateway::new(NoopBackend, checks, Limits::default())
+    };
+    let make_handler = || {
+        let binding = Arc::new(JmapBinding::new(JmapConfig::default()));
+        let router = Arc::new(Router::new().mount(binding));
+        GatewayHandler::new(router, WebLimits::default(), ConnInfo::memory(1))
+    };
+
+    // 1. Bad token on POST /jmap/api: refused 401 in head() with exactly 1 auth failure.
+    let (calls, failures) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut gw = make_gateway(calls.clone(), failures.clone());
+    let mut state = zr_gateway::ConnState::new(ConnInfo::memory(1));
+    let mut h = make_handler();
+    let mut bad_api = HttpRequest::new(Version::H2, "POST", API_PATH);
+    bad_api.headers.push("authorization", "Bearer bad");
+    let resp = h
+        .head(1, &bad_api, &mut gw.conn(&mut state))
+        .expect("401 at head");
+    assert_eq!(resp.status, 401);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(failures.load(Ordering::Relaxed), 1);
+
+    // 2. Valid token on POST /jmap/api: head() judges REQUEST_NAME once; holding_body() skips re-judging.
+    let (calls, failures) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut gw = make_gateway(calls.clone(), failures.clone());
+    let mut state = zr_gateway::ConnState::new(ConnInfo::memory(2));
+    let mut h = make_handler();
+    let mut good_api = HttpRequest::new(Version::H2, "POST", API_PATH);
+    good_api.headers.push("authorization", "Bearer good");
+    assert!(h.head(1, &good_api, &mut gw.conn(&mut state)).is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(
+        h.holding_body(1, &good_api, &mut gw.conn(&mut state))
+            .is_none()
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "holding_body must not re-judge identical REQUEST_NAME head"
+    );
+    assert_eq!(failures.load(Ordering::Relaxed), 0);
+    let _ = REQUEST_NAME;
+
+    // 3. Valid token on POST /jmap/upload/acct-denied/: head() passes, holding_body() refuses 403 on BLOB_STORE + account key.
+    let (calls, failures) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut gw = make_gateway(calls.clone(), failures.clone());
+    let mut state = zr_gateway::ConnState::new(ConnInfo::memory(3));
+    let mut h = make_handler();
+    let mut denied_upload = HttpRequest::new(Version::H2, "POST", "/jmap/upload/acct-denied/");
+    denied_upload.headers.push("authorization", "Bearer good");
+    assert!(
+        h.head(3, &denied_upload, &mut gw.conn(&mut state))
+            .is_none()
+    );
+    let refused_upload = h
+        .holding_body(3, &denied_upload, &mut gw.conn(&mut state))
+        .expect("403 before buffering upload body");
+    assert_eq!(refused_upload.status, 403);
+    assert_eq!(failures.load(Ordering::Relaxed), 0);
+
+    // 4. Early-data POST /jmap/upload/acct-ok/: rejected 425 in head() before body buffering.
+    let (calls, failures) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut gw = make_gateway(calls.clone(), failures.clone());
+    let mut state = zr_gateway::ConnState::new(ConnInfo::memory(4));
+    let mut h = make_handler();
+    let mut early_upload = HttpRequest::new(Version::H2, "POST", "/jmap/upload/acct-ok/");
+    early_upload.headers.push("authorization", "Bearer good");
+    early_upload.early = true;
+    let resp = h
+        .head(5, &early_upload, &mut gw.conn(&mut state))
+        .expect("425 at head for 0-RTT upload");
+    assert_eq!(resp.status, 425);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // 5. Valid upload on allowed account passes holding_body() and reuses credential check on StoreBlob.
+    let (calls, failures) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut gw = make_gateway(calls.clone(), failures.clone());
+    let mut state = zr_gateway::ConnState::new(ConnInfo::memory(5));
+    let mut h = make_handler();
+    let mut ok_upload = HttpRequest::new(Version::H2, "POST", "/jmap/upload/acct-ok/");
+    ok_upload.headers.push("authorization", "Bearer good");
+    assert!(h.head(7, &ok_upload, &mut gw.conn(&mut state)).is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(
+        h.holding_body(7, &ok_upload, &mut gw.conn(&mut state))
+            .is_none()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    ok_upload.body = Bytes::from_static(b"payload");
+    let mut out = Vec::new();
+    h.request_held(
+        7,
+        ok_upload,
+        Charge::new(),
+        &mut gw.conn(&mut state),
+        &mut out,
+    );
+    assert!(out.is_empty());
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        2,
+        "StoreBlob reuses SharedCredential from holding_body"
+    );
+    assert_eq!(failures.load(Ordering::Relaxed), 0);
+
+    // 6. Calling holding_body() directly on /jmap/api without head() refuses 401.
+    let (calls, failures) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut gw = make_gateway(calls.clone(), failures.clone());
+    let mut state = zr_gateway::ConnState::new(ConnInfo::memory(6));
+    let mut h = make_handler();
+    let mut unauth_api = HttpRequest::new(Version::H2, "POST", API_PATH);
+    unauth_api.headers.push("authorization", "Bearer bad");
+    let resp = h
+        .holding_body(9, &unauth_api, &mut gw.conn(&mut state))
+        .expect("401 directly from holding_body");
+    assert_eq!(resp.status, 401);
+    assert_eq!(failures.load(Ordering::Relaxed), 1);
+}

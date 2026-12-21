@@ -553,6 +553,18 @@ struct Socket {
     /// When the first ping went out that the client has sent nothing
     /// since. `None` while it has been heard from since the last ping.
     unanswered: Option<Nanos>,
+    /// Shared tally incremented when this socket drops, so a panic while the
+    /// exchange is temporarily removed from `exchanges` still accounts for
+    /// closing it.
+    tally: Option<Arc<WebTally>>,
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        if let Some(tally) = &self.tally {
+            WebTally::add(&tally.closed, 1);
+        }
+    }
 }
 
 /// One open exchange.
@@ -748,6 +760,9 @@ struct Admitted {
     /// What the gateway's checks decided of its caller, if they judged it
     /// before its body was kept.
     head: Option<SharedCredential>,
+    /// `(kind, name, key)` already judged by `gateway.judge` in `head()`, so
+    /// `holding_body()` can skip re-judging the exact same head message.
+    head_judged: Option<(Kind, Bytes, Bytes)>,
 }
 
 /// A fingerprint of all of `request` but its body, under `key`: two
@@ -1431,11 +1446,12 @@ impl GatewayHandler {
             open: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             unanswered: None,
+            tally: self.tally.clone(),
         };
+        self.add_to_tally(|t| &t.opened, 1);
         self.exchanges
             .insert(stream, Exchange::Socket(Box::new(socket)));
         self.long_lived_opened();
-        self.add_to_tally(|t| &t.opened, 1);
     }
 
     /// Gives a waiting exchange the reply to its last step.
@@ -2118,7 +2134,6 @@ impl GatewayHandler {
         }
         self.long_lived_closed();
         self.add_to_tally(|t| &t.requests, ended);
-        self.add_to_tally(|t| &t.closed, 1);
     }
 
     /// Takes a complete request, whose body `charge` may already hold, as
@@ -2240,13 +2255,18 @@ impl HttpHandler for GatewayHandler {
             Ok(binding) => binding,
             Err(response) => return Some(response),
         };
+        let mut head_judged = None;
         let judged = match binding.head(head, &self.conn) {
             Ok(None) => None,
             Err(response) => Some(response),
             Ok(Some(mut message)) => {
                 message.early |= head.early;
+                let judged_key = (message.kind, message.name.clone(), message.key.clone());
                 match gateway.judge(message) {
-                    Ok(()) => None,
+                    Ok(()) => {
+                        head_judged = Some(judged_key);
+                        None
+                    }
                     Err(refusal) => Some(
                         binding
                             .refused(head, &refusal)
@@ -2263,6 +2283,7 @@ impl HttpHandler for GatewayHandler {
                     binding,
                     print,
                     head: None,
+                    head_judged,
                 },
             );
         }
@@ -2313,15 +2334,26 @@ impl HttpHandler for GatewayHandler {
         head: &HttpRequest,
         gateway: &mut dyn Dispatch,
     ) -> Option<HttpResponse> {
-        let binding = self
-            .admitted_for(stream, head)
-            .or_else(|| self.router.route(head))?
-            .clone();
+        let print = fingerprint(self.key, head);
+        let (binding, already_judged) = match self
+            .admitted
+            .get(&stream)
+            .filter(|admitted| admitted.print == print)
+        {
+            Some(admitted) => (admitted.binding.clone(), admitted.head_judged.as_ref()),
+            None => (self.router.route(head)?.clone(), None),
+        };
         let mut message = binding.head_caller(head, &self.conn)?;
         message.early |= head.early;
+        if let Some((kind, name, key)) = already_judged
+            && *kind == message.kind
+            && *name == message.name
+            && *key == message.key
+        {
+            return None;
+        }
         match gateway.judge_head(message) {
             Ok(decided) => {
-                let print = fingerprint(self.key, head);
                 if let Some(admitted) = self
                     .admitted
                     .get_mut(&stream)
@@ -2546,19 +2578,6 @@ impl HttpHandler for GatewayHandler {
             (Some(keep_alive), Some(ping)) => Some(keep_alive.min(ping)),
             (keep_alive, ping) => keep_alive.or(ping),
         }
-    }
-}
-
-impl Drop for GatewayHandler {
-    /// The WebSockets still open go with the handler: its connection has
-    /// gone.
-    fn drop(&mut self) {
-        let sockets = self
-            .exchanges
-            .values()
-            .filter(|exchange| matches!(exchange, Exchange::Socket(_)))
-            .count();
-        self.add_to_tally(|t| &t.closed, sockets as u64);
     }
 }
 

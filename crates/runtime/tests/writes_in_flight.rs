@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::sync::Arc;
 use zero_rs_runtime::{
@@ -384,11 +384,20 @@ fn runtime_refuses_damaged_acknowledged_overlapping_batches_after_idle_or_snapsh
         for t in tickets {
             assert!(matches!(t.wait_timeout(WAIT), Ok(Outcome::Accepted { .. })));
         }
-        // Let the partition thread enter `Engine::wait` (idle) and land the async idle mark.
-        std::thread::sleep(Duration::from_millis(30));
-        // Snapshot any durable `idle` mark written while idle before clean `shutdown()`
-        // writes `closed` (and removes `idle`), then restore the unclosed crash state.
-        let saved_idle = disk.read_file("rt/p0000/log", "idle");
+        // Wait deterministically for the partition thread to enter `Engine::wait`
+        // (idle) and land the async idle mark before clean `shutdown()` writes
+        // `closed` (and removes `idle`), then restore the unclosed crash state.
+        let idle_deadline = Instant::now() + Duration::from_secs(5);
+        let saved_idle = loop {
+            if let Some(bytes) = disk.read_file("rt/p0000/log", "idle") {
+                break Some(bytes);
+            }
+            assert!(
+                Instant::now() < idle_deadline,
+                "timed out waiting for async idle mark to land on disk"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
         rt.shutdown();
         stop_clock.store(true, std::sync::atomic::Ordering::Relaxed);
         ticker.join().unwrap();

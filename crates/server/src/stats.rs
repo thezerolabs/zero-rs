@@ -108,6 +108,11 @@ pub(crate) struct EdgeCounts {
     /// Times this edge deferred reading a readable TCP socket because its
     /// buffer pool had no free block.
     pub(crate) pool_read_pauses: u64,
+    /// Connections dropped because serving, delivering, or encoding for them
+    /// panicked.
+    pub(crate) connection_panics: u64,
+    /// Bytes currently held in TCP transport links on this edge.
+    pub(crate) link_bytes: u64,
     /// Whether its thread has died. An edge at work never sets it: its
     /// thread does, with [`EdgeBlock::died`], once the edge is over.
     pub(crate) dead: bool,
@@ -173,6 +178,8 @@ impl EdgeCounts {
             pool_blocks_in_use: self.pool_blocks_in_use,
             pool_blocks_peak: self.pool_blocks_peak,
             pool_read_pauses: self.pool_read_pauses,
+            connection_panics: self.connection_panics,
+            link_bytes: self.link_bytes,
             latency: self.latency,
         }
     }
@@ -201,6 +208,8 @@ pub(crate) struct EdgeBlock {
     pool_blocks_in_use: AtomicU64,
     pool_blocks_peak: AtomicU64,
     pool_read_pauses: AtomicU64,
+    connection_panics: AtomicU64,
+    link_bytes: AtomicU64,
     dead: AtomicBool,
     latency: AtomicHistogram,
 }
@@ -219,6 +228,11 @@ impl EdgeBlock {
     /// Merges this edge's request latency histogram into `dst`.
     pub(crate) fn merge_latency(&self, dst: &mut Histogram) {
         self.latency.merge_into(dst);
+    }
+
+    /// Reads the last-published TCP link buffer bytes held by this edge.
+    pub(crate) fn link_bytes(&self) -> u64 {
+        self.link_bytes.load(Ordering::Relaxed)
     }
 
     /// Publishes `counts`, one field at a time.
@@ -248,6 +262,8 @@ impl EdgeBlock {
             pool_blocks_in_use,
             pool_blocks_peak,
             pool_read_pauses,
+            connection_panics,
+            link_bytes,
             dead,
             latency: _,
         } = counts;
@@ -275,6 +291,8 @@ impl EdgeBlock {
         self.pool_blocks_in_use.store(*pool_blocks_in_use, relaxed);
         self.pool_blocks_peak.store(*pool_blocks_peak, relaxed);
         self.pool_read_pauses.store(*pool_read_pauses, relaxed);
+        self.connection_panics.store(*connection_panics, relaxed);
+        self.link_bytes.store(*link_bytes, relaxed);
         self.dead.store(*dead, relaxed);
     }
 
@@ -288,6 +306,7 @@ impl EdgeBlock {
             open.store(0, relaxed);
         }
         self.pool_blocks_in_use.store(0, relaxed);
+        self.link_bytes.store(0, relaxed);
         self.dead.store(true, relaxed);
     }
 
@@ -329,6 +348,8 @@ impl EdgeBlock {
             pool_blocks_in_use: self.pool_blocks_in_use.load(relaxed),
             pool_blocks_peak: self.pool_blocks_peak.load(relaxed),
             pool_read_pauses: self.pool_read_pauses.load(relaxed),
+            connection_panics: self.connection_panics.load(relaxed),
+            link_bytes: self.link_bytes.load(relaxed),
             dead: self.dead.load(relaxed),
             latency,
         }
@@ -423,6 +444,13 @@ pub struct EdgeStats {
     ///
     /// [`ServerConfig::buffer_pool`]: crate::ServerConfig::buffer_pool
     pub pool_read_pauses: u64,
+    /// Connections dropped by this edge because serving, delivering, closing,
+    /// or encoding outcomes for them panicked, since the server started.
+    /// Preserved if the edge later dies.
+    pub connection_panics: u64,
+    /// Bytes currently held in TCP transport links on this edge (both pooled
+    /// and unpooled). Reset to `0` if the edge dies.
+    pub link_bytes: u64,
     /// Summary of request latencies in nanoseconds on this edge, from each
     /// request's first byte read to its answer's last byte written.
     pub latency: Latency,
@@ -558,6 +586,8 @@ mod tests {
             pool_blocks_in_use: 36,
             pool_blocks_peak: 37,
             pool_read_pauses: 38,
+            connection_panics: 39,
+            link_bytes: 40,
             dead: false,
             latency: Latency::default(),
         };
@@ -610,8 +640,10 @@ mod tests {
                 stats.pool_blocks_in_use,
                 stats.pool_blocks_peak,
                 stats.pool_read_pauses,
+                stats.connection_panics,
+                stats.link_bytes,
             ),
-            (32, 33, 34, 35, 36, 37, 38)
+            (32, 33, 34, 35, 36, 37, 38, 39, 40)
         );
     }
 
@@ -652,6 +684,8 @@ mod tests {
             pool_blocks_in_use: 36,
             pool_blocks_peak: 37,
             pool_read_pauses: 38,
+            connection_panics: 39,
+            link_bytes: 40,
             dead: false,
             latency: Latency::default(),
         };
@@ -668,6 +702,7 @@ mod tests {
                 connections: 0,
                 open: [0; LABELS],
                 pool_blocks_in_use: 0,
+                link_bytes: 0,
                 dead: true,
                 latency: recorded,
                 ..counts
@@ -688,8 +723,10 @@ mod tests {
                 stats.pool_blocks_in_use,
                 stats.pool_blocks_peak,
                 stats.pool_read_pauses,
+                stats.connection_panics,
+                stats.link_bytes,
             ),
-            (32, 33, 34, 35, 0, 37, 38)
+            (32, 33, 34, 35, 0, 37, 38, 39, 0)
         );
     }
 }

@@ -166,6 +166,9 @@ pub(crate) enum EmbeddedBlobs {
 /// Thread name of a group replica's peer blob copier worker.
 pub(crate) const COPIER_THREAD: &str = "zr-blob-copy";
 
+/// Thread name of a group replica's dedicated blob listing worker.
+pub(crate) const NAMES_THREAD: &str = "zr-blob-list";
+
 /// Highest peer message tag decoded as a [`BlobMessage`] (`64..=72`).
 /// Higher tags stay in the unknown-tag path for forward compatibility during
 /// rolling upgrades.
@@ -295,6 +298,20 @@ struct BlobPeerQueue {
     dropped: u64,
 }
 
+struct NamesJob {
+    partition: PartitionId,
+    op_id: BlobOpId,
+    after: Option<BlobRef>,
+    max: usize,
+}
+
+struct NamesDone {
+    partition: PartitionId,
+    op_id: BlobOpId,
+    done: BlobDone,
+    fatal: Option<(Refusal, String)>,
+}
+
 /// Shared bounded queues and status between blob worker threads, pin
 /// followers, peer link inbound routing, and the `zr-blob-copy` thread.
 pub(crate) struct GroupBlobs {
@@ -307,6 +324,10 @@ pub(crate) struct GroupBlobs {
     state: Mutex<GroupBlobState>,
     inbox: Mutex<BlobPeerQueue>,
     counters: Mutex<PartitionBlobCounters>,
+    names_jobs: Mutex<VecDeque<NamesJob>>,
+    names_done: Mutex<VecDeque<NamesDone>>,
+    names_worker: Sleeper,
+    names_enabled: AtomicBool,
     has_work: AtomicBool,
     sleeping: AtomicBool,
     thread: OnceLock<Thread>,
@@ -346,6 +367,10 @@ impl GroupBlobs {
             state: Mutex::new(GroupBlobState::default()),
             inbox: Mutex::new(BlobPeerQueue::default()),
             counters: Mutex::new(PartitionBlobCounters::default()),
+            names_jobs: Mutex::new(VecDeque::new()),
+            names_done: Mutex::new(VecDeque::new()),
+            names_worker: Sleeper::default(),
+            names_enabled: AtomicBool::new(false),
             has_work: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             thread: OnceLock::new(),
@@ -357,6 +382,43 @@ impl GroupBlobs {
             swept: AtomicU64::new(init.swept.0),
             wanted: init.wanted,
             sync_io: init.sync_io,
+        }
+    }
+
+    /// Marks the dedicated `zr-blob-list` worker as active so `run_copier`
+    /// offloads `BlobOp::Names` calls instead of running them inline.
+    pub(crate) fn enable_names(&self) {
+        self.names_enabled.store(true, Ordering::Release);
+    }
+
+    fn enqueue_names(&self, job: NamesJob) {
+        self.names_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(job);
+        self.wake_names();
+    }
+
+    fn take_names_done(&self, out: &mut Vec<NamesDone>) {
+        let mut done = self.names_done.lock().unwrap_or_else(|e| e.into_inner());
+        out.extend(done.drain(..));
+    }
+
+    fn has_names_done(&self) -> bool {
+        !self
+            .names_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    fn wake_names(&self) {
+        fence(Ordering::SeqCst);
+        if self.names_worker.sleeping.load(Ordering::Relaxed)
+            && self.names_worker.sleeping.swap(false, Ordering::SeqCst)
+            && let Some(thread) = self.names_worker.thread.get()
+        {
+            thread.unpark();
         }
     }
 
@@ -632,6 +694,17 @@ impl GroupBlobs {
             q.messages.clear();
             q.bytes = 0;
         }
+        {
+            self.names_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.names_done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        self.wake_names();
         for to in offers {
             answer_store(shared, to, Err(refusal.clone()));
         }
@@ -1647,6 +1720,23 @@ pub(crate) fn leave_copier<A: App>(shared: &Shared<A>) {
     group.drain_all(shared, true, &shutting_down);
 }
 
+/// Tells the group blob listing worker thread that shutdown left it running.
+pub(crate) fn leave_names<A: App>(shared: &Shared<A>) {
+    let Some(pool) = shared.blobs.as_ref() else {
+        return;
+    };
+    let Some(group) = pool.group.as_ref() else {
+        return;
+    };
+    group.names_worker.left.store(true, Ordering::SeqCst);
+    group
+        .names_jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    group.wake_names();
+}
+
 /// Tells worker `index` that a shutdown has left it running, and refuses
 /// the jobs still queued: the workers that ended closed the queue as they
 /// did, and one left would take them once its call returns. From then on
@@ -1936,22 +2026,104 @@ fn exec_op(
             (BlobDone::Done, None, None)
         }
         BlobOp::Names { after, max } => {
-            let mut listed = Vec::with_capacity(max.min(256));
-            match store.names(after.as_ref(), max, &mut listed) {
-                Ok(end) => {
-                    let entries = listed
-                        .into_iter()
-                        .map(|(blob, staged)| BlobName {
-                            blob,
-                            expires: staged.map_or(0, |t| t.0.max(1)),
-                        })
-                        .collect();
-                    (BlobDone::Names { entries, end }, None, None)
-                }
-                Err(e) => (BlobDone::Failed, Some(e), None),
-            }
+            let (done, err) = exec_names(store, after.as_ref(), max);
+            (done, err, None)
         }
     }
+}
+
+fn exec_names(
+    store: &mut dyn BlobStore,
+    after: Option<&BlobRef>,
+    max: usize,
+) -> (BlobDone, Option<StoreError>) {
+    let mut listed = Vec::with_capacity(max.min(256));
+    match store.names(after, max, &mut listed) {
+        Ok(end) => {
+            let entries = listed
+                .into_iter()
+                .map(|(blob, staged)| BlobName {
+                    blob,
+                    expires: staged.map_or(0, |t| t.0.max(1)),
+                })
+                .collect();
+            (BlobDone::Names { entries, end }, None)
+        }
+        Err(e) => (BlobDone::Failed, Some(e)),
+    }
+}
+
+/// Runs the dedicated `zr-blob-list` worker thread so `BlobOp::Names` scans
+/// never block `zr-blob-copy` from handling offers, reads, or peer transfers.
+pub(crate) fn run_names<A: App>(shared: Arc<Shared<A>>, mut blobs: Box<dyn BlobStore>) {
+    let Some(pool) = shared.blobs.as_ref() else {
+        return;
+    };
+    let Some(group) = pool.group.as_ref() else {
+        return;
+    };
+    let _ = group.names_worker.thread.set(std::thread::current());
+    let left = || group.names_worker.left.load(Ordering::SeqCst);
+    loop {
+        if shared.workers_stop.load(Ordering::SeqCst) || left() {
+            break;
+        }
+        let job = group
+            .names_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        let Some(job) = job else {
+            group.names_worker.sleeping.store(true, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            let wake_now = !group
+                .names_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+                || shared.workers_stop.load(Ordering::SeqCst)
+                || left();
+            if !wake_now {
+                std::thread::park_timeout(Duration::from_millis(50));
+            }
+            group.names_worker.sleeping.store(false, Ordering::SeqCst);
+            continue;
+        };
+        if group.is_stopped() {
+            continue;
+        }
+        let (done, fatal) =
+            match guarded(|| exec_names(blobs.as_mut(), job.after.as_ref(), job.max)) {
+                Ok((done, err)) => (done, err.map(|e| (group_store_refusal(&e), e.to_string()))),
+                Err(text) => (
+                    BlobDone::Failed,
+                    Some((
+                        Refusal::new(
+                            RefusalCode::Unavailable,
+                            format!("the blob store panicked: {text}"),
+                        ),
+                        format!("the blob store panicked: {text}"),
+                    )),
+                ),
+            };
+        group
+            .names_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(NamesDone {
+                partition: job.partition,
+                op_id: job.op_id,
+                done,
+                fatal,
+            });
+        group.has_work.store(true, Ordering::Release);
+        group.wake();
+    }
+    group
+        .names_jobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 fn wake_followers<A: App>(shared: &Shared<A>) {
@@ -2305,6 +2477,7 @@ pub(crate) fn run_copier<A: App>(
     let mut loads_buf: Vec<PendingLoad> = Vec::new();
     let mut control_buf: Vec<BlobControlEvent> = Vec::new();
     let mut wants_buf: Vec<(BlobRef, Vec<PartitionId>)> = Vec::new();
+    let mut names_done_buf: Vec<NamesDone> = Vec::new();
     let mut encode_buf: Vec<u8> = Vec::new();
     let mut seen_quarantine_gen = 0u64;
     let mut marked_quarantine_gen = 0u64;
@@ -2354,6 +2527,46 @@ pub(crate) fn run_copier<A: App>(
         let now = shared.clock.now();
         let mut worked = false;
         let mut requeued = false;
+
+        group.take_names_done(&mut names_done_buf);
+        for res in names_done_buf.drain(..) {
+            worked = true;
+            if let Some((refusal, reason)) = res.fatal {
+                group.trip_stop(refusal, reason, pool);
+            }
+            if group.is_stopped() {
+                continue;
+            }
+            hub.store_done(now, res.partition, res.op_id, res.done, &mut out);
+            if !out.is_empty() {
+                handle_hub_outputs(
+                    &shared,
+                    pool,
+                    group,
+                    blobs.as_mut(),
+                    &*links,
+                    &hub,
+                    &mut out,
+                    &mut pending_ops,
+                    &mut synced_targets,
+                    &mut encode_buf,
+                    seen_quarantine_gen,
+                    &mut marked_quarantine_gen,
+                    &on_whole,
+                );
+            } else if marked_quarantine_gen < seen_quarantine_gen {
+                maybe_restore_joined(
+                    pool,
+                    group,
+                    blobs.as_mut(),
+                    &hub,
+                    &mut synced_targets,
+                    None,
+                    seen_quarantine_gen,
+                    &mut marked_quarantine_gen,
+                );
+            }
+        }
 
         group.take_control(&mut control_buf);
         for event in control_buf.drain(..) {
@@ -2572,6 +2785,17 @@ pub(crate) fn run_copier<A: App>(
                 break;
             };
             worked = true;
+            if let BlobOp::Names { after, max } = op
+                && group.names_enabled.load(Ordering::Acquire)
+            {
+                group.enqueue_names(NamesJob {
+                    partition,
+                    op_id,
+                    after,
+                    max,
+                });
+                continue;
+            }
             ops_done += 1;
             let (done, fatal, qgen) = match guarded(|| exec_op(pool, group, blobs.as_mut(), op)) {
                 Ok((done, err, qgen)) => (
@@ -2638,6 +2862,7 @@ pub(crate) fn run_copier<A: App>(
         group.sleeping.store(true, Ordering::SeqCst);
         fence(Ordering::SeqCst);
         let wake_now = group.has_work.swap(false, Ordering::AcqRel)
+            || group.has_names_done()
             || (!requeued && group.has_follower_news())
             || shared.workers_stop.load(Ordering::SeqCst)
             || left();

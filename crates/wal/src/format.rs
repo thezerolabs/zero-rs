@@ -2303,6 +2303,38 @@ pub fn scan_segment<E>(
     seq: u64,
     len: u64,
     bodies_from: u64,
+    read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Result<Scanned, E> {
+    scan_segment_inner(layout, segment_units, seq, len, bodies_from, false, read)
+}
+
+/// Lossy variant of [`scan_segment`] that records unit read errors instead of
+/// aborting: an unreadable unit 0 yields `header = None, blank = false`, an
+/// unreadable unit `at >= 1` yields [`ItemKind::Other`] (upgradable via
+/// header copies in a following [`Mark`]), and an unreadable unit inside a
+/// multi-unit frame body marks that frame `whole = false`.
+#[doc(hidden)]
+pub fn scan_segment_lossy<E>(
+    layout: Layout,
+    segment_units: u32,
+    seq: u64,
+    len: u64,
+    bodies_from: u64,
+    read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Scanned {
+    match scan_segment_inner(layout, segment_units, seq, len, bodies_from, true, read) {
+        Ok(scanned) => scanned,
+        Err(_) => unreachable!("lossy segment scan never propagates unit read errors"),
+    }
+}
+
+fn scan_segment_inner<E>(
+    layout: Layout,
+    segment_units: u32,
+    seq: u64,
+    len: u64,
+    bodies_from: u64,
+    lossy: bool,
     mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
 ) -> Result<Scanned, E> {
     let unit = layout.unit();
@@ -2310,17 +2342,37 @@ pub fn scan_segment<E>(
     let mut buf = vec![0u8; unit];
     let (mut header, mut blank) = (None, true);
     if units > 0 {
-        read_unit(&mut read, len, 0, &mut buf)?;
-        // A header that reached another file is no header there.
-        header = ReplicaSegment::decode(&buf, layout).filter(|h| h.seq == seq);
-        blank = buf.iter().all(|b| *b == 0);
+        match read_unit(&mut read, len, 0, &mut buf) {
+            Ok(()) => {
+                // A header that reached another file is no header there.
+                header = ReplicaSegment::decode(&buf, layout).filter(|h| h.seq == seq);
+                blank = buf.iter().all(|b| *b == 0);
+            }
+            Err(_) if lossy => {
+                header = None;
+                blank = false;
+            }
+            Err(e) => return Err(e),
+        }
     }
     let mut items: Vec<Item> = Vec::new();
     let mut frame = Vec::new();
     let mut at = 1u32;
     while at < units {
         let offset = u64::from(at) * unit as u64;
-        read_unit(&mut read, len, offset, &mut buf)?;
+        match read_unit(&mut read, len, offset, &mut buf) {
+            Ok(()) => {}
+            Err(_) if lossy => {
+                items.push(Item {
+                    at,
+                    units: 1,
+                    kind: ItemKind::Other,
+                });
+                at += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
         if buf.iter().all(|b| *b == 0) {
             match items.last_mut() {
                 Some(Item {
@@ -2362,8 +2414,21 @@ pub fn scan_segment<E>(
                 } else {
                     frame.resize(taken as usize * unit, 0);
                     frame[..unit].copy_from_slice(&buf);
-                    read_unit(&mut read, len, offset + unit as u64, &mut frame[unit..])?;
-                    check_replica_frame_with_mark(&frame, layout).is_some()
+                    if lossy {
+                        let mut ok = true;
+                        for u in 1..taken as usize {
+                            let u_off = offset + (u * unit) as u64;
+                            let dst = &mut frame[u * unit..(u + 1) * unit];
+                            if read_unit(&mut read, len, u_off, dst).is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok && check_replica_frame_with_mark(&frame, layout).is_some()
+                    } else {
+                        read_unit(&mut read, len, offset + unit as u64, &mut frame[unit..])?;
+                        check_replica_frame_with_mark(&frame, layout).is_some()
+                    }
                 };
                 items.push(Item {
                     at,

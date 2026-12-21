@@ -1403,6 +1403,22 @@ impl AffineClient {
         self.recv_wire()
     }
 
+    /// Attempts to return the next already-arrived or non-blockingly readable
+    /// reply or push from any open connection without waiting for the server.
+    ///
+    /// Returns `Ok(None)` when no complete message is immediately available.
+    /// Queued requests are not flushed by this call.
+    pub fn try_recv(&mut self) -> io::Result<Option<Outbound>> {
+        if let Some(outbound) = self.stashed.pop() {
+            return Ok(Some(outbound));
+        }
+        let keys = self.open_keys();
+        if let Some(outbound) = self.try_pop_buffered(&keys)? {
+            return Ok(Some(outbound));
+        }
+        self.try_sweep(&keys)
+    }
+
     fn stashed_room_to_wait(&self) -> io::Result<()> {
         if !self.stashed.is_full() {
             return Ok(());

@@ -30,6 +30,9 @@
 #                           (default 2000); the first NIGHTLY_FAULT_SEEDS x the day of the year
 #                           are skipped (ZR_SIM_SKIP), so each night runs seeds of its own
 #                           (issue #230)
+#   NIGHTLY_STATE_SEEDS     the seeds of the DiskStore differential crash-recovery suite
+#                           (default 2000)
+#   NIGHTLY_DISK_STORE_SEEDS the seeds of each DiskStore simulation test (default 500)
 #
 # The membership step runs the chaos plans with online membership changes at
 # NIGHTLY_CLUSTER_SEEDS each (issue #229). The segments step runs the group plans on
@@ -69,6 +72,8 @@ loom_bound="${NIGHTLY_LOOM_BOUND:-3}"
 dview_seeds="${NIGHTLY_DVIEW_SEEDS:-300}"
 hops_requests="${NIGHTLY_HOPS_REQUESTS:-1000}"
 fault_seeds="${NIGHTLY_FAULT_SEEDS:-2000}"
+state_seeds="${NIGHTLY_STATE_SEEDS:-2000}"
+disk_store_seeds="${NIGHTLY_DISK_STORE_SEEDS:-500}"
 day_of_year="$(date -u +%j | sed 's/^0*//')"
 fault_skip=$((${day_of_year:-0} * fault_seeds))
 
@@ -86,6 +91,8 @@ membership  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --
 segments ZR_SIM_STORE=segments ZR_SIM_SEEDS="$cluster_seeds" ZR_SIM_SEG_REUSE=4 ZR_SIM_SEG_GROUP=1 cargo test -p zero-rs-sim --release --test cluster --test cluster_membership -- --nocapture
 faults   ZR_SIM_SEEDS="$fault_seeds" ZR_SIM_SKIP="$fault_skip" cargo test -p zero-rs-sim --release --test every_fault --test writes_in_flight --test failing_calls -- --nocapture
 damage   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster_transfer_and_damage -- --nocapture
+state    ZR_SIM_SEEDS="$state_seeds" cargo test -p zero-rs-state --release --test state_store_diff -- --nocapture
+disk-store  ZR_SIM_SEEDS="$disk_store_seeds" cargo test -p zero-rs-sim --release --test disk_store_sim -- --nocapture
 dview    ZR_SIM_SEEDS="$dview_seeds" CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test -p zero-rs-store --test dview_faults
 hops     ZR_GROUP_HOPS_REQUESTS="$hops_requests" cargo test -p zero-rs-server --test group_hops -- --nocapture
 conformance  scripts/conformance/run.sh selftest && CONFORMANCE_REQUIRE="${NIGHTLY_CONFORMANCE_REQUIRE:-all}" scripts/conformance/run.sh

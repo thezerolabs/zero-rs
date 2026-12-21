@@ -2243,6 +2243,39 @@ struct LearnerTarget<'a> {
     node: u16,
 }
 
+fn open_entry_names_learner(open_entry: &JsonVal, target_node: u16, stint: u64) -> bool {
+    open_entry
+        .get("proposed")
+        .and_then(JsonVal::as_arr)
+        .is_some_and(|arr| {
+            arr.iter().any(|m| {
+                m.u16_field("node") == Some(target_node)
+                    && (stint == 0 || m.u64_field("stint") == Some(stint))
+            })
+        })
+}
+
+fn snap_matches_durable_view(
+    snap: &JsonVal,
+    partition: u32,
+    cluster: Option<u64>,
+    member: &MemberEntry,
+    req_epoch: u32,
+    req_view: u64,
+) -> bool {
+    snap.u32_field("partition") == Some(partition)
+        && cluster.is_none_or(|c| snap.u64_field("cluster") == Some(c))
+        && snap.u16_field("node") == Some(member.node)
+        && snap.str_field("state") == Some("active")
+        && snap.str_field("role") == Some("member")
+        && snap.u64_field("stint") == Some(member.stint)
+        && snap.u32_field("epoch") == Some(req_epoch)
+        && snap.u32_field("durable_epoch") == Some(req_epoch)
+        && snap.bool_field("settling") == Some(false)
+        && snap.u64_field("view") == Some(req_view)
+        && snap.u64_field("durable_log_view") == Some(req_view)
+}
+
 fn remove_learner_safely(
     client: &HttpClient,
     target: &LearnerTarget<'_>,
@@ -2258,41 +2291,227 @@ fn remove_learner_safely(
         .stint
         .or_else(|| lsnap.u64_field("stint"))
         .unwrap_or(0);
-    // Gate learner removal on the primary first: refuse if an open entry exists,
-    // and drop any pending registration that names this learner's (node, stint)
-    // before touching the learner's local files.
-    let primary_seed = if target.cluster_hint != learner_addr {
-        Some(target.cluster_hint.to_string())
-    } else {
-        lsnap
-            .get("record")
-            .and_then(|r| parse_members_from_record(r).ok())
-            .and_then(|ms| {
-                ms.into_iter()
-                    .find_map(|m| m.addr("admin").map(str::to_string))
-            })
-    };
-    if let Some(seed) = primary_seed {
-        let (primary_addr, psnap) = resolve_primary(client, &seed, partition, deadline)?;
-        if psnap
-            .get("open_entry")
-            .is_some_and(|v| !matches!(v, JsonVal::Null))
-        {
+    // Gate learner removal on the primary and a durable-view majority quorum
+    // (D573): refuse on any open entry or handed-out pending registration, drop
+    // any non-handed-out pending registration for this (node, stint), wait for
+    // `!settling`, and require a majority of voting members to attest both
+    // `durable_epoch == record.epoch` and `durable_log_view == view` before
+    // touching the learner's local files.
+    let mut primary_seeds: Vec<String> = Vec::new();
+    if target.cluster_hint != learner_addr {
+        primary_seeds.push(target.cluster_hint.to_string());
+    }
+    if let Some(rec) = lsnap.get("record")
+        && let Ok(ms) = parse_members_from_record(rec)
+    {
+        for m in ms {
+            if let Some(admin) = m.addr("admin")
+                && admin != learner_addr
+                && !primary_seeds.iter().any(|s| s == admin)
+            {
+                primary_seeds.push(admin.to_string());
+            }
+        }
+    }
+    if primary_seeds.is_empty() {
+        if !parsed.force {
             return Err((
                 EXIT_REFUSED,
                 format!(
-                    "cannot remove learner {target_node} on partition {partition}: an open \
-                     membership entry is in progress on primary {primary_addr}"
+                    "cannot remove learner {target_node} on partition {partition}: no primary or \
+                     cluster admin address available to verify durable-view quorum; pass --force \
+                     to override"
                 ),
             ));
         }
-        if let Some(pending_change) = psnap.get("pending").and_then(|p| p.get("change"))
-            && let Some((ln, ls)) = extract_learner_from_change(pending_change)
-            && ln == target_node
-            && (stint == 0 || ls == stint)
-        {
-            let expected = format!("{{\"kind\":\"learner\",\"node\":{ln},\"stint\":{ls}}}");
-            let _ = drop_change_on_primary(client, &primary_addr, partition, &expected, deadline)?;
+    } else {
+        let mut last_reason = format!(
+            "could not reach primary for partition {partition} to verify durable-view quorum"
+        );
+        let mut reached_primary = false;
+        let mut dropped_pending = false;
+        let mut verified_quorum = false;
+        while Instant::now() < deadline {
+            let mut resolved: Option<(String, JsonVal)> = None;
+            for seed in primary_seeds.clone() {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                match resolve_primary(client, &seed, partition, deadline) {
+                    Ok((p_addr, p_snap)) => {
+                        if p_snap.str_field("state") == Some("active")
+                            && p_snap.str_field("consensus_role") == Some("primary")
+                        {
+                            primary_seeds.retain(|s| s != &p_addr);
+                            primary_seeds.insert(0, p_addr.clone());
+                            resolved = Some((p_addr, p_snap));
+                            break;
+                        }
+                        last_reason = format!(
+                            "node {p_addr} is not active primary for partition {partition}"
+                        );
+                    }
+                    Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
+                    Err((_, msg)) => last_reason = msg,
+                }
+            }
+            let Some((primary_addr, psnap)) = resolved else {
+                sleep_bounded(Duration::from_millis(50), deadline);
+                continue;
+            };
+            reached_primary = true;
+            if let Some(open_entry) = psnap
+                .get("open_entry")
+                .filter(|v| !matches!(v, JsonVal::Null))
+            {
+                if open_entry_names_learner(open_entry, target_node, stint) {
+                    return Err((
+                        EXIT_REFUSED,
+                        format!(
+                            "cannot remove learner {target_node} (stint {stint}) on partition \
+                             {partition}: an open membership entry on primary {primary_addr} \
+                             names this learner"
+                        ),
+                    ));
+                }
+                return Err((
+                    EXIT_REFUSED,
+                    format!(
+                        "cannot remove learner {target_node} on partition {partition}: an open \
+                         membership entry is in progress on primary {primary_addr}"
+                    ),
+                ));
+            }
+            if let Some(pending) = psnap.get("pending").filter(|v| !matches!(v, JsonVal::Null))
+                && let Some(pending_change) = pending.get("change")
+                && let Some((ln, ls)) = extract_learner_from_change(pending_change)
+                && ln == target_node
+                && (stint == 0 || ls == stint)
+            {
+                if pending.bool_field("handed_out") == Some(true) {
+                    return Err((
+                        EXIT_REFUSED,
+                        format!(
+                            "cannot remove learner {target_node} (stint {ls}) on partition \
+                             {partition}: pending registration on primary {primary_addr} has \
+                             already been handed out"
+                        ),
+                    ));
+                }
+                let expected = format!("{{\"kind\":\"learner\",\"node\":{ln},\"stint\":{ls}}}");
+                let _ =
+                    drop_change_on_primary(client, &primary_addr, partition, &expected, deadline)?;
+                if dropped_pending {
+                    sleep_bounded(Duration::from_millis(50), deadline);
+                }
+                dropped_pending = true;
+                continue;
+            }
+            dropped_pending = false;
+            let Some(rec) = psnap.get("record") else {
+                last_reason = format!(
+                    "primary {primary_addr} did not report membership record for partition \
+                     {partition}"
+                );
+                sleep_bounded(Duration::from_millis(50), deadline);
+                continue;
+            };
+            let members = parse_members_from_record(rec)?;
+            if members.is_empty() {
+                last_reason = format!(
+                    "primary {primary_addr} reported empty membership record for partition \
+                     {partition}"
+                );
+                sleep_bounded(Duration::from_millis(50), deadline);
+                continue;
+            }
+            if psnap.bool_field("settling") != Some(false) {
+                last_reason =
+                    format!("primary {primary_addr} is still settling for partition {partition}");
+                sleep_bounded(Duration::from_millis(50), deadline);
+                continue;
+            }
+            let Some(req_epoch) = rec.u32_field("epoch") else {
+                last_reason = format!(
+                    "primary {primary_addr} did not report record.epoch for partition {partition}"
+                );
+                sleep_bounded(Duration::from_millis(50), deadline);
+                continue;
+            };
+            let Some(req_view) = psnap.u64_field("view") else {
+                last_reason =
+                    format!("primary {primary_addr} did not report view for partition {partition}");
+                sleep_bounded(Duration::from_millis(50), deadline);
+                continue;
+            };
+            let cluster = psnap.u64_field("cluster");
+            for m in &members {
+                if let Some(admin) = m.addr("admin")
+                    && admin != learner_addr
+                    && !primary_seeds.iter().any(|s| s == admin)
+                {
+                    primary_seeds.push(admin.to_string());
+                }
+            }
+            let need = quorum(members.len());
+            let attested = if members.len() == 1 {
+                usize::from(snap_matches_durable_view(
+                    &psnap,
+                    partition,
+                    cluster,
+                    &members[0],
+                    req_epoch,
+                    req_view,
+                ))
+            } else {
+                let psnap_node = psnap.u16_field("node");
+                let mut seen: BTreeSet<u16> = BTreeSet::new();
+                let mut ok_count = 0usize;
+                for m in &members {
+                    if !seen.insert(m.node) {
+                        continue;
+                    }
+                    if psnap_node == Some(m.node) {
+                        if snap_matches_durable_view(
+                            &psnap, partition, cluster, m, req_epoch, req_view,
+                        ) {
+                            ok_count += 1;
+                        }
+                        continue;
+                    }
+                    let Some(admin) = m.addr("admin") else {
+                        continue;
+                    };
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if let Ok(msnap) = client.get_members(admin, partition, deadline)
+                        && snap_matches_durable_view(
+                            &msnap, partition, cluster, m, req_epoch, req_view,
+                        )
+                    {
+                        ok_count += 1;
+                    }
+                }
+                ok_count
+            };
+            if attested >= need {
+                verified_quorum = true;
+                break;
+            }
+            last_reason = format!(
+                "timed out waiting for durable-view quorum on partition {partition} (epoch \
+                 {req_epoch}, view {req_view}): {attested}/{need} active members attested"
+            );
+            sleep_bounded(Duration::from_millis(50), deadline);
+        }
+        if !verified_quorum && (reached_primary || !parsed.force) {
+            return Err((
+                EXIT_REFUSED,
+                format!(
+                    "cannot remove learner {target_node} on partition {partition}: {last_reason}"
+                ),
+            ));
         }
     }
     let drop_body = if stint > 0 {
@@ -3646,5 +3865,250 @@ mod tests {
 
         assert_eq!(run_forget_capture(true), r#"{"partition":0,"force":true}"#);
         assert_eq!(run_forget_capture(false), r#"{"partition":0}"#);
+    }
+
+    #[test]
+    fn remove_learner_safely_waits_for_settled_durable_view_quorum() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        fn spawn_mock(
+            handler: impl Fn(&str) -> (&'static str, String) + Send + 'static,
+        ) -> (String, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let handle = std::thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(5) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut buf = [0u8; 4096];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                continue;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            let (status, body) = handler(&req);
+                            if status == "STOP" {
+                                break;
+                            }
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                            if status == "200 OK" && req.starts_with("GET /admin/commands/") {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, handle)
+        }
+
+        // Case 1: Primary is settling for 2 polls, then peer 1 lags durable_log_view
+        // for 2 polls before attesting view 5 -> succeeds and drops partition only after quorum.
+        let p_polls = Arc::new(AtomicUsize::new(0));
+        let b1_polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_before_quorum = Arc::new(AtomicBool::new(false));
+
+        let b1_polls_srv = Arc::clone(&b1_polls);
+        let (b1_addr, b1_h) = spawn_mock(move |req| {
+            if req.starts_with("GET /admin/members/0 ") {
+                let n = b1_polls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let dlv = if n <= 2 { "4" } else { "5" };
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"partition":0,"cluster":42,"node":1,"state":"active","role":"member","stint":2,"epoch":3,"durable_epoch":3,"settling":false,"view":5,"durable_log_view":{dlv}}}"#
+                    ),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+
+        let (b2_addr, b2_h) = spawn_mock(move |req| {
+            if req.starts_with("GET /admin/members/0 ") {
+                (
+                    "200 OK",
+                    r#"{"partition":0,"cluster":42,"node":2,"state":"active","role":"member","stint":3,"epoch":3,"durable_epoch":3,"settling":false,"view":5,"durable_log_view":4}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+
+        let p_polls_srv = Arc::clone(&p_polls);
+        let b1_addr_for_p = b1_addr.clone();
+        let b2_addr_for_p = b2_addr.clone();
+        let (p_addr, p_h) = spawn_mock(move |req| {
+            if req.starts_with("GET /admin/node ") {
+                (
+                    "200 OK",
+                    r#"{"node":0,"cluster":42,"partitions":[]}"#.to_string(),
+                )
+            } else if req.starts_with("GET /admin/members/0 ") {
+                let n = p_polls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let settling = if n <= 2 { "true" } else { "false" };
+                let dlv = if n <= 2 { "null" } else { "5" };
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"partition":0,"cluster":42,"node":0,"state":"active","role":"member","consensus_role":"primary","stint":1,"epoch":3,"durable_epoch":3,"settling":{settling},"view":5,"durable_log_view":{dlv},"record":{{"epoch":3,"q":2,"hash":1,"first_view":0,"members":[{{"node":0,"stint":1,"addresses":[{{"use":"admin","address":"127.0.0.1:1"}}]}},{{"node":1,"stint":2,"addresses":[{{"use":"admin","address":"{b1_addr_for_p}"}}]}},{{"node":2,"stint":3,"addresses":[{{"use":"admin","address":"{b2_addr_for_p}"}}]}}]}}}}"#
+                    ),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+
+        let b1_polls_l = Arc::clone(&b1_polls);
+        let dropped_l = Arc::clone(&dropped);
+        let dropped_early_l = Arc::clone(&dropped_before_quorum);
+        let (learner_addr, learner_h) = spawn_mock(move |req| {
+            if req.starts_with("POST /admin/members/drop-partition ") {
+                if b1_polls_l.load(Ordering::SeqCst) < 3 {
+                    dropped_early_l.store(true, Ordering::SeqCst);
+                }
+                dropped_l.store(true, Ordering::SeqCst);
+                ("202 Accepted", r#"{"command":7}"#.to_string())
+            } else if req.starts_with("GET /admin/commands/7 ") {
+                (
+                    "200 OK",
+                    r#"{"status":"done","outcome":{"partition":0}}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+
+        let client = HttpClient::build(&HttpOpts::default()).unwrap();
+        let parsed = parse_cli(&os(&["remove", "0", "3", "--addr", &p_addr])).unwrap();
+        let lsnap =
+            parse_json(br#"{"partition":0,"node":3,"state":"active","role":"learner","stint":9}"#)
+                .unwrap();
+        let mut out = Vec::new();
+        remove_learner_safely(
+            &client,
+            &LearnerTarget {
+                cluster_hint: &p_addr,
+                addr: &learner_addr,
+                snap: &lsnap,
+                partition: 0,
+                node: 3,
+            },
+            &parsed,
+            Instant::now() + Duration::from_secs(3),
+            &mut out,
+        )
+        .unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!dropped_before_quorum.load(Ordering::SeqCst));
+        assert!(p_polls.load(Ordering::SeqCst) >= 3);
+        assert!(b1_polls.load(Ordering::SeqCst) >= 3);
+        drop((p_h, b1_h, b2_h, learner_h));
+
+        // Case 2: Peers never reach durable_log_view == 5 -> times out with EXIT_REFUSED
+        // and never calls drop-partition.
+        let (stale_b1, sb1_h) = spawn_mock(move |req| {
+            if req.starts_with("GET /admin/members/0 ") {
+                (
+                    "200 OK",
+                    r#"{"partition":0,"cluster":42,"node":1,"state":"active","role":"member","stint":2,"epoch":3,"durable_epoch":3,"settling":false,"view":5,"durable_log_view":4}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+        let (stale_b2, sb2_h) = spawn_mock(move |req| {
+            if req.starts_with("GET /admin/members/0 ") {
+                (
+                    "200 OK",
+                    r#"{"partition":0,"cluster":42,"node":2,"state":"active","role":"member","stint":3,"epoch":3,"durable_epoch":3,"settling":false,"view":5,"durable_log_view":4}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+        let sb1_c = stale_b1.clone();
+        let sb2_c = stale_b2.clone();
+        let (stale_p, sp_h) = spawn_mock(move |req| {
+            if req.starts_with("GET /admin/node ") {
+                (
+                    "200 OK",
+                    r#"{"node":0,"cluster":42,"partitions":[]}"#.to_string(),
+                )
+            } else if req.starts_with("GET /admin/members/0 ") {
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"partition":0,"cluster":42,"node":0,"state":"active","role":"member","consensus_role":"primary","stint":1,"epoch":3,"durable_epoch":3,"settling":false,"view":5,"durable_log_view":5,"record":{{"epoch":3,"q":2,"hash":1,"first_view":0,"members":[{{"node":0,"stint":1,"addresses":[{{"use":"admin","address":"127.0.0.1:1"}}]}},{{"node":1,"stint":2,"addresses":[{{"use":"admin","address":"{sb1_c}"}}]}},{{"node":2,"stint":3,"addresses":[{{"use":"admin","address":"{sb2_c}"}}]}}]}}}}"#
+                    ),
+                )
+            } else {
+                ("404 Not Found", "{}".to_string())
+            }
+        });
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        let dropped2_l = Arc::clone(&dropped2);
+        let (learner2, l2_h) = spawn_mock(move |req| {
+            if req.starts_with("POST /admin/members/drop-partition ") {
+                dropped2_l.store(true, Ordering::SeqCst);
+            }
+            ("404 Not Found", "{}".to_string())
+        });
+        let mut out2 = Vec::new();
+        let err = remove_learner_safely(
+            &client,
+            &LearnerTarget {
+                cluster_hint: &stale_p,
+                addr: &learner2,
+                snap: &lsnap,
+                partition: 0,
+                node: 3,
+            },
+            &parsed,
+            Instant::now() + Duration::from_millis(250),
+            &mut out2,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, EXIT_REFUSED);
+        assert!(
+            err.1.contains("durable-view quorum"),
+            "unexpected error: {}",
+            err.1
+        );
+        assert!(!dropped2.load(Ordering::SeqCst));
+        drop((sp_h, sb1_h, sb2_h, l2_h));
+
+        // Case 3: No primary seed and no --force -> refused immediately with EXIT_REFUSED.
+        let mut out3 = Vec::new();
+        let err3 = remove_learner_safely(
+            &client,
+            &LearnerTarget {
+                cluster_hint: &learner2,
+                addr: &learner2,
+                snap: &lsnap,
+                partition: 0,
+                node: 3,
+            },
+            &parsed,
+            Instant::now() + Duration::from_millis(250),
+            &mut out3,
+        )
+        .unwrap_err();
+        assert_eq!(err3.0, EXIT_REFUSED);
+        assert!(err3.1.contains("--force"), "unexpected error: {}", err3.1);
     }
 }

@@ -137,6 +137,8 @@ pub struct World<A: App, H: Hooks<A> = ()> {
     disk: SimDisk,
     /// The directory of the disk that holds the log.
     log_dir: String,
+    /// The directory of the disk that holds snapshots.
+    snap_dir: String,
     rng: Rng,
     snapshots: SnapshotFiles,
     wrap: Option<Wrap>,
@@ -183,6 +185,220 @@ enum Follow {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+const WAL_SEG_HEADER: usize = 64;
+const WAL_FRAME_HEADER: usize = 48;
+const WAL_FRAME_HEADER_V1: usize = 32;
+const WAL_SEAL_KEY: [u8; 8] = *b"ZRB3seal";
+const WAL_SEAL_KEY_V5: [u8; 8] = *b"ZRB5seal";
+const WAL_MAGIC_KEY_V5: [u8; 8] = *b"ZRB5magc";
+
+#[derive(Copy, Clone)]
+struct WalSegHeader {
+    format: u8,
+    seq: u64,
+    first: u64,
+    prev_chain_hash: u64,
+    secret: u64,
+    kind: u8,
+}
+
+impl WalSegHeader {
+    fn is_chained(self) -> bool {
+        self.format >= 2
+    }
+
+    fn is_keyed(self) -> bool {
+        self.format >= 3
+    }
+
+    fn is_reused(self) -> bool {
+        self.format == 5 && self.kind == 1
+    }
+
+    fn frame_header_len(self) -> usize {
+        if self.format == 1 {
+            WAL_FRAME_HEADER_V1
+        } else {
+            WAL_FRAME_HEADER
+        }
+    }
+}
+
+struct WalFrameHeader {
+    first: u64,
+    count: u32,
+    view: u64,
+    parent: u64,
+    body_len: u32,
+    body_crc: u32,
+    pad: u32,
+}
+
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    let mut x = [0u8; 8];
+    x.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(x)
+}
+
+fn overlaps_byte_range(ranges: &[std::ops::Range<u64>], start: u64, end: u64) -> bool {
+    start < end && ranges.iter().any(|r| r.start < end && r.end > start)
+}
+
+fn parse_wal_seg_seq(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(".seg")?;
+    if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn decode_wal_seg_header(b: &[u8]) -> Option<WalSegHeader> {
+    if b.len() < WAL_SEG_HEADER {
+        return None;
+    }
+    let format = match &b[..8] {
+        b"ZRWAL\0\0\x01" => 1,
+        b"ZRWAL\0\0\x02" => 2,
+        b"ZRWAL\0\0\x03" => 3,
+        b"ZRWAL\0\0\x05" => 5,
+        _ => return None,
+    };
+    if zr_base::crc32c(&b[..WAL_SEG_HEADER - 4]) != le_u32(b, WAL_SEG_HEADER - 4) {
+        return None;
+    }
+    let free_from = match format {
+        1 => 32,
+        2 => 48,
+        3 => 56,
+        _ => 57,
+    };
+    if format >= 2 && b[free_from..WAL_SEG_HEADER - 4].iter().any(|&x| x != 0) {
+        return None;
+    }
+    let kind = if format == 5 {
+        if b[56] > 1 {
+            return None;
+        }
+        b[56]
+    } else {
+        0
+    };
+    Some(WalSegHeader {
+        format,
+        seq: le_u64(b, 8),
+        first: le_u64(b, 16),
+        prev_chain_hash: if format >= 2 { le_u64(b, 40) } else { 0 },
+        secret: if format >= 3 { le_u64(b, 48) } else { 0 },
+        kind,
+    })
+}
+
+fn wal_reused_magic(secret: u64, seq: u64) -> [u8; 4] {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&secret.to_le_bytes());
+    key[8..].copy_from_slice(&WAL_MAGIC_KEY_V5);
+    let raw = zr_base::chain::siphash24(&key, &seq.to_le_bytes()) as u32;
+    (if raw == 0 { 1 } else { raw }).to_le_bytes()
+}
+
+fn decode_wal_frame_header(h: &[u8], seg: &WalSegHeader) -> Option<WalFrameHeader> {
+    let len = seg.frame_header_len();
+    if seg.is_reused() {
+        if h[len - 4..len] != wal_reused_magic(seg.secret, seg.seq) {
+            return None;
+        }
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&seg.secret.to_le_bytes());
+        key[8..].copy_from_slice(&WAL_SEAL_KEY_V5);
+        let mut msg = [0u8; 8 + WAL_FRAME_HEADER - 4];
+        msg[..8].copy_from_slice(&seg.seq.to_le_bytes());
+        msg[8..].copy_from_slice(&h[4..len]);
+        let check = zr_base::chain::siphash24(&key, &msg) as u32;
+        if check != le_u32(h, 0) {
+            return None;
+        }
+    } else {
+        let magic = match seg.format {
+            1 => *b"ZRB1",
+            2 => *b"ZRB2",
+            _ => *b"ZRB3",
+        };
+        if h[..4] != magic {
+            return None;
+        }
+        let check = if seg.is_keyed() {
+            let mut key = [0u8; 16];
+            key[..8].copy_from_slice(&seg.secret.to_le_bytes());
+            key[8..].copy_from_slice(&WAL_SEAL_KEY);
+            zr_base::chain::siphash24(&key, &h[..len - 4]) as u32
+        } else {
+            zr_base::crc32c(&h[..len - 4])
+        };
+        if check != le_u32(h, len - 4) {
+            return None;
+        }
+    }
+    let frame = if seg.format == 1 {
+        WalFrameHeader {
+            count: le_u32(h, 4),
+            first: le_u64(h, 8),
+            view: 0,
+            parent: 0,
+            body_len: le_u32(h, 16),
+            body_crc: le_u32(h, 20),
+            pad: 0,
+        }
+    } else {
+        let flags = le_u32(h, 40);
+        let low = flags & 0xffff;
+        if seg.format == 5 {
+            if (low & !0xff) != 0 {
+                return None;
+            }
+            let c = low & 0x0f;
+            let k = (low >> 4) & 0x0f;
+            if c > k {
+                return None;
+            }
+        } else if low != 0 {
+            return None;
+        }
+        WalFrameHeader {
+            count: le_u32(h, 4),
+            first: le_u64(h, 8),
+            view: le_u64(h, 16),
+            parent: le_u64(h, 24),
+            body_len: le_u32(h, 32),
+            body_crc: le_u32(h, 36),
+            pad: flags >> 16,
+        }
+    };
+    if frame.count == 0 || frame.first.checked_add(u64::from(frame.count)).is_none() {
+        return None;
+    }
+    Some(frame)
+}
+
+fn wal_body_valid(body: &[u8], count: u32) -> bool {
+    let mut at = 0usize;
+    for _ in 0..count {
+        if body.len() - at < 4 {
+            return false;
+        }
+        let len = le_u32(body, at) as usize;
+        at += 4;
+        if body.len() - at < len {
+            return false;
+        }
+        at += len;
+    }
+    at == body.len()
 }
 
 /// What the disk's faults have struck so far, of those that strike by
@@ -418,6 +634,7 @@ where
             clock,
             disk,
             log_dir: within(LOG_DIR),
+            snap_dir: within(SNAP_DIR),
             rng,
             snapshots,
             wrap,
@@ -1336,11 +1553,12 @@ where
     /// later check fails.
     ///
     /// What the check reads, it reads with the disk's faults held off
-    /// ([`SimDisk::undisturbed`]): it looks at what is there. On a disk
-    /// that has damaged what it held ([`SimStats::damage`]), a record the
-    /// log refuses to read as corrupt is damage that was reported, not a
-    /// record lost unseen: the check ends with [`SimError::Unreadable`] and
-    /// records no violation for it (DX16017).
+    /// ([`SimDisk::undisturbed`]): it looks at what is there. When the log
+    /// refuses to read a position as corrupt and that exact position overlaps
+    /// disk-injected damage in the log directory (or a lost directory entry
+    /// there), the check ends with [`SimError::Unreadable`] and records no
+    /// violation for it. Unexplained log corruption records a [`Rule::Lost`]
+    /// violation instead.
     ///
     /// Likewise, when the disk has flipped a bit in, lost, or misdirected a
     /// synced write in a view's directory (or its `journal` subdirectory) and
@@ -1351,30 +1569,267 @@ where
         disk.undisturbed(|| self.check_what_is_there())
     }
 
+    /// Returns whether `err` represents corruption explained by disk-injected
+    /// damage at the corresponding location (per-position WAL byte/header/chain
+    /// overlap or lost directory entry for WAL corruption, snapshot directory
+    /// file damage for snapshot corruption, or follower directory / `journal`
+    /// file damage for view corruption).
+    pub fn is_explained_damage(&self, err: &SimError) -> bool {
+        match err {
+            SimError::Log(LogError::Corrupt { lsn, .. })
+            | SimError::Unreadable(LogError::Corrupt { lsn, .. })
+            | SimError::Engine(EngineError::Log(LogError::Corrupt { lsn, .. })) => {
+                self.wal_corrupt_overlaps_disk_damage(*lsn)
+            }
+            SimError::Engine(EngineError::Store(StoreError::Corrupt(_))) => {
+                self.disk.has_file_damage_in(&self.snap_dir)
+            }
+            SimError::Follower {
+                name,
+                error: EngineError::Store(StoreError::Corrupt(_)),
+            } => self
+                .slots
+                .iter()
+                .find(|s| s.name == *name)
+                .is_some_and(|s| {
+                    self.disk.has_file_damage_in(&s.dir)
+                        || self.disk.has_file_damage_in(&format!("{}/journal", s.dir))
+                }),
+            _ => false,
+        }
+    }
+
+    /// Returns whether `LogError::Corrupt { lsn: corrupt_lsn, .. }` overlaps
+    /// disk-injected damage in `self.log_dir`.
+    fn wal_corrupt_overlaps_disk_damage(&self, corrupt_lsn: Lsn) -> bool {
+        if self.disk.stats_in(&self.log_dir).lost_dirs > 0 {
+            return true;
+        }
+        let names = self
+            .disk
+            .undisturbed(|| self.disk.dir(&self.log_dir).list().unwrap_or_default());
+        let mut segs: Vec<(u64, String)> = names
+            .iter()
+            .filter_map(|name| parse_wal_seg_seq(name).map(|seq| (seq, name.clone())))
+            .collect();
+        segs.sort_by_key(|(seq, _)| *seq);
+
+        if corrupt_lsn == Lsn::ZERO {
+            for mark in [
+                "closed",
+                "idle",
+                "archived",
+                "archived.tmp",
+                "settle",
+                "settle.new",
+                "settle.copy",
+            ] {
+                if !self.disk.damaged_ranges(&self.log_dir, mark).is_empty() {
+                    return true;
+                }
+            }
+            for (idx, (_, name)) in segs.iter().enumerate() {
+                let ranges = self.disk.damaged_ranges(&self.log_dir, name);
+                if !overlaps_byte_range(&ranges, 0, WAL_SEG_HEADER as u64) {
+                    continue;
+                }
+                let header_invalid = self
+                    .disk
+                    .read_file(&self.log_dir, name)
+                    .is_none_or(|bytes| decode_wal_seg_header(&bytes).is_none());
+                if idx == 0 || header_invalid {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Parse valid segment headers in sequence order so we can map
+        // `corrupt_lsn` to its segment `[seg.first, next_seg.first)`.
+        let mut parsed: Vec<(usize, WalSegHeader)> = Vec::new();
+        let mut bad_headers: Vec<usize> = Vec::new();
+        for (idx, (_, name)) in segs.iter().enumerate() {
+            let Some(bytes) = self.disk.read_file(&self.log_dir, name) else {
+                bad_headers.push(idx);
+                continue;
+            };
+            match decode_wal_seg_header(&bytes) {
+                Some(hdr) => parsed.push((idx, hdr)),
+                None => bad_headers.push(idx),
+            }
+        }
+        // Check whether a damaged segment header stands where `corrupt_lsn`
+        // would reside (before the first valid segment after a preceding one).
+        for idx in bad_headers {
+            let name = &segs[idx].1;
+            let ranges = self.disk.damaged_ranges(&self.log_dir, name);
+            if overlaps_byte_range(&ranges, 0, WAL_SEG_HEADER as u64) {
+                let prev_first = parsed
+                    .iter()
+                    .rev()
+                    .find(|(pidx, hdr)| *pidx < idx && hdr.first > 0)
+                    .map(|(_, hdr)| hdr.first);
+                let next_first = parsed
+                    .iter()
+                    .find(|(pidx, hdr)| *pidx > idx && hdr.first > 0)
+                    .map(|(_, hdr)| hdr.first);
+                let lo = prev_first.unwrap_or(1);
+                let hi = next_first.unwrap_or(u64::MAX);
+                if corrupt_lsn.0 >= lo && corrupt_lsn.0 < hi {
+                    return true;
+                }
+            }
+        }
+
+        let active_segs: Vec<(usize, WalSegHeader)> = parsed
+            .into_iter()
+            .filter(|(_, hdr)| hdr.first > 0)
+            .collect();
+        let Some(pos) = active_segs.iter().enumerate().position(|(k, (_, hdr))| {
+            let next_first = active_segs.get(k + 1).map_or(u64::MAX, |(_, nh)| nh.first);
+            corrupt_lsn.0 >= hdr.first && corrupt_lsn.0 < next_first
+        }) else {
+            return false;
+        };
+
+        let (seg_idx, hdr) = active_segs[pos];
+        let seg_name = &segs[seg_idx].1;
+        let ranges = self.disk.damaged_ranges(&self.log_dir, seg_name);
+        if overlaps_byte_range(&ranges, 0, WAL_SEG_HEADER as u64) {
+            return true;
+        }
+        if corrupt_lsn.0 == hdr.first
+            && pos > 0
+            && !self
+                .disk
+                .damaged_ranges(&self.log_dir, &segs[active_segs[pos - 1].0].1)
+                .is_empty()
+        {
+            return true;
+        }
+        let Some(bytes) = self.disk.read_file(&self.log_dir, seg_name) else {
+            return false;
+        };
+
+        let hlen = hdr.frame_header_len();
+        let mut offset = WAL_SEG_HEADER;
+        let mut next_lsn = hdr.first;
+        let mut prev_chain = hdr.prev_chain_hash;
+        let mut prev_batch_range: Option<(u64, u64)> = None;
+        while offset.saturating_add(hlen) <= bytes.len() {
+            let h = &bytes[offset..offset + hlen];
+            if h.iter().all(|&b| b == 0) {
+                break;
+            }
+            let Some(frame) = decode_wal_frame_header(h, &hdr) else {
+                if next_lsn == corrupt_lsn.0 {
+                    return overlaps_byte_range(&ranges, offset as u64, (offset + hlen) as u64);
+                }
+                return false;
+            };
+            if frame.first != next_lsn {
+                if next_lsn == corrupt_lsn.0 || frame.first == corrupt_lsn.0 {
+                    return overlaps_byte_range(&ranges, offset as u64, (offset + hlen) as u64);
+                }
+                return false;
+            }
+            let body_start = offset + hlen;
+            let body_end = body_start.saturating_add(frame.body_len as usize);
+            let batch_end = body_end.saturating_add(frame.pad as usize);
+            let batch_last_excl = frame.first.saturating_add(u64::from(frame.count));
+            let covers = corrupt_lsn.0 >= frame.first && corrupt_lsn.0 < batch_last_excl;
+
+            let chain_bad = hdr.is_chained() && frame.parent != prev_chain;
+            let truncated = batch_end > bytes.len();
+            let body_bad = truncated
+                || zr_base::crc32c(&bytes[body_start..body_end]) != frame.body_crc
+                || !wal_body_valid(&bytes[body_start..body_end], frame.count);
+            let pad_bad = truncated || bytes[body_end..batch_end].iter().any(|&b| b != 0);
+
+            if chain_bad || body_bad || pad_bad {
+                let end_u64 = (batch_end.min(bytes.len())) as u64;
+                if covers {
+                    if overlaps_byte_range(&ranges, offset as u64, end_u64) {
+                        return true;
+                    }
+                    if chain_bad
+                        && let Some((ps, pe)) = prev_batch_range
+                        && overlaps_byte_range(&ranges, ps, pe)
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                if next_lsn == corrupt_lsn.0
+                    && overlaps_byte_range(&ranges, offset as u64, (offset + hlen) as u64)
+                {
+                    return true;
+                }
+                return false;
+            }
+
+            if covers {
+                // Header, chain, body CRC, framing, and padding are all intact
+                // at `corrupt_lsn`. Still check whether disk damage struck the
+                // batch span itself (e.g. a record decoded poorly inside the
+                // batch).
+                return overlaps_byte_range(&ranges, offset as u64, batch_end as u64);
+            }
+
+            prev_batch_range = Some((offset as u64, batch_end as u64));
+            if hdr.is_chained() {
+                prev_chain = zr_base::batch_chain_hash(
+                    frame.parent,
+                    frame.view,
+                    frame.first,
+                    frame.count,
+                    frame.body_crc,
+                );
+            }
+            next_lsn = batch_last_excl;
+            offset = batch_end;
+        }
+        false
+    }
+
     fn check_what_is_there(&mut self) -> Result<Checked, SimError> {
         self.stats.checks += 1;
-        let (Some(engine), Some(reader)) = (self.engine.as_mut(), self.reader.as_mut()) else {
-            return Err(SimError::Down);
-        };
-        self.first = first_held(reader.as_mut(), self.first);
-        let first = self.first;
-        if self.disk.stats().damage() > 0 {
-            let (mut at, last) = (first, reader.last());
+        let (first, pre_corrupt) = {
+            let reader = self.reader.as_mut().ok_or(SimError::Down)?;
+            let first = first_held(reader.as_mut(), self.first);
+            let mut at = first;
+            let last = reader.last();
+            let mut found = None;
             while at <= last {
                 match reader.read(at, 1024, &mut |_, _| Ok(())) {
                     Ok(next) if next > at => at = next,
                     Err(e @ LogError::Corrupt { .. }) => {
-                        let line = format!(
-                            "{:>12} check: the log reports damage where it is read: {e}",
-                            self.clock.now()
-                        );
-                        self.transcript.push(line);
-                        return Err(SimError::Unreadable(e));
+                        found = Some(e);
+                        break;
                     }
                     _ => break,
                 }
             }
+            (first, found)
+        };
+        self.first = first;
+        if let Some(e @ LogError::Corrupt { lsn, .. }) = pre_corrupt {
+            if self.wal_corrupt_overlaps_disk_damage(lsn) {
+                let line = format!(
+                    "{:>12} check: the log reports damage where it is read: {e}",
+                    self.clock.now()
+                );
+                self.transcript.push(line);
+                return Err(SimError::Unreadable(e));
+            }
+            self.history.violate(
+                Rule::Lost,
+                format!("the log reports unexplained corruption at {lsn}: {e}"),
+            );
         }
+        let (Some(engine), Some(reader)) = (self.engine.as_mut(), self.reader.as_mut()) else {
+            return Err(SimError::Down);
+        };
         let quiet = !engine.is_stopped()
             && engine.assigned() == engine.durable()
             && engine.durable() == reader.last();

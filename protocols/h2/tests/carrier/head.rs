@@ -81,3 +81,59 @@ fn a_head_request_turned_down_at_its_head_is_answered_with_no_content() {
     assert_eq!(got.reset, None);
     s.expect_alive();
 }
+
+#[test]
+fn headers_only_post_is_refused_immediately_with_zero_budget_and_no_100_continue() {
+    for expect_continue in [false, true] {
+        let mut s = Session::open(H2Config::default());
+        let mut fields = vec![
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/deny-body"),
+            ("content-length", "1000"),
+        ];
+        if expect_continue {
+            fields.push(("expect", "100-continue"));
+        }
+        s.request(1, &fields, false);
+        let got = s.exchange(1);
+        assert_eq!(
+            got.heads.len(),
+            1,
+            "expect_continue={expect_continue}: {:?}",
+            got.heads
+        );
+        assert_eq!(got.status(), 401);
+        assert_eq!(got.reset, Some(code::NO_ERROR));
+        assert_eq!(s.gateway.budget.used(), 0);
+        assert_eq!(s.script().holding_bodies, vec![1]);
+        assert!(s.script().requests.is_empty());
+        s.expect_alive();
+    }
+}
+
+#[test]
+fn single_turn_whole_post_skips_holding_body() {
+    let mut s = Session::open(H2Config::default());
+    let block = s.block(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/upload"),
+        ("content-length", "5"),
+    ]);
+    let mut wire_bytes = wire::headers(1, &block, false);
+    wire_bytes.extend_from_slice(&wire::data(1, b"hello", true));
+    s.send(&wire_bytes);
+    let got = s.exchange(1);
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.body, b"hello");
+    assert!(
+        s.script().holding_bodies.is_empty(),
+        "single-turn POST must not call holding_body"
+    );
+    assert_eq!(s.script().requests.len(), 1);
+    assert_eq!(s.gateway.budget.used(), 0);
+    s.expect_alive();
+}

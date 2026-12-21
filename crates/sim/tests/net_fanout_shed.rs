@@ -21,9 +21,10 @@ use zr_base::alloc::Counting;
 use zr_base::{Entropy, SimRng};
 use zr_core::RefusalCode;
 use zr_io::ktls::{TlsBufferSlab, TlsDataPath, TlsSlabConfig, probe_ktls_support};
+#[cfg(target_os = "linux")]
+use zr_io::uring_buf_ring::MultishotRecvSupport;
 use zr_io::uring_buf_ring::{
-    BufRingConfig, MultishotRecvSupport, ProvidedBufPool, UringRecvRing,
-    probe_multishot_recv_support,
+    BufRingConfig, ProvidedBufPool, UringRecvRing, probe_multishot_recv_support,
 };
 use zr_io::{Clock, SimClock};
 use zr_runtime::{IngressCapConfig, IngressGate, IngressOverloaded, OwnedIngressPermit};
@@ -33,8 +34,9 @@ use zr_server::{
     write_overloaded_http_response,
 };
 use zr_web::{
-    KtlsDirectSink, ScratchEncryptor, ScratchTlsRecipient, SharedFrame, fanout_shared_frame,
-    fanout_shared_frame_with_scratch, ws,
+    KtlsDirectSink, ScratchEncryptor, ScratchTlsRecipient, SharedFrame, SinkStatus,
+    fanout_shared_frame, fanout_shared_frame_with_scratch, flush_shared_sinks,
+    flush_tls_recipients_with_scratch, ws,
 };
 
 #[global_allocator]
@@ -161,7 +163,9 @@ fn shared_frame_fanout_to_10000_subscribers_encodes_and_allocates_once() {
         "kTLS direct fan-out must not allocate"
     );
     assert_eq!(ktls_report.delivered, SUBSCRIBERS);
+    assert_eq!(ktls_report.queued, 0);
     assert_eq!(ktls_report.failed, 0);
+    assert!(ktls_report.incomplete.is_empty());
     assert_eq!(ktls_report.bytes_written, SUBSCRIBERS * frame.len());
     for sink in &ktls_sinks {
         assert_eq!(sink.inner().written(), frame.as_bytes());
@@ -193,7 +197,9 @@ fn shared_frame_fanout_to_10000_subscribers_encodes_and_allocates_once() {
         "slab-pooled TLS fallback fan-out must reuse 1 scratch buffer with 0 allocations"
     );
     assert_eq!(tls_report.delivered, SUBSCRIBERS);
+    assert_eq!(tls_report.queued, 0);
     assert_eq!(tls_report.failed, 0);
+    assert!(tls_report.incomplete.is_empty());
     assert_eq!(tls_report.bytes_written, SUBSCRIBERS * (frame.len() + 1));
     assert_eq!(
         scratch.as_ptr(),
@@ -528,8 +534,11 @@ fn seeded_fanout_and_ingress_shedder_fault_injection_sweep() {
                 SinkFault::TruncatedCap(cap) => {
                     if self.len + data.len() > cap {
                         let room = cap.saturating_sub(self.len);
-                        self.buf[self.len..self.len + room].copy_from_slice(&data[..room]);
-                        self.len += room;
+                        if room > 0 {
+                            self.buf[self.len..self.len + room].copy_from_slice(&data[..room]);
+                            self.len += room;
+                            return Ok(room);
+                        }
                         return Err(io::Error::new(io::ErrorKind::WriteZero, "socket full"));
                     }
                 }
@@ -575,7 +584,9 @@ fn seeded_fanout_and_ingress_shedder_fault_injection_sweep() {
         let rng = SimRng::new(seed);
         const N: usize = 1_000;
 
-        let mut ktls_faulted = vec![false; N];
+        let mut ktls_queued = vec![false; N];
+        let mut ktls_failed = vec![false; N];
+        let mut expected_ktls_bytes = 0usize;
         let mut ktls_sinks: Vec<KtlsDirectSink<FaultyBufWriter>> = (0..N)
             .map(|i| {
                 let roll = rng.next_u64().unwrap() % 20;
@@ -586,24 +597,46 @@ fn seeded_fanout_and_ingress_shedder_fault_injection_sweep() {
                     3 => SinkFault::TruncatedCap(frame.len() / 2),
                     _ => SinkFault::None,
                 };
-                ktls_faulted[i] = !matches!(fault, SinkFault::None);
+                match fault {
+                    SinkFault::None => expected_ktls_bytes += frame.len(),
+                    SinkFault::WouldBlock => ktls_queued[i] = true,
+                    SinkFault::BrokenPipe | SinkFault::ConnectionReset => ktls_failed[i] = true,
+                    SinkFault::TruncatedCap(cap) => {
+                        ktls_failed[i] = true;
+                        expected_ktls_bytes += cap;
+                    }
+                }
                 KtlsDirectSink::new(FaultyBufWriter::new(fault))
             })
             .collect();
 
         let ktls_rep = fanout_shared_frame(&frame, &mut ktls_sinks);
-        let expected_ktls_failed = ktls_faulted.iter().filter(|&&f| f).count();
+        let expected_ktls_queued = ktls_queued.iter().filter(|&&f| f).count();
+        let expected_ktls_failed = ktls_failed.iter().filter(|&&f| f).count();
+        assert_eq!(ktls_rep.queued, expected_ktls_queued);
         assert_eq!(ktls_rep.failed, expected_ktls_failed);
-        assert_eq!(ktls_rep.delivered, N - expected_ktls_failed);
+        assert_eq!(
+            ktls_rep.delivered,
+            N - expected_ktls_queued - expected_ktls_failed
+        );
+        assert_eq!(ktls_rep.bytes_written, expected_ktls_bytes);
+        assert_eq!(
+            ktls_rep.incomplete.len(),
+            expected_ktls_queued + expected_ktls_failed
+        );
         for (i, sink) in ktls_sinks.iter().enumerate() {
-            if !ktls_faulted[i] {
+            if !ktls_queued[i] && !ktls_failed[i] {
                 assert_eq!(decode_single_ws_text(sink.inner().written()), payload);
             }
+            assert_eq!(sink.is_broken(), ktls_failed[i]);
+            assert_eq!(sink.pending_frames(), usize::from(ktls_queued[i]));
         }
 
         let slab = TlsBufferSlab::new(TlsSlabConfig::new(4096, 2));
         let mut scratch = slab.checkout();
-        let mut tls_faulted = vec![false; N];
+        let mut tls_queued = vec![false; N];
+        let mut tls_failed = vec![false; N];
+        let mut expected_tls_bytes = 0usize;
         let mut tls_sinks: Vec<ScratchTlsRecipient<FaultyXorEncryptor, FaultyBufWriter>> = (0..N)
             .map(|i| {
                 let roll = rng.next_u64().unwrap() % 20;
@@ -614,7 +647,19 @@ fn seeded_fanout_and_ingress_shedder_fault_injection_sweep() {
                     2 => SinkFault::TruncatedCap(8),
                     _ => SinkFault::None,
                 };
-                tls_faulted[i] = enc_fail || !matches!(fault, SinkFault::None);
+                if enc_fail {
+                    tls_failed[i] = true;
+                } else {
+                    match fault {
+                        SinkFault::None => expected_tls_bytes += frame.len() + 1,
+                        SinkFault::WouldBlock => tls_queued[i] = true,
+                        SinkFault::BrokenPipe | SinkFault::ConnectionReset => tls_failed[i] = true,
+                        SinkFault::TruncatedCap(cap) => {
+                            tls_failed[i] = true;
+                            expected_tls_bytes += cap;
+                        }
+                    }
+                }
                 ScratchTlsRecipient::new(
                     FaultyXorEncryptor {
                         key: ((i % 251) + 1) as u8,
@@ -626,14 +671,26 @@ fn seeded_fanout_and_ingress_shedder_fault_injection_sweep() {
             .collect();
 
         let tls_rep = fanout_shared_frame_with_scratch(&frame, &mut tls_sinks, scratch.buf_mut());
-        let expected_tls_failed = tls_faulted.iter().filter(|&&f| f).count();
+        let expected_tls_queued = tls_queued.iter().filter(|&&f| f).count();
+        let expected_tls_failed = tls_failed.iter().filter(|&&f| f).count();
+        assert_eq!(tls_rep.queued, expected_tls_queued);
         assert_eq!(tls_rep.failed, expected_tls_failed);
-        assert_eq!(tls_rep.delivered, N - expected_tls_failed);
+        assert_eq!(
+            tls_rep.delivered,
+            N - expected_tls_queued - expected_tls_failed
+        );
+        assert_eq!(tls_rep.bytes_written, expected_tls_bytes);
+        assert_eq!(
+            tls_rep.incomplete.len(),
+            expected_tls_queued + expected_tls_failed
+        );
         for (i, rec) in tls_sinks.iter().enumerate() {
-            if !tls_faulted[i] {
+            if !tls_queued[i] && !tls_failed[i] {
                 let plain = decrypt_xor_record(rec.writer().written());
                 assert_eq!(decode_single_ws_text(&plain), payload);
             }
+            assert_eq!(rec.is_broken(), tls_failed[i]);
+            assert_eq!(rec.pending_frames(), usize::from(tls_queued[i]));
         }
         drop(scratch);
         assert_eq!(slab.stats().idle_conn_bytes, 0);
@@ -672,4 +729,281 @@ fn seeded_fanout_and_ingress_shedder_fault_injection_sweep() {
         assert!(st.high_water <= CAP);
         assert_eq!(st.completed_total, st.admitted_total);
     }
+}
+
+#[test]
+fn partial_write_would_block_isolates_healthy_sinks_and_flushes_remainder() {
+    struct PartialWriter {
+        out: Vec<u8>,
+        allow: usize,
+        fatal: Option<io::ErrorKind>,
+    }
+
+    impl PartialWriter {
+        fn unrestricted() -> Self {
+            Self {
+                out: Vec::new(),
+                allow: usize::MAX,
+                fatal: None,
+            }
+        }
+
+        fn capped(allow: usize) -> Self {
+            Self {
+                out: Vec::new(),
+                allow,
+                fatal: None,
+            }
+        }
+    }
+
+    impl io::Write for PartialWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if let Some(kind) = self.fatal {
+                return Err(io::Error::new(kind, "fatal write error"));
+            }
+            if self.allow == 0 {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "would block"));
+            }
+            let take = data.len().min(self.allow);
+            self.out.extend_from_slice(&data[..take]);
+            if self.allow != usize::MAX {
+                self.allow -= take;
+            }
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct SeqEncryptor {
+        key: u8,
+        seq: u64,
+    }
+
+    impl ScratchEncryptor for SeqEncryptor {
+        fn encrypt_into(&mut self, plaintext: &[u8], scratch: &mut Vec<u8>) -> io::Result<usize> {
+            let seq = self.seq;
+            self.seq += 1;
+            scratch.extend_from_slice(&seq.to_le_bytes());
+            scratch.push(self.key);
+            let mask = self.key ^ (seq as u8);
+            for &b in plaintext {
+                scratch.push(b ^ mask);
+            }
+            Ok(scratch.len())
+        }
+    }
+
+    fn decrypt_seq_records(mut wire: &[u8], record_len: usize) -> Vec<(u64, Vec<u8>)> {
+        let mut records = Vec::new();
+        while !wire.is_empty() {
+            let (rec, rest) = wire.split_at(record_len);
+            let seq = u64::from_le_bytes(rec[..8].try_into().unwrap());
+            let key = rec[8];
+            let mask = key ^ (seq as u8);
+            let plain = rec[9..].iter().map(|&b| b ^ mask).collect();
+            records.push((seq, plain));
+            wire = rest;
+        }
+        records
+    }
+
+    let frame1 = SharedFrame::encode_ws_binary(b"first-broadcast-frame");
+    let frame2 = SharedFrame::encode_ws_binary(b"second-broadcast-fram");
+    assert_eq!(frame1.len(), frame2.len());
+    let half = frame1.len() / 2;
+
+    // 1. KtlsDirectSink: sink 1 accepts half then WouldBlock; sinks 0 and 2 get full frame.
+    let mut ktls_sinks = [
+        KtlsDirectSink::new(PartialWriter::unrestricted()),
+        KtlsDirectSink::new(PartialWriter::capped(half)),
+        KtlsDirectSink::new(PartialWriter::unrestricted()),
+    ];
+    let rep = fanout_shared_frame(&frame1, &mut ktls_sinks);
+    assert_eq!(rep.delivered, 2);
+    assert_eq!(rep.queued, 1);
+    assert_eq!(rep.failed, 0);
+    assert_eq!(rep.bytes_written, 2 * frame1.len() + half);
+    assert_eq!(rep.incomplete.len(), 1);
+    assert_eq!(rep.incomplete[0].index, 1);
+    assert_eq!(rep.incomplete[0].bytes_written, half);
+    assert_eq!(
+        rep.incomplete[0].status,
+        SinkStatus::Queued {
+            pending_bytes: frame1.len() - half,
+            pending_frames: 1,
+        }
+    );
+    assert_eq!(ktls_sinks[0].inner().out, frame1.as_bytes());
+    assert_eq!(ktls_sinks[2].inner().out, frame1.as_bytes());
+    assert_eq!(ktls_sinks[1].inner().out, &frame1.as_bytes()[..half]);
+
+    // Queue a second frame while sink 1 is still blocked.
+    let rep2 = fanout_shared_frame(&frame2, &mut ktls_sinks);
+    assert_eq!(rep2.delivered, 2);
+    assert_eq!(rep2.queued, 1);
+    assert_eq!(rep2.failed, 0);
+    assert_eq!(rep2.bytes_written, 2 * frame2.len());
+    assert_eq!(ktls_sinks[1].pending_frames(), 2);
+    assert_eq!(
+        ktls_sinks[1].pending_bytes(),
+        (frame1.len() - half) + frame2.len()
+    );
+
+    // Unblock sink 1 and flush exact remainder.
+    ktls_sinks[1].inner_mut().allow = usize::MAX;
+    let flush_rep = flush_shared_sinks(&mut ktls_sinks);
+    assert_eq!(flush_rep.delivered, 3);
+    assert_eq!(flush_rep.queued, 0);
+    assert_eq!(flush_rep.failed, 0);
+    assert!(flush_rep.incomplete.is_empty());
+    assert_eq!(
+        flush_rep.bytes_written,
+        (frame1.len() - half) + frame2.len()
+    );
+    assert_eq!(ktls_sinks[1].pending_bytes(), 0);
+    assert_eq!(ktls_sinks[1].pending_frames(), 0);
+    let mut expected_ktls = Vec::new();
+    expected_ktls.extend_from_slice(frame1.as_bytes());
+    expected_ktls.extend_from_slice(frame2.as_bytes());
+    assert_eq!(ktls_sinks[1].inner().out, expected_ktls);
+
+    // 2. ScratchTlsRecipient: preserves AEAD sequence across partial write + queued frame.
+    let ct_len = 8 + 1 + frame1.len();
+    let ct_half = ct_len / 2;
+    let mut tls_recipients = [
+        ScratchTlsRecipient::new(
+            SeqEncryptor { key: 0x11, seq: 0 },
+            PartialWriter::unrestricted(),
+        ),
+        ScratchTlsRecipient::new(
+            SeqEncryptor { key: 0x22, seq: 0 },
+            PartialWriter::capped(ct_half),
+        ),
+        ScratchTlsRecipient::new(
+            SeqEncryptor { key: 0x33, seq: 0 },
+            PartialWriter::unrestricted(),
+        ),
+    ];
+    let mut scratch = Vec::with_capacity(256);
+    let trep = fanout_shared_frame_with_scratch(&frame1, &mut tls_recipients, &mut scratch);
+    assert_eq!(trep.delivered, 2);
+    assert_eq!(trep.queued, 1);
+    assert_eq!(trep.failed, 0);
+    assert_eq!(trep.bytes_written, 2 * ct_len + ct_half);
+    assert_eq!(trep.incomplete.len(), 1);
+    assert_eq!(trep.incomplete[0].index, 1);
+    assert_eq!(trep.incomplete[0].bytes_written, ct_half);
+    assert_eq!(
+        trep.incomplete[0].status,
+        SinkStatus::Queued {
+            pending_bytes: ct_len - ct_half,
+            pending_frames: 1,
+        }
+    );
+    assert_eq!(
+        decrypt_seq_records(&tls_recipients[0].writer().out, ct_len),
+        vec![(0, frame1.as_bytes().to_vec())]
+    );
+    assert_eq!(
+        decrypt_seq_records(&tls_recipients[2].writer().out, ct_len),
+        vec![(0, frame1.as_bytes().to_vec())]
+    );
+    // Second frame stays unencrypted until the partial ciphertext tail finishes draining.
+    let trep2 = fanout_shared_frame_with_scratch(&frame2, &mut tls_recipients, &mut scratch);
+    assert_eq!(trep2.delivered, 2);
+    assert_eq!(trep2.queued, 1);
+    assert_eq!(tls_recipients[1].encryptor().seq, 1);
+    assert_eq!(tls_recipients[1].pending_frames(), 2);
+
+    tls_recipients[1].writer_mut().allow = usize::MAX;
+    let tflush = flush_tls_recipients_with_scratch(&mut tls_recipients, &mut scratch);
+    assert_eq!(tflush.delivered, 3);
+    assert_eq!(tflush.queued, 0);
+    assert_eq!(tflush.failed, 0);
+    assert!(tflush.incomplete.is_empty());
+    assert_eq!(tflush.bytes_written, (ct_len - ct_half) + ct_len);
+    assert_eq!(tls_recipients[1].pending_bytes(), 0);
+    assert_eq!(tls_recipients[1].pending_frames(), 0);
+    assert_eq!(tls_recipients[1].encryptor().seq, 2);
+    assert_eq!(
+        decrypt_seq_records(&tls_recipients[1].writer().out, ct_len),
+        vec![
+            (0, frame1.as_bytes().to_vec()),
+            (1, frame2.as_bytes().to_vec()),
+        ]
+    );
+
+    // 3. Queue overflow permanently latches Broken on both sink types.
+    let mut overflow_ktls =
+        [KtlsDirectSink::new(PartialWriter::capped(0)).with_queue_limits(1, 1024)];
+    assert_eq!(fanout_shared_frame(&frame1, &mut overflow_ktls).queued, 1);
+    let over_rep = fanout_shared_frame(&frame2, &mut overflow_ktls);
+    assert_eq!(over_rep.failed, 1);
+    assert!(overflow_ktls[0].is_broken());
+    assert_eq!(overflow_ktls[0].pending_bytes(), 0);
+    overflow_ktls[0].inner_mut().allow = usize::MAX;
+    let after_over = flush_shared_sinks(&mut overflow_ktls);
+    assert_eq!(after_over.failed, 1);
+
+    let mut overflow_tls =
+        [
+            ScratchTlsRecipient::new(SeqEncryptor { key: 0x44, seq: 0 }, PartialWriter::capped(0))
+                .with_queue_limits(1, 1024),
+        ];
+    assert_eq!(
+        fanout_shared_frame_with_scratch(&frame1, &mut overflow_tls, &mut scratch).queued,
+        1
+    );
+    let over_tls = fanout_shared_frame_with_scratch(&frame2, &mut overflow_tls, &mut scratch);
+    assert_eq!(over_tls.failed, 1);
+    assert!(overflow_tls[0].is_broken());
+    assert_eq!(overflow_tls[0].pending_bytes(), 0);
+    overflow_tls[0].writer_mut().allow = usize::MAX;
+    let after_over_tls = flush_tls_recipients_with_scratch(&mut overflow_tls, &mut scratch);
+    assert_eq!(after_over_tls.failed, 1);
+
+    // 4. BrokenPipe permanently latches Broken on both sink types.
+    let mut pipe_ktls = [KtlsDirectSink::new(PartialWriter {
+        out: Vec::new(),
+        allow: usize::MAX,
+        fatal: Some(io::ErrorKind::BrokenPipe),
+    })];
+    let pipe_rep = fanout_shared_frame(&frame1, &mut pipe_ktls);
+    assert_eq!(pipe_rep.failed, 1);
+    assert_eq!(
+        pipe_rep.incomplete[0].status,
+        SinkStatus::Broken {
+            kind: io::ErrorKind::BrokenPipe
+        }
+    );
+    pipe_ktls[0].inner_mut().fatal = None;
+    assert!(pipe_ktls[0].is_broken());
+    assert_eq!(fanout_shared_frame(&frame2, &mut pipe_ktls).failed, 1);
+
+    let mut pipe_tls = [ScratchTlsRecipient::new(
+        SeqEncryptor { key: 0x55, seq: 0 },
+        PartialWriter {
+            out: Vec::new(),
+            allow: usize::MAX,
+            fatal: Some(io::ErrorKind::BrokenPipe),
+        },
+    )];
+    let pipe_tls_rep = fanout_shared_frame_with_scratch(&frame1, &mut pipe_tls, &mut scratch);
+    assert_eq!(pipe_tls_rep.failed, 1);
+    assert_eq!(
+        pipe_tls_rep.incomplete[0].status,
+        SinkStatus::Broken {
+            kind: io::ErrorKind::BrokenPipe
+        }
+    );
+    pipe_tls[0].writer_mut().fatal = None;
+    assert!(pipe_tls[0].is_broken());
+    assert_eq!(
+        fanout_shared_frame_with_scratch(&frame2, &mut pipe_tls, &mut scratch).failed,
+        1
+    );
 }

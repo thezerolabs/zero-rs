@@ -2582,3 +2582,246 @@ fn pair_randomized_fault_mix_with_single_anchor_loss() {
     assert!(total_grows > 0, "expected 2 -> 3 grows");
     assert!(total_states > 0, "expected verified engine/standby states");
 }
+
+#[test]
+fn product_learner_drop_operates_while_backup_is_crashed() {
+    let plan = ClusterPlan {
+        steps: soak_steps(1_600),
+        reconfigure: (1, 15),
+        crash: (1, 180),
+        lose_disk: (0, 1),
+        down_for: (80 * MS, 400 * MS),
+        min_members: 3,
+        max_members: 5,
+        change_hold: 50 * MS,
+        retire_stateless: true,
+        ..ClusterPlan::default()
+    };
+    let seeds = soak_seeds(238_000, 12);
+    let spares = [3, 4, 5, 6];
+    let counts = each(seeds, |seed| {
+        let mut world = ClusterWorld::served(chaos_cfg(seed, 3, &spares, false));
+        world.drive(&plan);
+        world
+            .settle(SETTLE)
+            .unwrap_or_else(|v| panic!("seed {seed}: group did not settle: {v}"));
+        world.answer_all();
+        world
+            .settle(SETTLE)
+            .unwrap_or_else(|v| panic!("seed {seed}: group did not settle after answer_all: {v}"));
+        let report = held(world.check());
+        (
+            world.non_omniscient_learner_drops(),
+            report.partitions_dropped,
+        )
+    });
+    if one_seed() {
+        return;
+    }
+    let non_omniscient: u64 = counts.iter().map(|c| c.0).sum();
+    let dropped: u64 = counts.iter().map(|c| c.1).sum();
+    assert!(
+        non_omniscient > 0,
+        "expected product learner-drop rule to drop learners while a backup was down (dropped={dropped})"
+    );
+}
+
+#[test]
+fn learner_drop_weak_quorum_resurrects_marked_entry_while_majority_is_safe() {
+    for &weak in &[true, false] {
+        let seed = 238_573;
+        let mut cfg = calm_served_cfg(seed, 3, &[3], false);
+        cfg.disk_latency = (100_000, 200_000);
+        let mut world = ClusterWorld::served(cfg);
+        world.set_weak_learner_drop_quorum(weak);
+        deposit(&mut world, b"d573", 1, 10, 5_000 * MS);
+        world.settle(SETTLE).expect("initial settle");
+
+        let rec0 = world.active_record().expect("rec0").clone();
+        let s3 = world.next_stint();
+        assert_eq!(world.join_learner(3, s3, rec0), Ok(JoinDecision::Fresh));
+        for _ in 0..200 {
+            world.advance(MS);
+        }
+        let p0 = world
+            .primary_node()
+            .expect("primary p0 after learner catch-up");
+        let backups: Vec<u16> = [0u16, 1, 2].into_iter().filter(|&n| n != p0).collect();
+        let (b1, b2) = (backups[0], backups[1]);
+        let p0_slot = world.slot(p0).expect("p0 slot");
+        let b1_slot = world.slot(b1).expect("b1 slot");
+        let b2_slot = world.slot(b2).expect("b2 slot");
+
+        // Cut outbound links from p0 to both backups (leaving inbound
+        // heartbeats intact so p0 stays primary and passes clause-2
+        // reachability) so p0 durably writes the marked Add(3) entry only to
+        // its own log without replicating it to either backup.
+        world.cut_nodes(p0, b1, true);
+        world.cut_nodes(p0, b2, true);
+        let add3 = MemberChange::Add(ClusterConfig::member_for(3, s3));
+        let prop = world.propose_change(p0, add3, 50 * MS);
+        let mut p0_has_open = false;
+        for _ in 0..200 {
+            world.advance(MS);
+            if world
+                .members_info(p0)
+                .is_some_and(|info| info.open_entry.is_some())
+            {
+                p0_has_open = true;
+                break;
+            }
+        }
+        assert!(
+            p0_has_open,
+            "weak={weak}: expected p0 ({p0}) to open marked entry naming learner 3 (prop={prop:?}, info={:?})",
+            world.members_info(p0)
+        );
+        let v1 = world.replica_by_id(p0).expect("p0").view();
+
+        // Crash p0 so it keeps the uncommitted marked entry from v1 on disk, and
+        // keep it isolated while b1/b2 elect v2 without seeing p0's marked entry.
+        world.crash(p0_slot);
+        world.cut_nodes(b1, p0, true);
+        world.cut_nodes(b2, p0, true);
+
+        // Wait until b1 or b2 is elected primary of a new view v2 > v1, and
+        // immediately cut it off from the other backup before the other backup
+        // makes v2 durable.
+        let (new_p, other_b, new_p_slot, other_b_slot) = {
+            let mut elected = None;
+            for _ in 0..20_000 {
+                world.advance(100_000);
+                for &(cand, other, cslot, oslot) in
+                    &[(b1, b2, b1_slot, b2_slot), (b2, b1, b2_slot, b1_slot)]
+                {
+                    if world
+                        .replica_by_id(cand)
+                        .is_some_and(|r| r.role() == Role::Primary && r.view() > v1)
+                    {
+                        elected = Some((cand, other, cslot, oslot));
+                        break;
+                    }
+                }
+                if elected.is_some() {
+                    break;
+                }
+            }
+            elected.expect("surviving backups elect v2 primary")
+        };
+        world.cut_nodes(new_p, other_b, true);
+        world.cut_nodes(other_b, new_p, true);
+
+        let v2 = world.replica_by_id(new_p).expect("new_p").view();
+        assert!(v2 > v1);
+        let mut new_p_durable = false;
+        for _ in 0..5_000 {
+            world.advance(100_000);
+            if world
+                .members_info(new_p)
+                .is_some_and(|info| !info.settling && info.durable_log_view == Some(v2))
+            {
+                new_p_durable = true;
+                break;
+            }
+        }
+        assert!(
+            new_p_durable,
+            "weak={weak}: expected new primary {new_p} to durably anchor view {v2}"
+        );
+        assert_ne!(
+            world
+                .members_info(other_b)
+                .and_then(|info| info.durable_log_view),
+            Some(v2),
+            "weak={weak}: other backup {other_b} must not have anchored view {v2} yet"
+        );
+
+        let allowed = world.product_can_drop_learner(3);
+        assert_eq!(
+            allowed,
+            weak,
+            "weak={weak}: product_can_drop_learner(3) returned {allowed} (primary={:?}, new_p={:?}, new_p_info={:?}, other_b_info={:?})",
+            world.primary_node(),
+            world
+                .replica_by_id(new_p)
+                .map(|r| (r.role(), r.view(), r.epoch())),
+            world.members_info(new_p),
+            world.members_info(other_b)
+        );
+        if allowed {
+            // Simulate an operator obeying the weakened drop gate and wiping
+            // the learner's partition directory.
+            let slot3 = world.slot(3).expect("learner 3 slot");
+            world.lose_disk(slot3);
+        }
+
+        // Crash the new primary before `other_b` anchors v2, bring p0 back, and
+        // heal `p0 <-> other_b` so p0 resurrects the old marked entry naming 3.
+        world.crash(new_p_slot);
+        world.restart(p0_slot);
+        world.cut_nodes(p0, other_b, false);
+        world.cut_nodes(other_b, p0, false);
+
+        let mut resurrected = false;
+        for _ in 0..2_000 {
+            world.advance(MS);
+            if [p0, other_b].into_iter().any(|node| {
+                world
+                    .replica_by_id(node)
+                    .is_some_and(|r| r.role() == Role::Primary && r.view() > v2)
+                    && world
+                        .members_info(node)
+                        .is_some_and(|info| info.open_entry.is_some())
+            }) {
+                resurrected = true;
+                break;
+            }
+        }
+        assert!(
+            resurrected || !weak,
+            "weak={weak}: expected v3 primary to resurrect v1 marked entry (p0={:?}, other_b={:?}, p0_info={:?}, other_b_info={:?})",
+            world
+                .replica_by_id(p0)
+                .map(|r| (r.role(), r.view(), r.head(), r.commit())),
+            world
+                .replica_by_id(other_b)
+                .map(|r| (r.role(), r.view(), r.head(), r.commit())),
+            world.members_info(p0).map(|i| (
+                i.durable_log_view,
+                i.open_entry.is_some(),
+                i.settling
+            )),
+            world.members_info(other_b).map(|i| (
+                i.durable_log_view,
+                i.open_entry.is_some(),
+                i.settling
+            ))
+        );
+
+        // Heal links and restart the crashed v2 primary.
+        world.heal_links();
+        if world.is_down(new_p_slot) {
+            world.restart(new_p_slot);
+        }
+        let _ = other_b_slot;
+
+        if weak {
+            // With learner 3 dropped and wiped, the resurrected marked entry
+            // prevents the group from committing or settling cleanly.
+            let settled = world.settle(3_000 * MS);
+            let check = world.check();
+            assert!(
+                settled.is_err() || check.is_err(),
+                "weak=true: expected dropped learner resurrection to fail settle or check"
+            );
+        } else {
+            // D573 majority blocked dropping learner 3, so it stays intact and
+            // completes epoch 1 cleanly with zero rule violations.
+            let settled = world.settle(SETTLE);
+            assert!(settled.is_ok(), "weak=false: failed to settle: {settled:?}");
+            world.answer_all();
+            let _ = world.settle(SETTLE);
+            held(world.check());
+        }
+    }
+}

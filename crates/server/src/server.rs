@@ -981,6 +981,12 @@ impl<'r, A: App> ServerBuilder<'r, A> {
 
     /// Adds an HTTP binding. Bindings are asked in the order they were added,
     /// after `/healthz` and before the plain binding.
+    ///
+    /// Bindings that accept request bodies arriving in pieces should implement
+    /// [`HttpBinding::head_caller`](zr_http::HttpBinding::head_caller) so the
+    /// gateway authenticates and authorizes the caller from the head before
+    /// buffering the body or sending `100 Continue`; custom bindings inherit
+    /// the default `None`.
     pub fn binding(mut self, binding: Arc<dyn HttpBinding>) -> Self {
         self.bindings.push(binding);
         self
@@ -2195,6 +2201,24 @@ impl Server {
     /// [`ServerConfig::memory_budget`].
     pub fn memory_held(&self) -> usize {
         self.shared.budget.used()
+    }
+
+    /// Bytes currently held across all edge and partition-resident TCP
+    /// transport links (last published by each thread).
+    pub fn link_bytes(&self) -> usize {
+        let edges: usize = self
+            .shared
+            .edge_stats
+            .iter()
+            .map(|block| block.link_bytes() as usize)
+            .sum();
+        let residents: usize = self
+            .shared
+            .resident_stats
+            .iter()
+            .map(|block| block.link_bytes() as usize)
+            .sum();
+        edges.saturating_add(residents)
     }
 
     /// What the connections were refused so far for want of memory: how

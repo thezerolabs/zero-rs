@@ -34,7 +34,11 @@ use zr_core::placement::{
 use zr_core::{PartitionRule, Partitioner, PlacementKeyError};
 
 use crate::node::addresses;
-use crate::{Args, ClientShare, KeyBuf, Load, ROUTING_SEED, Report, on_their_way_at_most};
+use crate::{
+    Args, ClientShare, GateGuard, KeyBuf, Load, OPEN_LOOP_GRACE, OPEN_LOOP_MAX_QUEUED,
+    OPEN_LOOP_WRITE_TIMEOUT, PhaseGate, ROUTING_SEED, Report, due_after, is_would_block_or_timeout,
+    on_their_way_at_most, scheduled_count,
+};
 
 /// How long the driver waits before it asks again which node is the
 /// primary of a partition.
@@ -54,7 +58,7 @@ const MAX_CALLER_CONNS: usize = 256;
 /// The options that say what load the cases have: those of `cluster`, with
 /// its defaults.
 pub const CASE_OPTIONS: &[&str] = &[
-    "threads", "depth", "seconds", "duration", "keys", "payload", "idem",
+    "threads", "depth", "seconds", "duration", "keys", "payload", "idem", "rate",
 ];
 
 /// The load of the cases of `cluster`, wherever their callers run: the
@@ -70,6 +74,10 @@ pub struct Cases {
     pub duration: Duration,
     /// `--keys`, `--payload` and `--idem`: what each command is.
     pub load: Load,
+    /// `--rate`: commands per second for open-loop runs.
+    pub rate: u64,
+    /// Whether `--rate` was explicitly passed on the command line.
+    pub rate_given: bool,
 }
 
 impl Cases {
@@ -94,7 +102,16 @@ impl Cases {
                 payload: args.num("payload", 0),
                 idem: args.switch("idem", false),
             },
+            rate: args.num("rate", 100_000),
+            rate_given: args.get("rate").is_some(),
         }
+    }
+
+    /// The `--rate` value when explicitly passed on the command line and
+    /// greater than zero, selecting open-loop mode. Returns `None` when
+    /// omitted or `--rate 0`.
+    pub fn given_rate(&self) -> Option<u64> {
+        (self.rate_given && self.rate > 0).then_some(self.rate)
     }
 }
 
@@ -638,6 +655,8 @@ struct Lines {
     conns: HashMap<SocketAddr, ConnSlot>,
     /// How many replies a connection may hold for the caller.
     depth: usize,
+    /// Optional non-blocking write timeout applied to newly opened connections.
+    write_timeout: Option<Duration>,
 }
 
 impl Lines {
@@ -645,13 +664,55 @@ impl Lines {
         Lines {
             conns: HashMap::new(),
             depth,
+            write_timeout: None,
+        }
+    }
+
+    fn new_open_loop() -> Lines {
+        Lines {
+            conns: HashMap::new(),
+            depth: OPEN_LOOP_MAX_QUEUED,
+            write_timeout: Some(OPEN_LOOP_WRITE_TIMEOUT),
+        }
+    }
+
+    fn connect(&mut self, addr: SocketAddr) -> io::Result<()> {
+        let mut made = Client::connect_timeout(&addr, CONNECT)?;
+        made.set_read_timeout(Some(REPLY_PATIENCE))?;
+        if let Some(wt) = self.write_timeout {
+            made.set_write_timeout(Some(wt))?;
+        }
+        let max_queued = if self.write_timeout.is_some() {
+            self.depth.max(OPEN_LOOP_MAX_QUEUED)
+        } else {
+            self.depth.max(1) + 1024
+        };
+        made.set_max_queued(max_queued);
+        // What is queued goes out in one write when the caller next flushes
+        // or waits for a reply.
+        made.set_autoflush(false);
+        self.conns.insert(
+            addr,
+            ConnSlot {
+                client: made,
+                early: HashMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn warm(&mut self, addrs: impl IntoIterator<Item = SocketAddr>) {
+        for addr in addrs {
+            if !self.conns.contains_key(&addr) && self.conns.len() < MAX_CALLER_CONNS {
+                let _ = self.connect(addr);
+            }
         }
     }
 
     /// Queues `message` for `addr`, on a connection that is made if the
     /// caller has none to that address. Evicts an idle connection when at
-    /// [`MAX_CALLER_CONNS`]. It goes out when the caller next waits for a
-    /// reply.
+    /// [`MAX_CALLER_CONNS`]. It goes out when the caller next flushes or waits
+    /// for a reply.
     fn send(
         &mut self,
         addr: SocketAddr,
@@ -673,25 +734,29 @@ impl Lines {
                     return Err(io::Error::other("caller connection table full"));
                 }
             }
-            let mut made = Client::connect_timeout(&addr, CONNECT)?;
-            made.set_read_timeout(Some(REPLY_PATIENCE))?;
-            made.set_max_queued(self.depth.max(1) + 1024);
-            // What is queued goes out in one write when the caller next
-            // waits for a reply.
-            made.set_autoflush(false);
-            self.conns.insert(
-                addr,
-                ConnSlot {
-                    client: made,
-                    early: HashMap::new(),
-                },
-            );
+            self.connect(addr)?;
         }
         self.conns
             .get_mut(&addr)
             .ok_or(io::ErrorKind::NotConnected)?
             .client
             .send(message)
+    }
+
+    /// Non-blockingly flushes every connection with unsent bytes, returning any
+    /// addresses that failed fatally (ignoring `WouldBlock` and `TimedOut`).
+    fn flush_all(&mut self) -> Vec<SocketAddr> {
+        let mut dead = Vec::new();
+        for (&addr, slot) in &mut self.conns {
+            if slot.client.unsent() > 0 {
+                match slot.client.flush() {
+                    Ok(()) => {}
+                    Err(e) if is_would_block_or_timeout(&e) => {}
+                    Err(_) => dead.push(addr),
+                }
+            }
+        }
+        dead
     }
 
     /// The reply of `addr` to `request`, which is waited for unless it has
@@ -938,6 +1003,363 @@ pub fn drive_loop(
     report
 }
 
+/// Sends `rate` commands of `load` a second across `senders` threads against a
+/// [`RemoteGroup`] for `duration`, pre-warming each caller's `Lines`,
+/// timing every reply from its scheduled due instant, and updating routes on
+/// `NotLeader` refusals.
+pub fn drive_open_loop(
+    group: &RemoteGroup,
+    rate: u64,
+    load: &Load,
+    duration: Duration,
+    senders: usize,
+) -> Report {
+    let load = *load;
+    let rate = rate.max(1);
+    let senders = senders.max(1);
+    let total_scheduled = scheduled_count(duration, rate);
+    let base_routes = group
+        .routes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let base_map = group
+        .addr_to_node
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let base_tlv_seen = group.tlv_seen.load(Ordering::Acquire);
+    let mut warm_addrs: BTreeSet<SocketAddr> = group.nodes.iter().copied().collect();
+    warm_addrs.extend(base_map.keys().copied());
+    for p in 0..group.placement.partitions() {
+        if let Some(route) = base_routes.route(p) {
+            for &node in route.members() {
+                if let Some(addr_str) = base_routes.address(node)
+                    && let Ok(sock) = addr_str.parse::<SocketAddr>()
+                {
+                    warm_addrs.insert(sock);
+                }
+            }
+        }
+    }
+    let warm_addrs: Arc<[SocketAddr]> = warm_addrs.into_iter().collect();
+    let gate = PhaseGate::new(senders);
+    let mut main_guard = GateGuard::new(&gate);
+    let workers: Vec<_> = (0..senders)
+        .map(|first| {
+            let seeds = group.nodes.clone();
+            let mut routes = base_routes.clone();
+            let mut addr_to_node = base_map.clone();
+            let mut tlv_seen = base_tlv_seen;
+            let placement = group.placement;
+            let warm_addrs = Arc::clone(&warm_addrs);
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let mut guard = GateGuard::new(&gate);
+                let mut lines = Lines::new_open_loop();
+                lines.warm(warm_addrs.iter().copied());
+                let mut latency = Histogram::new();
+                let mut refused_latency = Histogram::new();
+                let (mut ops, mut failed) = (0u64, 0u64);
+                let mut refused: BTreeMap<String, u64> = BTreeMap::new();
+                let Some(started) = gate.worker_ready() else {
+                    guard.disarm();
+                    return (0, 0, latency, refused_latency, refused);
+                };
+                let give_up = started + duration + OPEN_LOOP_GRACE;
+                let step = senders as u64;
+                let mut next = first as u64;
+                let mut idem = load.idem_keys();
+                let partitions = placement.partitions() as usize;
+                let mut hinted_hops: Vec<Option<NodeId>> = vec![None; partitions];
+                let mut hop_counts: Vec<u32> = vec![0; partitions];
+                let mut pending: VecDeque<(
+                    Instant,
+                    u32,
+                    Option<NodeId>,
+                    SocketAddr,
+                    String,
+                    Message,
+                )> = VecDeque::new();
+                type InFlightMeta = (Instant, u32, Option<NodeId>, String);
+                type InFlightMap = HashMap<(SocketAddr, RequestId), InFlightMeta>;
+                let mut in_flight: InFlightMap = HashMap::new();
+                let mut dead_until: HashMap<SocketAddr, Instant> = HashMap::new();
+                let mut unsent = 0u64;
+                let mut unanswered = 0u64;
+
+                let drop_conn = |addr: SocketAddr,
+                                 lines: &mut Lines,
+                                 in_flight: &mut InFlightMap,
+                                 routes: &mut Routes,
+                                 hinted_hops: &mut [Option<NodeId>],
+                                 hop_counts: &mut [u32],
+                                 dead_until: &mut HashMap<SocketAddr, Instant>,
+                                 unanswered: &mut u64| {
+                    lines.conns.remove(&addr);
+                    dead_until.insert(addr, Instant::now() + Duration::from_millis(50));
+                    let lost: Vec<_> = in_flight
+                        .iter()
+                        .filter(|((a, _), _)| *a == addr)
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in lost {
+                        if let Some((_, p, node_opt, addr_str)) = in_flight.remove(&k) {
+                            let p_idx = p as usize;
+                            hinted_hops[p_idx] = None;
+                            hop_counts[p_idx] = 0;
+                            routes.failed(p, node_opt, &addr_str);
+                            *unanswered += 1;
+                        }
+                    }
+                };
+
+                loop {
+                    let now = Instant::now();
+                    while next < total_scheduled {
+                        let due = started + due_after(next, rate);
+                        if due > now {
+                            break;
+                        }
+                        let key = KeyBuf::new(next + 1, load.keys);
+                        let partition = placement.partition_of(key.as_bytes());
+                        let p_idx = partition as usize;
+                        let (node_opt, addr, addr_str) = resolve_partition_target(
+                            &routes,
+                            partition,
+                            &seeds,
+                            &mut hinted_hops[p_idx],
+                            &mut hop_counts[p_idx],
+                        );
+                        let msg = load.message(&key, &mut idem);
+                        pending.push_back((due, partition, node_opt, addr, addr_str, msg));
+                        next = next.saturating_add(step);
+                    }
+                    let mut blocked_addrs: BTreeSet<SocketAddr> = BTreeSet::new();
+                    let pending_len = pending.len();
+                    for _ in 0..pending_len {
+                        let Some((due, partition, node_opt, addr, addr_str, msg)) =
+                            pending.pop_front()
+                        else {
+                            break;
+                        };
+                        if blocked_addrs.contains(&addr) {
+                            pending.push_back((due, partition, node_opt, addr, addr_str, msg));
+                            continue;
+                        }
+                        if dead_until
+                            .get(&addr)
+                            .is_some_and(|&until| Instant::now() < until)
+                        {
+                            let p_idx = partition as usize;
+                            hinted_hops[p_idx] = None;
+                            hop_counts[p_idx] = 0;
+                            routes.failed(partition, node_opt, &addr_str);
+                            unsent += 1;
+                            continue;
+                        }
+                        match lines.send(addr, msg.clone(), |cand| {
+                            in_flight.keys().any(|(a, _)| *a == cand)
+                        }) {
+                            Ok(request) => {
+                                in_flight
+                                    .insert((addr, request), (due, partition, node_opt, addr_str));
+                            }
+                            Err(e) if is_would_block_or_timeout(&e) => {
+                                blocked_addrs.insert(addr);
+                                pending.push_back((due, partition, node_opt, addr, addr_str, msg));
+                            }
+                            Err(_) => {
+                                let p_idx = partition as usize;
+                                hinted_hops[p_idx] = None;
+                                hop_counts[p_idx] = 0;
+                                routes.failed(partition, node_opt, &addr_str);
+                                unsent += 1;
+                                drop_conn(
+                                    addr,
+                                    &mut lines,
+                                    &mut in_flight,
+                                    &mut routes,
+                                    &mut hinted_hops,
+                                    &mut hop_counts,
+                                    &mut dead_until,
+                                    &mut unanswered,
+                                );
+                            }
+                        }
+                    }
+                    for addr in lines.flush_all() {
+                        drop_conn(
+                            addr,
+                            &mut lines,
+                            &mut in_flight,
+                            &mut routes,
+                            &mut hinted_hops,
+                            &mut hop_counts,
+                            &mut dead_until,
+                            &mut unanswered,
+                        );
+                    }
+                    let addrs: Vec<SocketAddr> = lines.conns.keys().copied().collect();
+                    let mut dead_addrs = Vec::new();
+                    for addr in addrs {
+                        while let Some(slot) = lines.conns.get_mut(&addr) {
+                            let res = slot.client.try_recv();
+                            match res {
+                                Ok(Some(outbound)) => {
+                                    let Some((due, partition, node_opt, addr_str)) =
+                                        in_flight.remove(&(addr, outbound.request))
+                                    else {
+                                        continue;
+                                    };
+                                    let took = due.elapsed().as_nanos() as u64;
+                                    let p_idx = partition as usize;
+                                    let verified_node =
+                                        node_opt.or_else(|| addr_to_node.get(&addr).copied());
+                                    let why = match &outbound.reply {
+                                        Reply::Accepted { .. } => {
+                                            latency.record(took);
+                                            ops += 1;
+                                            routes.answered(partition, verified_node, &addr_str);
+                                            hinted_hops[p_idx] = None;
+                                            hop_counts[p_idx] = 0;
+                                            continue;
+                                        }
+                                        Reply::Rejected { .. } => "Rejected".to_string(),
+                                        Reply::Refused(refusal) => {
+                                            if refusal.code == RefusalCode::NotLeader {
+                                                let hop = apply_not_leader(
+                                                    &mut routes,
+                                                    &mut addr_to_node,
+                                                    &mut tlv_seen,
+                                                    &seeds,
+                                                    partition,
+                                                    verified_node,
+                                                    addr,
+                                                    &addr_str,
+                                                    refusal,
+                                                );
+                                                if hop.is_some() && hop_counts[p_idx] < MAX_HOPS {
+                                                    hinted_hops[p_idx] = hop;
+                                                } else {
+                                                    hinted_hops[p_idx] = None;
+                                                    hop_counts[p_idx] = 0;
+                                                }
+                                            }
+                                            format!("{:?}", refusal.code)
+                                        }
+                                        _ => "Other".to_string(),
+                                    };
+                                    refused_latency.record(took);
+                                    failed += 1;
+                                    *refused.entry(why).or_default() += 1;
+                                }
+                                Ok(None) => break,
+                                Err(e) if is_would_block_or_timeout(&e) => break,
+                                Err(_) => {
+                                    dead_addrs.push(addr);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for addr in dead_addrs {
+                        drop_conn(
+                            addr,
+                            &mut lines,
+                            &mut in_flight,
+                            &mut routes,
+                            &mut hinted_hops,
+                            &mut hop_counts,
+                            &mut dead_until,
+                            &mut unanswered,
+                        );
+                    }
+                    if (next >= total_scheduled && pending.is_empty() && in_flight.is_empty())
+                        || Instant::now() >= give_up
+                    {
+                        break;
+                    }
+                    if in_flight.is_empty() && pending.is_empty() && next < total_scheduled {
+                        let next_due = started + due_after(next, rate);
+                        let wait = next_due.saturating_duration_since(Instant::now());
+                        if wait > Duration::from_micros(200) {
+                            std::thread::sleep((wait / 2).min(Duration::from_millis(1)));
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+                let unissued = if next < total_scheduled {
+                    (total_scheduled - next).div_ceil(step)
+                } else {
+                    0
+                };
+                unsent += pending.len() as u64 + unissued;
+                unanswered += in_flight.len() as u64;
+                if unsent > 0 {
+                    failed += unsent;
+                    *refused.entry("unsent".to_string()).or_default() += unsent;
+                }
+                if unanswered > 0 {
+                    failed += unanswered;
+                    *refused.entry("unanswered".to_string()).or_default() += unanswered;
+                }
+                gate.worker_done();
+                guard.disarm();
+                (ops, failed, latency, refused_latency, refused)
+            })
+        })
+        .collect();
+    if !gate.wait_all_ready() {
+        main_guard.disarm();
+        for worker in workers {
+            let _ = worker.join().expect("a benchmark thread panicked");
+        }
+        panic!("a drive open-loop thread exited before becoming ready");
+    }
+    let started = gate.release_start();
+    if !gate.wait_all_done() {
+        main_guard.disarm();
+        for worker in workers {
+            let _ = worker.join().expect("a benchmark thread panicked");
+        }
+        panic!("a drive open-loop thread exited before completing the run");
+    }
+    let elapsed = started.elapsed();
+    gate.release_finish();
+    main_guard.disarm();
+
+    let mut report = Report {
+        name: format!(
+            "cluster open loop: a group of {} in separate processes, callers over the native \
+             protocol, {rate}/s from {senders} threads, {load}",
+            group.discovered_nodes().max(group.nodes.len())
+        ),
+        ops: 0,
+        failed: 0,
+        refused: BTreeMap::new(),
+        elapsed,
+        latency: Histogram::new(),
+        refused_latency: Histogram::new(),
+        at_most: None,
+    };
+    for worker in workers {
+        let (ops, failed, latency, refused_latency, refused) =
+            worker.join().expect("a benchmark thread panicked");
+        report.ops += ops;
+        report.failed += failed;
+        report.latency.merge(&latency);
+        report.refused_latency.merge(&refused_latency);
+        for (why, n) in refused {
+            *report.refused.entry(why).or_default() += n;
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,6 +1377,8 @@ mod tests {
                 depth: 64,
                 duration: Duration::from_secs(5),
                 load: Load::deposits(10_000),
+                rate: 100_000,
+                rate_given: false,
             }
         );
         let cases = Cases::from_args(&args(&[
@@ -974,6 +1398,7 @@ mod tests {
         ]));
         assert_eq!((cases.threads, cases.depth), (16, 1024));
         assert_eq!(cases.duration, Duration::from_millis(500));
+        assert_eq!(cases.given_rate(), None);
         assert_eq!(
             cases.load,
             Load {
@@ -982,6 +1407,10 @@ mod tests {
                 idem: true
             }
         );
+        let open = Cases::from_args(&args(&["drive", "--rate", "4000"]));
+        assert_eq!(open.given_rate(), Some(4000));
+        let zero = Cases::from_args(&args(&["drive", "--rate", "0"]));
+        assert_eq!(zero.given_rate(), None);
     }
 
     #[test]

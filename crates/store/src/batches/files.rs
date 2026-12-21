@@ -102,6 +102,38 @@ pub(crate) fn classify_frame(first: u64, bytes: &[u8]) -> (Option<BatchHeader>, 
     }
 }
 
+/// Probes the persist record sector (`0..SECTOR`) and frame header
+/// (`BATCH_AT..BATCH_AT + BATCH_HEADER`) of an unreadable `.frame` file to
+/// recover its header and control mark whenever either range stays readable.
+pub(crate) fn probe_unreadable_frame(
+    dir: &dyn Dir,
+    first: u64,
+    name: &str,
+) -> (Option<BatchHeader>, BatchMark) {
+    let Ok(file) = dir.open(name) else {
+        return (None, BatchMark::Plain);
+    };
+    let mut sector = [0u8; SECTOR];
+    if matches!(crate::util::read_full(&*file, 0, &mut sector), Ok(true)) {
+        if sector == SPARE_MARK {
+            return (None, BatchMark::Plain);
+        }
+        if let Record::Whole(h, rm) = record_of(&sector, first) {
+            return (Some(h), rm);
+        }
+    }
+    let mut frame_hdr = [0u8; BATCH_HEADER];
+    if matches!(
+        crate::util::read_full(&*file, BATCH_AT, &mut frame_hdr),
+        Ok(true)
+    ) && let Ok((h, m)) = decode_replica_batch_header_mark(&frame_hdr)
+        && h.first.0 == first
+    {
+        return (Some(h), m);
+    }
+    (None, BatchMark::Plain)
+}
+
 /// Creates `<first:020>.part`, sets its length to `512 + frame.len()`, and
 /// writes `sector` at offset 0 and `frame` at [`BATCH_AT`].
 pub(crate) fn write_part(
@@ -354,12 +386,14 @@ impl BatchFiles {
         // last batch.
         let mut non_empty = Vec::with_capacity(names.len());
         for (first, name) in names {
-            let len = log.open(&name)?.len()?;
-            if len == 0 {
-                log.remove(&name)?;
-                stats.empty += 1;
-            } else {
-                non_empty.push((first, name));
+            match log.open(&name).and_then(|file| file.len()) {
+                Ok(0) => {
+                    log.remove(&name)?;
+                    stats.empty += 1;
+                }
+                Ok(_) => non_empty.push((first, name)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => non_empty.push((first, name)),
             }
         }
         // Read the doubt mark once right after removing empty files and before
@@ -373,22 +407,33 @@ impl BatchFiles {
         let mut inc_bodies: BTreeMap<u64, Option<IncarnationBody>> = BTreeMap::new();
         let mut present = BTreeSet::new();
         let mut longest = 0u64;
-        let mut last_bytes: Option<Vec<u8>> = None;
+        let mut last_bytes: Option<Option<Vec<u8>>> = None;
         let total = non_empty.len();
         for (i, (first, name)) in non_empty.into_iter().enumerate() {
-            let file = log.open(&name)?;
-            let bytes = read_all(&*file)?;
-            drop(file);
-            if bytes.is_empty() {
-                log.remove(&name)?;
-                stats.empty += 1;
-                continue;
-            }
-            longest = longest.max(bytes.len() as u64);
-            let (header, intact, mark) = classify_frame(first, &bytes);
+            let read = log.open(&name).and_then(|file| read_all(&*file));
+            let (bytes_opt, header, intact, mark) = match read {
+                Ok(bytes) if bytes.is_empty() => {
+                    log.remove(&name)?;
+                    stats.empty += 1;
+                    continue;
+                }
+                Ok(bytes) => {
+                    longest = longest.max(bytes.len() as u64);
+                    let (header, intact, mark) = classify_frame(first, &bytes);
+                    (Some(bytes), header, intact, mark)
+                }
+                Err(_) => {
+                    let (header, mark) = probe_unreadable_frame(log, first, &name);
+                    (None, header, false, mark)
+                }
+            };
             if mark.is_incarnation() {
                 let body = intact
-                    .then(|| bytes.get(BATCH_AT as usize..))
+                    .then(|| {
+                        bytes_opt
+                            .as_deref()
+                            .and_then(|b| b.get(BATCH_AT as usize..))
+                    })
                     .flatten()
                     .and_then(|frame| parse_incarnation_batch_body(frame).ok())
                     .map(|(_, _, body)| body);
@@ -403,7 +448,7 @@ impl BatchFiles {
             });
             marks.push(mark);
             if i + 1 == total {
-                last_bytes = Some(bytes);
+                last_bytes = Some(bytes_opt);
             }
         }
         // Drop entries naming no `.frame` read in this start.
@@ -422,23 +467,47 @@ impl BatchFiles {
                 continue;
             }
             let name = batch_file(entry.first);
-            let bytes = read_all(&*log.open(&name)?)?;
-            let (header, intact, mark) = classify_frame(entry.first, &bytes);
-            entry.header = header;
-            entry.intact = intact;
-            entry.marked = mark.is_group();
-            *entry_mark = mark;
-            if mark.is_incarnation() {
-                let body = intact
-                    .then(|| bytes.get(BATCH_AT as usize..))
-                    .flatten()
-                    .and_then(|frame| parse_incarnation_batch_body(frame).ok())
-                    .map(|(_, _, body)| body);
-                inc_bodies.insert(entry.first, body);
-            } else {
-                inc_bodies.remove(&entry.first);
-            }
-            match copy_into_part(log, entry.first, entry.header.as_ref(), *entry_mark, &bytes) {
+            let bytes_opt = match log.open(&name).and_then(|file| read_all(&*file)) {
+                Ok(bytes) => {
+                    let (header, intact, mark) = classify_frame(entry.first, &bytes);
+                    entry.header = header;
+                    entry.intact = intact;
+                    entry.marked = mark.is_group();
+                    *entry_mark = mark;
+                    if mark.is_incarnation() {
+                        let body = intact
+                            .then(|| bytes.get(BATCH_AT as usize..))
+                            .flatten()
+                            .and_then(|frame| parse_incarnation_batch_body(frame).ok())
+                            .map(|(_, _, body)| body);
+                        inc_bodies.insert(entry.first, body);
+                    } else {
+                        inc_bodies.remove(&entry.first);
+                    }
+                    Some(bytes)
+                }
+                Err(_) => {
+                    let (header, mark) = probe_unreadable_frame(log, entry.first, &name);
+                    entry.header = header;
+                    entry.intact = false;
+                    entry.marked = mark.is_group();
+                    *entry_mark = mark;
+                    if mark.is_incarnation() {
+                        inc_bodies.insert(entry.first, None);
+                    } else {
+                        inc_bodies.remove(&entry.first);
+                    }
+                    None
+                }
+            };
+            let copy_bytes = bytes_opt.as_deref().unwrap_or(&[]);
+            match copy_into_part(
+                log,
+                entry.first,
+                entry.header.as_ref(),
+                *entry_mark,
+                copy_bytes,
+            ) {
                 Ok(copied_len) => {
                     log.rename(&part_file(entry.first), &name)?;
                     longest = longest.max(copied_len);
@@ -452,14 +521,25 @@ impl BatchFiles {
                 Err(e) => return Err(e),
             }
         }
-        if let (Some(last), Some(&last_mark)) = (entries.last_mut(), marks.last()) {
+        if let (Some(last), Some(last_mark)) = (entries.last_mut(), marks.last_mut()) {
             let name = batch_file(last.first);
             let last_marked = remaining.contains(&last.first);
-            let bytes = match last_bytes {
-                Some(bytes) => bytes,
-                None => read_all(&*log.open(&name)?)?,
+            let bytes_opt = match last_bytes {
+                Some(cached) => cached,
+                None => match log.open(&name).and_then(|file| read_all(&*file)) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => {
+                        let (header, mark) = probe_unreadable_frame(log, last.first, &name);
+                        last.header = header;
+                        last.intact = false;
+                        last.marked = mark.is_group();
+                        *last_mark = mark;
+                        None
+                    }
+                },
             };
-            match copy_into_spare(log, last.header.as_ref(), last_mark, &bytes) {
+            let copy_bytes = bytes_opt.as_deref().unwrap_or(&[]);
+            match copy_into_spare(log, last.header.as_ref(), *last_mark, copy_bytes) {
                 Ok((had, copied_len)) => {
                     log.rename(SPARE, &name)?;
                     longest = longest.max(copied_len);
@@ -542,9 +622,25 @@ impl BatchFiles {
             let file = match self.dir.open(&name) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
+                Err(_) => {
+                    let (_, mark) = probe_unreadable_frame(&*self.dir, first, &name);
+                    if mark.is_incarnation() {
+                        out.push(FoundIncarnation { first, body: None });
+                    }
+                    continue;
+                }
             };
-            let bytes = read_all(&*file)?;
+            let bytes = match read_all(&*file) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    drop(file);
+                    let (_, mark) = probe_unreadable_frame(&*self.dir, first, &name);
+                    if mark.is_incarnation() {
+                        out.push(FoundIncarnation { first, body: None });
+                    }
+                    continue;
+                }
+            };
             if bytes.is_empty() {
                 continue;
             }
@@ -841,13 +937,15 @@ impl BatchFiles {
             FileJob::Read { first } => {
                 stats.read += 1;
                 let bytes = match self.dir.open(&batch_file(*first)) {
-                    Ok(file) => {
-                        let bytes = read_all(&*file)?;
-                        let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
-                        Some(Bytes::copy_from_slice(frame))
-                    }
+                    Ok(file) => match read_all(&*file) {
+                        Ok(bytes) => {
+                            let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
+                            Some(Bytes::copy_from_slice(frame))
+                        }
+                        Err(_) => Some(Bytes::new()),
+                    },
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e),
+                    Err(_) => Some(Bytes::new()),
                 };
                 Ok(Some(DiskDone::Read(bytes)))
             }

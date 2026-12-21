@@ -2890,6 +2890,94 @@ fn a_blob_that_begins_in_early_data_is_judged_by_its_head_once_the_handshake_is_
     assert!(!j.check.saw_early());
 }
 
+fn message_in_pieces(
+    request: RequestId,
+    credential: &[u8],
+    payload_len: usize,
+) -> (Vec<u8>, usize) {
+    let msg = Message::command(request, "upload", "acct-1", vec![b'm'; payload_len])
+        .with_credential(Bytes::copy_from_slice(credential));
+    let mut bytes = Vec::new();
+    frame::put_message(&mut bytes, &msg, usize::MAX).unwrap();
+    (bytes, 16 << 10)
+}
+
+#[test]
+fn the_caller_of_a_message_that_arrives_in_pieces_is_judged_before_payload_is_kept() {
+    let mut j = Judging::open();
+    let (bytes, piece) = message_in_pieces(11, b"", 256 << 10);
+    for part in bytes.chunks(piece) {
+        j.write(part);
+        assert!(j.budget.used() < 1024, "{} bytes held", j.budget.used());
+    }
+    let refused: Vec<(RequestId, RefusalCode)> = j
+        .events()
+        .into_iter()
+        .map(|event| match event {
+            ClientEvent::Outbound(Outbound {
+                request,
+                reply: Reply::Refused(refusal),
+                ..
+            }) => (request, refusal.code),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(refused, vec![(11, RefusalCode::Unauthorized)]);
+    assert_eq!(j.carrier.in_flight(), 0);
+    assert_eq!(j.budget.used(), 0);
+    // Stream stays aligned for subsequent frames.
+    j.write(&ping_frame(b"aligned"));
+    assert_eq!(j.events(), vec![pong(b"aligned")]);
+    j.write(&message_frame(
+        &Message::command(12, "set", "k", "v").with_credential("alice"),
+    ));
+    assert_eq!(j.events(), vec![]);
+    assert_eq!(j.carrier.in_flight(), 1);
+}
+
+#[test]
+fn the_caller_of_a_message_that_arrives_in_pieces_is_judged_once() {
+    let mut j = Judging::open();
+    let (bytes, piece) = message_in_pieces(13, b"alice", 256 << 10);
+    let mut parts = bytes.chunks(piece);
+    j.write(parts.next().unwrap());
+    assert!(j.budget.used() >= piece - 64);
+    for part in parts {
+        j.write(part);
+    }
+    assert_eq!(j.events(), vec![]);
+    assert_eq!(j.carrier.in_flight(), 1);
+    assert_eq!(j.budget.used(), 0);
+    assert_eq!(j.check.count(), 1);
+}
+
+#[test]
+fn a_refused_partial_message_colliding_with_a_subscription_id_ends_the_subscription() {
+    let mut j = Judging::open();
+    let sub = Message::subscribe(5, "topic-a").with_credential("alice");
+    j.write(&message_frame(&sub));
+    assert_eq!(j.carrier.subscriptions(), 1);
+    let (bytes, piece) = message_in_pieces(5, b"", 128 << 10);
+    for part in bytes.chunks(piece) {
+        j.write(part);
+        assert!(j.budget.used() < 1024, "{} bytes held", j.budget.used());
+    }
+    let refused: Vec<(RequestId, RefusalCode)> = j
+        .events()
+        .into_iter()
+        .map(|event| match event {
+            ClientEvent::Outbound(Outbound {
+                request,
+                reply: Reply::Refused(refusal),
+                ..
+            }) => (request, refusal.code),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(refused, vec![(5, RefusalCode::BadMessage)]);
+    assert_eq!(j.carrier.subscriptions(), 0);
+}
+
 #[test]
 fn a_batch_on_its_way_and_the_replies_gathered_for_it_are_charged_to_the_budget() {
     let budget = Budget::new(1 << 20);

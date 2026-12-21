@@ -185,51 +185,91 @@ impl<H: HttpHandler> H2Carrier<H> {
                     self.dispatch(id, request, Charge::new(), gateway);
                     return;
                 }
-                // A client that waits to be told the body is wanted is told
-                // so only once the handler has said that the body may be
-                // kept.
+                // Defer head-caller judgment, budget charging, and `100 Continue`
+                // until either a non-final DATA frame arrives or reading stops
+                // for this turn, so a single-turn POST whose DATA(END_STREAM)
+                // arrives with HEADERS is judged once at dispatch.
                 let continues = expect_continue && limit > 0;
-                if continues
-                    && let Some(response) =
-                        self.handler.holding_body(u64::from(id), &request, gateway)
-                {
-                    self.open_stream(id, stream);
-                    self.answer_at_once(id, response, gateway);
-                    return;
-                }
                 stream.incoming = Some(Box::new(Incoming {
                     request,
                     body: BytesMut::new(),
                     limit,
                     expected: content_length,
                     received: 0,
-                    judged: continues,
+                    judged: false,
+                    expect_continue: continues,
                 }));
-                // The head is kept until the body has arrived, and it has to
-                // fit in the server's budget as the body does, as input,
-                // which leaves the budget's reserve free. A request that
-                // finds no room is answered 503, as one whose body finds
-                // none is.
-                let holds = stream.holds();
-                if !stream.charge.hold_input(gateway.budget(), holds) {
-                    self.open_stream(id, stream);
-                    self.reject_for_now(id, gateway);
-                    return;
-                }
-                if continues {
-                    // The client waits to be told that the body is wanted,
-                    // and it is told only where a body is taken: where none
-                    // is, any it sends is answered without being asked for.
-                    stream.head = Some(PendingHead {
-                        fields: vec![(Bytes::from_static(b":status"), Bytes::from_static(b"100"))],
-                        interim: true,
-                    });
-                }
                 self.open_stream(id, stream);
-                self.wake(id);
+                self.unjudged.push(id);
                 self.progress(id);
             }
         }
+    }
+
+    /// Judges streams that arrived with `!end_stream` and received no
+    /// `DATA(END_STREAM)` before reading paused, charging head bytes and
+    /// queueing `100 Continue` only after `holding_body` lets them through.
+    /// Returns `true` if any response or interim `100 Continue` was queued.
+    pub(super) fn settle_unjudged(&mut self, gateway: &mut dyn Dispatch) -> bool {
+        if self.unjudged.is_empty() {
+            return false;
+        }
+        let mut unjudged = std::mem::take(&mut self.unjudged);
+        let mut queued = false;
+        for id in unjudged.drain(..) {
+            let Some(stream) = self.streams.get_mut(&id) else {
+                continue;
+            };
+            if stream.recv != Recv::Body {
+                continue;
+            }
+            let Some(incoming) = stream.incoming.as_mut() else {
+                continue;
+            };
+            if incoming.judged {
+                continue;
+            }
+            incoming.judged = true;
+            if let Some(response) =
+                self.handler
+                    .holding_body(u64::from(id), &incoming.request, gateway)
+            {
+                self.answer_at_once(id, response, gateway);
+                queued = true;
+                continue;
+            }
+            let Some(stream) = self.streams.get_mut(&id) else {
+                continue;
+            };
+            if stream.recv != Recv::Body {
+                continue;
+            }
+            let holds = stream.holds();
+            if !stream.charge.hold_input(gateway.budget(), holds) {
+                self.reject_for_now(id, gateway);
+                queued = true;
+                continue;
+            }
+            let send_continue = stream
+                .incoming
+                .as_ref()
+                .is_some_and(|incoming| incoming.expect_continue && incoming.received == 0);
+            if send_continue {
+                if let Some(incoming) = stream.incoming.as_mut() {
+                    incoming.expect_continue = false;
+                }
+                stream.head = Some(PendingHead {
+                    fields: vec![(Bytes::from_static(b":status"), Bytes::from_static(b"100"))],
+                    interim: true,
+                });
+                self.wake(id);
+                queued = true;
+            }
+        }
+        if unjudged.capacity() <= 64 {
+            self.unjudged = unjudged;
+        }
+        queued
     }
 
     /// A header block that ends a request: its trailer section. The fields
@@ -330,6 +370,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                     // the handler is asked first whether it may be. One it
                     // turns down is answered, and none of it is kept.
                     incoming.judged = true;
+                    incoming.expect_continue = false;
                     if let Some(response) =
                         self.handler
                             .holding_body(u64::from(id), &incoming.request, gateway)
@@ -341,22 +382,24 @@ impl<H: HttpHandler> H2Carrier<H> {
                 let Some(stream) = self.streams.get_mut(&id) else {
                     return;
                 };
-                let Some(incoming) = stream.incoming.as_mut() else {
-                    return;
-                };
-                incoming.received = received;
-                incoming.body.extend_from_slice(data);
                 if !end_stream {
                     // The part that has arrived is held until the rest
                     // does, and it has to fit in the server's budget as
                     // input, which leaves the budget's reserve free. It is
                     // within the budget's limit, which caps the limit on
                     // bodies, so a wait may make room for it.
-                    let holds = stream.holds();
+                    let holds = stream.holds().saturating_add(data.len());
                     if !stream.charge.hold_input(gateway.budget(), holds) {
                         self.reject_for_now(id, gateway);
                         return;
                     }
+                }
+                let Some(incoming) = stream.incoming.as_mut() else {
+                    return;
+                };
+                incoming.received = received;
+                incoming.body.extend_from_slice(data);
+                if !end_stream {
                     self.credit_stream(id, length);
                     // Only what the frame carries of the body counts: its
                     // padding buys no time.

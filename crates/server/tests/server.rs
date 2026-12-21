@@ -1,9 +1,10 @@
 //! The server end to end, over real sockets on the loopback interface.
 
+use std::any::Any;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use zero_rs_server::{
@@ -11,8 +12,12 @@ use zero_rs_server::{
 };
 use zr_blob::{BlobConfig, BlobScope, BlobSecret, MemBlobStore};
 use zr_client::{BlobRef, Client, IdemKey, Reply};
-use zr_core::{BlobStore, Refusal, RefusalCode};
-use zr_gateway::{BLOB_STORE, Check, CheckCtx, Checks, Slot, Verdict};
+use zr_core::{BlobStore, Refusal, RefusalCode, Timestamp};
+use zr_gateway::{
+    BLOB_STORE, Changed, Check, CheckCtx, Checks, ConnInfo, Message, Reply as GatewayReply, Slot,
+    Verdict,
+};
+use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_io::SimClock;
 use zr_runtime::{Outcome, Runtime};
 use zr_testkit::Ledger;
@@ -2255,8 +2260,11 @@ fn the_content_of_a_refused_mail_is_swept_after_its_expiry_and_an_accepted_mails
     runtime.shutdown();
 }
 
-/// A check that panics on a message named `boom`, after it has written down
-/// which edge it runs on, counted from one.
+/// A check change that asks the named edge to panic outside any connection.
+struct BoomChange(usize);
+
+/// A check that panics on [`BoomChange`] when running on the named edge,
+/// after it has written down which edge it runs on, counted from one.
 struct Boom(Arc<AtomicUsize>, usize);
 
 impl Check for Boom {
@@ -2264,25 +2272,24 @@ impl Check for Boom {
         "boom"
     }
 
-    fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
-        if message.name == b"boom"[..] {
-            self.0.store(self.1 + 1, Ordering::SeqCst);
-            panic!("the check cannot bear a message named boom");
-        }
+    fn check(&mut self, _: &mut Message, _: &CheckCtx<'_>) -> Verdict {
         Verdict::Pass
+    }
+
+    fn change(&mut self, change: &dyn Any, _: Timestamp) -> Changed {
+        if let Some(BoomChange(target)) = change.downcast_ref::<BoomChange>()
+            && *target == self.1
+        {
+            self.0.store(self.1 + 1, Ordering::SeqCst);
+            panic!("the check cannot bear a change named boom");
+        }
+        Changed::NotMine
     }
 }
 
-/// Sends the request whose check panics, and sees that it gets no answer:
-/// the edge's thread unwinds, and its connections close with it.
-fn send_boom(addr: SocketAddr) {
-    let mut stream = connect(addr);
-    stream
-        .write_all(request("POST", "/c/boom?key=a", "1").as_bytes())
-        .unwrap();
-    let mut answer = Vec::new();
-    let _ = stream.read_to_end(&mut answer);
-    assert!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
+/// Triggers an edge-level panic on `edge` outside any connection.
+fn send_boom(server: &Server, edge: usize) {
+    let _ = server.change_checks(BoomChange(edge));
 }
 
 /// The server's health once it names an edge that has died, or as it is
@@ -2311,7 +2318,7 @@ fn an_edge_that_panics_is_named_in_the_servers_health() {
     assert_eq!(http(addr, "POST", "/c/deposit?key=a", "1").status, 200);
     assert!(server.health().is_ok(), "{:?}", server.health());
 
-    send_boom(addr);
+    send_boom(&server, 0);
     assert_eq!(died.load(Ordering::SeqCst), 1);
     // It was the only edge, and its listener went with it: the port takes
     // no connection any more, while the process runs on.
@@ -2329,12 +2336,12 @@ fn an_edge_that_panics_is_named_in_the_servers_health() {
     let (edge, reason) = &health.dead[0];
     assert_eq!(*edge, 0);
     assert!(
-        reason.contains("the check cannot bear a message named boom"),
+        reason.contains("the check cannot bear a change named boom"),
         "{reason}"
     );
     assert_eq!(
         reason,
-        "the edge panicked: the check cannot bear a message named boom"
+        "the edge panicked: the check cannot bear a change named boom"
     );
     // Its counts say so too, and that it holds nothing any more.
     let stats = &server.edge_stats()[0];
@@ -2363,12 +2370,12 @@ fn when_one_edge_of_two_dies_the_other_serves_on_and_names_the_dead_one() {
     assert_eq!(server.config().on_edge_failure, EdgeFailure::Report);
     assert_eq!(http(addr, "GET", "/healthz", "").status, 200);
 
-    send_boom(addr);
+    send_boom(&server, 0);
     let dead = died.load(Ordering::SeqCst) - 1;
     // Once the health names the edge, its listener is closed: no new
     // connection waits for a thread that is gone.
     let health = health_once_an_edge_is_dead(&server);
-    let reason = "the edge panicked: the check cannot bear a message named boom";
+    let reason = "the edge panicked: the check cannot bear a change named boom";
     assert_eq!(health.dead, [(dead, reason.to_string())]);
     assert!(health.udp.is_empty(), "{health:?}");
 
@@ -2434,7 +2441,7 @@ fn a_server_set_to_stop_when_an_edge_dies_stops_every_edge() {
         held == IDLE
     });
 
-    send_boom(addr);
+    send_boom(&server, 0);
     let dead = died.load(Ordering::SeqCst) - 1;
     // The other edge stops too. Every connection is closed, whichever edge
     // held it.
@@ -2700,5 +2707,561 @@ fn limits_that_would_let_a_connection_count_past_what_it_holds_stop_a_start() {
         );
     }
     assert!(start(most / 2, most / 2).is_ok());
+    runtime.shutdown();
+}
+
+struct PanicCheck {
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl Check for PanicCheck {
+    fn name(&self) -> &'static str {
+        "panic-check"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        if message.name == b"panic_check"[..] {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            panic!("check panic on one connection");
+        }
+        Verdict::Pass
+    }
+}
+
+struct PanicBinding {
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl HttpBinding for PanicBinding {
+    fn matches(&self, head: &HttpRequest) -> bool {
+        matches!(
+            head.path_str(),
+            "/panic-check" | "/panic-start" | "/panic-resume"
+        )
+    }
+
+    fn start(&self, request: HttpRequest, _: &ConnInfo) -> Step {
+        match request.path_str() {
+            "/panic-check" => Step::Submit {
+                message: Message::command(1, "panic_check", "a", request.body.to_vec()),
+                state: Box::new(()),
+            },
+            "/panic-start" => {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                panic!("binding start panic on one connection");
+            }
+            "/panic-resume" => Step::Submit {
+                message: Message::command(1, "deposit", "a", b"1".to_vec()),
+                state: Box::new(()),
+            },
+            _ => Step::Respond(HttpResponse::new(404)),
+        }
+    }
+
+    fn resume(&self, _: State, _: GatewayReply) -> Step {
+        panic!("binding resume panic on one connection");
+    }
+}
+
+#[test]
+fn panicking_check_and_binding_close_only_their_connection_and_release_memory() {
+    let runtime = runtime(1);
+    let (check_entered_tx, check_entered_rx) = mpsc::channel();
+    let (check_release_tx, check_release_rx) = mpsc::channel();
+    let (bind_entered_tx, bind_entered_rx) = mpsc::channel();
+    let (bind_release_tx, bind_release_rx) = mpsc::channel();
+    let check_entered = Arc::new(Mutex::new(Some(check_entered_tx)));
+    let check_release = Arc::new(Mutex::new(Some(check_release_rx)));
+    let server = Server::builder(&runtime)
+        .listen_with_metrics(Protocol::Http, local())
+        .configure(|cfg| cfg.edges = 1)
+        .checks(move |_| {
+            Checks::new().with(
+                Slot::Authenticate,
+                Box::new(PanicCheck {
+                    entered: Mutex::new(check_entered.lock().unwrap().take()),
+                    release: Mutex::new(check_release.lock().unwrap().take()),
+                }),
+            )
+        })
+        .binding(Arc::new(PanicBinding {
+            entered: Mutex::new(Some(bind_entered_tx)),
+            release: Mutex::new(Some(bind_release_rx)),
+        }))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+
+    // Keep one sibling connection open on the single edge throughout.
+    let mut sibling = connect(addr);
+    let mut sibling_reader = BufReader::new(sibling.try_clone().unwrap());
+    sibling
+        .write_all(request("GET", "/healthz", "").as_bytes())
+        .unwrap();
+    assert_eq!(read_response(&mut sibling_reader).status, 200);
+
+    let send_half_and_wait = |stream: &mut TcpStream, path: &str, fill: u8| {
+        let half = vec![fill; 32 * 1024];
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\n\r\n",
+            half.len() * 2
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&half).unwrap();
+        wait_for("partial body charged to budget", || {
+            server.memory_held() >= 32 * 1024
+        });
+        stream.write_all(&half).unwrap();
+    };
+
+    // 1. A check that panics while its request holds memory budget.
+    let mut check_victim = connect(addr);
+    send_half_and_wait(&mut check_victim, "/panic-check", b'x');
+    check_entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("check was not entered");
+    assert!(
+        server.memory_held() >= 32 * 1024,
+        "expected panicking check request to hold memory budget, got {}",
+        server.memory_held()
+    );
+    check_release_tx.send(()).unwrap();
+    let mut reply = Vec::new();
+    let _ = check_victim.read_to_end(&mut reply);
+    assert!(reply.is_empty(), "{}", String::from_utf8_lossy(&reply));
+    drop(check_victim);
+
+    wait_for("check panic connection dropped and memory released", || {
+        let st = &server.edge_stats()[0];
+        st.connection_panics == 1 && server.memory_held() == 0 && st.connections == 1
+    });
+    assert!(server.health().is_ok(), "{:?}", server.health());
+    assert!(!server.edge_stats()[0].dead);
+
+    // Sibling still serves on the same single-edge server.
+    sibling
+        .write_all(request("POST", "/c/deposit?key=a", "1").as_bytes())
+        .unwrap();
+    assert_eq!(read_response(&mut sibling_reader).status, 200);
+
+    // 2. A binding start() that panics while its request holds memory budget.
+    let mut bind_victim = connect(addr);
+    send_half_and_wait(&mut bind_victim, "/panic-start", b'y');
+    bind_entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("binding start was not entered");
+    assert!(
+        server.memory_held() >= 32 * 1024,
+        "expected panicking binding request to hold memory budget, got {}",
+        server.memory_held()
+    );
+    bind_release_tx.send(()).unwrap();
+    reply.clear();
+    let _ = bind_victim.read_to_end(&mut reply);
+    assert!(reply.is_empty(), "{}", String::from_utf8_lossy(&reply));
+    drop(bind_victim);
+
+    wait_for("binding start panic dropped and memory released", || {
+        let st = &server.edge_stats()[0];
+        st.connection_panics == 2 && server.memory_held() == 0 && st.connections == 1
+    });
+
+    // 3. A binding resume() that panics on outcome delivery.
+    let mut resume_victim = connect(addr);
+    resume_victim
+        .write_all(request("POST", "/panic-resume", "1").as_bytes())
+        .unwrap();
+    reply.clear();
+    let _ = resume_victim.read_to_end(&mut reply);
+    assert!(reply.is_empty(), "{}", String::from_utf8_lossy(&reply));
+    drop(resume_victim);
+
+    wait_for("binding resume panic dropped and memory released", || {
+        let st = &server.edge_stats()[0];
+        st.connection_panics == 3 && server.memory_held() == 0 && st.connections == 1
+    });
+    assert!(server.health().is_ok(), "{:?}", server.health());
+
+    // Sibling and new connections keep serving cleanly, and metrics report 3 panics.
+    sibling
+        .write_all(request("GET", "/healthz", "").as_bytes())
+        .unwrap();
+    assert_eq!(read_response(&mut sibling_reader).status, 200);
+    assert_eq!(http(addr, "POST", "/c/deposit?key=b", "1").status, 200);
+    let metrics = http(addr, "GET", "/metrics", "");
+    assert_eq!(metrics.status, 200);
+    assert!(
+        metrics
+            .text()
+            .lines()
+            .any(|l| l == "zr_edge_connection_panics_total{edge=\"0\"} 3"),
+        "{}",
+        metrics.text()
+    );
+
+    drop(sibling_reader);
+    drop(sibling);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[derive(Clone)]
+struct GatedLedger {
+    armed: Arc<AtomicBool>,
+    last_part: Arc<AtomicUsize>,
+    entered1: Arc<AtomicBool>,
+    gate1: Arc<(Mutex<bool>, Condvar)>,
+    gate2: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl zr_core::App for GatedLedger {
+    type Command = <Ledger as zr_core::App>::Command;
+    type Query = <Ledger as zr_core::App>::Query;
+    type Fact = <Ledger as zr_core::App>::Fact;
+    type Reply = <Ledger as zr_core::App>::Reply;
+    type Answer = <Ledger as zr_core::App>::Answer;
+    type Rejection = <Ledger as zr_core::App>::Rejection;
+    type State = <Ledger as zr_core::App>::State;
+
+    fn init(&self, partition: zr_core::PartitionId) -> Self::State {
+        Ledger.init(partition)
+    }
+
+    fn decide(
+        &self,
+        state: &Self::State,
+        command: &Self::Command,
+        ctx: &zr_core::DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection> {
+        Ledger.decide(state, command, ctx, facts)
+    }
+
+    fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut zr_core::ApplyCtx<'_>) {
+        Ledger.apply(state, fact, ctx)
+    }
+
+    fn apply_timers(&self, fact: &Self::Fact, key: &[u8], timers: &mut zr_core::TimerPlan) {
+        Ledger.apply_timers(fact, key, timers)
+    }
+
+    fn query(
+        &self,
+        state: &Self::State,
+        query: &Self::Query,
+        ctx: &zr_core::QueryCtx<'_>,
+    ) -> Self::Answer {
+        self.last_part
+            .store(ctx.partition as usize, Ordering::Release);
+        if self.armed.load(Ordering::Acquire) {
+            let gate = if ctx.partition == 0 {
+                self.entered1.store(true, Ordering::Release);
+                Some(&self.gate1)
+            } else {
+                Some(&self.gate2)
+            };
+            if let Some(gate) = gate {
+                let (lock, cv) = &**gate;
+                let mut released = lock.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !*released {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cv.wait_timeout(released, rem).unwrap();
+                    released = next;
+                }
+            }
+        }
+        Ledger.query(state, query, ctx)
+    }
+
+    fn publish(&self, key: &[u8], fact: &Self::Fact, out: &mut zr_core::Publish<'_>) {
+        Ledger.publish(key, fact, out)
+    }
+
+    fn on_timer(&self, state: &Self::State, timer: &zr_core::Timer) -> Option<Self::Command> {
+        Ledger.on_timer(state, timer)
+    }
+
+    fn encode_fact(&self, fact: &Self::Fact, ctx: &zr_core::CodecCtx<'_>, out: &mut Vec<u8>) {
+        Ledger.encode_fact(fact, ctx, out)
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        ctx: &zr_core::CodecCtx<'_>,
+    ) -> Result<zr_core::DecodeOutcome<Self::Fact>, zr_core::CodecError> {
+        Ledger.decode_fact(bytes, ctx)
+    }
+
+    fn encode_reply(&self, reply: &Self::Reply, ctx: &zr_core::CodecCtx<'_>, out: &mut Vec<u8>) {
+        Ledger.encode_reply(reply, ctx, out)
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &zr_core::CodecCtx<'_>,
+    ) -> Result<zr_core::DecodeOutcome<Self::Reply>, zr_core::CodecError> {
+        Ledger.decode_reply(bytes, ctx)
+    }
+
+    fn snapshot(&self, state: &Self::State, ctx: zr_core::SnapshotCtx, out: &mut Vec<u8>) -> bool {
+        Ledger.snapshot(state, ctx, out)
+    }
+
+    fn restore(
+        &self,
+        bytes: &[u8],
+        ctx: zr_core::SnapshotCtx,
+    ) -> Result<Self::State, zr_core::CodecError> {
+        Ledger.restore(bytes, ctx)
+    }
+
+    fn decode_command(
+        &self,
+        name: &str,
+        payload: &[u8],
+    ) -> Result<Self::Command, zr_core::CodecError> {
+        Ledger.decode_command(name, payload)
+    }
+
+    fn decode_query(&self, name: &str, payload: &[u8]) -> Result<Self::Query, zr_core::CodecError> {
+        Ledger.decode_query(name, payload)
+    }
+
+    fn encode_answer(&self, answer: &Self::Answer, out: &mut Vec<u8>) {
+        Ledger.encode_answer(answer, out)
+    }
+
+    fn encode_rejection(&self, rejection: &Self::Rejection, out: &mut Vec<u8>) {
+        Ledger.encode_rejection(rejection, out)
+    }
+}
+
+#[test]
+fn unpooled_link_bytes_stay_within_the_per_edge_cap_when_the_budget_is_full() {
+    const BUDGET: usize = 200_000;
+    const CONNS: usize = 32;
+    let armed = Arc::new(AtomicBool::new(false));
+    let last_part = Arc::new(AtomicUsize::new(0));
+    let entered1 = Arc::new(AtomicBool::new(false));
+    let gate1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let runtime = Runtime::builder(GatedLedger {
+        armed: armed.clone(),
+        last_part: last_part.clone(),
+        entered1: entered1.clone(),
+        gate1: gate1.clone(),
+        gate2: gate2.clone(),
+    })
+    .partitions(2)
+    .memory()
+    .blobs(MemBlobStore::new())
+    .start()
+    .unwrap();
+    let handle = runtime.handle();
+    let part_of = |k: &str| {
+        let _ = handle.query(k, zr_testkit::ledger::Query::Balance).wait();
+        last_part.load(Ordering::Acquire)
+    };
+    let key1 = (0..64)
+        .map(|i| format!("hold-{i}"))
+        .find(|k| part_of(k) == 0)
+        .expect("key on partition 0");
+    let key2 = (0..64)
+        .map(|i| format!("hold-{i}"))
+        .find(|k| part_of(k) == 1)
+        .expect("key on partition 1");
+    armed.store(true, Ordering::Release);
+    let server = Server::builder(&runtime)
+        .listen_with_metrics(Protocol::Http, local())
+        .configure(|cfg| {
+            cfg.edges = 1;
+            cfg.memory_budget = BUDGET;
+            cfg.memory_reserve = Some(0);
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    let cap = server.config().link_cap();
+    assert!(
+        cap < CONNS * server.config().link.recv,
+        "cap {cap} should be well below {CONNS} full recv queues"
+    );
+
+    // Fill the entire memory budget with non-link upload bytes so every link
+    // opened afterwards is unpooled from its first byte.
+    const FILLERS: usize = 4;
+    const FILL_SENT: usize = BUDGET / FILLERS;
+    let fillers: Vec<TcpStream> = (0..FILLERS)
+        .map(|_| {
+            let mut stream = connect(addr);
+            let head = format!(
+                "POST /blobs HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\n\r\n",
+                FILL_SENT + 1
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&vec![b'z'; FILL_SENT]).unwrap();
+            stream
+        })
+        .collect();
+    wait_for("memory budget to fill", || server.memory_held() == BUDGET);
+    assert_eq!(server.link_bytes(), 0);
+
+    // Open 31 TCP connections on partition 0 (`key1`), wait until partition 0
+    // parks on `gate1`, then open a 32nd keeper connection on partition 1
+    // (`key2`) so releasing `gate1` drains and reaps all 31 dropped
+    // connections without blocking on `gate2`. Subsequent pipelined bytes wait
+    // in `TcpLink` receive buffers without charging `memory_budget` or closing,
+    // and we sample link_bytes throughout to verify it reaches near `cap` and
+    // never exceeds `cap`.
+    let req1 = format!("GET /q/balance?key={key1} HTTP/1.1\r\nhost: test\r\n\r\n");
+    let req2 = format!("GET /q/balance?key={key2} HTTP/1.1\r\nhost: test\r\n\r\n");
+    let ask = padded_ask();
+    let batch = ask.repeat(16);
+    let mut conns: Vec<(TcpStream, usize, bool)> = (0..CONNS - 1)
+        .map(|_| {
+            let mut stream = connect(addr);
+            stream.write_all(req1.as_bytes()).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            (stream, 0, true)
+        })
+        .collect();
+    wait_for("partition to park on hold1", || {
+        entered1.load(Ordering::Acquire)
+    });
+    let mut keeper_stream = connect(addr);
+    keeper_stream.write_all(req2.as_bytes()).unwrap();
+    keeper_stream.set_nonblocking(true).unwrap();
+    conns.push((keeper_stream, 0, true));
+    let mut peak_server = 0usize;
+    let mut peak_edge = 0u64;
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut quiet_since = Instant::now();
+    while Instant::now() < until
+        && quiet_since.elapsed() < Duration::from_millis(300)
+        && conns.iter().any(|(_, _, open)| *open)
+    {
+        let mut moved = false;
+        for (stream, written, open) in &mut conns {
+            if !*open {
+                continue;
+            }
+            match stream.write(&batch[*written % ask.len()..]) {
+                Ok(n) if n > 0 => {
+                    *written += n;
+                    moved = true;
+                }
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    *open = false;
+                    moved = true;
+                }
+                Err(e) => panic!("pipelining write failed: {e}"),
+            }
+            let held = server.link_bytes();
+            let edge_held = server.edge_stats()[0].link_bytes;
+            assert!(
+                held <= cap,
+                "server.link_bytes()={held} exceeded link_cap={cap}"
+            );
+            assert!(
+                edge_held <= cap as u64,
+                "edge link_bytes={edge_held} exceeded link_cap={cap}"
+            );
+            peak_server = peak_server.max(held);
+            peak_edge = peak_edge.max(edge_held);
+        }
+        if moved {
+            quiet_since = Instant::now();
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let total_written: usize = conns.iter().map(|(_, w, _)| *w).sum();
+    assert!(
+        peak_server >= cap / 2 && peak_server <= cap,
+        "expected unpooled link bytes peak in [{}, {cap}], got {peak_server} (total_written={total_written}, held={}, refused={:?}, conns={}, link_now={})",
+        cap / 2,
+        server.memory_held(),
+        server.memory_refused(),
+        server.edge_stats()[0].connections,
+        server.link_bytes(),
+    );
+    assert!(
+        peak_edge >= (cap / 2) as u64 && peak_edge <= cap as u64,
+        "expected edge link_bytes peak in [{}, {cap}], got {peak_edge}",
+        cap / 2
+    );
+
+    // Drop the filler uploads and all 31 `hold1` connections, then release
+    // `gate1` so the edge reaps them and only the `hold2` keeper remains with
+    // buffered bytes below `cap` for the /metrics scrape.
+    drop(fillers);
+    let keeper = conns.pop().unwrap();
+    drop(conns);
+    *gate1.0.lock().unwrap() = true;
+    gate1.1.notify_all();
+    wait_for("link_bytes to drop below cap for metrics scrape", || {
+        let b = server.link_bytes();
+        b > 0 && b < cap && server.edge_stats()[0].connections == 1
+    });
+    let metrics = http(addr, "GET", "/metrics", "");
+    assert_eq!(metrics.status, 200);
+    let metric_line = metrics
+        .text()
+        .lines()
+        .find(|l| l.starts_with("zr_edge_link_bytes{edge=\"0\"} "))
+        .expect("zr_edge_link_bytes metric missing")
+        .to_string();
+    let metric_val: usize = metric_line.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(
+        metric_val > 0 && metric_val <= cap,
+        "{metric_line} expected in (0, {cap}]"
+    );
+
+    *gate2.0.lock().unwrap() = true;
+    gate2.1.notify_all();
+    let (mut stream, _, open) = keeper;
+    if open {
+        stream.set_nonblocking(false).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut sink = [0u8; 4096];
+        let _ = stream.read(&mut sink);
+    }
+    drop(stream);
+
+    wait_for("link_bytes and memory_held to return to 0", || {
+        server.link_bytes() == 0
+            && server.edge_stats()[0].link_bytes == 0
+            && server.memory_held() == 0
+    });
+    server.shutdown();
     runtime.shutdown();
 }

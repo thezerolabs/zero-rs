@@ -5578,12 +5578,10 @@ fn probe_existing_shape(log: &dyn Dir, cluster_id: u64) -> io::Result<Option<(Sh
         .collect();
     segs.sort_by_key(|(seq, _)| *seq);
     for (_, name) in segs {
-        let file = match log.open(&name) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
+        let Ok(file) = log.open(&name) else {
+            continue;
         };
-        let Some(head) = read_segment_head(&*file)? else {
+        let Ok(Some(head)) = read_segment_head(&*file) else {
             continue;
         };
         if let Some((header, unit, secret)) = ReplicaSegment::inspect(&head)
@@ -12445,6 +12443,7 @@ struct LocalGroupOpened<A: App> {
     committed_boundaries: Vec<(u32, Lsn, u64)>,
     blob_meta: BootBlobMeta,
     touch_note: Option<String>,
+    slot_state: PartitionSlotState,
 }
 
 /// Result sent back by a pinned replica partition thread after opening.
@@ -16778,6 +16777,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let mut loader_parts = Vec::new();
     let mut slot_inits: Vec<SlotInit<A, H>> = Vec::with_capacity(cfg.partitions as usize);
     let mut any_active_started = false;
+    let mut first_isolated_err: Option<RuntimeError> = None;
     let mut seen_sinks = BTreeSet::new();
     let mut seen_views = BTreeSet::new();
     let view_stores: Arc<[ViewEntry]> = views
@@ -16810,140 +16810,884 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             });
             continue;
         }
-        let failed = |error| RuntimeError::Partition { partition, error };
-        let dirs = storage.replica(partition)?;
-        let fleet_healing_members = fleet_block
-            .as_ref()
-            .filter(|fb| fb.is_formation_member(partition, group.me))
-            .and_then(|fb| fb.formation_members(partition))
-            .map(|members| {
-                members
-                    .iter()
-                    .map(fleet_member_to_cluster_member)
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
-        let mut part_group_override: Option<GroupConfig> = None;
-        if discover_only {
-            let io_err = |e: io::Error| RuntimeError::Log {
-                partition,
-                error: LogError::Io(e),
-            };
-            if is_recoverable_half_format(partition, &dirs)? {
-                clear_superblock_files(&*dirs.meta).map_err(io_err)?;
-                let _ = remove_learner_move(&*dirs.meta);
-            }
-            if !BatchStore::formatted(&*dirs.meta).map_err(io_err)? {
-                let has_log = dir_has_files(&*dirs.log).map_err(io_err)?;
-                let snap_check = match &dirs.snapshots {
-                    Some(dir) => FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)
-                        .map(|s| !s.held().is_empty()),
-                    None => Ok(false),
+        #[allow(clippy::large_enum_variant)]
+        enum PartOpen<A: App, H: Hooks<A>> {
+            Empty {
+                tx: mpsc::Sender<Request<A>>,
+                rx: mpsc::Receiver<Request<A>>,
+                spawn: SpawnPartFn<A>,
+            },
+            Retired {
+                area: GroupArea,
+                forgotten: bool,
+                tx: mpsc::Sender<Request<A>>,
+                rx: mpsc::Receiver<Request<A>>,
+                spawn: SpawnPartFn<A>,
+            },
+            Failed {
+                reason: String,
+            },
+            Active {
+                slot_state: PartitionSlotState,
+                seed_record: Option<GroupRecord>,
+                seed_peer: Option<String>,
+                seed_own_addresses: Option<Vec<MemberAddress>>,
+                own_boot_entry: (PartitionId, GroupRecord, u64, Option<u16>),
+                initial_archive: Option<(Box<MountedArchive>, Arc<ArchivePublished>, Lsn)>,
+                loader_part: Option<LoaderPart<A>>,
+                view_slots: Vec<(
+                    usize,
+                    String,
+                    zr_engine::SharedView,
+                    Arc<RebuildableViewCell>,
+                )>,
+                seen_views: BTreeSet<String>,
+                seen_sinks: BTreeSet<String>,
+                views_start: OpenedViewsStart,
+                notes: Notes,
+                has_data: bool,
+                blob_part: Option<(PartitionId, Lsn, bool, Option<Lsn>, BootBlobMeta)>,
+                opened: Box<Opened<A, H>>,
+            },
+        }
+        let open_res: Result<PartOpen<A, H>, RuntimeError> = (|| {
+            let mut part_notes = Notes::new();
+            let mut part_views_start = OpenedViewsStart::default();
+            let mut part_seen_views = BTreeSet::new();
+            let mut part_seen_sinks = BTreeSet::new();
+            let mut part_view_slots: Vec<(
+                usize,
+                String,
+                zr_engine::SharedView,
+                Arc<RebuildableViewCell>,
+            )> = Vec::new();
+            let failed = |error| RuntimeError::Partition { partition, error };
+            let dirs = storage.replica(partition)?;
+            let fleet_healing_members = fleet_block
+                .as_ref()
+                .filter(|fb| fb.is_formation_member(partition, group.me))
+                .and_then(|fb| fb.formation_members(partition))
+                .map(|members| {
+                    members
+                        .iter()
+                        .map(fleet_member_to_cluster_member)
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            let mut part_group_override: Option<GroupConfig> = None;
+            if discover_only {
+                let io_err = |e: io::Error| RuntimeError::Log {
+                    partition,
+                    error: LogError::Io(e),
                 };
-                match snap_check {
-                    Err(err) => {
-                        any_has_data = true;
-                        let (tx, _rx) = make_empty_slot(cfg.request_queue);
-                        slot_inits.push(SlotInit::Failed {
-                            tx,
-                            reason: format!(
-                                "partition {partition} holds unreadable snapshots without a \
-                                 superblock: {err}"
-                            ),
-                        });
-                        continue;
+                if is_recoverable_half_format(partition, &dirs)? {
+                    clear_superblock_files(&*dirs.meta).map_err(io_err)?;
+                    let _ = remove_learner_move(&*dirs.meta);
+                }
+                if !BatchStore::formatted(&*dirs.meta).map_err(io_err)? {
+                    let has_log = dir_has_files(&*dirs.log).map_err(io_err)?;
+                    let snap_check = match &dirs.snapshots {
+                        Some(dir) => FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)
+                            .map(|s| !s.held().is_empty()),
+                        None => Ok(false),
+                    };
+                    match snap_check {
+                        Err(err) => {
+                            return Ok(PartOpen::Failed {
+                                reason: format!(
+                                    "partition {partition} holds unreadable snapshots without a \
+                                     superblock: {err}"
+                                ),
+                            });
+                        }
+                        Ok(has_snaps) if has_log || has_snaps => {
+                            if let Some(ref fm) = fleet_healing_members {
+                                part_group_override =
+                                    Some(group.clone().with_formation_members(fm.clone()));
+                            } else {
+                                return Ok(PartOpen::Failed {
+                                    reason: format!(
+                                        "partition {partition} holds data without a superblock; \
+                                         cannot start without a formation list"
+                                    ),
+                                });
+                            }
+                        }
+                        Ok(_) => {}
                     }
-                    Ok(has_snaps) if has_log || has_snaps => {
+                    if part_group_override.is_none() {
+                        let _ = clear_superblock_files(&*dirs.meta);
+                        let _ = remove_learner_move(&*dirs.meta);
+                        let (tx, rx) = make_empty_slot(cfg.request_queue);
+                        let spawn = make_spawn_fn(hooks(partition), clone_hooks);
+                        return Ok(PartOpen::Empty { tx, rx, spawn });
+                    }
+                } else {
+                    let sb_report = verify_superblock(&*dirs.meta).map_err(io_err)?;
+                    let isolate_reason = match sb_report.active {
+                        None => {
+                            let detail = sb_report
+                                .findings
+                                .first()
+                                .map(|f| f.detail.as_str())
+                                .unwrap_or("no whole superblock copy");
+                            Some(format!(
+                                "partition {partition} has no whole superblock copy ({detail}); \
+                                 cannot discover membership without a formation list"
+                            ))
+                        }
+                        Some((slot, _, _, _))
+                            if matches!(
+                                sb_report.copies[slot],
+                                CopyStatus::Whole { area_len: 0, .. }
+                            ) =>
+                        {
+                            Some(format!(
+                                "partition {partition} superblock carries no group area; cannot \
+                                 discover membership without a formation list"
+                            ))
+                        }
+                        Some(_) => None,
+                    };
+                    if let Some(reason) = isolate_reason {
                         if let Some(ref fm) = fleet_healing_members {
                             part_group_override =
                                 Some(group.clone().with_formation_members(fm.clone()));
                         } else {
-                            any_has_data = true;
-                            let (tx, _rx) = make_empty_slot(cfg.request_queue);
-                            slot_inits.push(SlotInit::Failed {
-                                tx,
-                                reason: format!(
-                                    "partition {partition} holds data without a superblock; cannot \
-                                     start without a formation list"
-                                ),
-                            });
-                            continue;
+                            return Ok(PartOpen::Failed { reason });
                         }
-                    }
-                    Ok(_) => {}
-                }
-                if part_group_override.is_none() {
-                    let _ = clear_superblock_files(&*dirs.meta);
-                    let _ = remove_learner_move(&*dirs.meta);
-                    if let Some(ref p) = pins {
-                        p.set_active(partition, false);
-                    }
-                    let (tx, rx) = make_empty_slot(cfg.request_queue);
-                    let spawn = make_spawn_fn(hooks(partition), clone_hooks);
-                    slot_inits.push(SlotInit::Empty {
-                        tx,
-                        rx,
-                        retired: None,
-                        spawn,
-                    });
-                    continue;
-                }
-            } else {
-                let sb_report = verify_superblock(&*dirs.meta).map_err(io_err)?;
-                let isolate_reason = match sb_report.active {
-                    None => {
-                        let detail = sb_report
-                            .findings
-                            .first()
-                            .map(|f| f.detail.as_str())
-                            .unwrap_or("no whole superblock copy");
-                        Some(format!(
-                            "partition {partition} has no whole superblock copy ({detail}); cannot \
-                             discover membership without a formation list"
-                        ))
-                    }
-                    Some((slot, _, _, _))
-                        if matches!(
-                            sb_report.copies[slot],
-                            CopyStatus::Whole { area_len: 0, .. }
-                        ) =>
-                    {
-                        Some(format!(
-                            "partition {partition} superblock carries no group area; cannot discover \
-                             membership without a formation list"
-                        ))
-                    }
-                    Some(_) => None,
-                };
-                if let Some(reason) = isolate_reason {
-                    if let Some(ref fm) = fleet_healing_members {
-                        part_group_override =
-                            Some(group.clone().with_formation_members(fm.clone()));
-                    } else {
-                        any_has_data = true;
-                        let (tx, _rx) = make_empty_slot(cfg.request_queue);
-                        slot_inits.push(SlotInit::Failed { tx, reason });
-                        continue;
                     }
                 }
             }
-        }
-        let eff_group = part_group_override.as_ref().unwrap_or(&group);
-        // The store is handed directories that count its disk work, from
-        // here on. The store itself runs on the unpinned disk thread, while
-        // the readers of the log and the standby run on other threads, so
-        // they stay off the partition's pinned processor.
-        let tally = Arc::new(AtomicDiskStats::default());
-        let active_boot = match boot_partition_store(
-            partition,
-            eff_group,
-            &dirs,
-            cfg.snapshot_every,
-            eff_group.new_group,
-            &tally,
-        )? {
-            BootedStore::Active(active) => *active,
-            BootedStore::Retired { area, forgotten } => {
+            let eff_group = part_group_override.as_ref().unwrap_or(&group);
+            // The store is handed directories that count its disk work, from
+            // here on. The store itself runs on the unpinned disk thread, while
+            // the readers of the log and the standby run on other threads, so
+            // they stay off the partition's pinned processor.
+            let tally = Arc::new(AtomicDiskStats::default());
+            let active_boot = match boot_partition_store(
+                partition,
+                eff_group,
+                &dirs,
+                cfg.snapshot_every,
+                eff_group.new_group,
+                &tally,
+            )? {
+                BootedStore::Active(active) => *active,
+                BootedStore::Retired { area, forgotten } => {
+                    let (tx, rx) = make_empty_slot(cfg.request_queue);
+                    let spawn = make_spawn_fn(hooks(partition), clone_hooks);
+                    return Ok(PartOpen::Retired {
+                        area,
+                        forgotten,
+                        tx,
+                        rx,
+                        spawn,
+                    });
+                }
+            };
+            let ActiveBoot {
+                store,
+                boot,
+                boot_incarnations,
+                snapshots,
+                has_batches,
+                initial_batches,
+                durable_epoch,
+                learner_move,
+                boot_area,
+            } = active_boot;
+            if discover_only && boot_area.is_none() && eff_group.formation_members.is_none() {
+                return Ok(PartOpen::Failed {
+                    reason: format!(
+                        "partition {partition} superblock carries no group area; cannot discover \
+                         membership without a formation list"
+                    ),
+                });
+            }
+            let mut seed_record: Option<GroupRecord> = None;
+            let mut seed_peer: Option<String> = None;
+            let mut seed_own_addresses: Option<Vec<MemberAddress>> = None;
+            if let Some(area) = &boot_area {
+                seed_record = Some(area.record.clone());
+                if let Some(me_entry) = area.record.members.iter().find(|m| m.node == group.me) {
+                    if let Some(peer) = me_entry.address(AddressUse::Peer) {
+                        seed_peer = Some(peer.to_string());
+                    }
+                    seed_own_addresses = Some(me_entry.addresses.clone());
+                }
+            } else if let Some(ref fm) = eff_group.formation_members
+                && let Ok(members) = Members::from_vec(fm.clone())
+            {
+                seed_record = Some(GroupRecord::formation(members));
+            }
+            let rc = eff_group.replica_config(
+                partition,
+                seed(group.me, partition),
+                relaxed_durability,
+                replicate_blobs,
+                cfg.erase_deadline_ns(),
+            );
+            if group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}: default_promise Replicated requires memory_acks to be \
+                 enabled"
+                )));
+            }
+            if let Some(area) = &boot_area
+                && area.role == MemberRole::Member
+                && area.record.epoch > 0
+            {
+                let q = area.record.members.quorum();
+                let n = area.record.members.len();
+                if let Some(rq) = rc.restart_quorum
+                    && (rq < q || rq > n)
+                {
+                    let eff = rq.clamp(q, n);
+                    note(
+                        &mut part_notes,
+                        "restart_quorum",
+                        format!(
+                            "partition {partition}: configured restart_quorum {rq} clamped to {eff} \
+                         for {n}-member epoch {}",
+                            area.record.epoch
+                        ),
+                    );
+                }
+                if rc.memory_acks.is_on() && n < 2 {
+                    note(
+                        &mut part_notes,
+                        "memory_acks",
+                        format!(
+                            "partition {partition}: memory_acks inactive with {n} voting member in \
+                         epoch {}",
+                            area.record.epoch
+                        ),
+                    );
+                }
+            }
+            let max_batches = u64::try_from(rc.max_batches).unwrap_or(u64::MAX);
+            let without_primary_bound_ns = rc.election_timeout.saturating_mul(3);
+            let group_pin_limit = (cfg.snapshot_every > 0)
+                .then(|| max_batches.saturating_sub(cfg.snapshot_every.saturating_mul(2)));
+            let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
+            let started = clock.now();
+            let wall_ms = clock.wall().max(swept).0 / 1_000_000;
+            let stored_wire_versions = store.stored_wire_versions();
+            let wire_versions = eff_group.wire_versions;
+            let default_promise = group.default_promise;
+            let open = store.opener(dirs.log.clone(), &tally);
+            let engine_cfg = EngineConfig {
+                partition,
+                partition_rule: placement.rule(),
+                ..cfg.engine.clone()
+            };
+            let cluster_id = group.cluster_id;
+            let (tx, inbox, point, base, committed_boundaries, blob_meta, slot_state, origin) =
+                if let (true, Some(first)) = (cfg.local_memory, cfg.pin_from) {
+                    // Make hooks on the starting thread so any thread the application
+                    // spawns from them keeps the starting thread's affinity.
+                    let partition_hooks = hooks(partition);
+                    let core = first + partition as usize;
+                    let before = zr_io::mem::private_regions();
+                    let (opened_tx, opened_rx) =
+                        std_mpsc::sync_channel::<LocalGroupOpenResult<A>>(1);
+                    let (start_tx, start_rx) = std_mpsc::sync_channel::<GroupStartMsg<A>>(1);
+                    let open_for_part = open.clone();
+                    let tally_for_part = tally.clone();
+                    let links_for_part = links.clone();
+                    let address_book_for_part = address_book.clone();
+                    let published_for_part = published_node.clone();
+                    let request_queue = cfg.request_queue;
+                    let inbox_cap = group.inbox;
+                    let inbox_bytes = group.inbox_bytes;
+                    let profile = cfg.profile;
+                    let huge_pages = cfg.huge_pages;
+                    let handle = lock(&lease)
+                        .spawn(&format!("zr-part-{partition}"), Some(core), move || {
+                            if profile == Profile::Latency {
+                                zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
+                            }
+                            let built = catch_unwind(AssertUnwindSafe(|| {
+                                let mut out = Vec::new();
+                                let mut replica = Replica::new_with_incarnations(
+                                    rc,
+                                    boot,
+                                    &boot_incarnations,
+                                    started,
+                                    &mut out,
+                                )
+                                .map_err(|e| {
+                                    RuntimeError::Config(format!("partition {partition}: {e}"))
+                                })?;
+                                replica
+                                    .boot_rolling_upgrade(wire_versions, stored_wire_versions)
+                                    .map_err(|e| {
+                                        RuntimeError::Config(format!("partition {partition}: {e}"))
+                                    })?;
+                                if wire_versions != Versions::KNOWN
+                                    || stored_wire_versions.is_some()
+                                {
+                                    links_for_part.set_local_wire_caps(Some(replica.wire_caps()));
+                                }
+                                replica.set_wall(wall_ms);
+                                let base = replica.base();
+                                let committed_boundaries = replica.committed_boundaries();
+                                let blob_meta = BootBlobMeta::from_replica(&replica);
+                                let point = ReadPoint::new();
+                                point.set_first(base.next());
+                                point.set(replica.readable());
+                                scan_boot_fence_records(
+                                    &mut replica,
+                                    &open_for_part,
+                                    base,
+                                    &mut out,
+                                );
+                                let member =
+                                    Member::new(engine_cfg, point.clone(), open_for_part.clone());
+                                let (tx, rx) = mpsc::channel(request_queue);
+                                let inbox = Arc::new(GroupInbox::new(
+                                    inbox_cap,
+                                    inbox_bytes,
+                                    tally_for_part,
+                                ));
+                                let touch_note = touch_local(before, huge_pages);
+                                let slot_state = PartitionSlotState::Active(Box::new(
+                                    active_members_snapshot(&replica, durable_epoch, learner_move),
+                                ));
+                                Ok((
+                                    replica,
+                                    out,
+                                    member,
+                                    rx,
+                                    inbox.clone(),
+                                    LocalGroupOpened {
+                                        tx,
+                                        inbox,
+                                        point,
+                                        base,
+                                        committed_boundaries,
+                                        blob_meta,
+                                        touch_note,
+                                        slot_state,
+                                    },
+                                ))
+                            }));
+                            let (replica, out, mut member, rx, inbox) = match built {
+                                Ok(Ok((replica, out, member, rx, inbox, meta))) => {
+                                    if opened_tx.send(Ok(Ok(meta))).is_err() {
+                                        return;
+                                    }
+                                    (replica, out, member, rx, inbox)
+                                }
+                                Ok(Err(err)) => {
+                                    let _ = opened_tx.send(Ok(Err(err)));
+                                    return;
+                                }
+                                Err(payload) => {
+                                    let _ = opened_tx.send(Err(payload));
+                                    return;
+                                }
+                            };
+                            let Ok(start_msg) = start_rx.recv() else {
+                                return;
+                            };
+                            let GroupStartMsg {
+                                shared,
+                                disk,
+                                tables,
+                                sink_lead,
+                                archive,
+                                transfer,
+                                gossip,
+                                erasure_gate,
+                            } = start_msg;
+                            if let Some(t) = shared.parts[partition as usize].tables() {
+                                member.set_residency(t.residency());
+                            }
+                            let last_commit = replica.commit();
+                            let last_committed_boundaries = replica.committed_boundaries();
+                            let next_placement_check_at =
+                                started.saturating_add(gossip_digest_interval);
+                            let (drr, priority_admission) = build_staging_queues(&shared);
+                            let part = GroupPart {
+                                id: partition,
+                                shared,
+                                inbox,
+                                replica,
+                                member,
+                                hooks: partition_hooks,
+                                clone_hooks,
+                                open: open_for_part,
+                                catch_up: None,
+                                rx,
+                                drr,
+                                priority_admission,
+                                staged_subscribes: HashMap::new(),
+                                links: links_for_part,
+                                disk,
+                                out,
+                                tick_every,
+                                // The replica did what its start asked for as it was
+                                // made: its first tick is one interval later.
+                                next_tick: started.saturating_add(tick_every),
+                                asked: None,
+                                retry_at: None,
+                                want_core_wait: None,
+                                peers: VecDeque::new(),
+                                dones: VecDeque::new(),
+                                touched: Vec::new(),
+                                current: None,
+                                taken: 0,
+                                sent_by_time: 0,
+                                reported_stop: false,
+                                published: EngineStats::default(),
+                                system: (partition == 0).then(SystemSide::default),
+                                fence: FenceSide::default(),
+                                tables: tables.map(|t| *t),
+                                sink_lead,
+                                note_calls: 0,
+                                last_unnoted: 0,
+                                swept,
+                                last_commit,
+                                last_commit_at: started,
+                                driver: DriverState::new(durable_epoch, Vec::new(), Vec::new()),
+                                cluster_id,
+                                address_book: address_book_for_part,
+                                published_node: published_for_part,
+                                learner_move,
+                                last_pub_sig: None,
+                                last_pub_tick: started,
+                                default_promise,
+                                published_memory: MemoryStats::default(),
+                                logged_incarnations: 0,
+                                last_committed_boundaries,
+                                archive,
+                                transfer,
+                                gossip,
+                                resident: ResidentHost::new(),
+                                erasure_gate,
+                                next_placement_read_id: PLACEMENT_READ_ID_BASE,
+                                correction_read: None,
+                                last_correction_start: None,
+                                next_placement_check_at,
+                                placement_eval_due: true,
+                            };
+                            part.run();
+                        })
+                        .map_err(|e| RuntimeError::starting(partition, e))?;
+                    match opened_rx.recv() {
+                        Ok(Ok(Ok(meta))) => {
+                            if let Some(why) = meta.touch_note {
+                                note(&mut part_notes, "local_memory", why);
+                            }
+                            (
+                                meta.tx,
+                                meta.inbox,
+                                meta.point,
+                                meta.base,
+                                meta.committed_boundaries,
+                                meta.blob_meta,
+                                meta.slot_state,
+                                PartOrigin::Pinned(PinnedWaiter::new(start_tx, handle)),
+                            )
+                        }
+                        Ok(Ok(Err(err))) => {
+                            handle.join();
+                            return Err(err);
+                        }
+                        Ok(Err(payload)) => {
+                            handle.join();
+                            resume_unwind(payload);
+                        }
+                        Err(_) => {
+                            handle.join();
+                            return Err(RuntimeError::Thread(io::Error::other(format!(
+                                "partition {partition} thread ended while opening"
+                            ))));
+                        }
+                    }
+                } else {
+                    let mut out = Vec::new();
+                    let mut replica = Replica::new_with_incarnations(
+                        rc,
+                        boot,
+                        &boot_incarnations,
+                        started,
+                        &mut out,
+                    )
+                    .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+                    replica
+                        .boot_rolling_upgrade(wire_versions, stored_wire_versions)
+                        .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+                    if wire_versions != Versions::KNOWN || stored_wire_versions.is_some() {
+                        links.set_local_wire_caps(Some(replica.wire_caps()));
+                    }
+                    replica.set_wall(wall_ms);
+                    let base = replica.base();
+                    let committed_boundaries = replica.committed_boundaries();
+                    let blob_meta = BootBlobMeta::from_replica(&replica);
+                    let point = ReadPoint::new();
+                    point.set_first(base.next());
+                    point.set(replica.readable());
+                    scan_boot_fence_records(&mut replica, &open, base, &mut out);
+                    let member = Member::new(engine_cfg, point.clone(), open.clone());
+                    let (tx, rx) = mpsc::channel(cfg.request_queue);
+                    let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes, tally));
+                    let slot_state = PartitionSlotState::Active(Box::new(active_members_snapshot(
+                        &replica,
+                        durable_epoch,
+                        learner_move,
+                    )));
+                    (
+                        tx,
+                        inbox,
+                        point,
+                        base,
+                        committed_boundaries,
+                        blob_meta,
+                        slot_state,
+                        PartOrigin::Unspawned(Box::new(UnspawnedPart {
+                            replica,
+                            out,
+                            started,
+                            tick_every,
+                            member,
+                            hooks: hooks(partition),
+                            open: open.clone(),
+                            rx,
+                            durable_epoch,
+                            learner_move,
+                        })),
+                    )
+                };
+            let own_boot_entry = (
+                partition,
+                blob_meta.record.clone(),
+                blob_meta.view,
+                blob_meta.leader,
+            );
+            let initial_archive_role = if blob_meta.consensus_role == Role::Primary {
+                ArchiveRole::Primary
+            } else {
+                ArchiveRole::Backup
+            };
+            let archive_state = open_partition_archive(
+                partition,
+                &group,
+                &mut *storage,
+                &open,
+                &point,
+                initial_archive_role,
+                started,
+            )?;
+            let (archive_part_handle, initial_archive) =
+                if let (Some(worker), Some(state)) = (archive_worker.as_ref(), archive_state) {
+                    let published = state.published.clone();
+                    let ctx = ArchivePeerContext {
+                        cluster_id: group.cluster_id,
+                        local_node: group.me,
+                        epoch: blob_meta.record.epoch,
+                        stint: blob_meta.stint,
+                        view: blob_meta.view,
+                    };
+                    let peers: Vec<u16> = blob_meta
+                        .record
+                        .members
+                        .iter()
+                        .map(|m| m.node)
+                        .filter(|&n| n != group.me)
+                        .collect();
+                    let mounted = Box::new(MountedArchive {
+                        state,
+                        ctx,
+                        peers,
+                        durable_commit: blob_meta.commit,
+                    });
+                    (
+                        Some(worker.part_handle(partition, published.clone())),
+                        Some((mounted, published, blob_meta.commit)),
+                    )
+                } else {
+                    (None, None)
+                };
+            inbox.set_follower(follower_inboxes[partition as usize % follower_threads].clone());
+            let reader = || committed_reader(&open, &point).map_err(|e| failed(e.into()));
+            let mut part = PartFollowers::new(
+                partition,
+                CatchUpFollower::new(Vec::new()).with_partition_rule(placement.rule()),
+            );
+            let snapshots_path = storage_root_path.as_ref().map(|root| {
+                root.join(format!("p{partition:04}"))
+                    .join("replica")
+                    .join("snap")
+            });
+            let stop_on_erased_fact = group.discover_only || group.replicas != 1;
+            let erasure_floor = Arc::new(AtomicU64::new(0));
+            let mut erasure_gate = if erase_key_store.is_some() {
+                Some(crate::erasure::RuntimeErasureGate::open(
+                    partition,
+                    cfg.erase_deadline_ns(),
+                    Some(dirs.meta.clone()),
+                    erase_key_store.clone(),
+                    &*clock,
+                    erasure_floor.clone(),
+                )?)
+            } else {
+                None
+            };
+            let newest = attach_standby(
+                &app,
+                &cfg,
+                placement.rule(),
+                partition,
+                &dirs,
+                snapshots,
+                snapshots_path,
+                stop_on_erased_fact,
+                erasure_floor,
+                &open,
+                &point,
+                base,
+                &committed_boundaries,
+                &inbox,
+                &mut part,
+                disk_timer_wheel.map(|tw_cfg| {
+                    crate::runtime::build_timer_store_factory(
+                        aux_root_dir.clone(),
+                        clock.clone(),
+                        partition,
+                        tw_cfg,
+                    )
+                }),
+                ttl_idempotency.map(|idem_cfg| {
+                    crate::runtime::build_idem_store_factory(
+                        aux_root_dir.clone(),
+                        clock.clone(),
+                        partition,
+                        idem_cfg,
+                    )
+                }),
+            )?;
+            if let Some(ref mut gate) = erasure_gate {
+                let boot_up_to = blob_meta.commit.min(point.get());
+                gate.reconcile_boot(blob_meta.commit, &*clock);
+                if boot_up_to > gate.max_scanned_lsn()
+                    && let Ok(mut raw) = (open)()
+                {
+                    gate.scan_with_reader(raw.as_mut(), boot_up_to, &*app, placement.rule());
+                }
+                gate.step(blob_meta.commit, Lsn::ZERO, &*clock);
+                let floor = gate.destroyed_snapshot_floor(newest);
+                if floor > newest {
+                    inbox.request_erasure_snapshot_at(floor);
+                }
+            }
+            let (tables_shared, part_tables, loader_part) = if let Some(link_cfg) = &link_cfg {
+                let Some(standby) = part.replica.as_ref() else {
+                    return Err(RuntimeError::Config(
+                        "an application with tables needs a snapshot store: its standby saves the \
+                     store of its tables with the snapshots"
+                            .to_string(),
+                    ));
+                };
+                let link = load::link_standby(standby, partition, &cfg.engine, link_cfg)
+                    .map_err(|why| RuntimeError::Config(why.to_string()))?;
+                part.tables = Some(link.follower);
+                (Some(link.shared), Some(link.partition), Some(link.loader))
+            } else {
+                (None, None, None)
+            };
+            part.initial_snapshot = newest;
+            inbox.set_log_batches(initial_batches);
+            inbox.set_without_primary_bound_ns(without_primary_bound_ns);
+            if let Some(limit) = group_pin_limit {
+                part.group_pin_cap = Some(GroupPinCap {
+                    limit,
+                    log_dir: dirs.log.clone(),
+                });
+            }
+            part.log_free_dir = Some(dirs.log.clone());
+            part.max_batches = Some(max_batches);
+            // A view or a sink starts only where the log still reaches back
+            // to: its replica's log holds the batches after its base (D366).
+            let first = base.next();
+            let mut part_has_pin_capable = false;
+            for (at, make) in views.iter_mut().enumerate() {
+                let (projection, store) = make(partition)?;
+                let view_name = projection.name().to_string();
+                part_seen_views.insert(view_name.clone());
+                let view_cap = cfg.effective_view_cap(&view_name);
+                let shared_proj = SharedProjection::new(projection);
+                let (store, cell, out_of_service) = open_view(
+                    partition,
+                    &view_name,
+                    store,
+                    first,
+                    None,
+                    view_cap.is_some(),
+                    &mut part_views_start,
+                    &mut part_has_pin_capable,
+                )?;
+                part_view_slots.push((at, view_name.clone(), store.clone(), cell.clone()));
+                let open_for_view = open.clone();
+                let point_for_view = point.clone();
+                let meta = ViewMeta::new(
+                    view_name,
+                    shared_proj.clone(),
+                    cell.clone(),
+                    store.clone(),
+                    Box::new(move || {
+                        committed_reader(&open_for_view, &point_for_view).map_err(EngineError::from)
+                    }),
+                );
+                part.push_view(
+                    Box::new(ViewFollower::new(
+                        app.clone(),
+                        partition,
+                        Box::new(shared_proj),
+                        store,
+                        reader()?,
+                    )),
+                    cell,
+                    view_cap,
+                    out_of_service,
+                    Some(meta),
+                );
+            }
+            if part_has_pin_capable {
+                part_views_start.pin_capable_partitions =
+                    part_views_start.pin_capable_partitions.saturating_add(1);
+            }
+            let mut sink_lead: Option<SinkLead> = None;
+            for make in sinks.iter_mut() {
+                let sink = make(partition);
+                let name = sink.name().to_string();
+                part_seen_sinks.insert(name.clone());
+                let cap = cfg.effective_sink_cap(&name);
+                let mode = cfg.sink_modes.get(&name).copied().unwrap_or_default();
+                if mode == SinkMode::LeaderOnly && cap.is_none() {
+                    return Err(RuntimeError::Config(format!(
+                        "leader-only sink {name:?} in a replication group requires a lag cap \
+                     (max_follower_lag_bytes or default_sink_lag_bytes)"
+                    )));
+                }
+                let leader_only = (mode == SinkMode::LeaderOnly).then(|| {
+                    let lead = sink_lead
+                        .get_or_insert_with(|| {
+                            let lead = SinkLead::new();
+                            lead.set_now(started);
+                            lead
+                        })
+                        .clone();
+                    (lead, cfg.sink_poll)
+                });
+                let follower = open_sink(partition, sink, reader()?, first, newest, leader_only)?;
+                part.push_other(
+                    FollowerKind::Sink,
+                    Box::new(follower),
+                    cap,
+                    mode == SinkMode::LeaderOnly,
+                );
+            }
+            part.sink_lead = sink_lead.clone();
+            let existing_sync = if blob::tracks_sync(replicate_blobs) {
+                match blobs.as_ref() {
+                    Some(store) => store.sync_mark(partition).map_err(RuntimeError::Storage)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let log_last = reader()?.last();
+            let has_data =
+                has_batches || base > Lsn::ZERO || log_last > Lsn::ZERO || newest > Lsn::ZERO;
+            let (start_pin, skipped) = attach_blob_pins(
+                &app,
+                &cfg,
+                placement.rule(),
+                partition,
+                &open,
+                &point,
+                first,
+                pins.as_ref(),
+                wanted.as_ref(),
+                &pin_stores,
+                &sync_io,
+                &mut part,
+            )?;
+            let blob_part = replicate_blobs.then_some((
+                partition,
+                start_pin,
+                skipped,
+                existing_sync,
+                blob_meta,
+            ));
+            // Use the uncounted log directory for observability snapshots so
+            // polling health or metrics does not inflate replica reader listings.
+            let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(
+                store.raw_reader(dirs.log.clone()),
+                point.clone(),
+            ));
+            let lag = part.init_lag(lag_reader, cfg.follower_slow_after, Instant::now());
+            if cfg.has_any_lag_cap() && !lag.can_measure_bytes() {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}: follower lag caps require a log reader that reports held \
+                 bytes"
+                )));
+            }
+            Ok(PartOpen::Active {
+                slot_state,
+                seed_record,
+                seed_peer,
+                seed_own_addresses,
+                own_boot_entry,
+                initial_archive,
+                loader_part,
+                view_slots: part_view_slots,
+                seen_views: part_seen_views,
+                seen_sinks: part_seen_sinks,
+                views_start: part_views_start,
+                notes: part_notes,
+                has_data,
+                blob_part,
+                opened: Box::new(Opened {
+                    tx,
+                    inbox,
+                    store,
+                    followers: part,
+                    lag,
+                    newest,
+                    tables_shared,
+                    part_tables,
+                    sink_lead,
+                    meta_dir: dirs.meta.clone(),
+                    archive: archive_part_handle,
+                    transfer: transfers[partition as usize].clone(),
+                    erasure_gate,
+                    origin,
+                }),
+            })
+        })();
+        match open_res {
+            Ok(PartOpen::Empty { tx, rx, spawn }) => {
+                if let Some(ref p) = pins {
+                    p.set_active(partition, false);
+                }
+                slot_inits.push(SlotInit::Empty {
+                    tx,
+                    rx,
+                    retired: None,
+                    spawn,
+                });
+            }
+            Ok(PartOpen::Retired {
+                area,
+                forgotten,
+                tx,
+                rx,
+                spawn,
+            }) => {
                 // Retired superblock: do not start a replica or spawn threads.
                 // Retain the record so lower-epoch peer messages still get the
                 // stateless `Epoch` notice until forgotten or rejoined.
@@ -16962,681 +17706,109 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 if let Some(ref p) = pins {
                     p.set_active(partition, false);
                 }
-                let (tx, rx) = make_empty_slot(cfg.request_queue);
-                let spawn = make_spawn_fn(hooks(partition), clone_hooks);
                 slot_inits.push(SlotInit::Empty {
                     tx,
                     rx,
                     retired: Some((area, forgotten)),
                     spawn,
                 });
-                continue;
             }
-        };
-        let ActiveBoot {
-            store,
-            boot,
-            boot_incarnations,
-            snapshots,
-            has_batches,
-            initial_batches,
-            durable_epoch,
-            learner_move,
-            boot_area,
-        } = active_boot;
-        if discover_only && boot_area.is_none() && eff_group.formation_members.is_none() {
-            any_has_data = true;
-            let (tx, _rx) = make_empty_slot(cfg.request_queue);
-            slot_inits.push(SlotInit::Failed {
-                tx,
-                reason: format!(
-                    "partition {partition} superblock carries no group area; cannot discover \
-                     membership without a formation list"
-                ),
-            });
-            continue;
-        }
-        if let Some(area) = &boot_area {
-            address_book.seed_from_record(partition, &area.record);
-            if let Some(me_entry) = area.record.members.iter().find(|m| m.node == group.me) {
-                if let Some(peer) = me_entry.address(AddressUse::Peer) {
+            Ok(PartOpen::Failed { reason }) => {
+                any_has_data = true;
+                let (tx, _rx) = make_empty_slot(cfg.request_queue);
+                slot_inits.push(SlotInit::Failed { tx, reason });
+            }
+            Ok(PartOpen::Active {
+                slot_state,
+                seed_record,
+                seed_peer,
+                seed_own_addresses,
+                own_boot_entry,
+                initial_archive,
+                loader_part,
+                view_slots,
+                seen_views: part_seen_views,
+                seen_sinks: part_seen_sinks,
+                views_start: part_views_start,
+                notes: part_notes,
+                has_data,
+                blob_part,
+                opened,
+            }) => {
+                if let Some(record) = &seed_record {
+                    address_book.seed_from_record(partition, record);
+                }
+                if let Some(peer) = &seed_peer {
                     address_book.seed_self_peer_if_unset(peer);
                 }
-                published_node.seed_own_addresses(&me_entry.addresses);
-            }
-        } else if let Some(ref fm) = eff_group.formation_members
-            && let Ok(members) = Members::from_vec(fm.clone())
-        {
-            let record = GroupRecord::formation(members);
-            address_book.seed_from_record(partition, &record);
-        }
-        let rc = eff_group.replica_config(
-            partition,
-            seed(group.me, partition),
-            relaxed_durability,
-            replicate_blobs,
-            cfg.erase_deadline_ns(),
-        );
-        if group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
-            return Err(RuntimeError::Config(format!(
-                "partition {partition}: default_promise Replicated requires memory_acks to be \
-                 enabled"
-            )));
-        }
-        if let Some(area) = &boot_area
-            && area.role == MemberRole::Member
-            && area.record.epoch > 0
-        {
-            let q = area.record.members.quorum();
-            let n = area.record.members.len();
-            if let Some(rq) = rc.restart_quorum
-                && (rq < q || rq > n)
-            {
-                let eff = rq.clamp(q, n);
-                note(
-                    notes,
-                    "restart_quorum",
-                    format!(
-                        "partition {partition}: configured restart_quorum {rq} clamped to {eff} \
-                         for {n}-member epoch {}",
-                        area.record.epoch
-                    ),
-                );
-            }
-            if rc.memory_acks.is_on() && n < 2 {
-                note(
-                    notes,
-                    "memory_acks",
-                    format!(
-                        "partition {partition}: memory_acks inactive with {n} voting member in \
-                         epoch {}",
-                        area.record.epoch
-                    ),
-                );
-            }
-        }
-        let max_batches = u64::try_from(rc.max_batches).unwrap_or(u64::MAX);
-        let without_primary_bound_ns = rc.election_timeout.saturating_mul(3);
-        let group_pin_limit = (cfg.snapshot_every > 0)
-            .then(|| max_batches.saturating_sub(cfg.snapshot_every.saturating_mul(2)));
-        let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
-        let started = clock.now();
-        let wall_ms = clock.wall().max(swept).0 / 1_000_000;
-        let stored_wire_versions = store.stored_wire_versions();
-        let wire_versions = eff_group.wire_versions;
-        let default_promise = group.default_promise;
-        let open = store.opener(dirs.log.clone(), &tally);
-        let engine_cfg = EngineConfig {
-            partition,
-            partition_rule: placement.rule(),
-            ..cfg.engine.clone()
-        };
-        let cluster_id = group.cluster_id;
-        let (tx, inbox, point, base, committed_boundaries, blob_meta, origin) =
-            if let (true, Some(first)) = (cfg.local_memory, cfg.pin_from) {
-                // Make hooks on the starting thread so any thread the application
-                // spawns from them keeps the starting thread's affinity.
-                let partition_hooks = hooks(partition);
-                let core = first + partition as usize;
-                let before = zr_io::mem::private_regions();
-                let (opened_tx, opened_rx) = std_mpsc::sync_channel::<LocalGroupOpenResult<A>>(1);
-                let (start_tx, start_rx) = std_mpsc::sync_channel::<GroupStartMsg<A>>(1);
-                let open_for_part = open.clone();
-                let tally_for_part = tally.clone();
-                let links_for_part = links.clone();
-                let address_book_for_part = address_book.clone();
-                let published_for_part = published_node.clone();
-                let request_queue = cfg.request_queue;
-                let inbox_cap = group.inbox;
-                let inbox_bytes = group.inbox_bytes;
-                let profile = cfg.profile;
-                let huge_pages = cfg.huge_pages;
-                let handle = lock(&lease)
-                    .spawn(&format!("zr-part-{partition}"), Some(core), move || {
-                        if profile == Profile::Latency {
-                            zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
-                        }
-                        let built = catch_unwind(AssertUnwindSafe(|| {
-                            let mut out = Vec::new();
-                            let mut replica = Replica::new_with_incarnations(
-                                rc,
-                                boot,
-                                &boot_incarnations,
-                                started,
-                                &mut out,
-                            )
-                            .map_err(|e| {
-                                RuntimeError::Config(format!("partition {partition}: {e}"))
-                            })?;
-                            replica
-                                .boot_rolling_upgrade(wire_versions, stored_wire_versions)
-                                .map_err(|e| {
-                                    RuntimeError::Config(format!("partition {partition}: {e}"))
-                                })?;
-                            if wire_versions != Versions::KNOWN || stored_wire_versions.is_some() {
-                                links_for_part.set_local_wire_caps(Some(replica.wire_caps()));
-                            }
-                            replica.set_wall(wall_ms);
-                            let base = replica.base();
-                            let committed_boundaries = replica.committed_boundaries();
-                            let blob_meta = BootBlobMeta::from_replica(&replica);
-                            let point = ReadPoint::new();
-                            point.set_first(base.next());
-                            point.set(replica.readable());
-                            scan_boot_fence_records(&mut replica, &open_for_part, base, &mut out);
-                            let member =
-                                Member::new(engine_cfg, point.clone(), open_for_part.clone());
-                            let (tx, rx) = mpsc::channel(request_queue);
-                            let inbox =
-                                Arc::new(GroupInbox::new(inbox_cap, inbox_bytes, tally_for_part));
-                            let touch_note = touch_local(before, huge_pages);
-                            published_for_part.set_slot(
-                                partition,
-                                PartitionSlotState::Active(Box::new(active_members_snapshot(
-                                    &replica,
-                                    durable_epoch,
-                                    learner_move,
-                                ))),
-                            );
-                            Ok((
-                                replica,
-                                out,
-                                member,
-                                rx,
-                                inbox.clone(),
-                                LocalGroupOpened {
-                                    tx,
-                                    inbox,
-                                    point,
-                                    base,
-                                    committed_boundaries,
-                                    blob_meta,
-                                    touch_note,
-                                },
-                            ))
-                        }));
-                        let (replica, out, mut member, rx, inbox) = match built {
-                            Ok(Ok((replica, out, member, rx, inbox, meta))) => {
-                                if opened_tx.send(Ok(Ok(meta))).is_err() {
-                                    return;
-                                }
-                                (replica, out, member, rx, inbox)
-                            }
-                            Ok(Err(err)) => {
-                                let _ = opened_tx.send(Ok(Err(err)));
-                                return;
-                            }
-                            Err(payload) => {
-                                let _ = opened_tx.send(Err(payload));
-                                return;
-                            }
-                        };
-                        let Ok(start_msg) = start_rx.recv() else {
-                            return;
-                        };
-                        let GroupStartMsg {
-                            shared,
-                            disk,
-                            tables,
-                            sink_lead,
-                            archive,
-                            transfer,
-                            gossip,
-                            erasure_gate,
-                        } = start_msg;
-                        if let Some(t) = shared.parts[partition as usize].tables() {
-                            member.set_residency(t.residency());
-                        }
-                        let last_commit = replica.commit();
-                        let last_committed_boundaries = replica.committed_boundaries();
-                        let next_placement_check_at =
-                            started.saturating_add(gossip_digest_interval);
-                        let (drr, priority_admission) = build_staging_queues(&shared);
-                        let part = GroupPart {
-                            id: partition,
-                            shared,
-                            inbox,
-                            replica,
-                            member,
-                            hooks: partition_hooks,
-                            clone_hooks,
-                            open: open_for_part,
-                            catch_up: None,
-                            rx,
-                            drr,
-                            priority_admission,
-                            staged_subscribes: HashMap::new(),
-                            links: links_for_part,
-                            disk,
-                            out,
-                            tick_every,
-                            // The replica did what its start asked for as it was
-                            // made: its first tick is one interval later.
-                            next_tick: started.saturating_add(tick_every),
-                            asked: None,
-                            retry_at: None,
-                            want_core_wait: None,
-                            peers: VecDeque::new(),
-                            dones: VecDeque::new(),
-                            touched: Vec::new(),
-                            current: None,
-                            taken: 0,
-                            sent_by_time: 0,
-                            reported_stop: false,
-                            published: EngineStats::default(),
-                            system: (partition == 0).then(SystemSide::default),
-                            fence: FenceSide::default(),
-                            tables: tables.map(|t| *t),
-                            sink_lead,
-                            note_calls: 0,
-                            last_unnoted: 0,
-                            swept,
-                            last_commit,
-                            last_commit_at: started,
-                            driver: DriverState::new(durable_epoch, Vec::new(), Vec::new()),
-                            cluster_id,
-                            address_book: address_book_for_part,
-                            published_node: published_for_part,
-                            learner_move,
-                            last_pub_sig: None,
-                            last_pub_tick: started,
-                            default_promise,
-                            published_memory: MemoryStats::default(),
-                            logged_incarnations: 0,
-                            last_committed_boundaries,
-                            archive,
-                            transfer,
-                            gossip,
-                            resident: ResidentHost::new(),
-                            erasure_gate,
-                            next_placement_read_id: PLACEMENT_READ_ID_BASE,
-                            correction_read: None,
-                            last_correction_start: None,
-                            next_placement_check_at,
-                            placement_eval_due: true,
-                        };
-                        part.run();
-                    })
-                    .map_err(|e| RuntimeError::starting(partition, e))?;
-                match opened_rx.recv() {
-                    Ok(Ok(Ok(meta))) => {
-                        if let Some(why) = meta.touch_note {
-                            note(notes, "local_memory", why);
-                        }
-                        (
-                            meta.tx,
-                            meta.inbox,
-                            meta.point,
-                            meta.base,
-                            meta.committed_boundaries,
-                            meta.blob_meta,
-                            PartOrigin::Pinned(PinnedWaiter::new(start_tx, handle)),
-                        )
-                    }
-                    Ok(Ok(Err(err))) => {
-                        handle.join();
-                        return Err(err);
-                    }
-                    Ok(Err(payload)) => {
-                        handle.join();
-                        drop(slot_inits);
-                        resume_unwind(payload);
-                    }
-                    Err(_) => {
-                        handle.join();
-                        return Err(RuntimeError::Thread(io::Error::other(format!(
-                            "partition {partition} thread ended while opening"
-                        ))));
-                    }
+                if let Some(addrs) = &seed_own_addresses {
+                    published_node.seed_own_addresses(addrs);
                 }
-            } else {
-                let mut out = Vec::new();
-                let mut replica =
-                    Replica::new_with_incarnations(rc, boot, &boot_incarnations, started, &mut out)
-                        .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
-                replica
-                    .boot_rolling_upgrade(wire_versions, stored_wire_versions)
-                    .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
-                if wire_versions != Versions::KNOWN || stored_wire_versions.is_some() {
-                    links.set_local_wire_caps(Some(replica.wire_caps()));
+                published_node.set_slot(partition, slot_state);
+                own_boot_entries.push(own_boot_entry);
+                if let Some((mounted, published, commit)) = initial_archive {
+                    *lock(&archives_published[partition as usize]) = Some(published);
+                    if let Some(worker) = archive_worker.as_ref()
+                        && let Some(sig) = worker.signals.get(partition as usize)
+                    {
+                        sig.durable_commit.store(commit.0, Ordering::Release);
+                        sig.dirty.store(commit > Lsn::ZERO, Ordering::Release);
+                    }
+                    initial_archives.push((partition, mounted));
                 }
-                replica.set_wall(wall_ms);
-                let base = replica.base();
-                let committed_boundaries = replica.committed_boundaries();
-                let blob_meta = BootBlobMeta::from_replica(&replica);
-                let point = ReadPoint::new();
-                point.set_first(base.next());
-                point.set(replica.readable());
-                scan_boot_fence_records(&mut replica, &open, base, &mut out);
-                let member = Member::new(engine_cfg, point.clone(), open.clone());
-                let (tx, rx) = mpsc::channel(cfg.request_queue);
-                let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes, tally));
-                published_node.set_slot(
-                    partition,
-                    PartitionSlotState::Active(Box::new(active_members_snapshot(
-                        &replica,
-                        durable_epoch,
-                        learner_move,
-                    ))),
-                );
-                (
-                    tx,
-                    inbox,
-                    point,
-                    base,
-                    committed_boundaries,
-                    blob_meta,
-                    PartOrigin::Unspawned(Box::new(UnspawnedPart {
-                        replica,
-                        out,
-                        started,
-                        tick_every,
-                        member,
-                        hooks: hooks(partition),
-                        open: open.clone(),
-                        rx,
-                        durable_epoch,
-                        learner_move,
-                    })),
-                )
-            };
-        own_boot_entries.push((
-            partition,
-            blob_meta.record.clone(),
-            blob_meta.view,
-            blob_meta.leader,
-        ));
-        let initial_archive_role = if blob_meta.consensus_role == Role::Primary {
-            ArchiveRole::Primary
-        } else {
-            ArchiveRole::Backup
-        };
-        let archive_state = open_partition_archive(
-            partition,
-            &group,
-            &mut *storage,
-            &open,
-            &point,
-            initial_archive_role,
-            started,
-        )?;
-        let archive_part_handle =
-            if let (Some(worker), Some(state)) = (archive_worker.as_ref(), archive_state) {
-                let published = state.published.clone();
-                *lock(&archives_published[partition as usize]) = Some(published.clone());
-                if let Some(sig) = worker.signals.get(partition as usize) {
-                    sig.durable_commit
-                        .store(blob_meta.commit.0, Ordering::Release);
-                    sig.dirty
-                        .store(blob_meta.commit > Lsn::ZERO, Ordering::Release);
+                if let Some(loader) = loader_part {
+                    loader_parts.push(loader);
                 }
-                let ctx = ArchivePeerContext {
-                    cluster_id: group.cluster_id,
-                    local_node: group.me,
-                    epoch: blob_meta.record.epoch,
-                    stint: blob_meta.stint,
-                    view: blob_meta.view,
-                };
-                let peers: Vec<u16> = blob_meta
-                    .record
-                    .members
-                    .iter()
-                    .map(|m| m.node)
-                    .filter(|&n| n != group.me)
-                    .collect();
-                initial_archives.push((
-                    partition,
-                    Box::new(MountedArchive {
-                        state,
-                        ctx,
-                        peers,
-                        durable_commit: blob_meta.commit,
-                    }),
-                ));
-                Some(worker.part_handle(partition, published))
-            } else {
-                None
-            };
-        inbox.set_follower(follower_inboxes[partition as usize % follower_threads].clone());
-        let reader = || committed_reader(&open, &point).map_err(|e| failed(e.into()));
-        let mut part = PartFollowers::new(
-            partition,
-            CatchUpFollower::new(Vec::new()).with_partition_rule(placement.rule()),
-        );
-        let snapshots_path = storage_root_path.as_ref().map(|root| {
-            root.join(format!("p{partition:04}"))
-                .join("replica")
-                .join("snap")
-        });
-        let stop_on_erased_fact = group.discover_only || group.replicas != 1;
-        let erasure_floor = Arc::new(AtomicU64::new(0));
-        let mut erasure_gate = if erase_key_store.is_some() {
-            Some(crate::erasure::RuntimeErasureGate::open(
-                partition,
-                cfg.erase_deadline_ns(),
-                Some(dirs.meta.clone()),
-                erase_key_store.clone(),
-                &*clock,
-                erasure_floor.clone(),
-            )?)
-        } else {
-            None
-        };
-        let newest = attach_standby(
-            &app,
-            &cfg,
-            placement.rule(),
-            partition,
-            &dirs,
-            snapshots,
-            snapshots_path,
-            stop_on_erased_fact,
-            erasure_floor,
-            &open,
-            &point,
-            base,
-            &committed_boundaries,
-            &inbox,
-            &mut part,
-            disk_timer_wheel.map(|tw_cfg| {
-                crate::runtime::build_timer_store_factory(
-                    aux_root_dir.clone(),
-                    clock.clone(),
-                    partition,
-                    tw_cfg,
-                )
-            }),
-            ttl_idempotency.map(|idem_cfg| {
-                crate::runtime::build_idem_store_factory(
-                    aux_root_dir.clone(),
-                    clock.clone(),
-                    partition,
-                    idem_cfg,
-                )
-            }),
-        )?;
-        if let Some(ref mut gate) = erasure_gate {
-            let boot_up_to = blob_meta.commit.min(point.get());
-            gate.reconcile_boot(blob_meta.commit, &*clock);
-            if boot_up_to > gate.max_scanned_lsn()
-                && let Ok(mut raw) = (open)()
-            {
-                gate.scan_with_reader(raw.as_mut(), boot_up_to, &*app, placement.rule());
+                for (at, view_name, store, cell) in view_slots {
+                    view_stores[at].set_slot(partition, view_name.clone(), store);
+                    view_cells[at].set_cell(partition, view_name, cell);
+                }
+                seen_views.extend(part_seen_views);
+                seen_sinks.extend(part_seen_sinks);
+                views_start
+                    .follower_errors
+                    .extend(part_views_start.follower_errors);
+                views_start.views_out_of_service = views_start
+                    .views_out_of_service
+                    .saturating_add(part_views_start.views_out_of_service);
+                views_start
+                    .view_marks_cleared
+                    .extend(part_views_start.view_marks_cleared);
+                views_start.pin_capable_partitions = views_start
+                    .pin_capable_partitions
+                    .saturating_add(part_views_start.pin_capable_partitions);
+                for (setting, why) in part_notes {
+                    note(notes, setting, why);
+                }
+                any_has_data |= has_data;
+                if let Some(bp) = blob_part {
+                    blob_parts.push(bp);
+                }
+                any_active_started = true;
+                slot_inits.push(SlotInit::Active(opened));
             }
-            gate.step(blob_meta.commit, Lsn::ZERO, &*clock);
-            let floor = gate.destroyed_snapshot_floor(newest);
-            if floor > newest {
-                inbox.request_erasure_snapshot_at(floor);
+            Err(
+                err @ (RuntimeError::Log { .. }
+                | RuntimeError::Storage(_)
+                | RuntimeError::Partition { .. }
+                | RuntimeError::Behind { .. }),
+            ) => {
+                any_has_data = true;
+                let reason = err.to_string();
+                if first_isolated_err.is_none() {
+                    first_isolated_err = Some(err);
+                }
+                let (tx, _rx) = make_empty_slot(cfg.request_queue);
+                slot_inits.push(SlotInit::Failed { tx, reason });
             }
+            Err(err) => return Err(err),
         }
-        let (tables_shared, part_tables) = if let Some(link_cfg) = &link_cfg {
-            let Some(standby) = part.replica.as_ref() else {
-                return Err(RuntimeError::Config(
-                    "an application with tables needs a snapshot store: its standby saves the \
-                     store of its tables with the snapshots"
-                        .to_string(),
-                ));
-            };
-            let link = load::link_standby(standby, partition, &cfg.engine, link_cfg)
-                .map_err(|why| RuntimeError::Config(why.to_string()))?;
-            part.tables = Some(link.follower);
-            loader_parts.push(link.loader);
-            (Some(link.shared), Some(link.partition))
-        } else {
-            (None, None)
-        };
-        part.initial_snapshot = newest;
-        inbox.set_log_batches(initial_batches);
-        inbox.set_without_primary_bound_ns(without_primary_bound_ns);
-        if let Some(limit) = group_pin_limit {
-            part.group_pin_cap = Some(GroupPinCap {
-                limit,
-                log_dir: dirs.log.clone(),
-            });
-        }
-        part.log_free_dir = Some(dirs.log.clone());
-        part.max_batches = Some(max_batches);
-        // A view or a sink starts only where the log still reaches back
-        // to: its replica's log holds the batches after its base (D366).
-        let first = base.next();
-        let mut part_has_pin_capable = false;
-        for (at, make) in views.iter_mut().enumerate() {
-            let (projection, store) = make(partition)?;
-            let view_name = projection.name().to_string();
-            seen_views.insert(view_name.clone());
-            let view_cap = cfg.effective_view_cap(&view_name);
-            let shared_proj = SharedProjection::new(projection);
-            let (store, cell, out_of_service) = open_view(
-                partition,
-                &view_name,
-                store,
-                first,
-                None,
-                view_cap.is_some(),
-                &mut views_start,
-                &mut part_has_pin_capable,
-            )?;
-            view_stores[at].set_slot(partition, view_name.clone(), store.clone());
-            view_cells[at].set_cell(partition, view_name.clone(), cell.clone());
-            let open_for_view = open.clone();
-            let point_for_view = point.clone();
-            let meta = ViewMeta::new(
-                view_name,
-                shared_proj.clone(),
-                cell.clone(),
-                store.clone(),
-                Box::new(move || {
-                    committed_reader(&open_for_view, &point_for_view).map_err(EngineError::from)
-                }),
-            );
-            part.push_view(
-                Box::new(ViewFollower::new(
-                    app.clone(),
-                    partition,
-                    Box::new(shared_proj),
-                    store,
-                    reader()?,
-                )),
-                cell,
-                view_cap,
-                out_of_service,
-                Some(meta),
-            );
-        }
-        if part_has_pin_capable {
-            views_start.pin_capable_partitions =
-                views_start.pin_capable_partitions.saturating_add(1);
-        }
-        let mut sink_lead: Option<SinkLead> = None;
-        for make in sinks.iter_mut() {
-            let sink = make(partition);
-            let name = sink.name().to_string();
-            seen_sinks.insert(name.clone());
-            let cap = cfg.effective_sink_cap(&name);
-            let mode = cfg.sink_modes.get(&name).copied().unwrap_or_default();
-            if mode == SinkMode::LeaderOnly && cap.is_none() {
-                return Err(RuntimeError::Config(format!(
-                    "leader-only sink {name:?} in a replication group requires a lag cap \
-                     (max_follower_lag_bytes or default_sink_lag_bytes)"
-                )));
-            }
-            let leader_only = (mode == SinkMode::LeaderOnly).then(|| {
-                let lead = sink_lead
-                    .get_or_insert_with(|| {
-                        let lead = SinkLead::new();
-                        lead.set_now(started);
-                        lead
-                    })
-                    .clone();
-                (lead, cfg.sink_poll)
-            });
-            let follower = open_sink(partition, sink, reader()?, first, newest, leader_only)?;
-            part.push_other(
-                FollowerKind::Sink,
-                Box::new(follower),
-                cap,
-                mode == SinkMode::LeaderOnly,
-            );
-        }
-        part.sink_lead = sink_lead.clone();
-        let existing_sync = if blob::tracks_sync(replicate_blobs) {
-            match blobs.as_ref() {
-                Some(store) => store.sync_mark(partition).map_err(RuntimeError::Storage)?,
-                None => None,
-            }
-        } else {
-            None
-        };
-        let log_last = reader()?.last();
-        any_has_data |=
-            has_batches || base > Lsn::ZERO || log_last > Lsn::ZERO || newest > Lsn::ZERO;
-        let (start_pin, skipped) = attach_blob_pins(
-            &app,
-            &cfg,
-            placement.rule(),
-            partition,
-            &open,
-            &point,
-            first,
-            pins.as_ref(),
-            wanted.as_ref(),
-            &pin_stores,
-            &sync_io,
-            &mut part,
-        )?;
-        if replicate_blobs {
-            blob_parts.push((partition, start_pin, skipped, existing_sync, blob_meta));
-        }
-        // Use the uncounted log directory for observability snapshots so
-        // polling health or metrics does not inflate replica reader listings.
-        let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(
-            store.raw_reader(dirs.log.clone()),
-            point.clone(),
-        ));
-        let lag = part.init_lag(lag_reader, cfg.follower_slow_after, Instant::now());
-        if cfg.has_any_lag_cap() && !lag.can_measure_bytes() {
-            return Err(RuntimeError::Config(format!(
-                "partition {partition}: follower lag caps require a log reader that reports held \
-                 bytes"
-            )));
-        }
-        any_active_started = true;
-        slot_inits.push(SlotInit::Active(Box::new(Opened {
-            tx,
-            inbox,
-            store,
-            followers: part,
-            lag,
-            newest,
-            tables_shared,
-            part_tables,
-            sink_lead,
-            meta_dir: dirs.meta.clone(),
-            archive: archive_part_handle,
-            transfer: transfers[partition as usize].clone(),
-            erasure_gate,
-            origin,
-        })));
+    }
+    if !discover_only
+        && !any_active_started
+        && let Some(err) = first_isolated_err
+    {
+        return Err(err);
     }
     if sinks.is_empty() || any_active_started {
         check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
@@ -17824,6 +17996,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             Some(more) => blob_stores.push(more),
             None => break,
         }
+    }
+    let names_store = copier_state
+        .as_ref()
+        .and_then(|(copier_store, _, _, _)| copier_store.share());
+    if names_store.is_some()
+        && let Some(gb) = &group_blobs
+    {
+        gb.enable_names();
     }
     let blob_shared = (!blob_stores.is_empty()).then(|| {
         let bs = BlobShared::new(
@@ -18162,6 +18342,15 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         }
                     },
                 )
+            })
+            .map_err(thread)?;
+        runtime.workers.push(handle);
+    }
+    if let Some(names_store) = names_store {
+        let shared_for_names = shared.clone();
+        let handle = lock(&runtime.lease)
+            .spawn(blob::NAMES_THREAD, None, move || {
+                blob::run_names(shared_for_names, names_store)
             })
             .map_err(thread)?;
         runtime.workers.push(handle);

@@ -9,10 +9,10 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3129 |
-| Public `enum` types | 387 |
-| Public `struct` types with public fields | 646 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 197 |
+| Externally visible public items | 3134 |
+| Public `enum` types | 388 |
+| Public `struct` types with public fields | 647 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 199 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 830 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 452 |
@@ -1921,7 +1921,7 @@ Source root: `crates/server/src/lib.rs` (30 public items).
 | `EdgeFailure` | enum | frozen | fixed enum (2 variants) |
 | `EdgeIngressShedder` | struct | opaque | opaque struct (private fields) |
 | `EdgeIoOffloadStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
-| `EdgeStats` | struct | frozen | stats/report struct (14 pub fields); read via field access |
+| `EdgeStats` | struct | frozen | stats/report struct (16 pub fields); read via field access |
 | `Listener` | struct | frozen | fixed value struct (2 pub fields) |
 | `OVERLOADED_DETAIL` | const | — | constant |
 | `OVERLOADED_JSON_BODY` | const | — | constant |
@@ -1929,10 +1929,10 @@ Source root: `crates/server/src/lib.rs` (30 public items).
 | `PeerTls` | struct | opaque | opaque struct (private fields) |
 | `Protocol` | enum | frozen | fixed enum (7 variants) |
 | `ProtocolStats` | struct | frozen | stats/report struct (3 pub fields); read via field access |
-| `ResidentStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (11 pub fields) |
+| `ResidentStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (13 pub fields) |
 | `Server` | struct | opaque | opaque struct (private fields) |
 | `ServerBuilder` | struct | opaque | opaque struct (private fields) |
-| `ServerConfig` | struct | frozen | config/options struct (53 pub fields); construct via `Default`/`new` |
+| `ServerConfig` | struct | frozen | config/options struct (54 pub fields); construct via `Default`/`new` |
 | `ServerError` | enum | frozen | error enum (4 variants) |
 | `ServerHealth` | struct | frozen | fixed value struct (4 pub fields) |
 | `TcpKeepalive` | struct | frozen | fixed value struct (3 pub fields) |
@@ -3171,12 +3171,12 @@ Source root: `crates/wal/src/lib.rs` (157 public items).
 
 ## `zero-rs-web`
 
-Source root: `protocols/web/src/lib.rs` (82 public items).
+Source root: `protocols/web/src/lib.rs` (87 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
-| `BroadcastSink` | trait | — | trait (1 required, 0 default) |
-| `FanoutReport` | struct | frozen | stats/report struct (3 pub fields); read via field access |
+| `BroadcastSink` | trait | — | trait (1 required, 4 default) |
+| `FanoutReport` | struct | frozen | stats/report struct (5 pub fields); read via field access |
 | `GatewayHandler` | struct | opaque | opaque struct (private fields) |
 | `KtlsDirectSink` | struct | opaque | opaque struct (private fields) |
 | `MediaType` | struct | opaque | opaque struct (private fields) |
@@ -3189,6 +3189,8 @@ Source root: `protocols/web/src/lib.rs` (82 public items).
 | `ScratchEncryptor` | trait | — | trait (1 required, 0 default) |
 | `ScratchTlsRecipient` | struct | opaque | opaque struct (private fields) |
 | `SharedFrame` | struct | opaque | opaque struct (private fields) |
+| `SinkOutcome` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
+| `SinkStatus` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `WebLimits` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
 | `WebTally` | struct | opaque | opaque struct (private fields) |
 | `error::error_body` | fn | — | function |
@@ -3197,6 +3199,9 @@ Source root: `protocols/web/src/lib.rs` (82 public items).
 | `fanout_shared_frame` | fn | — | function |
 | `fanout_shared_frame_tls_fallback` | fn | — | function |
 | `fanout_shared_frame_with_scratch` | fn | — | function |
+| `flush_shared_sinks` | fn | — | function |
+| `flush_tls_recipients_tls_fallback` | fn | — | function |
+| `flush_tls_recipients_with_scratch` | fn | — | function |
 | `parse_mark` | fn | — | function |
 | `parse_mark_with_incarnation` | fn | — | function |
 | `parse_position_with_incarnation` | fn | — | function |

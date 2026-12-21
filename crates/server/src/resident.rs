@@ -221,7 +221,9 @@ impl<A: App> Resident for ServerResident<A> {
                     self.exit = ExitState::Running;
                 }
                 let elapsed = self.edge.now().saturating_sub(start);
-                self.shared.resident_stats[self.partition as usize].record_take_in(
+                let stats = &self.shared.resident_stats[self.partition as usize];
+                stats.set_link_bytes(self.edge.link_bytes());
+                stats.record_take_in(
                     elapsed,
                     worked,
                     self.edge.resident_attached_count(),
@@ -258,7 +260,9 @@ impl<A: App> Resident for ServerResident<A> {
         }
 
         let elapsed = self.edge.now().saturating_sub(start);
-        self.shared.resident_stats[self.partition as usize].record_hand_out(
+        let stats = &self.shared.resident_stats[self.partition as usize];
+        stats.set_link_bytes(self.edge.link_bytes());
+        stats.record_hand_out(
             elapsed,
             worked,
             self.edge.resident_attached_count(),

@@ -28,7 +28,8 @@ const SOUND_AFTER: u32 = 4;
 /// call, and no read, fails or finds the disk full by chance any more, and
 /// no write-and-sync hangs. Only the faults that strike by chance are
 /// switched off, the ones a plan cannot aim. A world without them is left
-/// as it is (DX16008).
+/// as it is (DX16008). Persistent unreadable byte ranges stored on
+/// `SimDisk` files live outside [`Faults`] and remain intact across this call.
 fn sound(faults: Faults) -> Faults {
     Faults {
         dir_sync_fail: (0, 1),

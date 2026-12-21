@@ -2898,8 +2898,12 @@ struct PeerTable {
     limits: PeerLimits,
     next_id: u64,
     entries: HashMap<u16, PeerEntry>,
-    /// Live said entries per canonical source IP address (each `1..=2`).
+    /// Live said entries per canonical source IP address.
     said_by_ip: HashMap<IpAddr, usize>,
+    /// Configured literal record peer IPs, extending `said_cap_for` so
+    /// co-located configured TLS members do not exhaust way-back room for
+    /// unconfigured joining learners.
+    records_by_ip: HashMap<IpAddr, usize>,
     /// Node settings once [`PeerLinks::start`] has run.
     started: Option<Node>,
 }
@@ -2912,6 +2916,27 @@ impl PeerTable {
                 self.said_by_ip.remove(&from);
             }
         }
+    }
+
+    fn inc_record_ip(&mut self, ip: Option<IpAddr>) {
+        if let Some(addr) = ip {
+            *self.records_by_ip.entry(addr).or_insert(0) += 1;
+        }
+    }
+
+    fn dec_record_ip(&mut self, ip: Option<IpAddr>) {
+        if let Some(addr) = ip
+            && let Some(here) = self.records_by_ip.get_mut(&addr)
+        {
+            *here -= 1;
+            if *here == 0 {
+                self.records_by_ip.remove(&addr);
+            }
+        }
+    }
+
+    fn said_cap_for(&self, from: IpAddr) -> usize {
+        MAX_SAID_PER_ADDRESS.saturating_add(count(&self.records_by_ip, from))
     }
 
     fn make_entry(
@@ -2988,6 +3013,10 @@ impl PeerTable {
                 None
             };
             entry.sync_target();
+            if old_ip != new_ip {
+                self.dec_record_ip(old_ip);
+                self.inc_record_ip(new_ip);
+            }
             if let Some(from) = cleared_ip {
                 self.dec_said_ip(from);
             }
@@ -3000,6 +3029,7 @@ impl PeerTable {
         if self.entries.len() >= self.limits.max_peers {
             return Err(());
         }
+        self.inc_record_ip(new_ip);
         let (entry, spawn) = self.make_entry(node, Some(addr), new_ip, None);
         self.entries.insert(node, entry);
         Ok(RecordUpdate {
@@ -3018,7 +3048,9 @@ impl PeerTable {
         let old_ip = entry.record_ip.take();
         entry.record = None;
         entry.sync_target();
-        if entry.said.is_some() {
+        let has_said = entry.said.is_some();
+        self.dec_record_ip(old_ip);
+        if has_said {
             return (old_ip, None);
         }
         let removed = self.entries.remove(&node).map(|e| RemovedPeer {
@@ -3036,6 +3068,7 @@ impl PeerTable {
             return None;
         }
         let entry = self.entries.remove(&node)?;
+        self.dec_record_ip(entry.record_ip);
         if let Some(said) = entry.said {
             self.dec_said_ip(said.from);
         }
@@ -3080,7 +3113,7 @@ impl PeerTable {
                 return SaidOutcome::Refused;
             }
             let same_ip = entry.said.as_ref().is_some_and(|s| s.from == claim.from);
-            if !same_ip && count(&self.said_by_ip, claim.from) >= MAX_SAID_PER_ADDRESS {
+            if !same_ip && count(&self.said_by_ip, claim.from) >= self.said_cap_for(claim.from) {
                 if claim.tls
                     && let Some(entry) = self.entries.get_mut(&node)
                 {
@@ -3109,7 +3142,7 @@ impl PeerTable {
             }
             return SaidOutcome::Stored(None);
         }
-        if count(&self.said_by_ip, claim.from) >= MAX_SAID_PER_ADDRESS
+        if count(&self.said_by_ip, claim.from) >= self.said_cap_for(claim.from)
             || self.entries.len() >= self.limits.max_peers
         {
             return SaidOutcome::Refused;
@@ -8492,6 +8525,57 @@ mod tests {
         assert!(table.said_by_ip.is_empty());
         assert!(table.clear_record(1).1.is_some());
         assert!(!table.entries.contains_key(&1));
+    }
+
+    #[test]
+    fn configured_same_ip_tls_peers_leave_way_back_room_for_joining_learners() {
+        let mut table = PeerTable {
+            me: 0,
+            limits: PeerLimits {
+                max_peers: 8,
+                queue: 4,
+                protocol_max_bytes: DEFAULT_PROTOCOL_MAX_BYTES,
+                default_version: AT,
+            },
+            ..PeerTable::default()
+        };
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let claim = |slot: u64, proof_seq: u64, addr: &str| SaidClaim {
+            slot,
+            proof_seq,
+            from: ip,
+            address: addr.into(),
+            tls: true,
+        };
+
+        assert!(table.set_record(1, "127.0.0.1:7001".into(), true).is_ok());
+        assert!(table.set_record(2, "127.0.0.1:7002".into(), true).is_ok());
+        assert_eq!(table.records_by_ip.get(&ip), Some(&2));
+        assert_eq!(table.said_cap_for(ip), MAX_SAID_PER_ADDRESS + 2);
+
+        // Both configured TLS peers install their way-back addresses.
+        assert!(matches!(
+            table.set_said(1, claim(1, 1, "127.0.0.1:7001")),
+            SaidOutcome::Stored(None)
+        ));
+        assert!(matches!(
+            table.set_said(2, claim(2, 2, "127.0.0.1:7002")),
+            SaidOutcome::Stored(None)
+        ));
+        // MAX_SAID_PER_ADDRESS unconfigured joining learners still fit.
+        assert!(matches!(
+            table.set_said(3, claim(3, 3, "127.0.0.1:7003")),
+            SaidOutcome::Stored(None)
+        ));
+        assert!(matches!(
+            table.set_said(4, claim(4, 4, "127.0.0.1:7004")),
+            SaidOutcome::Stored(None)
+        ));
+        // A 3rd unconfigured newcomer from the same IP is refused.
+        assert!(matches!(
+            table.set_said(5, claim(5, 5, "127.0.0.1:7005")),
+            SaidOutcome::Refused
+        ));
     }
 
     #[test]
