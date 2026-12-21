@@ -300,7 +300,7 @@ pub use shared::{DroppedMessage, ReleaseHold, Sleeps};
 pub use slot::Call;
 pub use stats::{
     DiskCall, DiskCalls, DiskStats, DiskStep, FollowerKind, FollowerLag, GroupStats, HandOffs,
-    PartitionStats, Times,
+    PartitionStats, SegmentDiskStats, Times,
 };
 pub use storage::{
     DirStorage, MAX_RUN_BOOK, PartitionWormRestore, ReplicaDirs, RunAt, RunBook, RunEntry, Storage,
@@ -324,7 +324,6 @@ pub use zr_blob::{
     DEFAULT_BLOB_EVICT_TARGET_PCT, DEFAULT_BLOB_SHED_PCT, DEFAULT_BLOB_WARN_PCT,
     EvictableBlobCache, WatermarkedBlobStore, on_disk_blob_bytes,
 };
-#[doc(hidden)]
 pub use zr_cluster::PeerWireCaps;
 pub use zr_cluster::{
     AddressUse, AreaMark, ChangeAccepted, ChangeError, ClusterWriteFence, Config as ReplicaConfig,
@@ -338,6 +337,7 @@ pub use zr_cluster::{
     TransferError, TransferStatus, WriteFenceRefusal, WritePath, plan_drain_transfers,
     plan_leader_transfers, quorum,
 };
+pub use zr_core::placement::DrainPlanError;
 pub use zr_core::{EraseKeyStore, KeyDestroyReason, Promise, SinkEvent, SinkMode};
 pub use zr_engine::CausalCommand;
 pub use zr_engine::{
@@ -349,8 +349,12 @@ pub use zr_engine::{
 pub use zr_io::DirLock;
 /// A set of processors, as [`RuntimeConfig::keep_off`] takes it.
 pub use zr_io::thread::CoreSet;
-/// The settings of a partition's readers, as [`RuntimeConfig::readers`] takes them.
-pub use zr_state::ReaderSettings;
+/// The settings and types of a partition's readers, as
+/// [`RuntimeConfig::readers`] takes and [`Handle::reader`] returns them.
+pub use zr_state::{
+    Behind, Estimate, Expired, ExpiredReason, Page, ReadError, Reader, ReaderSettings, ReaderStats,
+    View as ReaderView,
+};
 /// Shared node-wide cache and merge-pacer handle for `StateBack` views.
 pub use zr_store::StateViewResources;
 pub use zr_wal::CausalEnvelope;

@@ -2455,3 +2455,162 @@ fn runtime_health_surfaces_trailing_unknown_gap_and_second_copy_put_errors() {
         rt.shutdown();
     }
 }
+
+#[test]
+fn alternating_two_requesters_read_each_served_segment_once() {
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use zr_io::{File, Pending};
+
+    struct CountingArchiveDir {
+        inner: Arc<dyn Dir>,
+        zra_opens: Arc<AtomicUsize>,
+    }
+
+    impl Dir for CountingArchiveDir {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            if name.ends_with(".zra") {
+                self.zra_opens.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.open(name)
+        }
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.inner.create(name)
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            Ok(Arc::new(CountingArchiveDir {
+                inner: self.inner.subdir(name)?,
+                zra_opens: Arc::clone(&self.zra_opens),
+            }))
+        }
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            Ok(self.inner.open_subdir(name)?.map(|inner| {
+                Arc::new(CountingArchiveDir {
+                    inner,
+                    zra_opens: Arc::clone(&self.zra_opens),
+                }) as Arc<dyn Dir>
+            }))
+        }
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+        fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+            self.inner.lock(name)
+        }
+        fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    let disk = sim_disk(4590);
+    let zra_opens = Arc::new(AtomicUsize::new(0));
+    let server_dir: Arc<dyn Dir> = Arc::new(CountingArchiveDir {
+        inner: disk.dir("srv"),
+        zra_opens: Arc::clone(&zra_opens),
+    });
+
+    let cut = CutPolicy {
+        max_segment_bytes: 2_200,
+        max_segment_age_ns: 0,
+    };
+    let arch_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, 10 << 20);
+    let fcfg =
+        ArchiveFollowerConfig::new(arch_cfg, ArchiveRole::Primary).with_peer_chunk_bytes(512);
+    let mut server = PartitionArchive::open(server_dir, fcfg.clone()).expect("open server");
+
+    let mut lsn = 1u64;
+    let mut payloads = Vec::new();
+    while server.archive().manifest().segments.len() < 2 {
+        server.advance_durable_commit(Lsn(lsn));
+        let payload = encode_record(Timestamp(1_000 + lsn), lsn, 600);
+        assert!(
+            server
+                .append_if_durable(Lsn(lsn), Timestamp(1_000 + lsn), &payload)
+                .unwrap()
+        );
+        payloads.push((lsn, Timestamp(1_000 + lsn), payload));
+        lsn += 1;
+    }
+    let seg0 = server.archive().manifest().segments[0];
+    let seg1 = server.archive().manifest().segments[1];
+    assert!(seg0.byte_len >= 2_048, "seg0 byte_len={}", seg0.byte_len);
+    assert!(seg1.byte_len >= 2_048, "seg1 byte_len={}", seg1.byte_len);
+
+    let mut req_a = PartitionArchive::open(disk.dir("req-a"), fcfg.clone()).expect("open req_a");
+    let mut req_b = PartitionArchive::open(disk.dir("req-b"), fcfg).expect("open req_b");
+    req_a
+        .record_installed_gap(seg0.first_lsn, seg0.last_lsn, Some(seg0.digest))
+        .unwrap();
+    // Seed req_b with seg0 so seg1 is immediately next at req_b's repair queue head.
+    req_b.advance_durable_commit(seg0.last_lsn);
+    for (rec_lsn, ts, payload) in &payloads {
+        if *rec_lsn <= seg0.last_lsn.0 {
+            assert!(
+                req_b
+                    .append_if_durable(Lsn(*rec_lsn), *ts, payload)
+                    .unwrap()
+            );
+        }
+    }
+    req_b
+        .record_installed_gap(seg1.first_lsn, seg1.last_lsn, Some(seg1.digest))
+        .unwrap();
+
+    zra_opens.store(0, Ordering::SeqCst);
+    let peers = [1u16];
+    let mut done_a = false;
+    let mut done_b = false;
+    let mut total_chunks = 0usize;
+    while !done_a || !done_b {
+        if !done_a {
+            let (_, req) = req_a.next_peer_request(&peers, peer_ctx(0)).unwrap();
+            let rep = server.handle_peer_request(&req, peer_ctx(1)).unwrap();
+            total_chunks += 1;
+            if matches!(
+                req_a.handle_peer_reply(&rep).unwrap(),
+                PeerFetchOutcome::Installed { .. }
+            ) {
+                done_a = true;
+            }
+        }
+        if !done_b {
+            let (_, req) = req_b.next_peer_request(&peers, peer_ctx(2)).unwrap();
+            let rep = server.handle_peer_request(&req, peer_ctx(1)).unwrap();
+            total_chunks += 1;
+            if matches!(
+                req_b.handle_peer_reply(&rep).unwrap(),
+                PeerFetchOutcome::Installed { .. }
+            ) {
+                done_b = true;
+            }
+        }
+    }
+    assert!(
+        total_chunks >= 8,
+        "expected >= 8 alternating chunk requests, got {total_chunks}"
+    );
+    assert_eq!(
+        zra_opens.load(Ordering::SeqCst),
+        2,
+        "expected exactly 1 .zra open per segment across {total_chunks} alternating requests"
+    );
+}

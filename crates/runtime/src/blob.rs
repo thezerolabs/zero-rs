@@ -2061,6 +2061,32 @@ fn exec_op(
                 Err(e) => (BlobDone::Failed, Some(e), None),
             }
         }
+        BlobOp::Restage {
+            blob,
+            expected_sha256,
+            expires,
+        } => {
+            let exp = (expires != 0).then_some(Timestamp(expires));
+            match store.restage(&blob, expected_sha256, exp) {
+                Ok(st) => (
+                    BlobDone::Stat(st.map(|s| ClusterBlobStat {
+                        sha256: s.sha256,
+                        expires: s.staged.map_or(0, |t| t.0.max(1)),
+                    })),
+                    None,
+                    None,
+                ),
+                Err(StoreError::Invalid(_)) => (BlobDone::Mismatch, None, None),
+                Err(StoreError::Full(_)) => (BlobDone::Full, None, None),
+                Err(StoreError::Corrupt(why)) => {
+                    match quarantine_local_blob(pool, group, store, &blob, why) {
+                        Ok((expires, qgen)) => (BlobDone::Corrupt { expires }, None, Some(qgen)),
+                        Err(e) => (BlobDone::Failed, Some(e), None),
+                    }
+                }
+                Err(e) => (BlobDone::Failed, Some(e), None),
+            }
+        }
         BlobOp::Abort { id } => {
             store.abort(id);
             (BlobDone::Done, None, None)
@@ -2069,6 +2095,11 @@ fn exec_op(
             let (done, err) = exec_names(store, after.as_ref(), max);
             (done, err, None)
         }
+        _ => (
+            BlobDone::Failed,
+            Some(StoreError::Invalid("unsupported blob op".to_string())),
+            None,
+        ),
     }
 }
 

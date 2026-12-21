@@ -483,8 +483,8 @@ impl DeltaSyncMsg {
                 code,
                 detail,
             } => {
-                let detail_bytes = detail.as_bytes();
-                let capped = &detail_bytes[..detail_bytes.len().min(MAX_REFUSAL_DETAIL_LEN)];
+                let end = detail.floor_char_boundary(MAX_REFUSAL_DETAIL_LEN);
+                let capped = &detail.as_bytes()[..end];
                 let detail_len = u16::try_from(capped.len()).map_err(|_| {
                     out.truncate(start);
                     DeltaSyncCodecError::Malformed("refusal detail exceeds u16")
@@ -6676,5 +6676,38 @@ mod tests {
             "expected Vec capacity shrink, cap={}",
             sender.local_records.capacity()
         );
+    }
+
+    #[test]
+    fn refusal_detail_truncates_on_utf8_char_boundary_and_round_trips() {
+        let from_node = NodeId::from_slice(&[7u8; NodeId::ENCODED_LEN]).unwrap();
+        let three_byte = "€".repeat(1_700); // 5_100 bytes; 4_096 % 3 == 1 straddles a char
+        let four_byte = format!("a{}", "🦀".repeat(1_300)); // 5_201 bytes; straddles byte 4_096
+        assert!(three_byte.len() >= 5_000);
+        assert!(four_byte.len() >= 5_000);
+
+        for original in [three_byte, four_byte] {
+            let msg = DeltaSyncMsg::Refusal {
+                from_node,
+                code: RefusalCode::BadMessage,
+                detail: original.clone(),
+            };
+            let encoded = msg.to_bytes().expect("refusal encodes");
+            let decoded = DeltaSyncMsg::decode(&encoded).expect("refusal decodes");
+            match decoded {
+                DeltaSyncMsg::Refusal {
+                    from_node: got_node,
+                    code,
+                    detail,
+                } => {
+                    assert_eq!(got_node, from_node);
+                    assert_eq!(code, RefusalCode::BadMessage);
+                    assert!(detail.len() <= MAX_REFUSAL_DETAIL_LEN);
+                    assert!(detail.len() >= MAX_REFUSAL_DETAIL_LEN - 3);
+                    assert!(original.starts_with(&detail));
+                }
+                other => panic!("expected Refusal, got {other:?}"),
+            }
+        }
     }
 }

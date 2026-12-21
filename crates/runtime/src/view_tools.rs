@@ -537,7 +537,10 @@ pub fn view_check(
     }
 
     let _locks = acquire_related_locks(view_path, &opts.log, None)?;
-    let view_dir = StdDir::open(view_path, StdOptions::default())?;
+    let view_dir: Arc<dyn Dir> = Arc::new(PreLockedDir(StdDir::open(
+        view_path,
+        StdOptions::default(),
+    )?));
     let local_manifest = read_highest_manifest_opt(&*view_dir).ok().flatten();
     let inferred_part = local_manifest.as_ref().map(|(_, m)| m.identity.partition);
 
@@ -749,7 +752,10 @@ pub fn view_backup(
     }
 
     let _locks = acquire_related_locks(view_path, &opts.log, None)?;
-    let view_dir = StdDir::open(view_path, StdOptions::default())?;
+    let view_dir: Arc<dyn Dir> = Arc::new(PreLockedDir(StdDir::open(
+        view_path,
+        StdOptions::default(),
+    )?));
     let unit_bytes = unit_for_dir(&*view_dir)?;
 
     let local_manifest = match read_highest_manifest_opt(&*view_dir)? {
@@ -919,7 +925,10 @@ pub fn view_restore(
         RestoreSource::OffDeviceCopy(from) | RestoreSource::PeerCopy(from) => Some(from.as_path()),
     };
     let _locks = acquire_related_locks(view_path, &opts.log, extra_lock)?;
-    let view_dir = StdDir::open(view_path, StdOptions::default())?;
+    let view_dir: Arc<dyn Dir> = Arc::new(PreLockedDir(StdDir::open(
+        view_path,
+        StdOptions::default(),
+    )?));
     let unit_bytes = unit_for_dir(&*view_dir)?;
 
     let local_manifest_res = read_highest_manifest_opt(&*view_dir);
@@ -1014,7 +1023,10 @@ pub fn view_put_run(
         ..LogSource::default()
     };
     let _locks = acquire_related_locks(view_path, &log_source, Some(&opts.from_dir))?;
-    let view_dir = StdDir::open(view_path, StdOptions::default())?;
+    let view_dir: Arc<dyn Dir> = Arc::new(PreLockedDir(StdDir::open(
+        view_path,
+        StdOptions::default(),
+    )?));
     let from_dir = ReadOnlyDir::open(&opts.from_dir)?;
     Ok(DiskViewStore::put_run(
         &*view_dir,
@@ -2214,7 +2226,9 @@ fn plan_view_dir_empty(view_path: &Path) -> Result<RebuildPlan, ViewToolError> {
                 "refusing to rebuild: directory contains non-regular entry {name:?}"
             )));
         }
-        if name == DAMAGE_NAME {
+        if name == LOCK_NAME {
+            continue;
+        } else if name == DAMAGE_NAME {
             has_damage = true;
         } else if name == DAMAGE_TMP_NAME {
             has_damage_tmp = true;
@@ -2583,15 +2597,129 @@ fn path_exists_no_follow(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Acquires exclusive node `lock` files on `data_dir` (if given) and on any
-/// existing enclosing node `lock` discovered around `view_path`, `log_dir`, or
-/// `extra`, in sorted canonical order to avoid lock-order inversion.
+/// Wraps a directory whose `lock` file is already held by the caller via
+/// [`acquire_related_locks`], preventing self-contention when delegating to
+/// `DiskViewStore` entry points while keeping the OS `flock` and in-process
+/// `HELD` guard active continuously.
+struct PreLockedDir(Arc<StdDir>);
+
+impl Dir for PreLockedDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.0.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.0.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.0.open(name)
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.0.create(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.0.link_into(name, subdir, to)
+    }
+
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        self.0.rename_from_subdir(subdir, from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync()
+    }
+
+    fn begin_sync(&self) -> Box<dyn zr_io::Pending> {
+        self.0.begin_sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.0.subdir(name)
+    }
+
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        self.0.open_subdir(name)
+    }
+
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        self.0.remove_empty_subdir(name)
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+        self.0.begin_prepare(name, len)
+    }
+
+    fn begin_rename(&self, from: &str, to: &str) -> Box<dyn zr_io::Pending> {
+        self.0.begin_rename(from, to)
+    }
+
+    fn shares_full_flushes(&self) -> bool {
+        self.0.shares_full_flushes()
+    }
+
+    fn free_bytes(&self) -> Option<u64> {
+        self.0.free_bytes()
+    }
+
+    fn direct(&self) -> io::Result<Arc<dyn Dir>> {
+        self.0.direct()
+    }
+
+    fn writes_in_flight(&self, k: usize) -> io::Result<Arc<dyn Dir>> {
+        self.0.writes_in_flight(k)
+    }
+
+    fn lock(&self, _name: &str) -> io::Result<Option<DirLock>> {
+        Ok(None)
+    }
+
+    fn lock_anywhere(&self, _name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        Ok((None, None))
+    }
+
+    fn write_unit(&self) -> usize {
+        self.0.write_unit()
+    }
+
+    fn read_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        self.0.read_ranges(ranges)
+    }
+
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        self.0.read_direct_ranges(ranges)
+    }
+}
+
+/// Acquires exclusive `lock` files on `view_path` unconditionally, on
+/// `data_dir` (if given), and on any existing enclosing node `lock` discovered
+/// around `view_path`, `log_dir`, or `extra`, in sorted canonical order to
+/// avoid lock-order inversion.
 fn acquire_related_locks(
     view_path: &Path,
     log: &LogSource,
     extra: Option<&Path>,
 ) -> Result<Vec<DirLock>, ViewToolError> {
     let mut candidates = BTreeSet::new();
+    if path_exists_no_follow(view_path)? {
+        candidates.insert(fs::canonicalize(view_path)?);
+    }
     if let Some(data) = &log.data_dir {
         ensure_real_dir(data)?;
         candidates.insert(fs::canonicalize(data)?);

@@ -41,7 +41,10 @@ pub use entry::{
     Address, Entry, MAX_ADDRESS, MAX_ADDRESSES, MAX_ENTRY, MAX_MEMBERS, Member, NodeEntry,
     USE_ADMIN, USE_CLIENT, USE_PEER,
 };
-pub use leaders::{Leaders, Lists, Marks, preferred_leaders};
+pub use leaders::{
+    DrainPlanError, Leaders, Lists, Marks, plan_drain_transfers, plan_leader_transfers,
+    preferred_leaders,
+};
 pub use moves::{Change, JoinAnswer, Learner, MemberState, MoveStep, Step, Stop, Wait, join};
 pub use plan::{Move, Plan, PlanStop, plan};
 pub use ring::ring;

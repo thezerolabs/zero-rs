@@ -66,8 +66,10 @@
 
 pub use zr_core::*;
 pub use zr_runtime::{
-    Builder, Call, DirStorage, Durability, EngineConfig, EngineStats, Handle, Health, Next,
-    Outcome, Runtime, RuntimeConfig, RuntimeError, Storage, Subscription, TimedOut, View,
+    Behind, Builder, Call, DirStorage, Durability, EngineConfig, EngineStats, Estimate, Expired,
+    ExpiredReason, Handle, Health, Next, Outcome, Page, ReadError, Reader, ReaderSettings,
+    ReaderStats, ReaderView, Runtime, RuntimeConfig, RuntimeError, Storage, Subscription, TimedOut,
+    View,
 };
 
 /// The embedded runtime: partitions on their own threads, the handle that
@@ -107,6 +109,64 @@ pub mod blob {
 pub mod base {
     pub use zr_base::*;
 }
+
+/// The partition state store and off-thread readers.
+///
+/// ```
+/// # use std::time::Duration;
+/// # use zr_testkit::shelf::{Command, ITEMS, Shelf};
+/// use zero_rs::{
+///     KeyRange, Outcome, Page, ReadError, Reader, ReaderView, Runtime,
+/// };
+///
+/// let runtime = Runtime::builder(Shelf::new()).memory().start()?;
+/// let handle = runtime.handle();
+/// let reader: Reader = handle.reader(0).expect("application declares tables");
+/// let initial: ReaderView = reader.view()?;
+/// drop(initial);
+/// let at = match handle
+///     .command(
+///         "k",
+///         Command::Put {
+///             item: b"a".to_vec(),
+///             value: b"1".to_vec(),
+///         },
+///     )
+///     .wait()
+/// {
+///     Outcome::Accepted { position, .. } => position.lsn,
+///     other => panic!("{other:?}"),
+/// };
+/// let view: ReaderView = reader.wait(at, Duration::from_secs(5))?;
+/// let mut out = Vec::new();
+/// match view.get(ITEMS, b"a", &mut out) {
+///     Ok(found) => assert!(found && out == b"1"),
+///     Err(ReadError::Expired(_)) => panic!("view expired unexpectedly"),
+///     Err(err) => return Err(err.into()),
+/// }
+/// let mut page = Page::new(16, 4096);
+/// let done = view.scan(ITEMS, KeyRange::all(), None, &mut page)?;
+/// assert!(done && page.len() == 1);
+/// drop(view);
+/// runtime.shutdown();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub mod state {
+    pub use zr_state::*;
+}
+
+/// Segment archives for long-term log retention.
+pub mod archive {
+    pub use zr_archive::*;
+}
+
+/// Consensus, membership, placement, and peer-protocol framing.
+pub mod cluster {
+    pub use zr_cluster::*;
+}
+
+/// Zero-copy byte buffers re-exported from [`::bytes`].
+pub use bytes;
 
 /// Server mode.
 #[cfg(feature = "server")]

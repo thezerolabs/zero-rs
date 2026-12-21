@@ -502,6 +502,9 @@ def parse_attrs(toks: List[Tok], i: int) -> Tuple[int, List[str]]:
     return i, attrs
 
 
+_INCLUDE_NOT_ALL_TEST = False
+
+
 def analyze_attrs(
     attrs: List[str],
 ) -> Tuple[bool, bool, bool, Optional[str], Optional[str], List[str]]:
@@ -528,7 +531,10 @@ def analyze_attrs(
             has_test = bool(re.search(r"(?<![A-Za-z0-9_])test(?![A-Za-z0-9_])", inner))
             has_not_test = bool(re.search(r"not\(test\)", inner))
             if inner == "test" or (has_test and not has_not_test and not inner.startswith("any(")):
-                is_test = True
+                if _INCLUDE_NOT_ALL_TEST and inner.startswith("not(all(") and inner.endswith("))"):
+                    cfgs.append(a)
+                else:
+                    is_test = True
             elif inner != "not(test)":
                 cfgs.append(a)
         elif compact.startswith("path="):
@@ -1433,7 +1439,9 @@ class GitRefProvider(SourceProvider):
 # ---------------------------------------------------------------------------
 
 
-def load_crate(prov: SourceProvider, crate_dir: str, crate_name: str) -> CrateApi:
+def load_crate(
+    prov: SourceProvider, crate_dir: str, crate_name: str, *, include_hidden: bool = False
+) -> CrateApi:
     mods: Dict[Tuple[str, ...], ParsedMod] = {}
     mod_cfgs: Dict[Tuple[str, ...], Optional[str]] = {(): None}
 
@@ -1672,10 +1680,10 @@ def load_crate(prov: SourceProvider, crate_dir: str, crate_name: str) -> CrateAp
             return
         visited_walk.add(state)
         for glob_s, gdh, _ in sorted(mod_ext_globs.get(mpath, set())):
-            if not gdh:
+            if include_hidden or not gdh:
                 ext_globs.add(glob_s)
         for name, (ekind, epay, edh, ecfg) in sorted(mod_exports.get(mpath, {}).items()):
-            if edh:
+            if edh and not include_hidden:
                 continue
             epath = prefix + (name,)
             eff_cfg = combine_cfgs(inherited_cfg, ecfg)
@@ -2631,6 +2639,923 @@ def check_api_doc(
 
 
 # ---------------------------------------------------------------------------
+# Facade (`zero-rs`) reachability verification
+# ---------------------------------------------------------------------------
+
+FACADE_CHECK_TARGETS: List[Tuple[str, Set[str]]] = [
+    ("zero-rs-runtime", set()),
+    ("zero-rs-server", {"server"}),
+    ("zero-rs-client", {"client"}),
+]
+
+_RUST_PRIMITIVES_AND_KEYWORDS: Set[str] = {
+    "bool",
+    "char",
+    "str",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "f32",
+    "f64",
+    "Self",
+    "self",
+    "super",
+    "crate",
+    "fn",
+    "const",
+    "static",
+    "let",
+    "mut",
+    "ref",
+    "dyn",
+    "impl",
+    "for",
+    "where",
+    "as",
+    "in",
+    "unsafe",
+    "async",
+    "extern",
+    "pub",
+    "type",
+    "struct",
+    "enum",
+    "trait",
+    "true",
+    "false",
+    "move",
+    "return",
+    "match",
+}
+
+_STD_PRELUDE_AND_COMMON: Set[str] = {
+    "Option",
+    "Some",
+    "None",
+    "Result",
+    "Ok",
+    "Err",
+    "Vec",
+    "String",
+    "Box",
+    "Arc",
+    "Rc",
+    "Weak",
+    "Cow",
+    "Send",
+    "Sync",
+    "Sized",
+    "Unpin",
+    "Copy",
+    "Clone",
+    "Debug",
+    "Default",
+    "Display",
+    "Error",
+    "Eq",
+    "PartialEq",
+    "Ord",
+    "PartialOrd",
+    "Hash",
+    "Hasher",
+    "Iterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "IntoIterator",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "AsRef",
+    "AsMut",
+    "Borrow",
+    "BorrowMut",
+    "Deref",
+    "DerefMut",
+    "Drop",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "Future",
+    "Pin",
+    "PhantomData",
+    "ToOwned",
+    "ToString",
+    "Ordering",
+    "Duration",
+    "Instant",
+    "SystemTime",
+    "Path",
+    "PathBuf",
+    "SocketAddr",
+    "SocketAddrV4",
+    "SocketAddrV6",
+    "IpAddr",
+    "Ipv4Addr",
+    "Ipv6Addr",
+    "TcpListener",
+    "TcpStream",
+    "UdpSocket",
+    "HashMap",
+    "HashSet",
+    "BTreeMap",
+    "BTreeSet",
+    "VecDeque",
+    "BinaryHeap",
+    "LinkedList",
+    "Range",
+    "RangeFrom",
+    "RangeTo",
+    "RangeFull",
+    "RangeInclusive",
+    "Bound",
+    "Formatter",
+    "Arguments",
+    "Mutex",
+    "MutexGuard",
+    "RwLock",
+    "RwLockReadGuard",
+    "RwLockWriteGuard",
+    "Condvar",
+    "Barrier",
+    "Once",
+    "OnceLock",
+    "Cell",
+    "RefCell",
+    "AtomicBool",
+    "AtomicI8",
+    "AtomicI16",
+    "AtomicI32",
+    "AtomicI64",
+    "AtomicIsize",
+    "AtomicU8",
+    "AtomicU16",
+    "AtomicU32",
+    "AtomicU64",
+    "AtomicUsize",
+    "AtomicPtr",
+    "NonZeroU8",
+    "NonZeroU16",
+    "NonZeroU32",
+    "NonZeroU64",
+    "NonZeroU128",
+    "NonZeroUsize",
+    "NonZeroI64",
+    "JoinHandle",
+    "Thread",
+    "ThreadId",
+    "Read",
+    "Write",
+    "Seek",
+    "BufRead",
+    "BufReader",
+    "BufWriter",
+    "Cursor",
+    "SeekFrom",
+    "File",
+    "Metadata",
+    "OpenOptions",
+    "ErrorKind",
+    "MaybeUninit",
+    "ManuallyDrop",
+    "NonNull",
+    "Layout",
+    "TypeId",
+    "Any",
+    "Infallible",
+    "ControlFlow",
+    "Poll",
+    "Context",
+    "Waker",
+    "RawFd",
+    "OwnedFd",
+    "BorrowedFd",
+    "OsStr",
+    "OsString",
+    "CStr",
+    "CString",
+    "ExitCode",
+    "ExitStatus",
+    "Command",
+    "Child",
+    "Output",
+    "Stdio",
+    "BuildHasher",
+    "RandomState",
+    "WriteColor",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Rem",
+    "Neg",
+    "Not",
+    "BitAnd",
+    "BitOr",
+    "BitXor",
+    "Shl",
+    "Shr",
+    "Index",
+    "IndexMut",
+    "Extend",
+    "FromIterator",
+    "FromStr",
+    "UnwindSafe",
+    "RefUnwindSafe",
+    "Pointer",
+    "LowerHex",
+    "UpperHex",
+    "Binary",
+    "Octal",
+}
+
+_STD_ROOTS: Set[str] = {"std", "core", "alloc"}
+
+
+def _split_top_args(expr: str) -> List[str]:
+    parts: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    for ch in expr:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            s = "".join(cur).strip()
+            if s:
+                parts.append(s)
+            cur = []
+            continue
+        cur.append(ch)
+    s = "".join(cur).strip()
+    if s:
+        parts.append(s)
+    return parts
+
+
+def _eval_cfg_expr(expr: str, features: Set[str]) -> bool:
+    s = expr.strip()
+    if not s:
+        return True
+    if s.startswith("cfg(") and s.endswith(")"):
+        s = s[4:-1].strip()
+    if s.startswith("all(") and s.endswith(")"):
+        return all(_eval_cfg_expr(p, features) for p in _split_top_args(s[4:-1]))
+    if s.startswith("any(") and s.endswith(")"):
+        return any(_eval_cfg_expr(p, features) for p in _split_top_args(s[4:-1]))
+    if s.startswith("not(") and s.endswith(")"):
+        inner = s[4:-1].strip()
+        if inner.startswith("feature"):
+            return not _eval_cfg_expr(inner, features)
+        if inner.startswith("all(") and "test" in inner:
+            return True
+        return not _eval_cfg_expr(inner, features)
+    m_feat = re.match(r'^feature\s*=\s*"([^"]+)"$', s)
+    if m_feat:
+        return m_feat.group(1) in features
+    # Conservatively treat platform/target/loom predicates as active for reachability
+    return True
+
+
+def _cfg_active(cfg_str: Optional[str], features: Set[str]) -> bool:
+    if not cfg_str:
+        return True
+    return all(_eval_cfg_expr(part, features) for part in cfg_str.split("; "))
+
+
+def _parse_workspace_crate_aliases(prov: SourceProvider) -> Tuple[Dict[str, str], Set[str]]:
+    aliases: Dict[str, str] = {}
+    ext_crates: Set[str] = set()
+    for _, cname in prov.list_crates():
+        aliases[cname.replace("-", "_")] = cname
+    root_toml = prov.read_file("Cargo.toml")
+    if root_toml:
+        if tomllib is not None:
+            try:
+                parsed = tomllib.loads(root_toml)
+                deps = parsed.get("workspace", {}).get("dependencies", {})
+                for dep_key, val in deps.items():
+                    ident = dep_key.replace("-", "_")
+                    if isinstance(val, dict) and "package" in val and "path" in val:
+                        aliases[ident] = str(val["package"])
+                    elif isinstance(val, dict) and "path" in val:
+                        aliases[ident] = dep_key
+                    else:
+                        ext_crates.add(ident)
+            except Exception:
+                pass
+        else:
+            in_deps = False
+            for raw in root_toml.splitlines():
+                line = re.sub(r"#.*$", "", raw).strip()
+                if not line:
+                    continue
+                m_sec = re.match(r"^\[+([^\]]+)\]+$", line)
+                if m_sec:
+                    in_deps = m_sec.group(1).strip() == "workspace.dependencies"
+                    continue
+                if not in_deps:
+                    continue
+                m_pkg = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*\{[^}]*package\s*=\s*"([^"]+)"', line)
+                if m_pkg:
+                    aliases[m_pkg.group(1).replace("-", "_")] = m_pkg.group(2)
+                    continue
+                m_eq = re.match(r"^([A-Za-z0-9_-]+)\s*=", line)
+                if m_eq:
+                    ident = m_eq.group(1).replace("-", "_")
+                    if ident not in aliases:
+                        ext_crates.add(ident)
+    return aliases, ext_crates
+
+
+def _load_crate_for_reachability(
+    prov: SourceProvider, crate_dir: str, crate_name: str
+) -> CrateApi:
+    """Loads a crate including `#[doc(hidden)]` and `#[cfg(not(all(test, ...)))]` items."""
+    global _INCLUDE_NOT_ALL_TEST
+    prev = _INCLUDE_NOT_ALL_TEST
+    _INCLUDE_NOT_ALL_TEST = True
+    try:
+        return load_crate(prov, crate_dir, crate_name, include_hidden=True)
+    finally:
+        _INCLUDE_NOT_ALL_TEST = prev
+
+
+def _collect_facade_reachability(
+    prov: SourceProvider,
+    facade_dir: str,
+    ws_aliases: Dict[str, str],
+    ext_crates: Set[str],
+    reach_crates: Dict[str, CrateApi],
+    features: Set[str],
+) -> Tuple[Set[str], Dict[str, Set[str]], Set[str], Set[str]]:
+    """Returns (glob_ws_crates, ws_item_names, reexported_ext_crates, all_visible_names) for `zero-rs`."""
+    facade_api = _load_crate_for_reachability(prov, facade_dir, "zero-rs")
+    glob_ws_crates: Set[str] = set()
+    ws_item_names: Dict[str, Set[str]] = {}
+    reexported_ext_crates: Set[str] = set()
+    all_visible_names: Set[str] = set()
+
+    # Walk zero-rs modules directly with their feature cfg gates so feature-gated
+    # `pub mod` globs are only considered active when `features` enables them.
+    lib_txt = prov.read_file(f"{facade_dir}/src/lib.rs") or ""
+    toks = tokenize(lib_txt)
+    root_pm = parse_module_tokens("zero-rs", (), f"{facade_dir}/src/lib.rs", toks, 0, len(toks))
+
+    def walk_facade_mod(pm: ParsedMod, inherited_cfg: Optional[str]) -> None:
+        for segs, alias, ucfg, _ in pm.pub_uses:
+            eff_cfg = combine_cfgs(inherited_cfg, ucfg)
+            if not _cfg_active(eff_cfg, features) or not segs:
+                continue
+            head = segs[0]
+            if head in ws_aliases:
+                tgt_crate = ws_aliases[head]
+                if alias == "*" and len(segs) == 1:
+                    glob_ws_crates.add(tgt_crate)
+                    capi = reach_crates.get(tgt_crate)
+                    if capi is not None:
+                        for p in capi.exported:
+                            all_visible_names.add(p[-1])
+                            ws_item_names.setdefault(tgt_crate, set()).add(p[-1])
+                        for p in capi.ext_reexports:
+                            all_visible_names.add(p[-1])
+                            ws_item_names.setdefault(tgt_crate, set()).add(p[-1])
+                            if p[0] in ext_crates and len(p) == 1:
+                                reexported_ext_crates.add(p[0])
+                        for g in capi.ext_globs:
+                            g_head = g.split("::")[0]
+                            if g_head in ws_aliases:
+                                glob_ws_crates.add(ws_aliases[g_head])
+                elif alias == "*":
+                    all_visible_names.add(segs[-1])
+                    ws_item_names.setdefault(tgt_crate, set()).add(segs[-1])
+                else:
+                    exp_name = alias if alias else segs[-1]
+                    orig_name = segs[-1]
+                    all_visible_names.add(exp_name)
+                    ws_item_names.setdefault(tgt_crate, set()).add(orig_name)
+                    ws_item_names.setdefault(tgt_crate, set()).add(exp_name)
+            elif head in ext_crates:
+                if len(segs) == 1:
+                    reexported_ext_crates.add(head)
+                    all_visible_names.add(alias if alias else head)
+                elif alias != "*":
+                    all_visible_names.add(alias if alias else segs[-1])
+        for sm, (scfg, _) in pm.pub_mods.items():
+            eff_cfg = combine_cfgs(inherited_cfg, scfg)
+            if not _cfg_active(eff_cfg, features):
+                continue
+            if sm in pm.inline_mods:
+                walk_facade_mod(pm.inline_mods[sm], eff_cfg)
+
+    walk_facade_mod(root_pm, None)
+
+    # Also include any direct ext_reexports resolved by load_crate (e.g. `pub use bytes;`)
+    # when their effective path_cfg is active.
+    for epath, epay in facade_api.ext_reexports.items():
+        if not _cfg_active(facade_api.path_cfgs.get(epath), features):
+            continue
+        all_visible_names.add(epath[-1])
+        tgt_head = epay.split("::")[0]
+        tgt_leaf = epay.split("::")[-1]
+        if tgt_head in ws_aliases:
+            ws_item_names.setdefault(ws_aliases[tgt_head], set()).add(tgt_leaf)
+        elif tgt_head in ext_crates and "::" not in epay:
+            reexported_ext_crates.add(tgt_head)
+
+    # Follow transitive workspace globs (e.g. `zr_transport` -> `pub use rustls;`)
+    # and populate all_visible_names / reexported_ext_crates.
+    seen_ws: Set[str] = set()
+    queue = list(glob_ws_crates)
+    while queue:
+        wc = queue.pop()
+        if wc in seen_ws:
+            continue
+        seen_ws.add(wc)
+        capi = reach_crates.get(wc)
+        if capi is None:
+            continue
+        for p in capi.exported:
+            all_visible_names.add(p[-1])
+            ws_item_names.setdefault(wc, set()).add(p[-1])
+        for p, epay in capi.ext_reexports.items():
+            all_visible_names.add(p[-1])
+            ws_item_names.setdefault(wc, set()).add(p[-1])
+            ep_head = epay.split("::")[0]
+            if ep_head in ext_crates and "::" not in epay:
+                reexported_ext_crates.add(ep_head)
+            elif ep_head in ws_aliases:
+                ws_item_names.setdefault(ws_aliases[ep_head], set()).add(epay.split("::")[-1])
+        for g in capi.ext_globs:
+            g_head = g.split("::")[0]
+            if g_head in ws_aliases and ws_aliases[g_head] not in seen_ws:
+                glob_ws_crates.add(ws_aliases[g_head])
+                queue.append(ws_aliases[g_head])
+            elif g_head in ext_crates:
+                reexported_ext_crates.add(g_head)
+
+    return glob_ws_crates, ws_item_names, reexported_ext_crates, all_visible_names
+
+
+def _extract_generic_params(text: str) -> Set[str]:
+    names: Set[str] = set()
+    toks = tokenize(text)
+    i = 0
+    n = len(toks)
+    while i < n:
+        if toks[i].val == "<":
+            close = skip_generics(toks, i)
+            for part in split_top_level(toks[i + 1 : close - 1], ","):
+                if not part:
+                    continue
+                if part[0].kind == "LIFETIME":
+                    continue
+                if part[0].val == "const" and len(part) > 1 and part[1].kind == "IDENT":
+                    names.add(part[1].val)
+                elif part[0].kind == "IDENT":
+                    names.add(part[0].val)
+            i = close
+            continue
+        i += 1
+    return names
+
+
+def _extract_type_paths_from_expr(expr: str) -> List[List[str]]:
+    """Extracts maximal `A::B::C` identifier paths from a Rust type expression."""
+    paths: List[List[str]] = []
+    toks = tokenize(expr)
+    i = 0
+    n = len(toks)
+    while i < n:
+        t = toks[i]
+        # Skip `for<'a>` binder headers
+        if t.val == "for" and i + 1 < n and toks[i + 1].val == "<":
+            i = skip_generics(toks, i + 1)
+            continue
+        # Skip associated-type binding names `Item = Foo` inside `<...>`
+        if (
+            t.kind == "IDENT"
+            and i + 1 < n
+            and toks[i + 1].val == "="
+            and (i == 0 or toks[i - 1].val in ("<", ","))
+        ):
+            i += 2
+            continue
+        if t.kind == "IDENT" and t.val not in _RUST_PRIMITIVES_AND_KEYWORDS:
+            segs = [t.val]
+            j = i + 1
+            while j + 1 < n and toks[j].val == "::" and toks[j + 1].kind == "IDENT":
+                segs.append(toks[j + 1].val)
+                j += 2
+            paths.append(segs)
+            i = j
+            continue
+        i += 1
+    return paths
+
+
+def _extract_fn_type_paths(sig: str, outer_generics: Set[str]) -> Tuple[List[List[str]], Set[str]]:
+    toks = tokenize(sig)
+    n = len(toks)
+    i = 0
+    while i < n and toks[i].val in ("const", "async", "unsafe", "extern"):
+        if toks[i].val == "extern" and i + 1 < n and toks[i + 1].kind == "STR":
+            i += 2
+        else:
+            i += 1
+    if i >= n or toks[i].val != "fn":
+        return _extract_type_paths_from_expr(sig), set(outer_generics)
+    i += 2  # skip `fn <name>`
+    g_start = i
+    i = skip_generics(toks, i)
+    gen_str = toks_to_str(toks[g_start:i])
+    scoped = set(outer_generics) | _extract_generic_params(gen_str)
+    type_exprs: List[str] = [gen_str] if gen_str else []
+    if i < n and toks[i].val == "(":
+        close = find_matching(toks, i, "(", ")")
+        for ptoks in split_top_level(toks[i + 1 : close], ","):
+            vals = [t.val for t in ptoks]
+            if vals in (["self"], ["mut", "self"]) or (
+                vals and vals[-1] == "self" and vals[0] == "&"
+            ):
+                continue
+            colon_idx = None
+            dp = db = dc = da = 0
+            for idx_p, pt in enumerate(ptoks):
+                v = pt.val
+                if v == ":" and dp == 0 and db == 0 and dc == 0 and da == 0:
+                    colon_idx = idx_p
+                    break
+                if v == "(":
+                    dp += 1
+                elif v == ")":
+                    dp = max(0, dp - 1)
+                elif v == "[":
+                    db += 1
+                elif v == "]":
+                    db = max(0, db - 1)
+                elif v == "{":
+                    dc += 1
+                elif v == "}":
+                    dc = max(0, dc - 1)
+                elif v == "<":
+                    da += 1
+                elif v == ">":
+                    da = max(0, da - 1)
+                elif v == ">>":
+                    da = max(0, da - 2)
+            if colon_idx is not None:
+                type_exprs.append(toks_to_str(ptoks[colon_idx + 1 :]))
+            else:
+                type_exprs.append(toks_to_str(ptoks))
+        i = close + 1
+    if i < n:
+        type_exprs.append(toks_to_str(toks[i:]))
+    paths: List[List[str]] = []
+    for expr in type_exprs:
+        paths.extend(_extract_type_paths_from_expr(expr))
+    return paths, scoped
+
+
+def _extract_variant_type_paths(shape: str) -> List[List[str]]:
+    if shape == "unit":
+        return []
+    if shape.startswith("tuple(") and shape.endswith(")"):
+        return _extract_type_paths_from_expr(shape[6:-1])
+    if shape.startswith("struct{") and shape.endswith("}"):
+        paths: List[List[str]] = []
+        toks = tokenize(shape[7:-1])
+        for ptoks in split_top_level(toks, ","):
+            if len(ptoks) >= 2 and ptoks[1].val == ":":
+                paths.extend(_extract_type_paths_from_expr(toks_to_str(ptoks[2:])))
+            else:
+                paths.extend(_extract_type_paths_from_expr(toks_to_str(ptoks)))
+        return paths
+    return _extract_type_paths_from_expr(shape)
+
+
+def _extract_const_type(sig: str) -> str:
+    toks = tokenize(sig)
+    dp = db = dc = da = 0
+    colon = None
+    eq = len(toks)
+    for idx, t in enumerate(toks):
+        v = t.val
+        if dp == 0 and db == 0 and dc == 0 and da == 0:
+            if v == ":" and colon is None:
+                colon = idx
+            elif v == "=":
+                eq = idx
+                break
+        if v == "(":
+            dp += 1
+        elif v == ")":
+            dp = max(0, dp - 1)
+        elif v == "[":
+            db += 1
+        elif v == "]":
+            db = max(0, db - 1)
+        elif v == "{":
+            dc += 1
+        elif v == "}":
+            dc = max(0, dc - 1)
+        elif v == "<":
+            da += 1
+        elif v == ">":
+            da = max(0, da - 1)
+        elif v == ">>":
+            da = max(0, da - 2)
+    if colon is not None:
+        return toks_to_str(toks[colon + 1 : eq])
+    return ""
+
+
+def _build_local_import_map(prov: SourceProvider, cdir: str, cname: str) -> Dict[Tuple[Tuple[str, ...], str], List[str]]:
+    """Maps `(mod_path, local_name)` to source `use` path segments for unqualified type lookup."""
+    imports: Dict[Tuple[Tuple[str, ...], str], List[str]] = {}
+    visited_files: Set[Tuple[str, ...]] = set()
+
+    def scan_mod(mod_path: Tuple[str, ...], file_rel: str) -> None:
+        if mod_path in visited_files:
+            return
+        visited_files.add(mod_path)
+        txt = prov.read_file(file_rel)
+        if txt is None:
+            return
+        toks = tokenize(txt)
+        i = 0
+        n = len(toks)
+        while i < n:
+            if toks[i].val == "#":
+                i, _ = parse_attrs(toks, i)
+                continue
+            if toks[i].val == "pub":
+                i, _ = parse_visibility(toks, i)
+                continue
+            if toks[i].val == "use":
+                u_start = i + 1
+                while i < n and toks[i].val != ";":
+                    if toks[i].val == "{":
+                        i = find_matching(toks, i, "{", "}") + 1
+                    else:
+                        i += 1
+                for segs, alias in expand_use_tree(toks, u_start, i, []):
+                    if segs and alias != "*":
+                        local = alias if alias else segs[-1]
+                        imports[(mod_path, local)] = segs
+                i += 1
+                continue
+            if toks[i].val == "mod" and i + 1 < n and toks[i + 1].kind == "IDENT":
+                mname = toks[i + 1].val
+                i += 2
+                if i < n and toks[i].val == "{":
+                    close = find_matching(toks, i, "{", "}")
+                    i = close + 1
+                elif i < n and toks[i].val == ";":
+                    i += 1
+                base_dir = os.path.dirname(file_rel)
+                is_root = os.path.basename(file_rel) in ("lib.rs", "mod.rs")
+                sub_dir = (
+                    base_dir
+                    if is_root
+                    else os.path.join(base_dir, os.path.splitext(os.path.basename(file_rel))[0])
+                )
+                c1 = f"{sub_dir}/{mname}.rs"
+                c2 = f"{sub_dir}/{mname}/mod.rs"
+                if prov.read_file(c1) is not None:
+                    scan_mod(mod_path + (mname,), c1)
+                elif prov.read_file(c2) is not None:
+                    scan_mod(mod_path + (mname,), c2)
+                continue
+            if toks[i].val == "{":
+                i = find_matching(toks, i, "{", "}") + 1
+                continue
+            i += 1
+
+    scan_mod((), f"{cdir}/src/lib.rs")
+    return imports
+
+
+def _is_exported_name(capi: CrateApi, name: str) -> bool:
+    return any(p[-1] == name for p in capi.exported) or any(
+        p[-1] == name for p in capi.ext_reexports
+    )
+
+
+def check_facade_reachability(
+    ws: Dict[str, CrateApi],
+    prov: SourceProvider,
+    targets: Optional[List[Tuple[str, Set[str]]]] = None,
+) -> List[str]:
+    """Verifies every workspace or third-party type in public signatures of
+    `zero-rs-runtime` (default), `zero-rs-server` (`server`), and
+    `zero-rs-client` (`client`) is reachable through the `zero-rs` facade."""
+    if "zero-rs" not in ws:
+        return []
+    facade_dir = ws["zero-rs"].crate_dir
+    ws_aliases, ext_crates = _parse_workspace_crate_aliases(prov)
+    crate_dirs = {cname: cdir for cdir, cname in prov.list_crates()}
+
+    # Build reachability-enhanced views for workspace crates (handles
+    # `#[cfg(not(all(test, loom)))]` and `#[doc(hidden)]` re-exports without
+    # altering `ws` or `docs/API.md`).
+    reach_crates: Dict[str, CrateApi] = {}
+    for cname, cdir in crate_dirs.items():
+        if cname == "zero-rs":
+            continue
+        reach_crates[cname] = _load_crate_for_reachability(prov, cdir, cname)
+
+    errors: List[str] = []
+    check_list = targets if targets is not None else FACADE_CHECK_TARGETS
+    for cname, features in check_list:
+        capi = ws.get(cname)
+        if capi is None:
+            continue
+        glob_ws, ws_items, reexp_ext, visible_names = _collect_facade_reachability(
+            prov, facade_dir, ws_aliases, ext_crates, reach_crates, features
+        )
+        local_imports = _build_local_import_map(prov, capi.crate_dir, cname)
+        reach_self = reach_crates.get(cname, capi)
+        # Names that are definitely exported by `cname` (including ext_reexports & hidden/not-all-test)
+        self_exported_names: Set[str] = {p[-1] for p in reach_self.exported} | {
+            p[-1] for p in reach_self.ext_reexports
+        }
+        seen_errs: Set[Tuple[str, str]] = set()
+
+        def check_path(
+            owner: str,
+            mod_path: Tuple[str, ...],
+            segs: List[str],
+            scoped_generics: Set[str],
+        ) -> None:
+            if not segs:
+                return
+            head = segs[0]
+            if head in _STD_ROOTS or head in _RUST_PRIMITIVES_AND_KEYWORDS:
+                return
+            if head in scoped_generics:
+                return
+            # Qualified with a workspace crate alias (`zr_state::Reader`, ...)
+            if head in ws_aliases:
+                tgt_crate = ws_aliases[head]
+                if len(segs) == 1:
+                    return
+                item_name = segs[-1]
+                # Skip module-only or macro references that aren't type/trait items
+                if item_name.islower() and "_" in item_name or item_name.islower():
+                    return
+                if tgt_crate in glob_ws:
+                    return
+                if item_name in ws_items.get(tgt_crate, set()):
+                    return
+                key = (owner, f"{head}::{item_name}")
+                if key not in seen_errs:
+                    seen_errs.add(key)
+                    errors.append(
+                        f"zero-rs facade ({cname}, features={sorted(features) or ['default']}): "
+                        f"`{owner}` references `{ '::'.join(segs) }` from `{tgt_crate}`, "
+                        f"which is not reachable from `zero-rs`"
+                    )
+                return
+            # Qualified with a third-party external crate (`bytes::Bytes`, `rustls::...`)
+            if head in ext_crates:
+                if head in reexp_ext:
+                    return
+                key = (owner, f"{head}::{'::'.join(segs[1:])}" if len(segs) > 1 else head)
+                if key not in seen_errs:
+                    seen_errs.add(key)
+                    errors.append(
+                        f"zero-rs facade ({cname}, features={sorted(features) or ['default']}): "
+                        f"`{owner}` references external type `{'::'.join(segs)}`, "
+                        f"and `{head}` is not re-exported by `zero-rs`"
+                    )
+                return
+            # Unqualified or relative type reference: skip lowercase module/fn/const names
+            # and all-caps constants, focus on CamelCase type/trait names.
+            if not head[0].isupper():
+                return
+            if len(segs) == 1 and head in _STD_PRELUDE_AND_COMMON:
+                return
+            # Already exported by `cname` (or re-exported by `zero-rs`)
+            if head in self_exported_names:
+                return
+            if head in visible_names:
+                return
+            # Check defining module's imports to see if it came from a workspace/external crate
+            imp = local_imports.get((mod_path, head))
+            if imp is not None and imp[0] in _STD_ROOTS:
+                return
+            if imp is not None and imp[0] in ws_aliases:
+                tgt_crate = ws_aliases[imp[0]]
+                orig_name = imp[-1]
+                if tgt_crate in glob_ws or orig_name in ws_items.get(tgt_crate, set()):
+                    return
+                key = (owner, f"{imp[0]}::{orig_name}")
+                if key not in seen_errs:
+                    seen_errs.add(key)
+                    errors.append(
+                        f"zero-rs facade ({cname}, features={sorted(features) or ['default']}): "
+                        f"`{owner}` references `{head}` (`{'::'.join(imp)}`) from `{tgt_crate}`, "
+                        f"which is not reachable from `zero-rs`"
+                    )
+                return
+            if imp is not None and imp[0] in ext_crates:
+                if imp[0] in reexp_ext:
+                    return
+                key = (owner, f"{imp[0]}::{imp[-1]}")
+                if key not in seen_errs:
+                    seen_errs.add(key)
+                    errors.append(
+                        f"zero-rs facade ({cname}, features={sorted(features) or ['default']}): "
+                        f"`{owner}` references external type `{head}` (`{'::'.join(imp)}`), "
+                        f"and `{imp[0]}` is not re-exported by `zero-rs`"
+                    )
+                return
+            # Otherwise: an un-re-exported type local to `cname` (like `SegmentDiskStats`)
+            if len(segs) == 1 and not head.isupper():
+                key = (owner, head)
+                if key not in seen_errs:
+                    seen_errs.add(key)
+                    errors.append(
+                        f"zero-rs facade ({cname}, features={sorted(features) or ['default']}): "
+                        f"`{owner}` references `{head}`, which is not re-exported by `{cname}` or `zero-rs`"
+                    )
+
+        for path, it in sorted(capi.exported.items()):
+            if not _cfg_active(it.cfg, features):
+                continue
+            fq = f"{cname}::{'::'.join(path)}"
+            base_generics = _extract_generic_params(it.generics)
+            if it.where_clause:
+                for segs in _extract_type_paths_from_expr(it.where_clause):
+                    check_path(fq, it.mod_path, segs, base_generics)
+            if it.generics:
+                for segs in _extract_type_paths_from_expr(it.generics):
+                    check_path(fq, it.mod_path, segs, base_generics)
+            if it.kind == "struct":
+                for f in it.fields:
+                    if f.is_pub and not f.doc_hidden and _cfg_active(f.cfg, features):
+                        for segs in _extract_type_paths_from_expr(f.ty):
+                            check_path(f"{fq}.{f.name}", it.mod_path, segs, base_generics)
+            elif it.kind == "enum":
+                for v in it.variants:
+                    if _cfg_active(v.cfg, features):
+                        for segs in _extract_variant_type_paths(v.shape):
+                            check_path(f"{fq}::{v.name}", it.mod_path, segs, base_generics)
+            elif it.kind == "trait":
+                if it.supertraits:
+                    for segs in _extract_type_paths_from_expr(it.supertraits):
+                        check_path(fq, it.mod_path, segs, base_generics)
+                for ta in it.trait_assoc:
+                    for segs in _extract_type_paths_from_expr(ta):
+                        check_path(fq, it.mod_path, segs, base_generics)
+                for tm in it.trait_methods:
+                    mpaths, mgen = _extract_fn_type_paths(tm.sig, base_generics)
+                    for segs in mpaths:
+                        check_path(f"{fq}::{tm.name}", it.mod_path, segs, mgen)
+            elif it.kind == "fn":
+                mpaths, mgen = _extract_fn_type_paths(it.sig, base_generics)
+                for segs in mpaths:
+                    check_path(fq, it.mod_path, segs, mgen)
+            elif it.kind in ("const", "static"):
+                ty_s = _extract_const_type(it.sig)
+                for segs in _extract_type_paths_from_expr(ty_s):
+                    check_path(fq, it.mod_path, segs, base_generics)
+            elif it.kind == "type":
+                eq_idx = it.sig.find("=")
+                rhs = it.sig[eq_idx + 1 :] if eq_idx != -1 else it.sig
+                for segs in _extract_type_paths_from_expr(rhs):
+                    check_path(fq, it.mod_path, segs, base_generics)
+
+            for mn, mems in sorted(capi.methods.get(path, {}).items()):
+                for m in mems:
+                    if not _cfg_active(m.cfg, features):
+                        continue
+                    mpaths, mgen = _extract_fn_type_paths(m.raw_sig, base_generics)
+                    for segs in mpaths:
+                        check_path(f"{fq}::{mn}", it.mod_path, segs, mgen)
+            for cn, mems in sorted(capi.consts.get(path, {}).items()):
+                for m in mems:
+                    if not _cfg_active(m.cfg, features):
+                        continue
+                    ty_s = _extract_const_type(m.raw_sig)
+                    for segs in _extract_type_paths_from_expr(ty_s):
+                        check_path(f"{fq}::{cn}", it.mod_path, segs, base_generics)
+
+    return errors
+
+
+# ---------------------------------------------------------------------------
 # CHANGELOG.md breaking-change verification
 # ---------------------------------------------------------------------------
 
@@ -2944,7 +3869,68 @@ impl Config {
         )
         assert toml_fb == {"package": {"name": "zero-rs-client"}}, toml_fb
 
-    print("api-check: self-test passed (14 negative/edge checks + 5 positive checks)")
+    # Facade reachability self-tests (positive + negative)
+    with tempfile.TemporaryDirectory(prefix="api-check-facade-") as ftmp:
+        for rel in ("crates/dep/src", "crates/mid/src", "crates/facade/src"):
+            os.makedirs(os.path.join(ftmp, rel))
+        with open(os.path.join(ftmp, "Cargo.toml"), "w", encoding="utf-8") as f:
+            f.write(
+                '[workspace]\nmembers = ["crates/*"]\n\n'
+                "[workspace.dependencies]\n"
+                'zr-dep = { package = "zero-rs-dep", path = "crates/dep" }\n'
+                'zr-mid = { package = "zero-rs-mid", path = "crates/mid" }\n'
+                'bytes = "1"\n'
+            )
+        with open(os.path.join(ftmp, "crates/dep/Cargo.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "zero-rs-dep"\nversion = "0.1.0"\n')
+        with open(os.path.join(ftmp, "crates/mid/Cargo.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "zero-rs-mid"\nversion = "0.1.0"\n')
+        with open(os.path.join(ftmp, "crates/facade/Cargo.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "zero-rs"\nversion = "0.1.0"\n')
+        with open(os.path.join(ftmp, "crates/dep/src/lib.rs"), "w", encoding="utf-8") as f:
+            f.write(
+                "pub struct DepType;\n"
+                "#[doc(hidden)]\n"
+                "pub trait HiddenTrait {}\n"
+                "#[cfg(not(all(test, loom)))]\n"
+                "pub struct PoolType;\n"
+            )
+        with open(os.path.join(ftmp, "crates/mid/src/lib.rs"), "w", encoding="utf-8") as f:
+            f.write(
+                "mod inner { pub struct HiddenField; }\n"
+                "pub struct Holder { pub inner_val: HiddenField }\n"
+                "pub fn use_dep(_: zr_dep::DepType, _: zr_dep::PoolType, _: bytes::Bytes) {}\n"
+                "pub fn use_hidden(_: &dyn zr_dep::HiddenTrait) {}\n"
+            )
+        with open(os.path.join(ftmp, "crates/facade/src/lib.rs"), "w", encoding="utf-8") as f:
+            f.write("pub mod mid { pub use zr_mid::*; }\n")
+        fprov = WorktreeProvider(ftmp)
+        fws = load_workspace(fprov)
+        ferrs = check_facade_reachability(fws, fprov, targets=[("zero-rs-mid", set())])
+        assert any("DepType" in e for e in ferrs), ferrs
+        assert any("bytes::Bytes" in e for e in ferrs), ferrs
+        assert any("HiddenField" in e for e in ferrs), ferrs
+
+        # Once facade re-exports `zr_dep::*`, `bytes`, and `mid` re-exports `HiddenField`, it passes.
+        with open(os.path.join(ftmp, "crates/mid/src/lib.rs"), "w", encoding="utf-8") as f:
+            f.write(
+                "mod inner { pub struct HiddenField; }\n"
+                "pub use inner::HiddenField;\n"
+                "pub struct Holder { pub inner_val: HiddenField }\n"
+                "pub fn use_dep(_: zr_dep::DepType, _: zr_dep::PoolType, _: bytes::Bytes) {}\n"
+                "pub fn use_hidden(_: &dyn zr_dep::HiddenTrait) {}\n"
+            )
+        with open(os.path.join(ftmp, "crates/facade/src/lib.rs"), "w", encoding="utf-8") as f:
+            f.write(
+                "pub mod mid { pub use zr_mid::*; }\n"
+                "pub mod dep { pub use zr_dep::*; }\n"
+                "pub use bytes;\n"
+            )
+        fws_ok = load_workspace(fprov)
+        ferrs_ok = check_facade_reachability(fws_ok, fprov, targets=[("zero-rs-mid", set())])
+        assert not ferrs_ok, f"expected facade reachability to pass, got {ferrs_ok}"
+
+    print("api-check: self-test passed (17 negative/edge checks + 6 positive checks)")
     return 0
 
 
@@ -3061,6 +4047,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         with open(api_doc_path, "r", encoding="utf-8") as f:
             errors.extend(check_api_doc(head_ws, f.read(), base_ws=base_ws))
+
+    errors.extend(check_facade_reachability(head_ws, WorktreeProvider(root)))
 
     if not os.path.isfile(changelog_path):
         errors.append("CHANGELOG.md: file is missing")

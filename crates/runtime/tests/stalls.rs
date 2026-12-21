@@ -23,7 +23,7 @@ use zr_core::{
 use zr_io::{
     Dir, DirLock, Doorbell, Faults, File, IoBuf, Pending, SimClock, SimDisk, StdDir, StdOptions,
 };
-use zr_testkit::ledger::{Balance, Command, Fact, Ledger};
+use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query};
 
 /// The routing seed of the groups these tests start.
 const GROUP_SEED: zr_core::RoutingSeed = zr_core::RoutingSeed::from_bytes([7; 16]);
@@ -2136,6 +2136,180 @@ fn a_stalled_primary_in_a_group_steps_down_without_a_disk_write_and_rejoins_when
         "expected balance >= 4 after rejoin commit, got {rejoined_balance}"
     );
     net.cut(other_backup, false);
+
+    for rt in runtimes {
+        rt.shutdown();
+    }
+}
+
+#[test]
+fn group_start_rejects_invalid_inbox_and_disk_queue_bounds() {
+    let start_cfg = |mutate: fn(&mut GroupConfig)| {
+        let disk = disk();
+        let net = GroupNet::new(1);
+        let mut cfg = GroupConfig::new(501, 0, 1, GROUP_SEED);
+        cfg.new_group = true;
+        cfg.tune = quick;
+        mutate(&mut cfg);
+        Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::new(disk.dir("data")))
+            .group(cfg, net.links(0))
+            .start()
+    };
+
+    assert!(matches!(
+        start_cfg(|c| c.inbox = 0),
+        Err(RuntimeError::Config(_))
+    ));
+    assert!(matches!(
+        start_cfg(|c| c.inbox_bytes = 0),
+        Err(RuntimeError::Config(_))
+    ));
+    assert!(matches!(
+        start_cfg(|c| c.disk_queue = 0),
+        Err(RuntimeError::Config(_))
+    ));
+    assert!(matches!(
+        start_cfg(|c| {
+            // Default pipeline=32, fetch_window=24 -> max_disk_ops = 224.
+            c.disk_queue = 224;
+        }),
+        Err(RuntimeError::Config(_))
+    ));
+    assert!(matches!(
+        start_cfg(|c| {
+            c.tune = |rc| {
+                quick(rc);
+                rc.pipeline = 4;
+                rc.fetch_window = 2;
+                rc.snapshot_window = 2;
+            };
+            // max_disk_ops = 2*4 + 4*2 + 64 = 80.
+            c.disk_queue = 80;
+        }),
+        Err(RuntimeError::Config(_))
+    ));
+    assert!(matches!(
+        start_cfg(|c| {
+            c.tune = |rc| {
+                quick(rc);
+                rc.pipeline = 9_000;
+            };
+            // Default disk_queue = 16_384 < 2*9_000 + 4*24 + 64.
+        }),
+        Err(RuntimeError::Config(_))
+    ));
+}
+
+#[test]
+fn paused_backup_disk_never_overflows_minimum_disk_queue_and_catches_up() {
+    fn tuned(c: &mut ReplicaConfig) {
+        quick(c);
+        c.pipeline = 4;
+        c.fetch_window = 2;
+        c.snapshot_window = 2;
+    }
+
+    let net = GroupNet::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let gates: Vec<Arc<Gate>> = (0..3).map(|_| Arc::new(Gate::default())).collect();
+    let _opens: Vec<Opens> = gates.iter().cloned().map(Opens).collect();
+
+    let runtimes: Vec<Runtime<Ledger>> = (0..3)
+        .map(|i| {
+            let mut cfg = GroupConfig::new(502, i as u16, 3, GROUP_SEED);
+            cfg.new_group = true;
+            cfg.tune = tuned;
+            // max_disk_ops = 2*4 + 4*2 + 64 = 80; minimum disk_queue = 80 + 32 = 112.
+            cfg.disk_queue = 112;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .configure(|rc| {
+                    rc.shutdown_grace = GRACE;
+                })
+                .storage(DirStorage::new(StuckDir::wrap(
+                    disks[i].dir("data"),
+                    &gates[i],
+                    false,
+                )))
+                .group(cfg, net.links(i as u16))
+                .start()
+                .expect("start group replica with minimum disk_queue")
+        })
+        .collect();
+    let handles: Vec<Handle<Ledger>> = runtimes.iter().map(Runtime::handle).collect();
+
+    let primary = {
+        let deadline = Instant::now() + PATIENCE;
+        let mut found = None;
+        while Instant::now() < deadline && found.is_none() {
+            for (i, h) in handles.iter().enumerate() {
+                match h
+                    .command_once("a", IdemKey(1), Command::Deposit(1))
+                    .wait_timeout(PATIENCE)
+                    .unwrap_or_else(|_| panic!("initial deposit wait timed out"))
+                {
+                    Outcome::Accepted {
+                        reply: Balance(1), ..
+                    } => {
+                        found = Some(i);
+                        break;
+                    }
+                    Outcome::Refused(r)
+                        if matches!(r.code, RefusalCode::NotLeader | RefusalCode::Overloaded) => {}
+                    other => panic!("unexpected initial deposit outcome on replica {i}: {other:?}"),
+                }
+            }
+            if found.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        found.expect("3-replica group never elected an initial primary")
+    };
+
+    let backup = (primary + 1) % 3;
+    gates[backup].shut();
+
+    for seq in 2..=250u128 {
+        let bal = deposit(&handles[primary], "a", seq);
+        assert_eq!(bal, seq as u64);
+    }
+    assert!(
+        handles[backup].health().stopped.is_empty(),
+        "paused backup overflowed disk queue and stopped: {:?}",
+        handles[backup].health()
+    );
+
+    gates[backup].open();
+    // Transfer leadership to backup and verify it serves all 250 committed deposits.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "backup {backup} never caught up and took leadership"
+        );
+        let _ = runtimes[primary].transfer_leadership(0, backup as u16);
+        match handles[backup]
+            .query("a", Query::Balance)
+            .wait_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("balance query on recovered backup timed out"))
+        {
+            Outcome::Answer {
+                answer: Answer(250),
+                ..
+            } => break,
+            Outcome::Refused(r)
+                if matches!(
+                    r.code,
+                    RefusalCode::NotLeader | RefusalCode::Overloaded | RefusalCode::Unavailable
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("unexpected balance query on recovered backup {backup}: {other:?}"),
+        }
+    }
 
     for rt in runtimes {
         rt.shutdown();

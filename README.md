@@ -89,7 +89,10 @@ What each release brought, newest first:
     (`zero-rs-store::block`), write-unit padding,
     pipelined log writes, buffer give-back and per-edge buffer pools,
     minimum-rate back-pressure across all protocol bindings, and zero
-    allocations per command once warm.
+    allocations per unkeyed in-process single-node command once warm (`0.00/cmd`
+    in `zr-bench allocs`; `~2.17/cmd` on the isolated primary role, `~0.17/cmd`
+    on a backup, and `~1.4–2.4/cmd` across a 3-node replicated runtime in
+    `group_allocs`).
   - **Operations and verification:** live TLS/CRL and token key rotation,
     `/healthz`, `/metrics`, `/admin/*`, `zr-ctl` live and offline tools, WAL
     and blob scrubbing, automated API compatibility checks, 40 fuzz targets

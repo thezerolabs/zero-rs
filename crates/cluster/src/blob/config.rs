@@ -9,10 +9,16 @@ use super::message::BlobMessage;
 /// be given the same values, apart from `replica` and `seed`; replicas whose
 /// sizes differ still copy to each other, more slowly.
 ///
-/// The sizes were chosen against what a link of the group holds:
-/// a replica asks its peers for at most `incoming` times `window` chunks at
-/// a time, 4 MiB at the usual settings, which is what one snapshot on its
-/// way asks of a link.
+/// The sizes were chosen against what a link and memory hold:
+/// a transfer buffers at most `window` chunks of at most `chunk` bytes
+/// (`window * chunk` per body, `incoming * window * chunk` = 4 MiB across the
+/// copier at the usual settings); bytes beyond the asked length in a
+/// larger-chunk peer's reply are discarded before buffering. When every peer
+/// shares `chunk`, at most `asked_at_once()` is in flight on the link (~4 MiB
+/// at the usual settings, matching one snapshot). Because `Want` carries no
+/// length so heterogeneous `chunk` settings interoperate, network decode
+/// accepts frames up to `max_frame`, bounding link bytes at
+/// `incoming * window * max_frame` (~64 MiB at the usual settings).
 #[derive(Clone, Debug)]
 pub struct BlobConfig {
     /// The cluster the group belongs to. Never 0.
@@ -29,8 +35,9 @@ pub struct BlobConfig {
     /// The most bytes of a body in one message. With the rest of the
     /// message it must fit `max_frame`.
     pub chunk: usize,
-    /// The most chunks of one body asked for and not yet written: what a
-    /// body on its way in holds in memory ahead of its store.
+    /// The most chunks of one body asked for and not yet written: at most
+    /// `window * chunk` bytes of decoded payload are buffered or being written
+    /// per transfer (`incoming * window * chunk` across the copier).
     pub window: usize,
     /// The most bodies copied in from peers at once. More wait their turn.
     pub incoming: usize,
@@ -107,7 +114,9 @@ impl BlobConfig {
 
     /// The most bytes of messages this replica has asked its peers for and
     /// not yet taken, when every peer sends chunks of this replica's size:
-    /// what the queue its messages arrive in must be able to hold.
+    /// what the queue its messages arrive in must be able to hold. With a
+    /// larger-chunk peer, a single incoming frame may be up to `max_frame`
+    /// while buffered payload per transfer remains capped at `window * chunk`.
     pub fn asked_at_once(&self) -> usize {
         self.incoming
             .saturating_mul(self.window)

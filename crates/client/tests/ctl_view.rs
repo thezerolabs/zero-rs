@@ -736,10 +736,14 @@ fn ctl_view_test15_all_local_paths_a_b_bprime_d_and_refusals() {
     let d_json = text(&ok_d.stdout);
     assert_json_object_line(&d_json);
     assert!(d_json.contains("\"cleared_damage_mark\":true"), "{d_json}");
-    assert_eq!(
-        fs::read_dir(&view).unwrap().count(),
-        0,
-        "view dir must be empty"
+    let leftover: Vec<_> = fs::read_dir(&view)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != "lock")
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "view dir must be empty except lock: {leftover:?}"
     );
 
     // Start with snapshots enabled so the rebuilt view replays from LSN 1 AND
@@ -1917,7 +1921,15 @@ fn ctl_view_group_peer_restore_s4_ahead_and_test19_declaration() {
         "stderr: {}",
         text(&rb_ok.stderr)
     );
-    assert_eq!(fs::read_dir(&undecl_dirs[1]).unwrap().count(), 0);
+    let leftover: Vec<_> = fs::read_dir(&undecl_dirs[1])
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != "lock")
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "view dir must be empty except lock: {leftover:?}"
+    );
 
     let start_group_decl = |snapshot_every: u64, view_pin_bytes: Option<u64>| {
         let net = Net::new(3);
@@ -2207,4 +2219,149 @@ fn ctl_view_live_node_lock_symlinks_help_and_usage_errors() {
             text(&out.stderr)
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone DiskViewStore exclusive lock across processes (#458, #481)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "child helper spawned by ctl_view_standalone_lock_blocks_cross_process"]
+fn ctl_view_lock_child_open_runs() {
+    let view_path = PathBuf::from(std::env::var_os("ZR_LOCK_CHILD_DIR").expect("child dir env"));
+    let unit = dir_write_unit(&view_path);
+    let cfg = small_cfg(unit, 0, "accounts", "1", true, 0x77, *b"ctl-view-lock-k!");
+    let dir = StdDir::open(&view_path, StdOptions::default()).expect("open child view dir");
+    match DiskViewStore::open_runs(dir, cfg) {
+        Ok(store) => {
+            drop(store);
+            println!("open_ok");
+        }
+        Err(zr_core::StoreError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+            println!("would_block");
+        }
+        Err(other) => panic!("unexpected open_runs error in child: {other}"),
+    }
+}
+
+#[test]
+fn ctl_view_standalone_lock_blocks_cross_process() {
+    let tmp = TempDir::new("standalone-lock");
+    let view = tmp.sub("view");
+    let from_dir = tmp.sub("from");
+    let unit = dir_write_unit(&view);
+    let cfg = small_cfg(unit, 0, "accounts", "1", true, 0x77, *b"ctl-view-lock-k!");
+
+    let dir = StdDir::open(&view, StdOptions::default()).unwrap();
+    let mut store = DiskViewStore::open_runs(dir, cfg).unwrap();
+    let mut batch = ViewBatch::new();
+    batch.put(b"k1".to_vec(), vec![b'v'; 200]);
+    store.commit(&batch, Lsn(1)).unwrap();
+    store.backup_linked(0, None).unwrap();
+
+    let runs = list_runs(&view);
+    assert!(!runs.is_empty(), "expected at least one flushed run");
+    let run_name = runs[0].clone();
+    let run_num_s = parse_run_num(&run_name).to_string();
+    fs::copy(view.join(&run_name), from_dir.join(&run_name)).unwrap();
+
+    let run_child = || {
+        Process::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--ignored",
+                "--exact",
+                "ctl_view_lock_child_open_runs",
+                "--nocapture",
+            ])
+            .env("ZR_LOCK_CHILD_DIR", &view)
+            .output()
+            .expect("spawn child test process")
+    };
+
+    let assert_blocked = |phase: &str| {
+        let child = run_child();
+        assert_eq!(
+            child.status.code(),
+            Some(0),
+            "{phase}: child failed: stdout={} stderr={}",
+            text(&child.stdout),
+            text(&child.stderr)
+        );
+        assert!(
+            text(&child.stdout).contains("would_block"),
+            "{phase}: expected would_block, got stdout={}",
+            text(&child.stdout)
+        );
+
+        for args in [
+            vec![
+                "view",
+                "put-run",
+                s(&view),
+                "--from",
+                s(&from_dir),
+                &run_num_s,
+            ],
+            vec!["view", "backup", s(&view), "--no-log"],
+        ] {
+            let out = run_ctl(&args);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{phase}: args={args:?}, stdout={}, stderr={}",
+                text(&out.stdout),
+                text(&out.stderr)
+            );
+            assert!(
+                text(&out.stderr).contains("locked by a running node"),
+                "{phase}: args={args:?}, stderr={}",
+                text(&out.stderr)
+            );
+        }
+    };
+
+    // Held while store is open.
+    assert_blocked("while store open");
+
+    // Still held after store drops while a ViewReader outlives it.
+    let reader = store.reader().expect("reader");
+    drop(store);
+    assert_blocked("while reader outlives store");
+
+    // Released once both store and reader are dropped.
+    drop(reader);
+    let child = run_child();
+    assert_eq!(
+        child.status.code(),
+        Some(0),
+        "after drop: child failed: stdout={} stderr={}",
+        text(&child.stdout),
+        text(&child.stderr)
+    );
+    assert!(
+        text(&child.stdout).contains("open_ok"),
+        "after drop: expected open_ok, got stdout={}",
+        text(&child.stdout)
+    );
+    let put_ok = run_ctl(&[
+        "view",
+        "put-run",
+        s(&view),
+        "--from",
+        s(&from_dir),
+        &run_num_s,
+    ]);
+    assert_eq!(
+        put_ok.status.code(),
+        Some(0),
+        "put-run after drop failed: stderr={}",
+        text(&put_ok.stderr)
+    );
+    let bk_ok = run_ctl(&["view", "backup", s(&view), "--no-log"]);
+    assert_eq!(
+        bk_ok.status.code(),
+        Some(0),
+        "backup --no-log after drop failed: stderr={}",
+        text(&bk_ok.stderr)
+    );
 }

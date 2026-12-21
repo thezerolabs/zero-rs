@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -226,7 +226,7 @@ impl<A: App> Drop for StreamTx<A> {
 /// Dropping the subscription ends it, and stops its catching up.
 pub struct Subscription<A: App> {
     stream: Arc<Stream<A>>,
-    token: Option<Arc<StreamTx<A>>>,
+    token: Option<Weak<StreamTx<A>>>,
     shared: Arc<Shared<A>>,
     partition: PartitionId,
     key: SmallBytes,
@@ -268,11 +268,12 @@ impl<A: App> Subscription<A> {
         }
         let follow = after.map_or_else(Follow::new, Follow::from_mark);
         let stream = Arc::new(Stream::new(shared.cfg.subscription_buffer));
-        let token = Arc::new(StreamTx {
+        let tx = Arc::new(StreamTx {
             stream: stream.clone(),
         });
+        let weak = Arc::downgrade(&tx);
         let request = Request::Subscribe {
-            to: Token::Stream(token.clone()),
+            to: Token::Stream(tx),
             key: key.clone(),
             caller,
             after: after.map(Box::new),
@@ -280,7 +281,7 @@ impl<A: App> Subscription<A> {
             promise: Some(zr_core::Promise::Durable),
         };
         let token = match shared.send(partition, request) {
-            Ok(()) => Some(token),
+            Ok(()) => Some(weak),
             Err((request, refusal)) => {
                 stream.end(Outcome::Refused(refusal));
                 drop(request);
@@ -388,7 +389,7 @@ impl<A: App> Drop for Subscription<A> {
         // The drop is never refused: if it finds no room it waits in the
         // runtime and goes first once there is room. Only a closed queue
         // lets it go, with the partition.
-        if let Some(token) = self.token.take() {
+        if let Some(token) = self.token.take().and_then(|w| w.upgrade()) {
             let request = Request::Drop {
                 to: Token::Stream(token),
                 key: self.key.clone(),
@@ -612,5 +613,48 @@ mod tests {
         };
         assert_eq!(number(item), Some(8));
         producer.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_all_partition_stream_txs_wakes_live_subscription() {
+        let rt = crate::Runtime::builder(Ledger)
+            .storage(crate::DirStorage::new(
+                zr_io::SimDisk::new(1, zr_io::SimClock::new(0)).dir("data"),
+            ))
+            .start()
+            .unwrap();
+        let shared = rt.shared.clone();
+        let stream = Arc::new(Stream::<Ledger>::new(4));
+        let tx = Arc::new(StreamTx {
+            stream: stream.clone(),
+        });
+        let tx2 = tx.clone();
+        let mut sub = Subscription {
+            stream,
+            token: Some(Arc::downgrade(&tx)),
+            shared,
+            partition: 0,
+            key: SmallBytes::copy_from_slice(b"k"),
+            follow: Follow::new(),
+        };
+        let reader = std::thread::spawn(move || (sub.recv(), sub.recv(), sub.is_ended()));
+        while !reader_waiting_note(&tx2) {
+            std::thread::yield_now();
+        }
+        drop(tx);
+        assert!(!tx2.stream.lock().ended);
+        drop(tx2);
+        let (first, second, ended) = reader.join().unwrap();
+        assert!(matches!(
+            first,
+            Some(Outcome::Refused(r)) if r.code == RefusalCode::Internal
+        ));
+        assert!(second.is_none());
+        assert!(ended);
+        rt.shutdown();
+    }
+
+    fn reader_waiting_note(tx: &StreamTx<Ledger>) -> bool {
+        tx.stream.cell.has_waiter()
     }
 }

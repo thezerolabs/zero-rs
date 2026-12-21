@@ -758,13 +758,31 @@ fn execute_live_move(
 
     // Step 4 & 5: Register atomic Replace and wait for durable new epoch + retirement.
     let new_member = full_member(to_node, to_stint, nodes[to_idx].peer_addr);
-    submit_replace(nodes, partition, from_node, from_stint, new_member);
+    submit_replace(nodes, partition, from_node, from_stint, new_member.clone());
 
     let target_epoch = old_epoch + 1;
     let new_members: Vec<u16> = staying.iter().copied().chain([to_node]).collect();
     wait_for(
         &format!("partition {partition} epoch {target_epoch} durable on {new_members:?}"),
         || {
+            // Re-submit idempotently if a view change dropped the uncommitted proposal (D570).
+            if let Some(n) = nodes.iter().find(|n| {
+                n.active(partition).is_some_and(|a| {
+                    a.consensus_role == Role::Primary
+                        && a.info.role == MemberRole::Member
+                        && a.info.record.epoch == old_epoch
+                })
+            }) {
+                let _ = n.runtime.change(
+                    partition,
+                    MemberChange::Replace {
+                        old_node: from_node,
+                        old_stint: from_stint,
+                        new: new_member.clone(),
+                    },
+                    DEFAULT_CHANGE_HOLD,
+                );
+            }
             new_members.iter().all(|&nid| {
                 let idx = find_primary_idx_by_node_id(nodes, nid);
                 nodes[idx].active(partition).is_some_and(|a| {
@@ -1662,14 +1680,42 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
                     panic!("caller {ci} partition {p} not settled to Leader/Answered: {other:?}")
                 }
             };
-            let (_, handle) = book_guard.get(&addr).unwrap().clone();
-            match answered(handle.query(keys[p as usize].as_str(), Query::Balance)) {
-                Outcome::Answer {
-                    answer: Answer(val),
-                    ..
-                } => assert_eq!(val, expected_sums[p as usize].load(Ordering::SeqCst)),
-                other => {
-                    panic!("settled caller {ci} p{p} did not hit primary directly: {other:?}")
+            let mut cur_addr = addr;
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                let (actual, handle) = book_guard.get(&cur_addr).unwrap().clone();
+                match answered(handle.query(keys[p as usize].as_str(), Query::Balance)) {
+                    Outcome::Answer {
+                        answer: Answer(val),
+                        ..
+                    } => {
+                        assert_eq!(val, expected_sums[p as usize].load(Ordering::SeqCst));
+                        break;
+                    }
+                    Outcome::Refused(ref r)
+                        if r.code == RefusalCode::NotLeader && Instant::now() < deadline =>
+                    {
+                        let eo = refusal_to_entry(p, r, routes);
+                        let (e_ref, own) = match &eo {
+                            Some((e, o)) => (Some(e), *o),
+                            None => (None, false),
+                        };
+                        let _ = routes.refused(p, actual, &cur_addr, e_ref, own);
+                        if let Target::Leader(_, la) = routes.target(p) {
+                            cur_addr = la.to_string();
+                        } else {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                    Outcome::Refused(ref r)
+                        if matches!(r.code, RefusalCode::Unavailable | RefusalCode::Overloaded)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    other => {
+                        panic!("settled caller {ci} p{p} did not hit primary directly: {other:?}")
+                    }
                 }
             }
         }

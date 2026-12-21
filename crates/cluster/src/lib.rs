@@ -30,10 +30,15 @@
 //!   down, so that the group goes on without the batch, which cannot have
 //!   been committed (D322).
 //! * A damaged batch is faulty, never taken for absent. A replica truncates
-//!   its log only at a batch shown to differ from the primary's log, and
-//!   never at or below its commit point. A faulty batch is repaired with a
-//!   copy from a peer whose chain hash matches the one known for it
-//!   (D315, D316).
+//!   its log only on one of four grounds: at a batch shown to differ from the
+//!   primary's log (never at or below its commit point), past the matched head
+//!   before writing a view-anchoring superblock, past an uncommitted boundary
+//!   when adopting a higher-incarnation decision or dropping a trailing
+//!   uncommitted incarnation entry written above the trusted superblock's log
+//!   view at start, or past a snapshot base that does not follow (including an
+//!   unanchored start where no batch names the log's base). A faulty batch is
+//!   repaired with a copy from a peer whose chain hash matches the one known
+//!   for it (D315, D316).
 //! * A read is answered only from committed state that includes every write
 //!   committed before the read arrived (D318). By default the primary
 //!   makes sure it still leads with a round of heartbeats, which needs no
@@ -130,6 +135,8 @@ pub use rolling_upgrade::{
     WireVersionRefusal,
 };
 
+pub use zr_core::placement::DrainPlanError;
+
 /// Plans leadership transfers to spread partition primaries evenly across
 /// eligible nodes using [`zr_core::placement::preferred_leaders`].
 ///
@@ -148,68 +155,29 @@ pub fn plan_leader_transfers(
     marks: &zr_core::placement::Marks,
     current_primaries: &[Option<u16>],
 ) -> Vec<(u32, u16)> {
-    let mut seeded = lists.clone();
-    for p in 0..seeded.partitions() {
-        let cur = current_primaries.get(p as usize).copied().flatten();
-        let valid = cur.filter(|node| seeded.members(p).contains(node));
-        let _ = seeded.set_leader(p, valid);
-    }
-    let chosen = zr_core::placement::preferred_leaders(cluster_id, &seeded, marks);
-    let mut plan = Vec::new();
-    for p in 0..seeded.partitions() {
-        let Some(cur) = current_primaries
-            .get(p as usize)
-            .copied()
-            .flatten()
-            .filter(|node| seeded.members(p).contains(node))
-        else {
-            continue;
-        };
-        if let Some(target) = chosen.get(p)
-            && target != cur
-        {
-            plan.push((p, target));
-        }
-    }
-    plan
+    zr_core::placement::plan_leader_transfers(cluster_id, lists, marks, current_primaries)
 }
 
 /// Plans leadership transfers to drain `drain_node` so it leads zero
-/// partitions, spreading its partitions evenly across the remaining eligible
-/// members via [`zr_core::placement::preferred_leaders`].
+/// partitions, preferring [`zr_core::placement::preferred_leaders`] and
+/// falling back to the least-loaded other member when every remaining member
+/// is excluded by marks.
 ///
-/// Marks `drain_node` draining in a copy of `marks` and returns every
-/// `(partition, target_node)` pair whose current primary is `drain_node` and
-/// whose preferred replacement differs from `drain_node`.
+/// Returns [`DrainPlanError::InvalidNode`] if `drain_node` is `u16::MAX`, or
+/// [`DrainPlanError::UndrainablePartitions`] if any partition currently led by
+/// `drain_node` has no other member.
 pub fn plan_drain_transfers(
     cluster_id: u64,
     lists: &zr_core::placement::Lists,
     marks: &zr_core::placement::Marks,
     drain_node: u16,
     current_primaries: &[Option<u16>],
-) -> Vec<(u32, u16)> {
-    let mut drain_marks = marks.clone();
-    let (version, counter, caught_up, archive_full, unheard) = match drain_marks.get(drain_node) {
-        Some(prev) => (
-            prev.version().saturating_add(1),
-            prev.counter().saturating_add(1),
-            prev.caught_up(),
-            prev.archive_full(),
-            prev.unheard().to_vec(),
-        ),
-        None => (1, 1, true, false, Vec::new()),
-    };
-    let Ok(entry) =
-        zr_core::placement::NodeEntry::new(drain_node, version, counter, true, caught_up, unheard)
-    else {
-        return Vec::new();
-    };
-    drain_marks.insert(entry.with_archive_full(archive_full));
-    plan_leader_transfers(cluster_id, lists, &drain_marks, current_primaries)
-        .into_iter()
-        .filter(|&(p, target)| {
-            current_primaries.get(p as usize).copied().flatten() == Some(drain_node)
-                && target != drain_node
-        })
-        .collect()
+) -> Result<Vec<(u32, u16)>, DrainPlanError> {
+    zr_core::placement::plan_drain_transfers(
+        cluster_id,
+        lists,
+        marks,
+        drain_node,
+        current_primaries,
+    )
 }

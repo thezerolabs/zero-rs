@@ -3568,6 +3568,15 @@ impl<A: App> Runtime<A> {
         if let Some(links) = &self.links {
             links.stop();
         }
+        // Clear finished partitions' view slots so a caller holding `Handle<A>`
+        // past `shutdown()` does not keep a disk view directory locked.
+        for (p, part) in self.shared.parts.iter().enumerate() {
+            if !part.followers_left.load(Ordering::SeqCst) {
+                for entry in self.shared.views.iter() {
+                    entry.clear_slot(p as PartitionId);
+                }
+            }
+        }
         // The threads left keep the storage; the runtime lets it go.
         self.lease
             .lock()
@@ -4277,6 +4286,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
     let mut incarnation_changes_auto = 0u64;
     let mut incarnation_changes_operator = 0u64;
     let mut last_incarnation_changes = Vec::new();
+    let mut dir_sync_retries = 0u64;
     for part in shared.parts.iter() {
         if let Some(inbox) = part.group.get() {
             let (tot, auto, op, recent) = inbox.incarnation_health();
@@ -4284,6 +4294,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
             incarnation_changes_auto = incarnation_changes_auto.saturating_add(auto);
             incarnation_changes_operator = incarnation_changes_operator.saturating_add(op);
             last_incarnation_changes.extend(recent);
+            dir_sync_retries = dir_sync_retries.saturating_add(inbox.stats(0).disk.retried);
         }
     }
     Health {
@@ -4352,6 +4363,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         incarnation_changes_auto,
         incarnation_changes_operator,
         last_incarnation_changes,
+        dir_sync_retries,
     }
 }
 
@@ -4651,6 +4663,9 @@ pub struct Health {
     /// first, up to 16 per partition), recording cause, boundary, and view.
     /// Does not affect [`Health::is_ok`].
     pub last_incarnation_changes: Vec<IncarnationChange>,
+    /// Cumulative single-batch directory-sync retries across all group
+    /// partitions since start. Does not affect [`Health::is_ok`].
+    pub dir_sync_retries: u64,
 }
 
 impl Health {

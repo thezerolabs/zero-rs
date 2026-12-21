@@ -52,12 +52,15 @@ const KEYS: usize = 64;
 /// Pipeline depth for the live 3-node runtime measurement (matches `allocs.rs`).
 const DEPTH: usize = 64;
 
-/// Maximum allowed O(1) allocations per replicated command on the isolated
-/// primary or backup role path.
-const MAX_ROLE_ALLOCS_PER_CMD: u64 = 16;
+/// Maximum allowed O(1) milli-allocations per 1,000 replicated commands on
+/// the isolated primary role path (`2.500/cmd`).
+const MAX_PRIMARY_ROLE_ALLOCS_PER_KCMD: u64 = 2_500;
+/// Maximum allowed O(1) milli-allocations per 1,000 replicated commands on
+/// the isolated backup role path (`0.500/cmd`).
+const MAX_BACKUP_ROLE_ALLOCS_PER_KCMD: u64 = 500;
 /// Maximum allowed O(1) allocations per replicated command across all 3 live
 /// runtime nodes combined (primary + 2 backups + segment store + TCP links).
-const MAX_RUNTIME_ALLOCS_PER_CMD: u64 = 64;
+const MAX_RUNTIME_ALLOCS_PER_CMD: u64 = 8;
 /// Maximum retained heap growth tolerated across a steady-state 2,000-command
 /// window on the 3-node runtime after warm-up (guards against per-command leaks).
 const MAX_STEADY_HEAP_GROWTH_BYTES: usize = 16 * 1024 * 1024;
@@ -904,15 +907,20 @@ fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
          post_release={backup_post_release} ({b_post_per:.3}/cmd)"
     );
 
-    let role_cap = ROLE_WINDOW as u64 * MAX_ROLE_ALLOCS_PER_CMD;
+    let primary_cap = (ROLE_WINDOW as u64 * MAX_PRIMARY_ROLE_ALLOCS_PER_KCMD) / 1_000;
+    let backup_cap = (ROLE_WINDOW as u64 * MAX_BACKUP_ROLE_ALLOCS_PER_KCMD) / 1_000;
     assert!(
-        primary_short <= role_cap && primary_long <= role_cap && primary_post_release <= role_cap,
-        "primary role allocations exceeded O(1) ceiling ({MAX_ROLE_ALLOCS_PER_CMD}/cmd): \
+        primary_short <= primary_cap
+            && primary_long <= primary_cap
+            && primary_post_release <= primary_cap,
+        "primary role allocations exceeded O(1) ceiling ({MAX_PRIMARY_ROLE_ALLOCS_PER_KCMD}/kcmd): \
          short={primary_short}, long={primary_long}, post_release={primary_post_release}"
     );
     assert!(
-        backup_short <= role_cap && backup_long <= role_cap && backup_post_release <= role_cap,
-        "backup role allocations exceeded O(1) ceiling ({MAX_ROLE_ALLOCS_PER_CMD}/cmd): \
+        backup_short <= backup_cap
+            && backup_long <= backup_cap
+            && backup_post_release <= backup_cap,
+        "backup role allocations exceeded O(1) ceiling ({MAX_BACKUP_ROLE_ALLOCS_PER_KCMD}/kcmd): \
          short={backup_short}, long={backup_long}, post_release={backup_post_release}"
     );
 

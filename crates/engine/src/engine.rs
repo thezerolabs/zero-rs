@@ -1279,6 +1279,14 @@ struct PendingObserverRecord {
     envelope: Option<CausalEnvelope>,
 }
 
+/// Cached published body for the most recent record so single-subscriber
+/// fan-out moves its `Bytes` directly without cloning while mid-record resume
+/// can still read from `publish_buf` until that buffer shrinks.
+enum CachedPublishBody {
+    Span(usize),
+    Shared(Bytes),
+}
+
 /// `T` is the token that says where an outcome goes. The engine hands it
 /// back with the outcome and otherwise only hashes and compares it, to tell
 /// one subscriber from another in constant time.
@@ -1441,7 +1449,7 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// topics that had subscribers or catch-ups, so a resume inside the last
     /// assigned record in this run is served without waiting for durability.
     last_lsn: Lsn,
-    last_items: Vec<(Bytes, Fact, Bytes)>,
+    last_items: Vec<(Bytes, Fact, CachedPublishBody)>,
     lagging: Vec<T>,
     stats: EngineStats,
     /// For an application with tables: the engine's table, its loads and
@@ -3646,7 +3654,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             for i in 0..self.last_items.len() {
                 if self.last_items[i].0.as_ref() == key && self.last_items[i].1 > asked_fact {
                     let fi = self.last_items[i].1;
-                    let body = self.last_items[i].2.clone();
+                    let body = match &self.last_items[i].2 {
+                        CachedPublishBody::Shared(b) => b.clone(),
+                        CachedPublishBody::Span(idx) => Bytes::copy_from_slice(
+                            self.publish_buf.get(*idx).map_or(&[], |(_, raw)| raw),
+                        ),
+                    };
                     self.pushes += 1;
                     self.stats.pushes += 1;
                     self.push_held(
@@ -4716,13 +4729,22 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 self.reply.clear();
                 self.reply.shrink_to(tr);
             }
-            if self.publish_buf.bytes_capacity() > ty {
-                self.publish_buf.shrink_bytes_to(ty);
-            }
             if self.last_lsn < self.assigned {
                 self.last_lsn = Lsn::ZERO;
                 self.last_items.clear();
                 self.last_items.shrink_to(0);
+            }
+            if self.publish_buf.bytes_capacity() > ty {
+                if self.last_lsn == self.assigned && !self.last_items.is_empty() {
+                    let publish_buf = &self.publish_buf;
+                    for (_, _, cached) in &mut self.last_items {
+                        if let CachedPublishBody::Span(idx) = *cached {
+                            let raw: &[u8] = publish_buf.get(idx).map_or(&[], |(_, b)| b);
+                            *cached = CachedPublishBody::Shared(Bytes::copy_from_slice(raw));
+                        }
+                    }
+                }
+                self.publish_buf.shrink_bytes_to(ty);
             }
         } else if self.last_lsn < self.assigned && !self.last_items.is_empty() {
             self.last_lsn = Lsn::ZERO;
@@ -5416,18 +5438,26 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let key_pk = rule.placement_key(key);
         let facts = std::mem::take(&mut self.facts);
         let mut publish_buf = std::mem::take(&mut self.publish_buf);
+        publish_buf.clear();
         let mut any_lagged = false;
         for (idx, fact) in facts.iter().enumerate() {
             let fact_id = Fact::index(idx as u32);
-            publish_buf.clear();
-            let mut out = Publish::new(&mut publish_buf);
+            let span_start = publish_buf.len();
+            let byte_start = publish_buf.bytes_len();
+            let mut out = Publish::with_limits(
+                &mut publish_buf,
+                span_start.saturating_add(Publish::DEFAULT_MAX_ITEMS),
+                byte_start.saturating_add(Publish::DEFAULT_MAX_BYTES),
+            );
             self.core.app.publish(key, fact, &mut out);
-            if publish_buf.is_empty() {
+            if publish_buf.len() == span_start {
                 continue;
             }
-            self.buf_trim.note_body(publish_buf.bytes_len());
             let place = Place::new(position, fact_id);
-            for (topic, raw) in publish_buf.iter() {
+            for span_idx in span_start..publish_buf.len() {
+                let Some((topic, raw)) = publish_buf.get(span_idx) else {
+                    continue;
+                };
                 if !same_placement_key(rule, key_pk, key, topic) {
                     self.stats.publish_topic_mismatches =
                         self.stats.publish_topic_mismatches.saturating_add(1);
@@ -5449,10 +5479,16 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     }
                 });
                 if let Some(topic_bytes) = cache_topic {
-                    let body = body.unwrap_or_else(|| Bytes::copy_from_slice(raw));
-                    self.last_items.push((topic_bytes, fact_id, body));
+                    let cached = match body {
+                        Some(shared) => CachedPublishBody::Shared(shared),
+                        None => CachedPublishBody::Span(span_idx),
+                    };
+                    self.last_items.push((topic_bytes, fact_id, cached));
                 }
             }
+        }
+        if !publish_buf.is_empty() {
+            self.buf_trim.note_body(publish_buf.bytes_len());
         }
         self.publish_buf = publish_buf;
         self.facts = facts;
@@ -5502,6 +5538,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             }
             self.over = over;
         }
+        let has_settled = self.mem_subs.key_len(key) > 0;
         // Each subscription's items wait at the point it was made at.
         for at in [Point::Durable, Point::Settled] {
             let subs = match at {
@@ -5515,12 +5552,20 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             if matched_topic.is_none() {
                 matched_topic = Some(topic.clone());
             }
-            let shared = body.get_or_insert_with(|| Bytes::copy_from_slice(raw));
-            for (token, _) in sub.iter() {
+            let more_after_table = at == Point::Durable && has_settled;
+            let sub_len = sub.len();
+            for (i, (token, _)) in sub.iter().enumerate() {
                 if self.pushes >= self.cfg.max_pushes {
                     self.lagging.push(token.clone());
                     continue;
                 }
+                let is_last_recipient = i + 1 == sub_len && !more_after_table;
+                let item_body = if is_last_recipient {
+                    body.take().unwrap_or_else(|| Bytes::copy_from_slice(raw))
+                } else {
+                    body.get_or_insert_with(|| Bytes::copy_from_slice(raw))
+                        .clone()
+                };
                 self.pushes += 1;
                 self.stats.pushes += 1;
                 let seq = self.seq;
@@ -5537,7 +5582,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     outcome: Outcome::Push {
                         key: topic.clone(),
                         place,
-                        body: shared.clone(),
+                        body: item_body,
                     },
                 });
             }
@@ -8472,5 +8517,262 @@ mod tests {
         assert_eq!(std::mem::size_of::<Outcome<Ledger>>(), 88);
         assert_eq!(std::mem::size_of::<crate::catchup::Parked>(), 56);
         assert_eq!(std::mem::size_of::<Held<Ledger, u64>>(), 128);
+    }
+
+    struct MultiPub;
+
+    impl App for MultiPub {
+        type Command = (u32, usize);
+        type Query = ();
+        type Fact = (u32, usize);
+        type Reply = ();
+        type Answer = ();
+        type Rejection = ();
+        type State = ();
+
+        fn init(&self, _partition: PartitionId) {}
+
+        fn decide(
+            &self,
+            _state: &(),
+            cmd: &(u32, usize),
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<(u32, usize)>,
+        ) -> Result<(), ()> {
+            for i in 0..cmd.0 {
+                facts.push((i, cmd.1));
+            }
+            Ok(())
+        }
+
+        fn apply(&self, _state: &mut (), _fact: &(u32, usize), _ctx: &mut zr_core::ApplyCtx<'_>) {}
+
+        fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
+
+        fn publish(&self, key: &[u8], fact: &(u32, usize), out: &mut Publish<'_>) {
+            let byte = (fact.0 as u8).wrapping_add(1);
+            out.write(key, |w| {
+                w.fill(byte, fact.1);
+            });
+        }
+
+        fn encode_fact(&self, fact: &(u32, usize), _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&fact.0.to_le_bytes());
+            out.extend_from_slice(&(fact.1 as u64).to_le_bytes());
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<(u32, usize)>, zr_core::CodecError> {
+            let tag: [u8; 4] = bytes[0..4]
+                .try_into()
+                .map_err(|_| zr_core::CodecError::new("bad tag"))?;
+            let len: [u8; 8] = bytes[4..12]
+                .try_into()
+                .map_err(|_| zr_core::CodecError::new("bad len"))?;
+            Ok(DecodeOutcome::Value((
+                u32::from_le_bytes(tag),
+                u64::from_le_bytes(len) as usize,
+            )))
+        }
+
+        fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
+
+        fn decode_reply(
+            &self,
+            _bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<()>, zr_core::CodecError> {
+            Ok(DecodeOutcome::Value(()))
+        }
+    }
+
+    fn collect_pushes<A: App>(e: &mut Engine<A, u64, ()>) -> Vec<(u64, Fact, Bytes)> {
+        let mut out = Vec::new();
+        while let Some((tok, outcome)) = e.next_outcome() {
+            if let Outcome::Push { place, body, .. } = outcome {
+                out.push((tok, place.fact(), body));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mid_record_resume_preserves_multi_fact_spans_before_and_after_shrink() {
+        let cfg = EngineConfig {
+            buffer_keep_bytes: 512,
+            buffer_shrink_turns: 1,
+            ..EngineConfig::default()
+        };
+        let mut e: Engine<MultiPub, u64, ()> = Engine::open(
+            Arc::new(MultiPub),
+            (),
+            Box::new(DiscardLog::new(4 << 20)),
+            None,
+            cfg,
+        )
+        .unwrap();
+        e.subscribe(1, b"t");
+        drain_idle(&mut e);
+
+        // Pre-grow publish_buf with a larger record so the next small multi-fact
+        // batch triggers `BufTrim::on_flush` shrinking while `last_lsn == assigned`.
+        e.command(5, &Caller::key(b"t"), None, (1, 4096));
+        drain_idle(&mut e);
+        assert!(e.publish_buf.bytes_capacity() >= 4096);
+
+        // Emit 3 distinct facts (bodies 64 bytes each, fitting under buffer_keep_bytes=512).
+        e.command(10, &Caller::key(b"t"), None, (3, 64));
+        let last_pos = Position {
+            partition: 0,
+            lsn: e.assigned,
+        };
+        // Before flush finishes, last_items still hold CachedPublishBody::Span entries.
+        assert_eq!(e.last_items.len(), 3);
+        assert!(
+            e.last_items
+                .iter()
+                .all(|(_, _, body)| matches!(body, CachedPublishBody::Span(_)))
+        );
+
+        let before_cases = [
+            (
+                20u64,
+                Mark::new(Place::new(last_pos, Fact::UNTOLD), None),
+                vec![0u32, 1, 2],
+            ),
+            (
+                21u64,
+                Mark::new(Place::new(last_pos, Fact::index(0)), None),
+                vec![1u32, 2],
+            ),
+            (
+                22u64,
+                Mark::new(Place::new(last_pos, Fact::index(1)), None),
+                vec![2u32],
+            ),
+        ];
+        // Enqueue all mid-record resumes while `last_items` still hold Span entries.
+        // (`register_after` accepts `Fact::UNTOLD` directly, matching the internal path.)
+        for (tok, mark, _) in &before_cases {
+            if mark.fact().is_untold() {
+                e.register_after(*tok, b"t", *mark, Promise::Durable, None, None);
+            } else {
+                e.subscribe_after(*tok, b"t", *mark);
+            }
+        }
+        assert!(
+            e.last_items
+                .iter()
+                .all(|(_, _, body)| matches!(body, CachedPublishBody::Span(_)))
+        );
+
+        // Flush so the held pushes release and buffer_shrink_turns == 1 shrinks
+        // `publish_buf`, materializing remaining spans into `Shared`.
+        let mut before_got: HashMap<u64, Vec<u32>> = HashMap::new();
+        for _ in 0..1_000 {
+            e.tick();
+            for (tok, fact, body) in collect_pushes(&mut e) {
+                let idx = fact.as_index().unwrap() as usize;
+                assert_eq!(body.len(), 64);
+                assert!(body.iter().all(|&b| b == (idx as u8) + 1));
+                before_got.entry(tok).or_default().push(idx as u32);
+            }
+            if e.is_idle() {
+                break;
+            }
+        }
+        for (tok, _, expected) in before_cases {
+            assert_eq!(before_got.get(&tok).cloned().unwrap_or_default(), expected);
+            e.unsubscribe(tok, b"t");
+        }
+        drain_idle(&mut e);
+        assert_eq!(e.last_lsn, last_pos.lsn);
+        assert!(
+            e.last_items
+                .iter()
+                .all(|(_, _, body)| matches!(body, CachedPublishBody::Shared(_)))
+        );
+
+        let after_cases = [
+            (
+                30u64,
+                Mark::new(Place::new(last_pos, Fact::UNTOLD), None),
+                vec![0u32, 1, 2],
+            ),
+            (
+                31u64,
+                Mark::new(Place::new(last_pos, Fact::index(0)), None),
+                vec![1u32, 2],
+            ),
+            (
+                32u64,
+                Mark::new(Place::new(last_pos, Fact::index(1)), None),
+                vec![2u32],
+            ),
+        ];
+        for (tok, mark, expected) in after_cases {
+            if mark.fact().is_untold() {
+                e.register_after(tok, b"t", mark, Promise::Durable, None, None);
+            } else {
+                e.subscribe_after(tok, b"t", mark);
+            }
+            e.tick();
+            let pushes = collect_pushes(&mut e);
+            let got: Vec<u32> = pushes
+                .into_iter()
+                .filter(|(t, _, _)| *t == tok)
+                .map(|(_, fact, body)| {
+                    let idx = fact.as_index().unwrap() as usize;
+                    assert_eq!(body.len(), 64);
+                    assert!(body.iter().all(|&b| b == (idx as u8) + 1));
+                    idx as u32
+                })
+                .collect();
+            assert_eq!(got, expected);
+            e.unsubscribe(tok, b"t");
+            drain_idle(&mut e);
+        }
+    }
+
+    #[test]
+    fn durable_and_settled_subscribers_both_receive_multi_fact_payloads() {
+        let mut e: Engine<MultiPub, u64, ()> = Engine::open(
+            Arc::new(MultiPub),
+            (),
+            Box::new(DiscardLog::new(4 << 20)),
+            None,
+            EngineConfig::default(),
+        )
+        .unwrap();
+        e.subscribe_with(1, b"t", Promise::Durable);
+        e.subscribe_with(2, b"t", Promise::Replicated);
+        drain_idle(&mut e);
+        assert!(e.subs.contains(b"t", &1));
+        assert!(e.mem_subs.contains(b"t", &2));
+
+        e.command(10, &Caller::key(b"t"), None, (2, 32));
+        let mut durable = Vec::new();
+        let mut settled = Vec::new();
+        for _ in 0..1_000 {
+            e.tick();
+            for (tok, fact, body) in collect_pushes(&mut e) {
+                let idx = fact.as_index().unwrap() as usize;
+                assert_eq!(body.len(), 32);
+                assert!(body.iter().all(|&b| b == (idx as u8) + 1));
+                if tok == 1 {
+                    durable.push(idx);
+                } else if tok == 2 {
+                    settled.push(idx);
+                }
+            }
+            if e.is_idle() {
+                break;
+            }
+        }
+        assert_eq!(durable, vec![0, 1]);
+        assert_eq!(settled, vec![0, 1]);
     }
 }

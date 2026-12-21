@@ -124,7 +124,8 @@ use crate::admin::{
 };
 use crate::archive::{
     ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
-    ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, PartitionArchive, PeerFetchOutcome,
+    ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, DEFAULT_SERVED_CACHE_BYTES,
+    DEFAULT_SERVED_CACHE_ENTRIES, PartitionArchive, PeerFetchOutcome, ServedSegmentCache,
     archive_overloaded_refusal,
 };
 use crate::blob::{
@@ -233,15 +234,16 @@ pub struct GroupConfig {
     /// the others, never start afresh (D354).
     pub new_group: bool,
     /// How many messages from peers wait for each partition before more
-    /// are dropped, as a network may drop them.
+    /// are dropped, as a network may drop them. Must be greater than zero.
     pub inbox: usize,
     /// How many bytes of messages from peers wait for each partition
     /// before more are dropped. A message longer than this is taken only
-    /// when none waits.
+    /// when none waits. Must be greater than zero.
     pub inbox_bytes: usize,
     /// How many operations wait for each partition's disk. An operation
     /// past that fails, and the replica stops as it does after a failed
-    /// write.
+    /// write. Must be at least `rc.checked_max_disk_ops() +
+    /// rc.snapshot_window.max(32)`.
     pub disk_queue: usize,
     /// Changes the settings of the partitions' replicas: their timers and
     /// their bounds. The default leaves them as [`ReplicaConfig::new`] made
@@ -1235,10 +1237,12 @@ fn dir_has_files(dir: &dyn Dir) -> io::Result<bool> {
     if !dir.list()?.is_empty() {
         return Ok(true);
     }
-    if let Some(park) = dir.open_subdir("park")?
-        && !park.list()?.is_empty()
-    {
-        return Ok(true);
+    for sub in ["park", "incoming", "exports"] {
+        if let Some(child) = dir.open_subdir(sub)?
+            && dir_has_files(&*child)?
+        {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -4179,8 +4183,15 @@ fn run_archive_worker<A: App>(
     initial: Vec<(PartitionId, Box<MountedArchive>)>,
     repair_timeout: Nanos,
 ) {
+    let node_cache = Arc::new(Mutex::new(ServedSegmentCache::new(
+        DEFAULT_SERVED_CACHE_ENTRIES,
+        DEFAULT_SERVED_CACHE_BYTES,
+    )));
     let mut mounted: BTreeMap<PartitionId, Box<MountedArchive>> = initial.into_iter().collect();
     for (&partition, m) in &mut mounted {
+        m.state
+            .archive
+            .set_shared_served_cache(Arc::clone(&node_cache));
         sync_archive_health(&shared, partition, &mut m.state);
     }
     let mut events_buf: VecDeque<ArchiveEvent> = VecDeque::new();
@@ -4220,6 +4231,9 @@ fn run_archive_worker<A: App>(
                     partition,
                     mounted: mut m,
                 } => {
+                    m.state
+                        .archive
+                        .set_shared_served_cache(Arc::clone(&node_cache));
                     drive_mounted_archive_repairs(
                         &shared,
                         &*links,
@@ -4232,6 +4246,7 @@ fn run_archive_worker<A: App>(
                 }
                 ArchiveEvent::Unmount { partition, reply } => {
                     mounted.remove(&partition);
+                    lock(&node_cache).invalidate_partition(partition);
                     if let Some(slot) = handle.archives.get(partition as usize) {
                         *lock(slot) = None;
                     }
@@ -6124,8 +6139,14 @@ impl ReplicaLogStore {
     }
 
     fn sync_counters(&self, tally: &AtomicDiskStats) {
-        if let ReplicaLogStore::Segments { store, .. } = self {
-            tally.set_segments(store.counters());
+        match self {
+            ReplicaLogStore::Batches { store, .. } => {
+                tally.set_retried(store.stats().retried);
+            }
+            ReplicaLogStore::Segments { store, .. } => {
+                tally.set_retried(store.stats().retried);
+                tally.set_segments(store.counters());
+            }
         }
     }
 
@@ -7775,8 +7796,9 @@ fn run_from(
 
 /// The body of a partition's disk thread: runs the operations in the
 /// order given, and hands each report to the partition in that order. A
-/// write or a sync that fails is not retried: the store stops, and every
-/// operation after it fails (D41).
+/// transient directory sync error may be retried once (counted in
+/// [`DiskStats::retried`]); an unrecovered write or sync failure stops the
+/// store, and every operation after it fails (D41).
 fn disk_run<A: App>(
     shared: Arc<Shared<A>>,
     inbox: Arc<GroupInbox<A>>,
@@ -14016,12 +14038,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let gave_up = "shutdown gave up waiting for the group to commit";
+        let begin_res = catch_unwind(AssertUnwindSafe(|| {
             let now = self.now();
             self.replica.begin_shutdown(now, &mut self.out);
             self.after();
+        }));
+        if let Err(payload) = begin_res {
+            self.after_panic(&*payload);
+        } else {
             let deadline = later(Instant::now(), self.shared.cfg.shutdown_grace);
-            let gave_up = "shutdown gave up waiting for the group to commit";
             while self
                 .member
                 .engine()
@@ -14034,41 +14060,69 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     if let Some(lead) = &self.sink_lead {
                         lead.set_view(0);
                     }
-                    if let Some(engine) = self.member.engine_mut() {
-                        engine.halt(gave_up);
-                    }
+                    guarded(|| {
+                        if let Some(engine) = self.member.engine_mut() {
+                            engine.halt(gave_up);
+                        }
+                    });
                     break;
                 }
                 if Instant::now() >= deadline {
-                    if let Some(engine) = self.member.engine_mut() {
-                        engine.halt(gave_up);
-                    }
+                    guarded(|| {
+                        if let Some(engine) = self.member.engine_mut() {
+                            engine.halt(gave_up);
+                        }
+                    });
                     break;
                 }
-                if !self.turn() {
-                    std::thread::park_timeout(Duration::from_millis(1));
+                match catch_unwind(AssertUnwindSafe(|| self.turn())) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        std::thread::park_timeout(Duration::from_millis(1));
+                    }
+                    Err(payload) => {
+                        self.after_panic(&*payload);
+                        break;
+                    }
                 }
             }
+        }
+        guarded(|| {
             if let Some(engine) = self.member.engine_mut() {
                 engine.end_subscriptions(shutting_down());
             }
-            self.release();
-        }));
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        });
+        let mut release_now: Option<Nanos> = None;
+        loop {
+            let next = catch_unwind(AssertUnwindSafe(|| self.member.next_released()));
+            let Ok(Some((token, outcome, incarnation, release))) = next else {
+                break;
+            };
+            let released = Some(EdgeRelease {
+                incarnation,
+                release,
+            });
+            guarded(|| self.deliver(token, outcome, released, &mut release_now));
+        }
+        guarded(|| {
             self.settle_system();
-            self.refuse_system(&shutting_down());
+        });
+        guarded(|| self.refuse_system(&shutting_down()));
+        guarded(|| {
             self.settle_fence();
-            self.refuse_fence(&shutting_down());
-        }));
-        self.publish();
+        });
+        guarded(|| self.refuse_fence(&shutting_down()));
+        guarded(|| self.publish());
         if let Some(lead) = &self.sink_lead {
             lead.set_view(0);
         }
-        if let Some(tables) = &mut self.tables {
-            tables.deactivate();
-        }
-        self.disk.stop();
-        self.wake_edges();
+        guarded(|| {
+            if let Some(tables) = &mut self.tables {
+                tables.deactivate();
+            }
+        });
+        guarded(|| self.disk.stop());
+        guarded(|| self.wake_edges());
     }
 }
 
@@ -15471,8 +15525,10 @@ fn attach_blob_pins<A: App>(
 }
 
 fn clear_dir(dir: &dyn Dir) -> io::Result<()> {
-    if let Some(park) = dir.open_subdir("park")? {
-        clear_dir(&*park)?;
+    for sub in ["park", "incoming", "exports"] {
+        if let Some(child) = dir.open_subdir(sub)? {
+            clear_dir(&*child)?;
+        }
     }
     let names = dir.list()?;
     if names.is_empty() {
@@ -16656,16 +16712,7 @@ impl<A: App> GroupControl<A> {
         let slot = self.slot(partition)?;
         let _op = lock(&slot.op_lock);
         let started = match &*lock(&slot.state) {
-            SlotState::NeverStarted { .. } => {
-                slot.set_boot_retired(None);
-                if let Some(gb) = shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
-                    gb.push_control(BlobControlEvent::DropPartition { partition });
-                }
-                if let Some(pins) = &shared.pins {
-                    pins.set_active(partition, false);
-                }
-                None
-            }
+            SlotState::NeverStarted { .. } => None,
             SlotState::SpawnFailed => {
                 return Err(RuntimeError::Config(format!(
                     "partition {partition} thread failed to spawn earlier"
@@ -16696,6 +16743,27 @@ impl<A: App> GroupControl<A> {
                 Some(inbox.clone())
             }
         };
+        let dirs = lock(&self.storage).replica(partition)?;
+        let state_dir = if shared.cfg.disk_state.is_some() {
+            lock(&self.storage).state_dir(partition)?
+        } else {
+            None
+        };
+        let io = |e: io::Error| RuntimeError::Log {
+            partition,
+            error: LogError::Io(e),
+        };
+        // Clear log, snapshots, and any disk_state checkpoint directory strictly
+        // BEFORE `dirs.meta` so an error or crash mid-teardown never leaves data
+        // files without their superblock.
+        clear_dir(&*dirs.log).map_err(io)?;
+        if let Some(snap) = &dirs.snapshots {
+            clear_dir(&**snap).map_err(io)?;
+        }
+        if let Some(state) = &state_dir {
+            clear_dir(&**state).map_err(io)?;
+        }
+        clear_dir(&*dirs.meta).map_err(io)?;
         if let Some(inbox) = started {
             let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
             if inbox.push_cmd(PartCmd::Forget { reply: reply_tx }).is_err() {
@@ -16713,16 +16781,14 @@ impl<A: App> GroupControl<A> {
                     )));
                 }
             }
-        }
-        let dirs = lock(&self.storage).replica(partition)?;
-        let io = |e: io::Error| RuntimeError::Log {
-            partition,
-            error: LogError::Io(e),
-        };
-        clear_dir(&*dirs.log).map_err(io)?;
-        clear_dir(&*dirs.meta).map_err(io)?;
-        if let Some(snap) = &dirs.snapshots {
-            clear_dir(&**snap).map_err(io)?;
+        } else {
+            slot.set_boot_retired(None);
+            if let Some(gb) = shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
+                gb.push_control(BlobControlEvent::DropPartition { partition });
+            }
+            if let Some(pins) = &shared.pins {
+                pins.set_active(partition, false);
+            }
         }
         self.published_node
             .set_slot(partition, PartitionSlotState::Empty);
@@ -16935,7 +17001,19 @@ impl<A: App> GroupControl<A> {
                     }
                     None => false,
                 };
-                if has_log || has_snaps {
+                let has_state = if shared.cfg.disk_state.is_some() {
+                    match lock(&self.storage)
+                        .state_dir(partition)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?
+                    {
+                        Some(state) => dir_has_files(&*state)
+                            .map_err(|e| MembershipError::Failed(e.to_string()))?,
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if has_log || has_snaps || has_state {
                     return Err(MembershipError::Invalid(format!(
                         "partition {partition} holds data without a superblock"
                     )));
@@ -17008,12 +17086,19 @@ impl<A: App> GroupControl<A> {
                 } else {
                     slot.set_boot_retired(None);
                 }
-                // Clear log and snapshots strictly BEFORE `dirs.meta` so a crash
-                // mid-teardown never leaves unreferenced data without its
-                // retired superblock tombstone.
+                // Clear log, snapshots, and any disk_state checkpoint directory
+                // strictly BEFORE `dirs.meta` so a crash mid-teardown never
+                // leaves unreferenced data without its retired superblock tombstone.
                 clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 if let Some(snap) = &dirs.snapshots {
                     clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                }
+                if shared.cfg.disk_state.is_some()
+                    && let Some(state) = lock(&self.storage)
+                        .state_dir(partition)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?
+                {
+                    clear_dir(&*state).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 }
                 clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 let move_info = LearnerMoveInfo {
@@ -17176,6 +17261,13 @@ impl<A: App> GroupControl<A> {
                     if let Some(snap) = &dirs.snapshots {
                         clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     }
+                    if shared.cfg.disk_state.is_some()
+                        && let Some(state) = lock(&self.storage)
+                            .state_dir(partition)
+                            .map_err(|e| MembershipError::Failed(e.to_string()))?
+                    {
+                        clear_dir(&*state).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    }
                     clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     self.published_node
                         .set_slot(partition, PartitionSlotState::Empty);
@@ -17253,6 +17345,13 @@ impl<A: App> GroupControl<A> {
                     clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     if let Some(snap) = &dirs.snapshots {
                         clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    }
+                    if shared.cfg.disk_state.is_some()
+                        && let Some(state) = lock(&self.storage)
+                            .state_dir(partition)
+                            .map_err(|e| MembershipError::Failed(e.to_string()))?
+                    {
+                        clear_dir(&*state).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     }
                     clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     self.published_node
@@ -17341,12 +17440,27 @@ impl<A: App> GroupControl<A> {
                         .map_err(|e| MembershipError::Failed(e.to_string()))?,
                     None => false,
                 };
-                if !force && (had_log || had_snaps) {
+                let state_dir = if shared.cfg.disk_state.is_some() {
+                    lock(&self.storage)
+                        .state_dir(partition)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?
+                } else {
+                    None
+                };
+                let had_state = match &state_dir {
+                    Some(state) => dir_has_files(&**state)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?,
+                    None => false,
+                };
+                if !force && (had_log || had_snaps || had_state) {
                     self.confirm_forget_quorum(shared, partition, &area.record)?;
                 }
                 clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 if let Some(snap) = &dirs.snapshots {
                     clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                }
+                if let Some(state) = &state_dir {
+                    clear_dir(&**state).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 }
                 remove_learner_move(&*dirs.meta)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
@@ -17624,7 +17738,19 @@ impl<A: App> GroupControl<A> {
                         .map_err(|e| MembershipError::Failed(e.to_string()))?,
                     None => false,
                 };
-                if has_log || has_snaps {
+                let has_state = if shared.cfg.disk_state.is_some() {
+                    match lock(&self.storage)
+                        .state_dir(partition)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?
+                    {
+                        Some(state) => dir_has_files(&*state)
+                            .map_err(|e| MembershipError::Failed(e.to_string()))?,
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if has_log || has_snaps || has_state {
                     return Err(MembershipError::Invalid(format!(
                         "partition {partition} holds data, so it cannot form a new group"
                     )));
@@ -18874,6 +19000,31 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 .to_string(),
         ));
     }
+    const DISK_QUEUE_HEADROOM: usize = 32;
+    if group.inbox == 0 || group.inbox_bytes == 0 {
+        return Err(RuntimeError::Config(
+            "the group: inbox and inbox_bytes must be greater than zero".to_string(),
+        ));
+    }
+    let headroom = rc.snapshot_window.max(DISK_QUEUE_HEADROOM);
+    let Some(min_disk_queue) = rc
+        .checked_max_disk_ops()
+        .and_then(|bound| bound.checked_add(headroom))
+    else {
+        return Err(RuntimeError::Config(
+            "the group: disk_queue bound overflows usize".to_string(),
+        ));
+    };
+    if group.disk_queue < min_disk_queue {
+        return Err(RuntimeError::Config(format!(
+            "the group: disk_queue ({}) must exceed the replica disk bound ({}) by at least {} \
+             (minimum {})",
+            group.disk_queue,
+            rc.max_disk_ops(),
+            headroom,
+            min_disk_queue,
+        )));
+    }
     if group.blob_offers == 0
         || group.blob_transfers == 0
         || group.blob_window == 0
@@ -19282,6 +19433,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 }
                 if !BatchStore::formatted(&*dirs.meta).map_err(io_err)? {
                     let has_log = dir_has_files(&*dirs.log).map_err(io_err)?;
+                    let has_state = if disk_ctx.is_some() {
+                        match storage.state_dir(partition)? {
+                            Some(state) => dir_has_files(&*state).map_err(io_err)?,
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
                     let snap_check = match &dirs.snapshots {
                         Some(dir) => FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)
                             .map(|s| !s.held().is_empty()),
@@ -19296,7 +19455,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                                 ),
                             });
                         }
-                        Ok(has_snaps) if has_log || has_snaps => {
+                        Ok(has_snaps) if has_log || has_snaps || has_state => {
                             if let Some(ref fm) = fleet_healing_members {
                                 part_group_override =
                                     Some(group.clone().with_formation_members(fm.clone()));

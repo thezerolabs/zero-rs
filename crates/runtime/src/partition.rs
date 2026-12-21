@@ -1890,26 +1890,49 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         self.engine.stop_gathering();
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let deadline = later(Instant::now(), self.shared.cfg.shutdown_grace);
-            while !self.engine.is_idle() && !self.engine.is_stopped() {
-                // A shutdown that left this thread running has given up on
-                // the disk: the call it was held in has ended, and no other
-                // is made.
-                if me.is_left() {
-                    self.engine.halt(GAVE_UP);
-                    break;
-                }
-                if !self.turn(false) {
+        let deadline = later(Instant::now(), self.shared.cfg.shutdown_grace);
+        while !self.engine.is_idle() && !self.engine.is_stopped() {
+            // A shutdown that left this thread running has given up on
+            // the disk: the call it was held in has ended, and no other
+            // is made.
+            if me.is_left() {
+                guarded(|| self.engine.halt(GAVE_UP));
+                break;
+            }
+            match catch_unwind(AssertUnwindSafe(|| self.turn(false))) {
+                Ok(true) => {}
+                Ok(false) => {
                     if Instant::now() >= deadline {
-                        self.engine.halt(GAVE_UP);
+                        guarded(|| self.engine.halt(GAVE_UP));
                         break;
                     }
-                    self.engine.wait(FLIGHT_NAP);
+                    guarded(|| self.engine.wait(FLIGHT_NAP));
+                }
+                Err(payload) => {
+                    self.after_panic(&*payload);
+                    break;
                 }
             }
-            self.engine.end_subscriptions(shutting_down());
-            self.release();
+        }
+        guarded(|| self.engine.end_subscriptions(shutting_down()));
+        let mut release_now = None;
+        loop {
+            let next = catch_unwind(AssertUnwindSafe(|| {
+                let incarnation = self.engine.incarnation();
+                self.engine
+                    .next_released()
+                    .map(|(t, o, r)| (t, o, incarnation, r))
+            }));
+            let Ok(Some((token, outcome, incarnation, release))) = next else {
+                break;
+            };
+            let released = Some(EdgeRelease {
+                incarnation,
+                release,
+            });
+            guarded(|| self.deliver(token, outcome, released, &mut release_now));
+        }
+        guarded(|| {
             if self.engine.is_idle() && !self.engine.is_stopped() && !me.is_left() {
                 // Everything is durable and nothing more comes: the log is
                 // told, so that it opens faster next time (D201). If it
@@ -1917,19 +1940,21 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 // an open after a crash, which is safe.
                 let _ = self.engine.close();
             }
-        }));
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        });
+        guarded(|| {
             self.system_after_tick();
-            self.refuse_system(&shutting_down());
+        });
+        guarded(|| self.refuse_system(&shutting_down()));
+        guarded(|| {
             self.fence_after_tick();
-            self.refuse_fence(&shutting_down());
-        }));
-        self.publish();
-        self.report_stop();
+        });
+        guarded(|| self.refuse_fence(&shutting_down()));
+        guarded(|| self.publish());
+        guarded(|| self.report_stop());
         let counts = &self.shared.parts[self.id as usize].path_counts;
         for edge in self.touched.drain(..) {
-            if let Some(port) = self.shared.edge(edge) {
-                port.wake_with(Some(counts));
+            if let Some(port) = shared.edge(edge) {
+                guarded(|| port.wake_with(Some(counts)));
             }
         }
     }

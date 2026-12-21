@@ -741,6 +741,10 @@ pub struct DiskStats {
     /// append that made it left them: what the store's start counts as
     /// `uncopied`.
     pub uncopied: u64,
+    /// Single-batch directory syncs that failed once, recorded `doubt.mark`,
+    /// rewrote and synced a fresh `.part` file, and succeeded on the one
+    /// retry.
+    pub retried: u64,
     /// Counters reported by the segment-backed replica log store (all zero when
     /// running on per-batch files).
     pub segments: SegmentDiskStats,
@@ -776,6 +780,7 @@ impl DiskStats {
         self.other_calls.add(&other.other_calls);
         self.other.add(&other.other);
         self.uncopied += other.uncopied;
+        self.retried += other.retried;
         self.segments.add(&other.segments);
     }
 
@@ -797,6 +802,7 @@ impl DiskStats {
             other: self.other.since(&earlier.other),
             reader_lists: self.reader_lists.saturating_sub(earlier.reader_lists),
             uncopied: self.uncopied.saturating_sub(earlier.uncopied),
+            retried: self.retried.saturating_sub(earlier.retried),
             segments: self.segments.since(&earlier.segments),
         }
     }
@@ -828,6 +834,7 @@ pub(crate) struct AtomicDiskStats {
     other_calls: AtomicDiskCalls,
     other: AtomicTimes,
     uncopied: AtomicU64,
+    retried: AtomicU64,
     segments: AtomicSegmentDiskStats,
 }
 
@@ -913,6 +920,11 @@ impl AtomicDiskStats {
         self.segments.store_from(counters);
     }
 
+    /// Publishes the cumulative single-batch directory-sync retry count.
+    pub(crate) fn set_retried(&self, v: u64) {
+        self.retried.store(v, Ordering::Relaxed);
+    }
+
     pub(crate) fn load(&self) -> DiskStats {
         let relaxed = Ordering::Relaxed;
         DiskStats {
@@ -935,6 +947,7 @@ impl AtomicDiskStats {
             other: self.other.load(),
             reader_lists: self.reader_lists.load(relaxed),
             uncopied: self.uncopied.load(relaxed),
+            retried: self.retried.load(relaxed),
             segments: self.segments.load(),
         }
     }

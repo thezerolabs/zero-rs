@@ -535,3 +535,270 @@ fn a_query_that_waits_for_its_group_when_a_command_panics_gets_one_answer() {
         node.shutdown();
     }
 }
+
+#[test]
+fn an_after_commit_panic_during_shutdown_grace_ends_streams_and_answers_edges() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zr_core::{Hooks, Lsn};
+    use zr_io::{Dir, DirLock, File, IoBuf, Pending, Ready};
+
+    const SENTINEL: u64 = 77;
+
+    struct SyncGate {
+        armed: AtomicBool,
+        hit: AtomicBool,
+        open: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl SyncGate {
+        fn new() -> Self {
+            Self {
+                armed: AtomicBool::new(false),
+                hit: AtomicBool::new(false),
+                open: Mutex::new(true),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn close_and_arm(&self) {
+            *self.open.lock().unwrap() = false;
+            self.hit.store(false, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+
+        fn is_open_or_mark_hit(&self) -> bool {
+            if !self.armed.load(Ordering::SeqCst) {
+                return true;
+            }
+            let open = self.open.lock().unwrap();
+            if !*open {
+                self.hit.store(true, Ordering::SeqCst);
+                self.cv.notify_all();
+                return false;
+            }
+            true
+        }
+
+        fn wait_hit(&self) {
+            let mut open = self.open.lock().unwrap();
+            let deadline = Instant::now() + LONG;
+            while !self.hit.load(Ordering::SeqCst) && Instant::now() < deadline {
+                open = self
+                    .cv
+                    .wait_timeout(open, Duration::from_millis(5))
+                    .unwrap()
+                    .0;
+            }
+            assert!(
+                self.hit.load(Ordering::SeqCst),
+                "WAL sync never blocked on gate"
+            );
+        }
+    }
+
+    struct GateFile {
+        inner: Box<dyn File>,
+        gate: Arc<SyncGate>,
+    }
+
+    impl File for GateFile {
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.inner.write_at(offset, data)
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            self.inner.sync()
+        }
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)
+        }
+        fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+            self.inner.begin_write_sync(offset, buf)
+        }
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+            if !self.gate.is_open_or_mark_hit() {
+                return None;
+            }
+            self.inner.poll_write_sync()
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    struct GateDir {
+        inner: Arc<dyn Dir>,
+        gate: Arc<SyncGate>,
+    }
+
+    impl Dir for GateDir {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(Box::new(GateFile {
+                inner: self.inner.open(name)?,
+                gate: self.gate.clone(),
+            }))
+        }
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(Box::new(GateFile {
+                inner: self.inner.create(name)?,
+                gate: self.gate.clone(),
+            }))
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            Ok(Arc::new(GateDir {
+                inner: self.inner.subdir(name)?,
+                gate: self.gate.clone(),
+            }))
+        }
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            Ok(self.inner.open_subdir(name)?.map(|inner| {
+                Arc::new(GateDir {
+                    inner,
+                    gate: self.gate.clone(),
+                }) as Arc<dyn Dir>
+            }))
+        }
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            Box::new(Ready(Some(
+                self.inner
+                    .begin_prepare(name, len)
+                    .poll()
+                    .unwrap_or_else(|| Err(io::Error::other("unexpected pending"))),
+            )))
+        }
+        fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+            self.inner.lock(name)
+        }
+        fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    struct PanicAfterCommit;
+    impl Hooks<Brittle> for PanicAfterCommit {
+        const AFTER_COMMIT: bool = true;
+        fn after_commit(&mut self, _lsn: Lsn, _key: &[u8], facts: &[u64]) {
+            if facts.contains(&SENTINEL) {
+                panic!("after_commit exploded during grace");
+            }
+        }
+    }
+
+    let sync_gate = Arc::new(SyncGate::new());
+    let root: Arc<dyn Dir> = Arc::new(GateDir {
+        inner: disk().dir("data"),
+        gate: sync_gate.clone(),
+    });
+    let app_gate = Arc::new(Gate::default());
+    let runtime = Runtime::builder(Brittle { gate: app_gate })
+        .partitions(1)
+        .configure(|cfg| {
+            cfg.shutdown_grace = Duration::from_secs(5);
+        })
+        .storage(DirStorage::new(root))
+        .hooks(|_| PanicAfterCommit)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let mut sub = handle.subscribe("k");
+    assert!(matches!(
+        sub.recv_timeout(LONG).unwrap(),
+        Some(Outcome::Subscribed { .. })
+    ));
+    let mut port = runtime.edge(|| {}).unwrap();
+
+    sync_gate.close_and_arm();
+    port.command(1, 1, Origin::key("k"), None, SENTINEL)
+        .unwrap();
+    port.flush();
+    sync_gate.wait_hit();
+
+    let shutdown_thread = std::thread::spawn(move || {
+        runtime.shutdown();
+    });
+
+    // Wait until wind_down() has closed the partition queue and entered the grace loop.
+    // Use wait_timeout so a probe that slipped into the queue just before close does not
+    // block behind the gated WAL sync.
+    let deadline = Instant::now() + LONG;
+    loop {
+        match handle.query("k", 0).wait_timeout(Duration::from_millis(20)) {
+            Ok(Outcome::Refused(r)) if r.code == RefusalCode::ShuttingDown => break,
+            Ok(other) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "shutdown did not close queue: last outcome {other:?}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "shutdown did not close queue before deadline"
+                );
+            }
+        }
+    }
+
+    sync_gate.open();
+    shutdown_thread.join().unwrap();
+
+    let mut seen_end = None;
+    let end_deadline = Instant::now() + LONG;
+    while Instant::now() < end_deadline {
+        match sub.recv_timeout(Duration::from_millis(200)) {
+            Ok(Some(Outcome::Push { .. })) => continue,
+            Ok(other) => {
+                seen_end = other;
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    assert!(
+        matches!(seen_end, Some(Outcome::Ended { .. })),
+        "expected subscription to receive Outcome::Ended, got {seen_end:?}"
+    );
+    assert!(sub.recv_timeout(LONG).unwrap().is_none());
+
+    let mut seen = Seen::new();
+    until_answered(&mut port, &mut seen, 1, 1);
+    assert_eq!(answers(&seen, 1, 1).len(), 1, "{seen:?}");
+
+    let stopped = handle.health().stopped;
+    assert_eq!(stopped.len(), 1, "expected panic record in health.stopped");
+    assert!(
+        stopped[0].1.contains("after_commit exploded during grace"),
+        "unexpected stop reason: {:?}",
+        stopped[0]
+    );
+}

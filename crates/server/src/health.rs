@@ -374,6 +374,8 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         out.push_str("\"}");
     }
     out.push(']');
+    out.push_str(",\"dir_sync_retries\":");
+    out.push_str(&health.dir_sync_retries.to_string());
     out.push_str(",\"edges\":");
     out.push_str(&server.edges.to_string());
     out.push_str(",\"udp\":[");
@@ -496,7 +498,8 @@ mod tests {
             body.contains(
                 ",\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\"peers_refused\":2,\
                  \"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
-                 \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\"edges\":1,"
+                 \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\
+                 \"dir_sync_retries\":0,\"edges\":1,"
             ),
             "{body}"
         );
@@ -606,7 +609,8 @@ mod tests {
             body.contains(
                 ",\"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":\"fuse\",\
                  \"peers_refused\":0,\"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
-                 \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\"edges\":1,"
+                 \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\
+                 \"dir_sync_retries\":0,\"edges\":1,"
             ),
             "{body}"
         );
@@ -627,7 +631,7 @@ mod tests {
              \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\
              \"peers_refused\":0,\"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
              \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\
-             \"edges\":3,\"udp\":[],\"dead_edges\":[]}"
+             \"dir_sync_retries\":0,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
     }
 
@@ -651,7 +655,7 @@ mod tests {
              \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\
              \"peers_refused\":0,\"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
              \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\
-             \"edges\":2,\"udp\":[],\
+             \"dir_sync_retries\":0,\"edges\":2,\"udp\":[],\
              \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
         );
         // A UDP socket whose reads fail does not stop a server, and neither

@@ -153,8 +153,12 @@ pub type LogReaderFactory = Arc<dyn Fn() -> Result<Box<dyn LogReader>, LogError>
 /// * `poll_append` returns `Ok` only when every record of the batch is
 ///   durable: it survives a crash or power loss.
 /// * After a write or a sync fails, the log is stopped. Every later append
-///   fails with [`LogError::Stopped`]. The sync is never retried, because a
-///   retry can report success for data that was lost.
+///   fails with [`LogError::Stopped`]. An unverified write is never
+///   re-synced in place, because a retry can report success for data that
+///   was lost. (On a single-node WAL segment roll, preparing a failed
+///   unwritten spare file is removed and tried once more when the roll needs
+///   it, D202; on a replica store, a single-batch directory-sync failure
+///   rewrites a fresh `.part` file once under `doubt.mark`, D835.)
 /// * A log that gives a [`LogHalt`] is stopped the same way when it is
 ///   halted, from any thread, except that what it had begun goes on to its
 ///   end.

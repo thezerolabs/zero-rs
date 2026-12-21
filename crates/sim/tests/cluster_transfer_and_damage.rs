@@ -358,7 +358,8 @@ fn multi_partition_drain_and_even_share_primary_spread_for_sixteen_partitions() 
         }
 
         // 4. Drain node 0 across all 16 partitions -> node 0 leads 0 partitions.
-        let drain_plan = plan_drain_transfers(SIM_CLUSTER, &lists, &marks, 0, &primaries(&worlds));
+        let drain_plan =
+            plan_drain_transfers(SIM_CLUSTER, &lists, &marks, 0, &primaries(&worlds)).unwrap();
         assert!(!drain_plan.is_empty());
         for (p, target) in drain_plan {
             transfer_until_primary(&mut worlds[p as usize], target, 5_000 * MS);

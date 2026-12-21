@@ -191,6 +191,36 @@ impl PriorityAdmissionConfig {
         ((tick_budget as u64) * (self.effective_ceiling_pct() as u64) / 100) as u32
     }
 
+    /// Computes the guaranteed background floor reserved at the tail of a
+    /// full tick so continuous online load cannot starve background catch-up.
+    #[inline]
+    const fn background_floor_for(&self, tick_budget: u32, background_ceiling: u32) -> u32 {
+        if background_ceiling == 0 || tick_budget == 0 {
+            return 0;
+        }
+        // Cap guaranteed contention floor at 50% of tick_budget (1 when
+        // tick_budget == 1) so online always retains >= 50% even if ceiling_pct > 50.
+        let half = if tick_budget == 1 { 1 } else { tick_budget / 2 };
+        if background_ceiling < half {
+            background_ceiling
+        } else {
+            half
+        }
+    }
+
+    /// Consecutive online items dispatched while background work waits before
+    /// a cut-short tick grants one overdue background item at the head of the
+    /// next tick.
+    #[inline]
+    const fn overdue_online_stride(&self) -> u64 {
+        let floor_pct = self.effective_ceiling_pct();
+        let capped_pct = if floor_pct > 50 { 50 } else { floor_pct };
+        let online_pct = (100 - capped_pct) as u64;
+        let bg_pct = capped_pct as u64;
+        let stride = online_pct.div_ceil(bg_pct);
+        if stride == 0 { 1 } else { stride }
+    }
+
     /// Validates that every configured bound is well-formed.
     pub const fn validate(&self) -> Result<(), &'static str> {
         if self.background_ceiling_pct == 0 || self.background_ceiling_pct > 100 {
@@ -353,8 +383,11 @@ pub struct TickCursor {
     online_dispatched: u32,
     background_dispatched: u32,
     background_ceiling: u32,
+    background_floor: u32,
     online_was_present: bool,
     cap_applies: bool,
+    overdue_bg_pending: bool,
+    exhausted: bool,
 }
 
 impl TickCursor {
@@ -530,6 +563,11 @@ pub struct PriorityAdmissionController<T> {
     /// Fixed-point hundredths accumulator used only when `tick_budget * ceiling_pct < 100`
     /// so tiny tick budgets still make bounded progress without starving background.
     small_budget_credit_hundredths: u64,
+    /// Consecutive online items dispatched while background work was waiting.
+    online_since_bg: u64,
+    /// Whether the previous tick stopped early (before exhausting its budget or
+    /// queues) without dispatching any background item while background waited.
+    cut_short_without_bg: bool,
     stats: PriorityAdmissionStats,
 }
 
@@ -560,6 +598,8 @@ impl<T> PriorityAdmissionController<T> {
             watermark: None,
             current_tick: 0,
             small_budget_credit_hundredths: 0,
+            online_since_bg: 0,
+            cut_short_without_bg: false,
             stats: PriorityAdmissionStats::default(),
         }
     }
@@ -589,6 +629,8 @@ impl<T> PriorityAdmissionController<T> {
             watermark: None,
             current_tick: 0,
             small_budget_credit_hundredths: 0,
+            online_since_bg: 0,
+            cut_short_without_bg: false,
             stats: PriorityAdmissionStats::default(),
         }
     }
@@ -758,61 +800,122 @@ impl<T> PriorityAdmissionController<T> {
             }
         };
 
+        if self.background.is_empty() {
+            self.online_since_bg = 0;
+        }
+        let background_floor = if cap_applies {
+            self.config
+                .background_floor_for(tick_budget, background_ceiling)
+        } else {
+            tick_budget
+        };
+        let overdue_bg_pending = self.cut_short_without_bg
+            && self.online_since_bg >= self.config.overdue_online_stride()
+            && background_ceiling > 0
+            && !self.background.is_empty();
+        self.cut_short_without_bg = false;
+
         TickCursor {
             tick_budget,
             online_dispatched: 0,
             background_dispatched: 0,
             background_ceiling,
+            background_floor,
             online_was_present,
             cap_applies,
+            overdue_bg_pending,
+            exhausted: false,
         }
     }
 
+    fn pop_background(&mut self, cursor: &mut TickCursor) -> Option<T> {
+        let entry = self.background.pop()?;
+        let wait = self.current_tick.saturating_sub(entry.enqueued_tick);
+        if wait > self.stats.peak_background_wait_ticks {
+            self.stats.peak_background_wait_ticks = wait;
+        }
+        self.stats.background_dispatched += 1;
+        cursor.background_dispatched += 1;
+        self.online_since_bg = 0;
+        Some(entry.item)
+    }
+
     /// Pops the next item permitted during the tick described by `cursor`,
-    /// always prioritizing online items first and strictly enforcing the
-    /// background tick ceiling.
+    /// keeping online items ahead of background within normal full ticks while
+    /// reserving a background floor so continuous online load cannot starve
+    /// background catch-up.
     pub fn next_for_tick(&mut self, cursor: &mut TickCursor) -> Option<(T, AdmissionClass)> {
         if cursor.total_dispatched() >= cursor.tick_budget {
+            cursor.exhausted = true;
             return None;
         }
 
-        if let Some(entry) = self.online.pop() {
+        // If previous ticks were cut short by the caller (e.g. engine
+        // `max_waiting`) before reaching the background tail and background
+        // work is overdue, dispatch one background item at the head of this
+        // tick within `background_ceiling`.
+        if cursor.overdue_bg_pending {
+            cursor.overdue_bg_pending = false;
+            if cursor.background_dispatched < cursor.background_ceiling
+                && let Some(item) = self.pop_background(cursor)
+            {
+                return Some((item, AdmissionClass::BackgroundCatchUp));
+            }
+        }
+
+        // Reserve enough slots at the tail of this tick for waiting background
+        // items to reach `cursor.background_floor` without ever reserving more
+        // slots than queued background work needs.
+        let bg_avail = u32::try_from(self.background.len()).unwrap_or(u32::MAX);
+        let bg_target = cursor
+            .background_floor
+            .min(cursor.background_ceiling)
+            .min(cursor.background_dispatched.saturating_add(bg_avail));
+        let bg_reserved_remaining = bg_target.saturating_sub(cursor.background_dispatched);
+        let budget_remaining = cursor.tick_budget.saturating_sub(cursor.total_dispatched());
+
+        if budget_remaining > bg_reserved_remaining
+            && let Some(entry) = self.online.pop()
+        {
             let wait = self.current_tick.saturating_sub(entry.enqueued_tick);
             if wait > self.stats.peak_online_wait_ticks {
                 self.stats.peak_online_wait_ticks = wait;
             }
             self.stats.online_dispatched += 1;
             cursor.online_dispatched += 1;
+            if self.background.is_empty() {
+                self.online_since_bg = 0;
+            } else {
+                self.online_since_bg = self.online_since_bg.saturating_add(1);
+            }
             if !cursor.online_was_present {
                 cursor.online_was_present = true;
                 cursor.cap_applies = true;
                 cursor.background_ceiling = cursor
                     .background_ceiling
                     .min(self.config.background_budget_for(cursor.tick_budget));
+                cursor.background_floor = self
+                    .config
+                    .background_floor_for(cursor.tick_budget, cursor.background_ceiling);
             }
             return Some((entry.item, AdmissionClass::Online));
         }
 
-        if cursor.background_dispatched >= cursor.background_ceiling {
-            return None;
+        if cursor.background_dispatched < cursor.background_ceiling
+            && let Some(item) = self.pop_background(cursor)
+        {
+            return Some((item, AdmissionClass::BackgroundCatchUp));
         }
 
-        if let Some(entry) = self.background.pop() {
-            let wait = self.current_tick.saturating_sub(entry.enqueued_tick);
-            if wait > self.stats.peak_background_wait_ticks {
-                self.stats.peak_background_wait_ticks = wait;
-            }
-            self.stats.background_dispatched += 1;
-            cursor.background_dispatched += 1;
-            return Some((entry.item, AdmissionClass::BackgroundCatchUp));
-        }
-
+        cursor.exhausted = true;
         None
     }
 
     /// Finalizes `cursor`, updates cumulative stats, advances the controller's
     /// tick counter, and returns a [`TickDispatchReport`].
     pub fn finish_tick(&mut self, cursor: TickCursor) -> TickDispatchReport {
+        self.cut_short_without_bg =
+            !cursor.exhausted && cursor.background_dispatched == 0 && !self.background.is_empty();
         let background_throttled = cursor.cap_applies
             && !self.background.is_empty()
             && cursor.background_dispatched >= cursor.background_ceiling;
@@ -877,6 +980,8 @@ impl<T> PriorityAdmissionController<T> {
     pub fn drain_all(&mut self, mut each: impl FnMut(T)) {
         self.online.drain_all(|entry| each(entry.item));
         self.background.drain_all(|entry| each(entry.item));
+        self.online_since_bg = 0;
+        self.cut_short_without_bg = false;
     }
 
     /// Effective controller configuration.
@@ -1186,5 +1291,107 @@ mod tests {
         .expect("critical online write stays admitted at >= 90%");
         assert_eq!(ctrl.stats().background_shed, 1);
         assert_eq!(ctrl.stats().online_admitted, 1);
+    }
+
+    #[test]
+    fn continuous_online_saturation_preserves_background_floor_and_tail_order() {
+        let cfg = PriorityAdmissionConfig::new(30, 100, 256, 1024);
+        let mut ctrl = PriorityAdmissionController::<u32>::new(cfg);
+        for i in 0..500u32 {
+            ctrl.admit(AdmissionClass::BackgroundCatchUp, i).unwrap();
+        }
+        let mut next_online = 0u32;
+        for tick in 0..50u64 {
+            while ctrl.online_len() < 120 {
+                ctrl.admit(AdmissionClass::Online, 100_000 + next_online)
+                    .unwrap();
+                next_online += 1;
+            }
+            let mut dispatched = Vec::new();
+            let report = ctrl.dispatch_tick(|| true, |item, class| dispatched.push((item, class)));
+            if tick < 16 {
+                assert_eq!(report.online_dispatched, 70);
+                assert_eq!(report.background_dispatched, 30);
+                assert!(
+                    dispatched[..70]
+                        .iter()
+                        .all(|&(_, c)| c == AdmissionClass::Online)
+                );
+                assert!(
+                    dispatched[70..]
+                        .iter()
+                        .all(|&(_, c)| c == AdmissionClass::BackgroundCatchUp)
+                );
+            } else if tick == 16 {
+                assert_eq!(report.online_dispatched, 80);
+                assert_eq!(report.background_dispatched, 20);
+                assert!(
+                    dispatched[..80]
+                        .iter()
+                        .all(|&(_, c)| c == AdmissionClass::Online)
+                );
+                assert!(
+                    dispatched[80..]
+                        .iter()
+                        .all(|&(_, c)| c == AdmissionClass::BackgroundCatchUp)
+                );
+            } else {
+                assert_eq!(report.online_dispatched, 100);
+                assert_eq!(report.background_dispatched, 0);
+            }
+        }
+        assert_eq!(ctrl.background_len(), 0);
+        assert_eq!(ctrl.stats().background_dispatched, 500);
+        assert!(ctrl.stats().peak_background_wait_ticks <= 17);
+
+        // tick_budget = 1 still drains background via small_budget_credit_hundredths.
+        let mut tiny =
+            PriorityAdmissionController::<u32>::new(PriorityAdmissionConfig::new(30, 1, 64, 64));
+        for i in 0..5u32 {
+            tiny.admit(AdmissionClass::BackgroundCatchUp, i).unwrap();
+        }
+        for _ in 0..30 {
+            if tiny.online_len() < 4 {
+                tiny.admit(AdmissionClass::Online, 1).unwrap();
+            }
+            let _ = tiny.dispatch_tick(|| true, |_, _| {});
+        }
+        assert_eq!(tiny.background_len(), 0);
+        assert_eq!(tiny.stats().background_dispatched, 5);
+    }
+
+    #[test]
+    fn cut_short_ticks_still_advance_background_without_starvation() {
+        for max_waiting in [1usize, 2] {
+            let cfg = PriorityAdmissionConfig::new(30, 1024, 256, 256);
+            let mut ctrl = PriorityAdmissionController::<u32>::new(cfg);
+            for i in 0..10u32 {
+                ctrl.admit(AdmissionClass::BackgroundCatchUp, i).unwrap();
+            }
+            let mut online_total = 0u32;
+            let mut bg_total = 0u32;
+            for _ in 0..60 {
+                while ctrl.online_len() < 100 {
+                    ctrl.admit(AdmissionClass::Online, 1).unwrap();
+                }
+                let mut taken = 0usize;
+                let report = ctrl.dispatch_tick(
+                    || {
+                        let ok = taken < max_waiting;
+                        taken += 1;
+                        ok
+                    },
+                    |_, _| {},
+                );
+                online_total += report.online_dispatched;
+                bg_total += report.background_dispatched;
+            }
+            assert_eq!(ctrl.background_len(), 0, "max_waiting={max_waiting}");
+            assert_eq!(bg_total, 10, "max_waiting={max_waiting}");
+            assert!(
+                online_total > 0 && bg_total > 0,
+                "max_waiting={max_waiting}: online={online_total} bg={bg_total}"
+            );
+        }
     }
 }

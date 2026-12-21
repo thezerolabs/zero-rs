@@ -399,8 +399,32 @@ fn vsr_three_node_rolling_upgrade_under_live_writes_leader_changes_and_crash_res
     // A stale peer whose own disk is still at `(old, old)` boots `old`, and its
     // links are refused by peers requiring `new` while the upgraded quorum
     // keeps writing.
-    let mut sb2 = Superblock::open_with_area(world.disk(2).dir(CLUSTER_META_DIR)).unwrap();
-    sb2.write_wire_versions(initial_sb_vers).unwrap();
+    let meta_dir = world.disk(2).dir(CLUSTER_META_DIR);
+    let mut sb2 = Superblock::open_with_area(meta_dir.clone()).unwrap();
+    assert!(
+        sb2.write_wire_versions(initial_sb_vers).is_err(),
+        "superblock must refuse downgrading wire versions"
+    );
+    let stale_state = *sb2.state();
+    let stale_store = sb2.store();
+    let stale_secret = sb2.segment_secret();
+    let stale_area = sb2.area().to_vec();
+    drop(sb2);
+    for name in meta_dir.list().unwrap() {
+        meta_dir.remove(&name).unwrap();
+    }
+    meta_dir.sync().unwrap();
+    let mut sb2 = Superblock::format(meta_dir, &stale_state, stale_store).unwrap();
+    if let Some(secret) = stale_secret {
+        sb2.set_segment_secret(secret);
+    }
+    sb2.set_wire_versions(initial_sb_vers).unwrap();
+    sb2.begin_write(
+        &stale_state,
+        (!stale_area.is_empty()).then_some(stale_area.as_slice()),
+    )
+    .unwrap();
+    while sb2.write_step().unwrap().is_none() {}
     drop(sb2);
     world.restart(2);
     assert!(world.replica(2).is_some());
@@ -1521,5 +1545,70 @@ fn runtime_stalled_observer_commit_p99_log_trimming_and_seeded_disk_faults() {
 
         drop(h);
         rt.shutdown();
+    }
+}
+
+#[test]
+fn rolling_upgrade_apply_to_superblock_joins_concurrent_actions_in_both_orders() {
+    let initial = SuperblockWireVersions::new(1, 2).unwrap();
+    let target = SuperblockWireVersions::new(2, 3).unwrap();
+    let peer_v3 = PeerWireCaps::new(1, 3, 2).unwrap();
+
+    for phase2_first_request in [true, false] {
+        for apply_first_first in [true, false] {
+            let mut state = RollingUpgradeState::new(0, 3, initial, [0, 1, 2]).unwrap();
+            let (a1, a2) = if phase2_first_request {
+                assert_eq!(state.record_peer_caps(1, peer_v3), Ok(None));
+                let p2 = state
+                    .record_peer_caps(2, peer_v3)
+                    .unwrap()
+                    .expect("phase 2 action");
+                let min_a = state
+                    .advance_min_supported(2)
+                    .unwrap()
+                    .expect("min bump action");
+                (p2, min_a)
+            } else {
+                let min_a = state
+                    .advance_min_supported(2)
+                    .unwrap()
+                    .expect("min bump action");
+                assert_eq!(state.record_peer_caps(1, peer_v3), Ok(None));
+                let p2 = state
+                    .record_peer_caps(2, peer_v3)
+                    .unwrap()
+                    .expect("phase 2 action");
+                (min_a, p2)
+            };
+
+            let disk = SimDisk::new(0x438, SimClock::new(0));
+            let mut sb = Superblock::format(
+                disk.dir("meta"),
+                &zr_wal::SuperblockState::default(),
+                zr_wal::StoreKind::BatchFiles,
+            )
+            .unwrap();
+            sb.write_wire_versions(initial).unwrap();
+
+            let (first, second) = if apply_first_first {
+                (a1, a2)
+            } else {
+                (a2, a1)
+            };
+            state.apply_to_superblock(&mut sb, first).unwrap();
+            state.apply_to_superblock(&mut sb, second).unwrap();
+            assert_eq!(sb.wire_versions(), target);
+            assert_eq!(state.persisted(), target);
+            assert!(
+                sb.set_wire_versions(SuperblockWireVersions::new(1, 3).unwrap())
+                    .is_err()
+            );
+            assert!(
+                sb.write_wire_versions(SuperblockWireVersions::new(2, 2).unwrap())
+                    .is_err()
+            );
+            state.confirm_superblock_persisted(SuperblockWireVersions::new(2, 2).unwrap());
+            assert_eq!(state.persisted(), target);
+        }
     }
 }

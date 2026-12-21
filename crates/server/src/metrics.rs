@@ -703,6 +703,12 @@ const PARTITION: &[Family<PartitionStats>] = &[
                 .map_or(0, |g| g.incarnation_changes_operator)
         },
     },
+    Family {
+        name: "zr_partition_dir_sync_retries_total",
+        kind: COUNTER,
+        help: "Single-batch directory syncs retried once via doubt.mark and a fresh temporary file.",
+        value: |p| p.group.as_ref().map_or(0, |g| g.disk.retried),
+    },
 ];
 
 /// A reason the gateway refuses, as `zr_gateway_refused_total` labels it,
@@ -1151,6 +1157,10 @@ mod tests {
             queue_capacity: base as usize + 21,
             queue_refused: base + 22,
             group: Some(Box::new(GroupStats {
+                disk: zr_runtime::DiskStats {
+                    retried: base + 45,
+                    ..zr_runtime::DiskStats::default()
+                },
                 incarnation_changes: base + 42,
                 incarnation_changes_auto: base + 43,
                 incarnation_changes_operator: base + 44,
@@ -1274,6 +1284,7 @@ mod tests {
             ("zr_partition_incarnation_changes_total", 42),
             ("zr_partition_incarnation_changes_auto_total", 43),
             ("zr_partition_incarnation_changes_operator_total", 44),
+            ("zr_partition_dir_sync_retries_total", 45),
         ];
         assert_eq!(expected.len() + 1, PARTITION.len());
         for (name, value) in expected {

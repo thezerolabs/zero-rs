@@ -177,6 +177,29 @@ impl MemBlobStore {
                 self.blobs.insert(k, (Bytes::from(buf), sha256, eff));
                 BlobDone::Finished { expires: eff }
             }
+            BlobOp::Restage {
+                blob,
+                expected_sha256,
+                expires,
+            } => {
+                let k = Self::key(&blob);
+                let Some((_, actual_sha, old)) = self.blobs.get_mut(&k) else {
+                    return BlobDone::Stat(None);
+                };
+                if expected_sha256.is_some_and(|exp| exp != *actual_sha) {
+                    return BlobDone::Mismatch;
+                }
+                let eff = if *old == 0 || expires == 0 {
+                    0
+                } else {
+                    (*old).max(expires)
+                };
+                *old = eff;
+                BlobDone::Stat(Some(BlobStat {
+                    sha256: *actual_sha,
+                    expires: eff,
+                }))
+            }
             BlobOp::Abort { id } => {
                 self.writes.remove(&id.0);
                 BlobDone::Done
@@ -204,6 +227,7 @@ impl MemBlobStore {
                     end: !more,
                 }
             }
+            _ => BlobDone::Failed,
         }
     }
 }

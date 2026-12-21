@@ -9,10 +9,10 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3190 |
-| Public `enum` types | 396 |
-| Public `struct` types with public fields | 653 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 208 |
+| Externally visible public items | 3194 |
+| Public `enum` types | 397 |
+| Public `struct` types with public fields | 654 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 210 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 835 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 460 |
@@ -21,7 +21,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 
 Every public `enum` and every public `struct` with one or more public fields carries one of three explicit stability decisions enforced in CI by `scripts/api-check.py` (invoked by `scripts/gate.sh api`):
 
-- **`non_exhaustive`**: The type carries `#[non_exhaustive]` in source. New fields or variants may be added in minor releases without breaking external callers. This is the rule for evolving statistics, report, summary, counter, configuration, and protocol/error types (including `zero-rs-client::ClientError`, `zero-rs-cluster::{BlobDone, Body, Message}`, `zero-rs-core::{LogError, Refusal, RefusalCode, StoreError}`, `zero-rs-engine::{EngineError, ObserverEvent, Outcome}`, `zero-rs-gateway::{Kind, Message, Reply}`, `zero-rs-runtime::{AdminCommand, AdminOutcome, ArchiveFollowerHealth, Health, MembershipError, ObserverStepOutcome, PartitionMigrationError, RuntimeError}`, and `zero-rs-wire::ClientError`).
+- **`non_exhaustive`**: The type carries `#[non_exhaustive]` in source. New fields or variants may be added in minor releases without breaking external callers. This is the rule for evolving statistics, report, summary, counter, configuration, and protocol/error types (including `zero-rs-client::ClientError`, `zero-rs-cluster::{BlobDone, BlobOp, Body, Message}`, `zero-rs-core::{LogError, Refusal, RefusalCode, StoreError}`, `zero-rs-engine::{EngineError, ObserverEvent, Outcome}`, `zero-rs-gateway::{Kind, Message, Reply}`, `zero-rs-runtime::{AdminCommand, AdminOutcome, ArchiveFollowerHealth, Health, MembershipError, ObserverStepOutcome, PartitionMigrationError, RuntimeError}`, and `zero-rs-wire::ClientError`).
 - **`private-constructor`**: The struct mixes public and private fields and is constructed via constructors or builder methods. External struct literals and exhaustive destructuring are forbidden by the compiler, so new fields can be added safely.
 - **`frozen`**: The struct's fields or enum's variants are constructible or exhaustively matchable as written. Used for small fixed value types (`Lsn`, `Position`, `Mark`, `Place`, `BlobRef`, etc.), fixed small enumerations (including closed fixed-format parse/codec error enums whose variants correspond directly to a fixed binary header or finite state set), and configuration/statistics structs that still have external struct-literal or exhaustive-destructuring callers prior to `1.0.0`. `scripts/api-check.py` fails whenever an enum marked `frozen` gains a variant relative to the baseline release: any enum that grows variants must transition to `non_exhaustive`.
 - **`opaque` / `unit`**: Structs with no public fields (private-only handles/engines/codecs or zero-sized marker structs); adding private fields never breaks external callers.
@@ -45,7 +45,7 @@ Every public `enum` and every public `struct` with one or more public fields car
 
 Facade crate (`crates/zero-rs/src/lib.rs`) re-exporting workspace crates and prelude items:
 
-Re-exports: `zr_auth::*`, `zr_base::*`, `zr_blob::*`, `zr_client::*`, `zr_client::Client`, `zr_core::*`, `zr_core::App`, `zr_core::ApplyCtx`, `zr_core::CodecCtx`, `zr_core::CodecError`, `zr_core::DecideCtx`, `zr_core::DecodeOutcome`, `zr_core::IdemKey`, `zr_core::Lsn`, `zr_core::PartitionId`, `zr_core::Position`, `zr_core::Publish`, `zr_core::QueryCtx`, `zr_core::Refusal`, `zr_core::RefusalCode`, `zr_core::SnapshotCtx`, `zr_core::Timestamp`, `zr_engine::*`, `zr_gateway::*`, `zr_h1::*`, `zr_h2::*`, `zr_h3::*`, `zr_http::*`, `zr_io::*`, `zr_jmap::*`, `zr_mqtt::*`, `zr_runtime::*`, `zr_runtime::Builder`, `zr_runtime::Call`, `zr_runtime::DirStorage`, `zr_runtime::Durability`, `zr_runtime::EngineConfig`, `zr_runtime::EngineStats`, `zr_runtime::Handle`, `zr_runtime::Health`, `zr_runtime::Next`, `zr_runtime::Outcome`, `zr_runtime::Runtime`, `zr_runtime::RuntimeConfig`, `zr_runtime::RuntimeError`, `zr_runtime::Storage`, `zr_runtime::Subscription`, `zr_runtime::TimedOut`, `zr_runtime::View`, `zr_seal::*`, `zr_server::*`, `zr_server::Protocol`, `zr_server::Server`, `zr_server::ServerConfig`, `zr_server::TlsSettings`, `zr_sim::*`, `zr_sinks::*`, `zr_smtp::*`, `zr_store::*`, `zr_tenancy::*`, `zr_testkit::*`, `zr_transport::*`, `zr_wal::*`, `zr_web::*`, `zr_wire::*`.
+Re-exports: `bytes`, `zr_archive::*`, `zr_auth::*`, `zr_base::*`, `zr_blob::*`, `zr_client::*`, `zr_client::Client`, `zr_cluster::*`, `zr_core::*`, `zr_core::App`, `zr_core::ApplyCtx`, `zr_core::CodecCtx`, `zr_core::CodecError`, `zr_core::DecideCtx`, `zr_core::DecodeOutcome`, `zr_core::IdemKey`, `zr_core::Lsn`, `zr_core::PartitionId`, `zr_core::Position`, `zr_core::Publish`, `zr_core::QueryCtx`, `zr_core::Refusal`, `zr_core::RefusalCode`, `zr_core::SnapshotCtx`, `zr_core::Timestamp`, `zr_engine::*`, `zr_gateway::*`, `zr_h1::*`, `zr_h2::*`, `zr_h3::*`, `zr_http::*`, `zr_io::*`, `zr_jmap::*`, `zr_mqtt::*`, `zr_runtime::*`, `zr_runtime::Behind`, `zr_runtime::Builder`, `zr_runtime::Call`, `zr_runtime::DirStorage`, `zr_runtime::Durability`, `zr_runtime::EngineConfig`, `zr_runtime::EngineStats`, `zr_runtime::Estimate`, `zr_runtime::Expired`, `zr_runtime::ExpiredReason`, `zr_runtime::Handle`, `zr_runtime::Health`, `zr_runtime::Next`, `zr_runtime::Outcome`, `zr_runtime::Page`, `zr_runtime::ReadError`, `zr_runtime::Reader`, `zr_runtime::ReaderSettings`, `zr_runtime::ReaderStats`, `zr_runtime::ReaderView`, `zr_runtime::Runtime`, `zr_runtime::RuntimeConfig`, `zr_runtime::RuntimeError`, `zr_runtime::Storage`, `zr_runtime::Subscription`, `zr_runtime::TimedOut`, `zr_runtime::View`, `zr_seal::*`, `zr_server::*`, `zr_server::Protocol`, `zr_server::Server`, `zr_server::ServerConfig`, `zr_server::TlsSettings`, `zr_sim::*`, `zr_sinks::*`, `zr_smtp::*`, `zr_state::*`, `zr_store::*`, `zr_tenancy::*`, `zr_testkit::*`, `zr_transport::*`, `zr_wal::*`, `zr_web::*`, `zr_wire::*`.
 
 ## `zero-rs-archive`
 
@@ -333,7 +333,7 @@ Source root: `crates/cluster/src/lib.rs` (149 public items).
 | `BlobMembers` | struct | opaque | opaque struct (private fields) |
 | `BlobMessage` | struct | frozen | fixed value struct (8 pub fields) |
 | `BlobName` | struct | frozen | fixed value struct (2 pub fields) |
-| `BlobOp` | enum | frozen | fixed enum (7 variants) |
+| `BlobOp` | enum | non_exhaustive | `#[non_exhaustive]` enum (8 variants) |
 | `BlobOpId` | struct | frozen | newtype/tuple value (1 pub field) |
 | `BlobOutput` | enum | frozen | fixed enum (13 variants) |
 | `BlobRead` | struct | frozen | fixed value struct (2 pub fields) |
@@ -488,7 +488,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | `BlobPin` | enum | frozen | fixed enum (3 variants) |
 | `BlobRef` | struct | frozen | fixed value struct (2 pub fields) |
 | `BlobStat` | struct | frozen | fixed value struct (2 pub fields) |
-| `BlobStore` | trait | — | trait (6 required, 32 default) |
+| `BlobStore` | trait | — | trait (6 required, 33 default) |
 | `BlobWriteId` | struct | frozen | newtype/tuple value (1 pub field) |
 | `CodecCtx` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `CodecError` | struct | frozen | newtype/tuple value (1 pub field) |
@@ -593,6 +593,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | `placement::BUCKETS` | const | — | constant |
 | `placement::Change` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `placement::Digest` | struct | opaque | opaque struct (private fields) |
+| `placement::DrainPlanError` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `placement::Entries` | struct | opaque | opaque struct (private fields) |
 | `placement::Entry` | struct | opaque | opaque struct (private fields) |
 | `placement::JoinAnswer` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
@@ -635,6 +636,8 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | `placement::fnv1a64` | fn | — | function |
 | `placement::join` | fn | — | function |
 | `placement::plan` | fn | — | function |
+| `placement::plan_drain_transfers` | fn | — | function |
+| `placement::plan_leader_transfers` | fn | — | function |
 | `placement::preferred_leaders` | fn | — | function |
 | `placement::ring` | fn | — | function |
 | `record::GROUP_BODY_MAX` | const | — | constant |
@@ -1464,7 +1467,7 @@ Source root: `crates/runtime/src/lib.rs` (408 public items).
 | `DirStorage` | struct | private-constructor | constructor-built (3 pub fields, 9 private fields) |
 | `DiskCall` | enum | frozen | fixed enum (7 variants) |
 | `DiskCalls` | struct | frozen | fixed value struct (8 pub fields) |
-| `DiskStats` | struct | frozen | stats/report struct (11 pub fields); read via field access |
+| `DiskStats` | struct | frozen | stats/report struct (12 pub fields); read via field access |
 | `DiskStep` | struct | frozen | fixed value struct (3 pub fields) |
 | `DiskTransferHub` | struct | opaque | opaque struct (private fields) |
 | `DroppedMessage` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
@@ -1496,7 +1499,7 @@ Source root: `crates/runtime/src/lib.rs` (408 public items).
 | `GroupTimeNote` | struct | frozen | fixed value struct (4 pub fields) |
 | `HandOffs` | struct | frozen | fixed value struct (15 pub fields) |
 | `Handle` | struct | opaque | opaque struct (private fields) |
-| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (48 pub fields) |
+| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (49 pub fields) |
 | `IDLE_POLL_EVERY` | const | — | constant |
 | `Inbound` | trait | — | trait (1 required, 4 default) |
 | `IngressCapConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
@@ -1612,6 +1615,7 @@ Source root: `crates/runtime/src/lib.rs` (408 public items).
 | `RuntimeWatermarkConfig` | struct | frozen | config/options struct (6 pub fields); construct via `Default`/`new` |
 | `STEP_COUNT` | const | — | constant; `cfg(feature = "latency-breakdown")` |
 | `STEP_NAMES` | const | — | constant; `cfg(feature = "latency-breakdown")` |
+| `SegmentDiskStats` | struct | frozen | public-field struct |
 | `ServeOutcome` | enum | frozen | fixed enum (4 variants) |
 | `Sleeps` | struct | frozen | fixed value struct (5 pub fields) |
 | `StepLatency` | struct | frozen | fixed value struct (6 pub fields); `cfg(feature = "latency-breakdown")` |

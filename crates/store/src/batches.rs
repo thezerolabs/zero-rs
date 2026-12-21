@@ -399,7 +399,11 @@ impl BatchStore {
     /// A sync of the directory that fails settles there and then which of
     /// the changes to its names since the last one that succeeded a crash
     /// of the machine keeps. No later sync changes that, and the cache
-    /// still shows every change. The store stops at such a failure, so the
+    /// still shows every change. On a single-batch append, replace, or
+    /// overwrite, the first failed directory sync records `doubt.mark` and
+    /// rewrites, syncs, and renames a fresh `.part` file once (counted in
+    /// `stats().retried`, D835); on any second failure, or on a cut, removal,
+    /// or release, the store stops, so the
     /// only names in doubt are that of the file it made last, which holds
     /// the log's last batch, and those of the files the cut under way
     /// removed. A cut empties each of its files, and syncs it, before it

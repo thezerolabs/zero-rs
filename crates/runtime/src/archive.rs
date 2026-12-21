@@ -34,7 +34,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -444,6 +444,125 @@ impl ActivePeerFetch {
     }
 }
 
+/// Default maximum number of verified segments retained in a repair cache.
+pub(crate) const DEFAULT_SERVED_CACHE_ENTRIES: usize = 8;
+/// Default byte budget for verified segments retained in a repair cache (256 MiB,
+/// holding 4 default 64 MiB segments across concurrent repairs).
+pub(crate) const DEFAULT_SERVED_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn cache_budget_for(max_repair_segment_bytes: u64) -> u64 {
+    max_repair_segment_bytes
+        .saturating_mul(4)
+        .min(DEFAULT_SERVED_CACHE_BYTES)
+        .max(max_repair_segment_bytes)
+}
+
+struct ServedSegmentEntry {
+    partition: PartitionId,
+    first_lsn: Lsn,
+    digest: Digest,
+    bytes: Bytes,
+}
+
+/// Byte- and entry-bounded LRU cache of SHA-256-verified archive segments
+/// shared across all partitions mounted on the archive worker.
+pub(crate) struct ServedSegmentCache {
+    entries: VecDeque<ServedSegmentEntry>, // back = MRU, front = LRU
+    total_bytes: u64,
+    max_entries: usize,
+    max_bytes: u64,
+}
+
+impl ServedSegmentCache {
+    pub(crate) fn new(max_entries: usize, max_bytes: u64) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn ensure_budget(&mut self, min_max_bytes: u64) {
+        if self.max_bytes < min_max_bytes {
+            self.max_bytes = min_max_bytes;
+        }
+    }
+
+    fn get(
+        &mut self,
+        partition: PartitionId,
+        first_lsn: Lsn,
+        digest: Digest,
+        byte_len: u64,
+    ) -> Option<Bytes> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.partition == partition && e.first_lsn == first_lsn)?;
+        let matches = {
+            let e = &self.entries[pos];
+            e.digest == digest && (e.bytes.len() as u64) == byte_len
+        };
+        let entry = self.entries.remove(pos)?;
+        if matches {
+            let bytes = entry.bytes.clone();
+            self.entries.push_back(entry);
+            Some(bytes)
+        } else {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes.len() as u64);
+            None
+        }
+    }
+
+    fn insert(&mut self, partition: PartitionId, first_lsn: Lsn, digest: Digest, bytes: Bytes) {
+        self.invalidate_segment(partition, first_lsn);
+        let len = bytes.len() as u64;
+        if self.max_entries == 0 || len > self.max_bytes {
+            return;
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(len) > self.max_bytes
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len() as u64);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.push_back(ServedSegmentEntry {
+            partition,
+            first_lsn,
+            digest,
+            bytes,
+        });
+    }
+
+    fn invalidate_segment(&mut self, partition: PartitionId, first_lsn: Lsn) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.partition == partition && e.first_lsn == first_lsn)
+            && let Some(removed) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len() as u64);
+        }
+    }
+
+    pub(crate) fn invalidate_partition(&mut self, partition: PartitionId) {
+        let mut retained = VecDeque::with_capacity(self.entries.len());
+        let mut total = 0u64;
+        while let Some(entry) = self.entries.pop_front() {
+            if entry.partition != partition {
+                total = total.saturating_add(entry.bytes.len() as u64);
+                retained.push_back(entry);
+            }
+        }
+        self.entries = retained;
+        self.total_bytes = total;
+    }
+}
+
 /// Per-partition runtime archive follower wrapping [`zr_archive::Archive`].
 pub struct PartitionArchive {
     archive: Archive,
@@ -454,7 +573,7 @@ pub struct PartitionArchive {
     evict_cursor: Lsn,
     repair_queue: VecDeque<PeerFetchTarget>,
     active_fetch: Option<ActivePeerFetch>,
-    served_cache: Option<(Lsn, Digest, Bytes)>,
+    served_cache: Arc<Mutex<ServedSegmentCache>>,
     poll_stall: Option<String>,
     poll_stall_is_gap: bool,
     repair_stall: Option<String>,
@@ -490,6 +609,7 @@ impl PartitionArchive {
         config.validate()?;
         let archive = Archive::open(dir, config.archive)?;
         let durable_commit = archive.manifest().highest_lsn();
+        let cache_budget = cache_budget_for(config.max_repair_segment_bytes);
         let mut this = PartitionArchive {
             archive,
             config,
@@ -499,7 +619,10 @@ impl PartitionArchive {
             evict_cursor: Lsn(1),
             repair_queue: VecDeque::new(),
             active_fetch: None,
-            served_cache: None,
+            served_cache: Arc::new(Mutex::new(ServedSegmentCache::new(
+                DEFAULT_SERVED_CACHE_ENTRIES,
+                cache_budget,
+            ))),
             poll_stall: None,
             poll_stall_is_gap: false,
             repair_stall: None,
@@ -509,6 +632,32 @@ impl PartitionArchive {
         };
         this.sync_gaps_to_repair_queue();
         Ok(this)
+    }
+
+    /// Attaches a node-wide shared [`ServedSegmentCache`], raising its byte
+    /// budget when this partition allows larger repair segments.
+    pub(crate) fn set_shared_served_cache(&mut self, cache: Arc<Mutex<ServedSegmentCache>>) {
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ensure_budget(cache_budget_for(self.config.max_repair_segment_bytes));
+        self.served_cache = cache;
+    }
+
+    fn invalidate_cached_segment(&self, first_lsn: Lsn) {
+        let partition = self.archive.manifest().partition;
+        self.served_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidate_segment(partition, first_lsn);
+    }
+
+    fn invalidate_partition_cache(&self) {
+        let partition = self.archive.manifest().partition;
+        self.served_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidate_partition(partition);
     }
 
     /// Updates the local replica's role (for example, on view change).
@@ -983,13 +1132,7 @@ impl PartitionArchive {
                         _ => false,
                     };
                     if is_local_damage {
-                        if self
-                            .served_cache
-                            .as_ref()
-                            .is_some_and(|(lsn, _, _)| *lsn == meta.first_lsn)
-                        {
-                            self.served_cache = None;
-                        }
+                        self.invalidate_cached_segment(meta.first_lsn);
                         self.enqueue_target(PeerFetchTarget {
                             first_lsn: meta.first_lsn,
                             last_lsn: meta.last_lsn,
@@ -1045,13 +1188,7 @@ impl PartitionArchive {
         let freed = self.archive.evict_local(first_lsn)?;
         let after_evicted = meta.last_lsn.0.checked_add(1).map_or(Lsn(u64::MAX), Lsn);
         self.evict_cursor = first_unverified_local.unwrap_or(after_evicted);
-        if self
-            .served_cache
-            .as_ref()
-            .is_some_and(|(lsn, _, _)| *lsn == first_lsn)
-        {
-            self.served_cache = None;
-        }
+        self.invalidate_cached_segment(first_lsn);
         self.stats.segments_evicted = self.stats.segments_evicted.saturating_add(1);
         Ok(Some((first_lsn, freed)))
     }
@@ -1261,7 +1398,7 @@ impl PartitionArchive {
     ) -> ArchiveScrubOutcome {
         let interval_ns = duration_to_u64_ns(self.config.scrub_interval);
         self.next_scrub_at_ns = Some(now_ns.saturating_add(interval_ns));
-        self.served_cache = None;
+        self.invalidate_partition_cache();
 
         let report = self.archive.verify_archive(remote);
         self.stats.scrub_passes = self.stats.scrub_passes.saturating_add(1);
@@ -1427,20 +1564,20 @@ impl PartitionArchive {
             return Some(absent(&mut self.stats));
         };
 
-        // Serve from the 1-entry verified cache when this segment matches its
-        // manifest digest and length; otherwise read from local disk (or
+        // Serve from the bounded LRU verified cache when this segment matches
+        // its manifest digest and length; otherwise read from local disk (or
         // verified SecondCopy when evicted) and verify full SHA-256 once before caching.
-        let bytes: Bytes = if let Some((cached_lsn, cached_digest, cached_bytes)) =
-            &self.served_cache
-            && *cached_lsn == meta.first_lsn
-            && *cached_digest == meta.digest
-            && (cached_bytes.len() as u64) == meta.byte_len
-        {
-            cached_bytes.clone()
+        let cached = self
+            .served_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(partition, meta.first_lsn, meta.digest, meta.byte_len);
+        let bytes: Bytes = if let Some(cached_bytes) = cached {
+            cached_bytes
         } else {
             let raw = if meta.local {
                 let Ok(raw) = self.archive.read_segment_bytes(meta.first_lsn) else {
-                    self.served_cache = None;
+                    self.invalidate_cached_segment(meta.first_lsn);
                     return Some(absent(&mut self.stats));
                 };
                 raw
@@ -1454,7 +1591,7 @@ impl PartitionArchive {
                     digest: meta.digest,
                 };
                 let Ok(raw) = store.get(&key) else {
-                    self.served_cache = None;
+                    self.invalidate_cached_segment(meta.first_lsn);
                     return Some(absent(&mut self.stats));
                 };
                 let Ok(verified) = zr_archive::verify_segment_bytes(
@@ -1462,20 +1599,23 @@ impl PartitionArchive {
                     Some(partition),
                     Some(expected_incarnation),
                 ) else {
-                    self.served_cache = None;
+                    self.invalidate_cached_segment(meta.first_lsn);
                     return Some(absent(&mut self.stats));
                 };
                 if !meta.matches_verified(&verified) {
-                    self.served_cache = None;
+                    self.invalidate_cached_segment(meta.first_lsn);
                     return Some(absent(&mut self.stats));
                 }
                 raw
             };
             let loaded = Bytes::from(raw);
             if (loaded.len() as u64) <= self.config.max_repair_segment_bytes {
-                self.served_cache = Some((meta.first_lsn, meta.digest, loaded.clone()));
+                self.served_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(partition, meta.first_lsn, meta.digest, loaded.clone());
             } else {
-                self.served_cache = None;
+                self.invalidate_cached_segment(meta.first_lsn);
             }
             loaded
         };
@@ -1814,13 +1954,7 @@ impl PartitionArchive {
                 self.repair_stall = None;
                 self.durable_commit = self.durable_commit.max(meta.last_lsn);
                 self.note_repaired_segment_for_cursors(&meta);
-                if self
-                    .served_cache
-                    .as_ref()
-                    .is_some_and(|(lsn, _, _)| *lsn == meta.first_lsn)
-                {
-                    self.served_cache = None;
-                }
+                self.invalidate_cached_segment(meta.first_lsn);
                 self.stats.repairs_from_peer = self.stats.repairs_from_peer.saturating_add(1);
                 self.sync_gaps_to_repair_queue();
                 Ok(PeerFetchOutcome::Installed { peer, meta })
@@ -1881,13 +2015,7 @@ impl PartitionArchive {
                         Ok(meta) => {
                             installed = true;
                             self.note_repaired_segment_for_cursors(&meta);
-                            if self
-                                .served_cache
-                                .as_ref()
-                                .is_some_and(|(lsn, _, _)| *lsn == meta.first_lsn)
-                            {
-                                self.served_cache = None;
-                            }
+                            self.invalidate_cached_segment(meta.first_lsn);
                             repaired += 1;
                             self.stats.repairs_from_second_copy =
                                 self.stats.repairs_from_second_copy.saturating_add(1);
@@ -1920,13 +2048,7 @@ impl PartitionArchive {
                         Ok(meta) => {
                             installed = true;
                             self.note_repaired_segment_for_cursors(&meta);
-                            if self
-                                .served_cache
-                                .as_ref()
-                                .is_some_and(|(lsn, _, _)| *lsn == meta.first_lsn)
-                            {
-                                self.served_cache = None;
-                            }
+                            self.invalidate_cached_segment(meta.first_lsn);
                             repaired += 1;
                             self.stats.repairs_from_second_copy =
                                 self.stats.repairs_from_second_copy.saturating_add(1);
@@ -2075,5 +2197,50 @@ fn map_log_error(err: LogError) -> ArchiveError {
             ArchiveError::Stopped(format!("replica stepped down in view {view}"))
         }
         other => ArchiveError::Stopped(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn served_segment_cache_evicts_lru_on_byte_cap_and_targets_invalidations() {
+        let mut cache = ServedSegmentCache::new(8, 10);
+        let d1 = [1u8; 32];
+        let d2 = [2u8; 32];
+        let d3 = [3u8; 32];
+
+        cache.insert(0, Lsn(1), d1, Bytes::from_static(b"12345"));
+        cache.insert(1, Lsn(1), d2, Bytes::from_static(b"abcde"));
+        assert_eq!(cache.total_bytes, 10);
+        // Touch partition 0 so partition 1 becomes LRU.
+        assert_eq!(
+            cache.get(0, Lsn(1), d1, 5),
+            Some(Bytes::from_static(b"12345"))
+        );
+        // Inserting a 3rd 5-byte segment evicts partition 1 (LRU), keeping partition 0.
+        cache.insert(2, Lsn(1), d3, Bytes::from_static(b"vwxyz"));
+        assert_eq!(cache.total_bytes, 10);
+        assert!(cache.get(1, Lsn(1), d2, 5).is_none());
+        assert_eq!(
+            cache.get(0, Lsn(1), d1, 5),
+            Some(Bytes::from_static(b"12345"))
+        );
+        assert_eq!(
+            cache.get(2, Lsn(1), d3, 5),
+            Some(Bytes::from_static(b"vwxyz"))
+        );
+        // Targeted invalidation removes only the named segment.
+        cache.invalidate_segment(0, Lsn(1));
+        assert!(cache.get(0, Lsn(1), d1, 5).is_none());
+        assert_eq!(
+            cache.get(2, Lsn(1), d3, 5),
+            Some(Bytes::from_static(b"vwxyz"))
+        );
+        // Oversized segments are never inserted.
+        cache.insert(3, Lsn(1), d3, Bytes::from_static(b"01234567890"));
+        assert!(cache.get(3, Lsn(1), d3, 11).is_none());
+        assert_eq!(cache.total_bytes, 5);
     }
 }

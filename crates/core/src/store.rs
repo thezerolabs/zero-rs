@@ -886,6 +886,25 @@ pub trait BlobStore: Send + 'static {
         ))
     }
 
+    /// Extends the staged expiry of an already-held blob to at least
+    /// `expires` (or promotes it to permanent when `expires` is `None`)
+    /// without re-transferring its bytes.
+    ///
+    /// Returns `Ok(Some(stat))` with the verified SHA-256 and resulting
+    /// staged expiry (`None` if kept for good), `Ok(None)` if the blob is
+    /// not held (or if the store does not implement in-place restaging),
+    /// `Err(StoreError::Invalid)` if `expected_sha256` does not match, or
+    /// `Err(StoreError::Corrupt)` if the stored bytes fail verification.
+    fn restage(
+        &mut self,
+        name: &BlobRef,
+        expected_sha256: Option<[u8; 32]>,
+        expires: Option<Timestamp>,
+    ) -> Result<Option<BlobStat>, StoreError> {
+        let _ = (name, expected_sha256, expires);
+        Ok(None)
+    }
+
     /// Reads raw content bytes of `blob` starting at `offset` into `buf`
     /// without a tenant check, for peer replication across a group.
     ///

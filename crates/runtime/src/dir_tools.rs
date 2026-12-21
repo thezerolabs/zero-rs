@@ -4850,7 +4850,7 @@ fn verify_state_disk_view_dir(vdir: &dyn Dir) -> io::Result<ViewReport> {
     for name in &names {
         if matches!(
             name.as_str(),
-            "DAMAGE" | "DAMAGE.tmp" | "MARKS_CLEARED" | "BACKUPS"
+            "DAMAGE" | "DAMAGE.tmp" | "MARKS_CLEARED" | "BACKUPS" | LOCK_NAME
         ) {
             continue;
         }
@@ -5248,7 +5248,7 @@ fn collect_and_hash_dview_files(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if entry.file_type()?.is_file() {
+        if name != LOCK_NAME && entry.file_type()?.is_file() {
             top_names.push(name);
         }
     }
@@ -5681,6 +5681,11 @@ fn backup_disk_view_dir(
                 )
             })?;
             drop(view);
+            match fs::remove_file(dst_view_path.join(LOCK_NAME)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
             copied_entries = collect_and_hash_dview_files(dst, rel_prefix, buf)?;
             let dst_ro = ReadOnlyDir::open(&dst_view_path)?;
             cr = DiskViewStore::check_dir_read_only(&*dst_ro).map_err(|e| {

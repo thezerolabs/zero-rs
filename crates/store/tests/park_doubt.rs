@@ -659,3 +659,42 @@ fn an_empty_doomed_park_directory_is_recreated_before_syncing_log_at_start() {
         "no seed doomed log/park on the failed boot dir sync"
     );
 }
+
+#[test]
+fn single_parked_batch_write_retries_once_on_failed_dir_sync_and_counts_retried() {
+    let all = frames(6, 100);
+    let disk = SimDisk::new(9600, SimClock::new(0));
+    SegmentStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap();
+    let (mut store, _, _) = start(&disk).unwrap();
+    for (idx, f) in all[..5].iter().enumerate() {
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: (idx + 1) as u64,
+                frame: f.clone(),
+            }),
+            DiskDone::Done
+        );
+    }
+    assert_eq!(
+        store.run(DiskOp::Remove { first: 2, last: 2 }),
+        DiskDone::Done
+    );
+    assert_eq!(store.stats().retried, 0);
+    disk.fail_next_dir_syncs_in(PARK, 1);
+    let done = store.run(DiskOp::Append {
+        first: 6,
+        frame: all[5].clone(),
+    });
+    assert_eq!(done, DiskDone::Done);
+    assert_eq!(store.stats().retried, 1);
+    assert!(disk.stats_in(PARK).failed_dir_syncs >= 1);
+    drop(store);
+
+    disk.crash_process();
+    let (_, after_death, _) = start(&disk).unwrap();
+    let expected: Vec<(u64, bool)> = [1, 3, 4, 5, 6].into_iter().map(|f| (f, true)).collect();
+    assert_eq!(firsts(&after_death), expected);
+    lose_crash(&disk);
+    let (_, after_crash, _) = start(&disk).unwrap();
+    assert_eq!(firsts(&after_crash), expected);
+}

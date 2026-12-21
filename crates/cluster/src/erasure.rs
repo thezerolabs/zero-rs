@@ -168,6 +168,7 @@ pub struct ErasureGate {
     erase_deadline: Nanos,
     entries: BTreeMap<Vec<u8>, ErasureEntry>,
     bindings: BTreeMap<Vec<u8>, EntryBinding>,
+    pruned_destroyed_lsn: BTreeMap<PartitionId, Lsn>,
 }
 
 impl Default for ErasureGate {
@@ -186,6 +187,7 @@ impl ErasureGate {
             erase_deadline,
             entries: BTreeMap::new(),
             bindings: BTreeMap::new(),
+            pruned_destroyed_lsn: BTreeMap::new(),
         })
     }
 
@@ -195,6 +197,7 @@ impl ErasureGate {
             erase_deadline: DEFAULT_ERASE_DEADLINE,
             entries: BTreeMap::new(),
             bindings: BTreeMap::new(),
+            pruned_destroyed_lsn: BTreeMap::new(),
         }
     }
 
@@ -416,6 +419,8 @@ impl ErasureGate {
         now: Nanos,
         out: &mut Vec<ErasureAction>,
     ) {
+        let mut pruned = Vec::new();
+        let mut pruned_max: Option<Lsn> = None;
         for entry in self.entries.values_mut() {
             if entry.at.partition != partition {
                 continue;
@@ -430,27 +435,47 @@ impl ErasureGate {
                     at: entry.at,
                 });
             }
-            if let ErasurePhase::Tombstoned { durable_at } = entry.phase {
-                let reason = if replay_low_water > entry.at.lsn {
-                    Some(DestroyReason::LowWaterPassed)
-                } else if now.saturating_sub(durable_at) >= self.erase_deadline {
-                    Some(DestroyReason::DeadlineElapsed)
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    entry.phase = ErasurePhase::Destroyed {
-                        durable_at,
-                        destroyed_at: now,
-                        reason,
-                    };
-                    out.push(ErasureAction::Destroy {
-                        key_id: entry.key_id.clone(),
-                        at: entry.at,
-                        reason,
-                    });
+            match entry.phase {
+                ErasurePhase::AwaitingDurable => {}
+                ErasurePhase::Tombstoned { durable_at } => {
+                    if replay_low_water > entry.at.lsn {
+                        out.push(ErasureAction::Destroy {
+                            key_id: entry.key_id.clone(),
+                            at: entry.at,
+                            reason: DestroyReason::LowWaterPassed,
+                        });
+                        pruned_max = Some(pruned_max.map_or(entry.at.lsn, |m| m.max(entry.at.lsn)));
+                        pruned.push(entry.key_id.clone());
+                    } else if now.saturating_sub(durable_at) >= self.erase_deadline {
+                        entry.phase = ErasurePhase::Destroyed {
+                            durable_at,
+                            destroyed_at: now,
+                            reason: DestroyReason::DeadlineElapsed,
+                        };
+                        out.push(ErasureAction::Destroy {
+                            key_id: entry.key_id.clone(),
+                            at: entry.at,
+                            reason: DestroyReason::DeadlineElapsed,
+                        });
+                    }
+                }
+                ErasurePhase::Destroyed { .. } => {
+                    if replay_low_water > entry.at.lsn {
+                        pruned_max = Some(pruned_max.map_or(entry.at.lsn, |m| m.max(entry.at.lsn)));
+                        pruned.push(entry.key_id.clone());
+                    }
                 }
             }
+        }
+        if let Some(lsn) = pruned_max {
+            self.pruned_destroyed_lsn
+                .entry(partition)
+                .and_modify(|prev| *prev = (*prev).max(lsn))
+                .or_insert(lsn);
+        }
+        for key in pruned {
+            self.entries.remove(&key);
+            self.bindings.remove(&key);
         }
     }
 
@@ -465,6 +490,8 @@ impl ErasureGate {
         let replay_low_water = replica.replay_low_water();
         let head_inc = replica.incarnation();
         let boundaries = replica.committed_boundaries();
+        let mut pruned = Vec::new();
+        let mut pruned_max: Option<Lsn> = None;
         for entry in self.entries.values_mut() {
             if entry.at.partition != partition {
                 continue;
@@ -488,27 +515,47 @@ impl ErasureGate {
                     });
                 }
             }
-            if let ErasurePhase::Tombstoned { durable_at } = entry.phase {
-                let reason = if replay_low_water > entry.at.lsn {
-                    Some(DestroyReason::LowWaterPassed)
-                } else if now.saturating_sub(durable_at) >= self.erase_deadline {
-                    Some(DestroyReason::DeadlineElapsed)
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    entry.phase = ErasurePhase::Destroyed {
-                        durable_at,
-                        destroyed_at: now,
-                        reason,
-                    };
-                    out.push(ErasureAction::Destroy {
-                        key_id: entry.key_id.clone(),
-                        at: entry.at,
-                        reason,
-                    });
+            match entry.phase {
+                ErasurePhase::AwaitingDurable => {}
+                ErasurePhase::Tombstoned { durable_at } => {
+                    if replay_low_water > entry.at.lsn {
+                        out.push(ErasureAction::Destroy {
+                            key_id: entry.key_id.clone(),
+                            at: entry.at,
+                            reason: DestroyReason::LowWaterPassed,
+                        });
+                        pruned_max = Some(pruned_max.map_or(entry.at.lsn, |m| m.max(entry.at.lsn)));
+                        pruned.push(entry.key_id.clone());
+                    } else if now.saturating_sub(durable_at) >= self.erase_deadline {
+                        entry.phase = ErasurePhase::Destroyed {
+                            durable_at,
+                            destroyed_at: now,
+                            reason: DestroyReason::DeadlineElapsed,
+                        };
+                        out.push(ErasureAction::Destroy {
+                            key_id: entry.key_id.clone(),
+                            at: entry.at,
+                            reason: DestroyReason::DeadlineElapsed,
+                        });
+                    }
+                }
+                ErasurePhase::Destroyed { .. } => {
+                    if replay_low_water > entry.at.lsn {
+                        pruned_max = Some(pruned_max.map_or(entry.at.lsn, |m| m.max(entry.at.lsn)));
+                        pruned.push(entry.key_id.clone());
+                    }
                 }
             }
+        }
+        if let Some(lsn) = pruned_max {
+            self.pruned_destroyed_lsn
+                .entry(partition)
+                .and_modify(|prev| *prev = (*prev).max(lsn))
+                .or_insert(lsn);
+        }
+        for key in pruned {
+            self.entries.remove(&key);
+            self.bindings.remove(&key);
         }
     }
 
@@ -534,7 +581,8 @@ impl ErasureGate {
     /// that erasure during log replay and must instead install a peer snapshot
     /// at or past the returned LSN via [`Replica::need_snapshot_at`].
     pub fn required_snapshot_lsn(&self, partition: PartitionId, local_applied: Lsn) -> Option<Lsn> {
-        self.entries
+        let active = self
+            .entries
             .values()
             .filter(|e| {
                 e.at.partition == partition
@@ -542,7 +590,28 @@ impl ErasureGate {
                     && e.at.lsn > local_applied
             })
             .map(|e| e.at.lsn)
-            .max()
+            .max();
+        let pruned = self
+            .pruned_destroyed_lsn
+            .get(&partition)
+            .copied()
+            .filter(|&lsn| lsn > local_applied);
+        match (active, pruned) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Number of entries currently tracked in memory by this gate.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether this gate currently tracks no entries in memory.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// Current lifecycle phase of `key_id`, if scheduled.
@@ -562,7 +631,6 @@ impl ErasureGate {
 
     /// Restores a previously persisted [`ErasureEntry`] on boot without
     /// re-emitting already-completed stage transitions.
-    #[doc(hidden)]
     pub fn restore_entry(&mut self, entry: ErasureEntry) -> Result<(), ErasureGateError> {
         if entry.at.lsn == Lsn::ZERO {
             return Err(ErasureGateError::InvalidPosition {
@@ -695,5 +763,178 @@ mod tests {
             gate.schedule_bound(b"kb".to_vec(), pos(9), 0xcafe_babe, 1),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn restore_entry_preserves_original_erase_deadline_across_restart() {
+        let mut gate1 = ErasureGate::new(1_000).unwrap();
+        assert_eq!(gate1.schedule(b"k1".to_vec(), pos(10)), Ok(true));
+
+        let mut actions = Vec::new();
+        gate1.step(0, Lsn(10), Lsn(0), 600, &mut actions);
+        assert_eq!(
+            actions,
+            vec![ErasureAction::Tombstone {
+                key_id: b"k1".to_vec(),
+                at: pos(10),
+            }]
+        );
+        assert_eq!(gate1.next_deadline(0), Some(1_600));
+
+        // Simulate restart at t = 1_550 shortly before the 1_600 deadline.
+        let saved: Vec<ErasureEntry> = gate1.entries().cloned().collect();
+        let mut gate2 = ErasureGate::new(1_000).unwrap();
+        for entry in saved {
+            gate2.restore_entry(entry).unwrap();
+        }
+        assert_eq!(gate2.len(), 1);
+        assert_eq!(gate2.next_deadline(0), Some(1_600));
+
+        actions.clear();
+        gate2.step(0, Lsn(10), Lsn(0), 1_599, &mut actions);
+        assert!(actions.is_empty());
+        assert_eq!(gate2.len(), 1);
+
+        gate2.step(0, Lsn(10), Lsn(0), 1_600, &mut actions);
+        assert_eq!(
+            actions,
+            vec![ErasureAction::Destroy {
+                key_id: b"k1".to_vec(),
+                at: pos(10),
+                reason: DestroyReason::DeadlineElapsed,
+            }]
+        );
+        // Kept until replay_low_water strictly exceeds 10.
+        assert_eq!(gate2.len(), 1);
+        assert_eq!(gate2.required_snapshot_lsn(0, Lsn(0)), Some(Lsn(10)));
+
+        // Once replay_low_water passes 10, the entry is pruned with no duplicate action.
+        actions.clear();
+        gate2.step(0, Lsn(12), Lsn(11), 1_700, &mut actions);
+        assert!(actions.is_empty());
+        assert!(gate2.is_empty());
+        assert_eq!(gate2.entries().count(), 0);
+        assert_eq!(gate2.required_snapshot_lsn(0, Lsn(0)), Some(Lsn(10)));
+        assert_eq!(gate2.required_snapshot_lsn(0, Lsn(10)), None);
+    }
+
+    #[test]
+    fn entry_count_returns_to_zero_after_low_water_passes_on_direct_and_backup_replica() {
+        use crate::config::Config;
+        use crate::disk::{Boot, DiskDone, Found};
+        use crate::message::{Body, Message};
+        use crate::replica::Replica;
+        use zr_wal::SuperblockState;
+        use zr_wal::batch::BatchHeader;
+
+        // Direct LowWaterPassed pruning in `ErasureGate::step`.
+        let mut gate = ErasureGate::new(1_000).unwrap();
+        assert_eq!(gate.schedule(b"direct".to_vec(), pos(10)), Ok(true));
+        let mut actions = Vec::new();
+        gate.step(0, Lsn(10), Lsn(11), 100, &mut actions);
+        assert_eq!(
+            actions,
+            vec![
+                ErasureAction::Tombstone {
+                    key_id: b"direct".to_vec(),
+                    at: pos(10),
+                },
+                ErasureAction::Destroy {
+                    key_id: b"direct".to_vec(),
+                    at: pos(10),
+                    reason: DestroyReason::LowWaterPassed,
+                },
+            ]
+        );
+        assert_eq!(gate.entries().count(), 0);
+        assert!(gate.is_empty());
+        assert_eq!(gate.required_snapshot_lsn(0, Lsn(0)), Some(Lsn(10)));
+
+        // Backup `Replica` via `step_replica` after receiving `Body::LowWater`.
+        let cluster_id = 0x51a7;
+        let cfg = Config::new(cluster_id, 0, 1, 3, 5);
+        let h1 = BatchHeader {
+            first: Lsn(1),
+            count: 1,
+            view: 0,
+            parent: 0,
+            body_len: 0,
+            body_crc: 0,
+        };
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id,
+                view: 0,
+                voted_view: 0,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1.hash(),
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: vec![Found {
+                first: 1,
+                header: Some(h1),
+                intact: true,
+                marked: false,
+            }],
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut backup = Replica::new(cfg, boot, 0, &mut out).unwrap();
+        // Enter normal backup mode following primary node 0 in view 0.
+        out.clear();
+        backup.receive(
+            1,
+            Message::new(
+                cluster_id,
+                0,
+                0,
+                0,
+                Body::Commit {
+                    commit: 1,
+                    commit_mem: 1,
+                    head: 1,
+                    round: 1,
+                },
+            ),
+            &mut out,
+        );
+        for item in out.drain(..) {
+            if matches!(item, crate::replica::Output::Disk(_)) {
+                backup.disk_done(2, DiskDone::Done, &mut Vec::new());
+            }
+        }
+        backup.set_local_replay_floor(Lsn(2));
+        backup.receive(
+            3,
+            Message::new(cluster_id, 0, 0, 0, Body::LowWater { low_water: 2 }),
+            &mut out,
+        );
+        assert_eq!(backup.replay_low_water(), Lsn(2));
+
+        let mut replica_gate = ErasureGate::new(1_000).unwrap();
+        assert_eq!(
+            replica_gate.schedule_replica(&backup, b"bk".to_vec(), Lsn(1)),
+            Ok(true)
+        );
+        actions.clear();
+        replica_gate.step_replica(&backup, 10, &mut actions);
+        assert_eq!(
+            actions,
+            vec![
+                ErasureAction::Tombstone {
+                    key_id: b"bk".to_vec(),
+                    at: pos(1),
+                },
+                ErasureAction::Destroy {
+                    key_id: b"bk".to_vec(),
+                    at: pos(1),
+                    reason: DestroyReason::LowWaterPassed,
+                },
+            ]
+        );
+        assert_eq!(replica_gate.entries().count(), 0);
+        assert!(replica_gate.is_empty());
+        assert_eq!(replica_gate.required_snapshot_lsn(0, Lsn(0)), Some(Lsn(1)));
     }
 }

@@ -377,6 +377,24 @@ impl SimBlobStore {
                 );
                 BlobDone::Finished { expires: eff }
             }
+            BlobOp::Restage {
+                blob,
+                expected_sha256,
+                expires,
+            } => {
+                let key = Key::from(blob);
+                let Some(entry) = self.durable.get_mut(&key) else {
+                    return BlobDone::Stat(None);
+                };
+                if expected_sha256.is_some_and(|exp| exp != entry.sha256) {
+                    return BlobDone::Mismatch;
+                }
+                entry.expires = merge_expiry(entry.expires, expires);
+                BlobDone::Stat(Some(BlobStat {
+                    sha256: entry.sha256,
+                    expires: entry.expires,
+                }))
+            }
             BlobOp::Abort { id } => {
                 self.in_progress.remove(&id.0);
                 self.aborted_count += 1;
@@ -404,6 +422,7 @@ impl SimBlobStore {
                     end: !has_more,
                 }
             }
+            _ => BlobDone::Failed,
         }
     }
 }
@@ -4601,4 +4620,404 @@ fn have_stat_preserves_newer_reply_and_invalid_store_responses_stop_copier() {
         BlobOutput::Send { to, message: BlobMessage { body: BlobBody::Want { offset: 0, .. }, .. } }
             if *to == 2 || *to == 3
     )));
+}
+
+#[test]
+fn oversized_peer_chunks_are_truncated_to_local_chunk_bound_and_copy_intact() {
+    let mut cfg = BlobConfig::new(1, 0, 101);
+    cfg.max_frame = 4 << 20;
+    cfg.chunk = 64 << 10;
+    cfg.window = 4;
+    let bound = cfg.window * cfg.chunk; // 256 KiB
+    let mut copier = BlobCopier::new(
+        cfg.clone(),
+        0,
+        BlobMembers::group(3).unwrap(),
+        BlobStart::Whole,
+    )
+    .unwrap();
+    let body = pattern_bytes(11, 1_500_000);
+    let (blob, sha) = make_blob(&body);
+    let mut out = Vec::new();
+
+    // Peer 1 offers the blob; local store reports absent.
+    copier.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
+            ask: 1,
+            body: BlobBody::Have {
+                scope: 0,
+                blob,
+                sha256: sha,
+                expires: 1_000,
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store {
+        id: hstat,
+        op: BlobOp::Stat { .. },
+    } = out.remove(0)
+    else {
+        panic!("expected HaveStat");
+    };
+    copier.store_done(1, hstat, BlobDone::Stat(None), &mut out);
+
+    // Collect all 4 Wants and answer them with oversized 512 KiB chunks (8x
+    // local chunk size, still well within max_frame = 4 MiB) while holding the
+    // lazily-emitted BlobOp::Begin uncompleted.
+    let wants: Vec<(u64, u64)> = out
+        .iter()
+        .filter_map(|o| match o {
+            BlobOutput::Send {
+                to: 1,
+                message:
+                    BlobMessage {
+                        ask,
+                        body: BlobBody::Want { offset, .. },
+                        ..
+                    },
+            } => Some((*ask, *offset)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(wants.len(), 4);
+    assert_eq!(
+        wants.iter().map(|&(_, off)| off).collect::<Vec<_>>(),
+        vec![0, 65_536, 131_072, 196_608]
+    );
+
+    let oversize = 512 << 10;
+    let mut orig_ranges = Vec::new();
+    out.clear();
+    for (ask, offset) in wants {
+        let start = offset as usize;
+        let big = Bytes::copy_from_slice(&body[start..start + oversize]);
+        orig_ranges.push((big.as_ptr() as usize, big.as_ptr() as usize + big.len()));
+        copier.receive(
+            2,
+            BlobMessage {
+                cluster_id: 1,
+                partition: 0,
+                from: 1,
+                epoch: 0,
+                stint: 0,
+                view: 0,
+                ask,
+                body: BlobBody::Chunk {
+                    blob,
+                    sha256: sha,
+                    expires: 1_000,
+                    offset,
+                    crc: crc32c(&big),
+                    chunk: big,
+                },
+            },
+            &mut out,
+        );
+    }
+    let begin_id = out
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Store {
+                id,
+                op: BlobOp::Begin,
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("expected Begin");
+    assert_eq!(copier.in_flight_chunks(), 0);
+    assert!(
+        !out.iter().any(|o| matches!(
+            o,
+            BlobOutput::Store {
+                op: BlobOp::Write { .. },
+                ..
+            }
+        )),
+        "no Write before Begin completes"
+    );
+
+    // Complete Begin and drain the 4 buffered chunks WITHOUT answering any new
+    // Wants: total buffered bytes must equal window * chunk (256 KiB) and each
+    // Write buffer must be detached from the oversized 512 KiB frame buffer.
+    out.clear();
+    copier.store_done(3, begin_id, BlobDone::Begun(BlobWriteId(1)), &mut out);
+    let mut buffered_bytes = 0usize;
+    let mut writes_seen = 0usize;
+    loop {
+        let Some((write_id, data)) = out.iter().find_map(|o| match o {
+            BlobOutput::Store {
+                id,
+                op: BlobOp::Write { data, .. },
+            } => Some((*id, data.clone())),
+            _ => None,
+        }) else {
+            break;
+        };
+        assert!(
+            data.len() <= cfg.chunk,
+            "chunk len {} > {}",
+            data.len(),
+            cfg.chunk
+        );
+        let ptr = data.as_ptr() as usize;
+        let (lo, hi) = orig_ranges[writes_seen];
+        assert!(
+            ptr < lo || ptr >= hi,
+            "oversized chunk buffer was sliced instead of copied, pinning the frame"
+        );
+        buffered_bytes += data.len();
+        writes_seen += 1;
+        out.clear();
+        copier.store_done(3 + writes_seen as u64, write_id, BlobDone::Done, &mut out);
+    }
+    assert_eq!(writes_seen, 4);
+    assert_eq!(buffered_bytes, bound);
+    assert!(
+        buffered_bytes <= cfg.window * cfg.chunk,
+        "buffered bytes {buffered_bytes} exceeded window * chunk ({bound})"
+    );
+
+    // Also verify end-to-end heterogeneous copy intact (64 KiB pulling from 1 MiB).
+    let members = BlobMembers::group(3).unwrap();
+    let mut c0 = BlobConfig::new(4, 0, 1);
+    c0.chunk = 64 << 10;
+    c0.window = 4;
+    c0.max_frame = 4 << 20;
+    let mut c1 = BlobConfig::new(4, 1, 2);
+    c1.chunk = 1 << 20;
+    c1.window = 4;
+    c1.max_frame = 4 << 20;
+    let mut c2 = BlobConfig::new(4, 2, 3);
+    c2.chunk = 64 << 10;
+    c2.window = 4;
+    c2.max_frame = 4 << 20;
+    for c in [&mut c0, &mut c1, &mut c2] {
+        c.retry = 40_000_000;
+        c.pause = 150_000_000;
+    }
+    let mut sim = SimCluster::new_with_configs(0, &members, vec![c0, c1, c2], BTreeMap::new(), 707);
+    let large = pattern_bytes(19, 1_500_000);
+    let (large_ref, _) = sim.offer(1, 1, &large, 0).unwrap();
+    sim.want(0, large_ref).unwrap();
+    sim.want(2, large_ref).unwrap();
+    sim.run_for(500_000_000);
+    for node in [0, 1, 2] {
+        assert_eq!(sim.node(node).store.get_bytes(large_ref), Some(&large[..]));
+    }
+}
+
+#[test]
+fn reuploading_same_blob_with_later_expiry_restages_without_want_or_chunk() {
+    let members = BlobMembers::group(3).unwrap();
+    let mut nodes: BTreeMap<u16, (BlobCopier, SimBlobStore)> = BTreeMap::new();
+    for r in 0..3u16 {
+        let mut cfg = BlobConfig::new(9, r, 500 + u64::from(r));
+        cfg.retry = 50_000_000;
+        cfg.pause = 200_000_000;
+        cfg.offer_timeout = 1_000_000_000;
+        let mut copier = BlobCopier::new(cfg, 0, members.clone(), BlobStart::Whole).unwrap();
+        copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
+        nodes.insert(r, (copier, SimBlobStore::new_shared()));
+    }
+    let payload = pattern_bytes(37, 4 << 20);
+    let (blob, sha) = make_blob(&payload);
+
+    let drive = |nodes: &mut BTreeMap<u16, (BlobCopier, SimBlobStore)>,
+                 now: Nanos,
+                 initial: Vec<(u16, BlobOutput)>|
+     -> (Vec<(u16, u64, u64)>, usize, usize) {
+        let mut q = VecDeque::from(initial);
+        let mut held = Vec::new();
+        let mut wants = 0usize;
+        let mut chunks = 0usize;
+        while let Some((from, item)) = q.pop_front() {
+            match item {
+                BlobOutput::Send { to, message } => {
+                    if matches!(message.body, BlobBody::Want { .. }) {
+                        wants += 1;
+                    }
+                    if matches!(message.body, BlobBody::Chunk { .. }) {
+                        chunks += 1;
+                    }
+                    let mut next = Vec::new();
+                    nodes
+                        .get_mut(&to)
+                        .unwrap()
+                        .0
+                        .receive(now, message, &mut next);
+                    for o in next {
+                        q.push_back((to, o));
+                    }
+                }
+                BlobOutput::Store { id, op } => {
+                    let mut next = Vec::new();
+                    let (copier, store) = nodes.get_mut(&from).unwrap();
+                    let done = store.exec(op);
+                    copier.store_done(now, id, done, &mut next);
+                    for o in next {
+                        q.push_back((from, o));
+                    }
+                }
+                BlobOutput::Held { id, expires, .. } => {
+                    held.push((from, id, expires));
+                }
+                BlobOutput::Stopped => panic!("node {from} stopped"),
+                _ => {}
+            }
+        }
+        (held, wants, chunks)
+    };
+
+    // First upload at expires = 1_000 copies the 4 MiB body to peers.
+    nodes.get_mut(&0).unwrap().1.put(&payload, 1_000);
+    let mut out = Vec::new();
+    nodes
+        .get_mut(&0)
+        .unwrap()
+        .0
+        .offer(0, 1, blob, sha, 1_000, &mut out)
+        .unwrap();
+    let initial: Vec<(u16, BlobOutput)> = out.into_iter().map(|o| (0, o)).collect();
+    let (held1, wants1, chunks1) = drive(&mut nodes, 1, initial);
+    assert_eq!(held1, vec![(0, 1, 1_000)]);
+    assert!(wants1 > 0 && chunks1 > 0);
+    for r in 0..3u16 {
+        assert_eq!(
+            nodes
+                .get(&r)
+                .unwrap()
+                .1
+                .durable
+                .get(&Key::from(blob))
+                .map(|b| b.expires),
+            Some(1_000)
+        );
+    }
+
+    // Second upload of the same 4 MiB blob with later expiry = 2_000 must
+    // restage in place with zero Want / Chunk messages.
+    nodes.get_mut(&0).unwrap().1.put(&payload, 2_000);
+    let mut out = Vec::new();
+    nodes
+        .get_mut(&0)
+        .unwrap()
+        .0
+        .offer(10, 2, blob, sha, 2_000, &mut out)
+        .unwrap();
+    let initial: Vec<(u16, BlobOutput)> = out.into_iter().map(|o| (0, o)).collect();
+    let (held2, wants2, chunks2) = drive(&mut nodes, 11, initial);
+    assert_eq!(held2, vec![(0, 2, 2_000)]);
+    assert_eq!(wants2, 0, "second upload must not send BlobBody::Want");
+    assert_eq!(chunks2, 0, "second upload must not send BlobBody::Chunk");
+    for r in 0..3u16 {
+        assert_eq!(
+            nodes
+                .get(&r)
+                .unwrap()
+                .1
+                .durable
+                .get(&Key::from(blob))
+                .map(|b| b.expires),
+            Some(2_000)
+        );
+    }
+}
+
+#[test]
+fn restage_falls_back_to_peer_transfer_when_local_copy_vanishes() {
+    let cfg = BlobConfig::new(1, 0, 99);
+    let mut copier =
+        BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    let data = pattern_bytes(41, 4_096);
+    let (blob, sha) = make_blob(&data);
+    let mut out = Vec::new();
+
+    copier.receive(
+        0,
+        BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
+            ask: 1,
+            body: BlobBody::Have {
+                scope: 0,
+                blob,
+                sha256: sha,
+                expires: 2_000,
+            },
+        },
+        &mut out,
+    );
+    let BlobOutput::Store {
+        id: hstat,
+        op: BlobOp::Stat { .. },
+    } = out.remove(0)
+    else {
+        panic!("expected HaveStat");
+    };
+    copier.store_done(
+        1,
+        hstat,
+        BlobDone::Stat(Some(BlobStat {
+            sha256: sha,
+            expires: 1_000,
+        })),
+        &mut out,
+    );
+    let restage_id = out
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Store {
+                id,
+                op:
+                    BlobOp::Restage {
+                        blob: rb,
+                        expected_sha256,
+                        expires,
+                    },
+            } if *rb == blob && *expected_sha256 == Some(sha) && *expires == 2_000 => Some(*id),
+            _ => None,
+        })
+        .expect("expected BlobOp::Restage");
+    assert!(
+        !out.iter().any(|o| matches!(
+            o,
+            BlobOutput::Send {
+                message: BlobMessage {
+                    body: BlobBody::Want { .. },
+                    ..
+                },
+                ..
+            }
+        )),
+        "PresentNeedsUpgrade must not issue Want before Restage completes"
+    );
+
+    // Local staged copy vanishes before Restage runs -> Stat(None) falls back to Want.
+    out.clear();
+    copier.store_done(2, restage_id, BlobDone::Stat(None), &mut out);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            BlobOutput::Send {
+                to,
+                message: BlobMessage {
+                    body: BlobBody::Want { blob: wb, offset: 0 },
+                    ..
+                },
+            } if *wb == blob && (*to == 1 || *to == 2)
+        )),
+        "Restage returning Stat(None) must fall back to peer Want: {out:?}"
+    );
 }

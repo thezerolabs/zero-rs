@@ -1073,10 +1073,13 @@ dependencies = [
 name = "zero-rs"
 version = "0.4.0"
 dependencies = [
+ "bytes",
+ "zero-rs-archive",
  "zero-rs-auth",
  "zero-rs-base",
  "zero-rs-blob",
  "zero-rs-client",
+ "zero-rs-cluster",
  "zero-rs-core",
  "zero-rs-engine",
  "zero-rs-gateway",
@@ -1093,6 +1096,7 @@ dependencies = [
  "zero-rs-sim",
  "zero-rs-sinks",
  "zero-rs-smtp",
+ "zero-rs-state",
  "zero-rs-store",
  "zero-rs-tenancy",
  "zero-rs-testkit",

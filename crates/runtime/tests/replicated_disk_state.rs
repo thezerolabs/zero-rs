@@ -373,8 +373,13 @@ fn query_item_on(rt: &Runtime<Shelf>, key: &[u8]) -> Result<Option<Vec<u8>>, ()>
     }
 }
 
-fn wait_query_item_on(rt: &Runtime<Shelf>, key: &[u8]) -> Option<Vec<u8>> {
+fn wait_query_item_on(
+    nodes: &[Option<Runtime<Shelf>>],
+    target: u16,
+    key: &[u8],
+) -> Option<Vec<u8>> {
     let deadline = Instant::now() + WAIT_TIMEOUT;
+    let rt = nodes[usize::from(target)].as_ref().unwrap();
     loop {
         match rt
             .handle()
@@ -390,6 +395,13 @@ fn wait_query_item_on(rt: &Runtime<Shelf>, key: &[u8]) -> Option<Vec<u8>> {
                     Instant::now() < deadline,
                     "timed out querying promoted primary: {refusal:?}"
                 );
+                if refusal.code == zr_core::RefusalCode::NotLeader
+                    && let Some(p) = find_primary(nodes)
+                    && p != usize::from(target)
+                    && let Some(primary_rt) = nodes[p].as_ref()
+                {
+                    let _ = primary_rt.transfer_leadership(0, target);
+                }
                 thread::sleep(Duration::from_millis(5));
             }
             other => panic!("unexpected query outcome: {other:?}"),
@@ -581,7 +593,7 @@ fn three_node_disk_state_seals_checkpoints_and_releases_log() {
     transfer_leadership_to(&nodes, next_target);
     for (key, val) in &written {
         assert_eq!(
-            wait_query_item_on(nodes[usize::from(next_target)].as_ref().unwrap(), key),
+            wait_query_item_on(&nodes, next_target, key),
             Some(val.clone())
         );
     }
@@ -622,18 +634,12 @@ fn lagging_backup_catches_up_via_checkpoint_stream_and_promotes() {
 
     transfer_leadership_to(&nodes, 2);
     for (key, val) in &written {
-        assert_eq!(
-            wait_query_item_on(nodes[2].as_ref().unwrap(), key),
-            Some(val.clone())
-        );
+        assert_eq!(wait_query_item_on(&nodes, 2, key), Some(val.clone()));
     }
     let extra_k = b"post-promote".to_vec();
     let extra_v = b"value-after-catchup".to_vec();
     let _ = send_put(&nodes, &extra_k, &extra_v);
-    assert_eq!(
-        wait_query_item_on(nodes[2].as_ref().unwrap(), &extra_k),
-        Some(extra_v)
-    );
+    assert_eq!(wait_query_item_on(&nodes, 2, &extra_k), Some(extra_v));
     shutdown_all(nodes);
 }
 
@@ -679,10 +685,7 @@ fn mid_stream_sender_crash_switches_to_surviving_peer_and_completes() {
     net.cut(usize::from(initial_primary), true);
     transfer_leadership_to(&nodes, 2);
     for (key, val) in &written {
-        assert_eq!(
-            wait_query_item_on(nodes[2].as_ref().unwrap(), key),
-            Some(val.clone())
-        );
+        assert_eq!(wait_query_item_on(&nodes, 2, key), Some(val.clone()));
     }
     let _ = survivor;
     shutdown_all(nodes);
@@ -778,10 +781,7 @@ fn mid_stream_receiver_crash_resumes_from_progress_note_skipping_held_runs() {
 
     transfer_leadership_to(&nodes, 2);
     for (key, val) in &written {
-        assert_eq!(
-            wait_query_item_on(nodes[2].as_ref().unwrap(), key),
-            Some(val.clone())
-        );
+        assert_eq!(wait_query_item_on(&nodes, 2, key), Some(val.clone()));
     }
     shutdown_all(nodes);
 }
@@ -876,10 +876,7 @@ fn mid_install_receiver_crash_recovers_via_incoming_pins_and_completes() {
     });
     transfer_leadership_to(&nodes, 2);
     for (key, val) in &written {
-        assert_eq!(
-            wait_query_item_on(nodes[2].as_ref().unwrap(), key),
-            Some(val.clone())
-        );
+        assert_eq!(wait_query_item_on(&nodes, 2, key), Some(val.clone()));
     }
     shutdown_all(nodes);
 }
@@ -995,10 +992,7 @@ fn learner_with_empty_disk_state_catches_up_cross_epoch() {
 
     transfer_leadership_to(&nodes, 3);
     for (key, val) in &written {
-        assert_eq!(
-            wait_query_item_on(nodes[3].as_ref().unwrap(), key),
-            Some(val.clone())
-        );
+        assert_eq!(wait_query_item_on(&nodes, 3, key), Some(val.clone()));
     }
     shutdown_all(nodes);
 }

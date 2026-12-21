@@ -11,16 +11,18 @@
 
 use bytes::Bytes;
 use zr_cluster::{
-    AddressUse, Body, ChangeKind, EntryBody, GroupRecord, MarkedHeader, Member, MemberAddress,
-    Members, Message, StorePosition, Versions, encode_group_entry_batch,
-    encode_incarnation_entry_batch, parse_incarnation_batch_body, parse_marked_batch_body,
+    AddressUse, Body, Boot, ChangeKind, Config, DiskDone, EntryBody, Found, GroupRecord,
+    MarkedHeader, Member, MemberAddress, Members, Message, Output, Replica, Role, StorePosition,
+    Versions, encode_group_entry_batch, encode_incarnation_entry_batch,
+    parse_incarnation_batch_body, parse_marked_batch_body,
 };
 use zr_core::placement::{
     Address, Digest, Entries, Entry, Member as PlacementMember, Table, USE_CLIENT, USE_PEER,
 };
 use zr_core::record::IncarnationBody;
 use zr_core::{Lsn, Records, Timestamp};
-use zr_wal::batch::{check_batch, encode_batch};
+use zr_wal::SuperblockState;
+use zr_wal::batch::{BatchHeader, check_batch, encode_batch};
 
 use crate::input::Script;
 use crate::work::{Linear, counted};
@@ -130,6 +132,251 @@ fn fuzz_raw_payload(data: &[u8]) {
     }
 }
 
+const FUZZ_CLUSTER: u64 = 0x5eed;
+
+fn drain_disk_done(replica: &mut Replica, out: &mut Vec<Output>) {
+    loop {
+        let count = out.iter().filter(|o| matches!(o, Output::Disk(_))).count();
+        out.clear();
+        if count == 0 {
+            break;
+        }
+        for _ in 0..count {
+            replica.disk_done(10, DiskDone::Done, out);
+        }
+    }
+}
+
+fn make_fuzz_boot(superblock: Option<SuperblockState>) -> Boot {
+    let h1 = BatchHeader {
+        first: Lsn(1),
+        count: 1,
+        view: 0,
+        parent: 0,
+        body_len: 0,
+        body_crc: 0,
+    };
+    let sb = superblock.map(|mut s| {
+        s.cluster_id = FUZZ_CLUSTER;
+        s.commit_lsn = Lsn(1);
+        s.commit_chain_hash = h1.hash();
+        s
+    });
+    Boot {
+        superblock: sb,
+        area: None,
+        batches: vec![Found {
+            first: 1,
+            header: Some(h1),
+            intact: true,
+            marked: false,
+        }],
+        repairs: true,
+    }
+}
+
+fn make_fuzz_replica_in_status(kind: u8) -> Replica {
+    let mut cfg = Config::new(FUZZ_CLUSTER, 0, 0, 3, 5);
+    cfg.snapshot_window = 4;
+    cfg.snapshot_chunk = 64;
+    let mut out = Vec::new();
+    match kind {
+        0 => {
+            // Normal primary (node 0 starts at view 2 and wins view 3 after the
+            // startup promise window expires).
+            let sb = SuperblockState {
+                view: 2,
+                voted_view: 2,
+                ..SuperblockState::default()
+            };
+            let mut r = Replica::new(cfg.clone(), make_fuzz_boot(Some(sb)), 0, &mut out)
+                .expect("primary replica starts");
+            drain_disk_done(&mut r, &mut out);
+            let after_promise = cfg.election_timeout.saturating_mul(10);
+            let h1_hash = BatchHeader {
+                first: Lsn(1),
+                count: 1,
+                view: 0,
+                parent: 0,
+                body_len: 0,
+                body_crc: 0,
+            }
+            .hash();
+            for from in [1u16, 2u16] {
+                r.receive(
+                    after_promise,
+                    Message::new(
+                        FUZZ_CLUSTER,
+                        0,
+                        from,
+                        3,
+                        Body::DoViewChange {
+                            log_view: 2,
+                            commit: 1,
+                            head: 1,
+                            head_hash: h1_hash,
+                            whole: true,
+                            flags: 0,
+                            q_rec: 0,
+                            incarnation: 0,
+                            incarnation_at: 0,
+                        },
+                    ),
+                    &mut out,
+                );
+                drain_disk_done(&mut r, &mut out);
+            }
+            assert_eq!(r.role(), Role::Primary);
+            r.snapshot_saved(Lsn(1));
+            r
+        }
+        1 => {
+            // Normal backup (node 1 leads view 1).
+            let mut r = Replica::new(
+                cfg,
+                make_fuzz_boot(Some(SuperblockState::default())),
+                0,
+                &mut out,
+            )
+            .expect("backup replica starts");
+            drain_disk_done(&mut r, &mut out);
+            r.receive(
+                1,
+                Message::new(
+                    FUZZ_CLUSTER,
+                    0,
+                    1,
+                    1,
+                    Body::Commit {
+                        commit: 1,
+                        commit_mem: 1,
+                        head: 1,
+                        round: 1,
+                    },
+                ),
+                &mut out,
+            );
+            drain_disk_done(&mut r, &mut out);
+            assert_eq!(r.role(), Role::Backup);
+            r.snapshot_saved(Lsn(1));
+            r
+        }
+        2 => {
+            // ViewChange.
+            let mut r = Replica::new(
+                cfg,
+                make_fuzz_boot(Some(SuperblockState::default())),
+                0,
+                &mut out,
+            )
+            .expect("view-change replica starts");
+            drain_disk_done(&mut r, &mut out);
+            assert_eq!(r.role(), Role::ViewChange);
+            r.snapshot_saved(Lsn(1));
+            r
+        }
+        3 => {
+            // Recovering.
+            let mut r = Replica::new(cfg, make_fuzz_boot(None), 0, &mut out)
+                .expect("recovering replica starts");
+            assert_eq!(r.role(), Role::Recovering);
+            r.snapshot_saved(Lsn(1));
+            r
+        }
+        4 => {
+            // Crossing (enter epoch 1 via a valid higher-epoch notice).
+            let mut r = Replica::new(
+                cfg,
+                make_fuzz_boot(Some(SuperblockState::default())),
+                0,
+                &mut out,
+            )
+            .expect("crossing replica starts");
+            drain_disk_done(&mut r, &mut out);
+            let rec = GroupRecord {
+                epoch: 1,
+                q: 2,
+                hash: 0x1234_5678,
+                first_view: 3,
+                members: Members::formation(3).expect("formation of 3"),
+            };
+            r.receive(
+                1,
+                Message::in_epoch(
+                    FUZZ_CLUSTER,
+                    0,
+                    1,
+                    1,
+                    0,
+                    0,
+                    Body::Epoch {
+                        record: rec.to_bytes(),
+                    },
+                ),
+                &mut out,
+            );
+            r.snapshot_saved(Lsn(1));
+            r
+        }
+        _ => {
+            // Stopped (fail the initial superblock disk op).
+            let mut r = Replica::new(
+                cfg,
+                make_fuzz_boot(Some(SuperblockState::default())),
+                0,
+                &mut out,
+            )
+            .expect("stopped replica starts");
+            r.receive(
+                1,
+                Message::new(
+                    FUZZ_CLUSTER,
+                    0,
+                    1,
+                    1,
+                    Body::Commit {
+                        commit: 1,
+                        commit_mem: 1,
+                        head: 1,
+                        round: 1,
+                    },
+                ),
+                &mut out,
+            );
+            if out.iter().any(|o| matches!(o, Output::Disk(_))) {
+                out.clear();
+                r.disk_done(2, DiskDone::Failed, &mut out);
+            }
+            assert_eq!(r.role(), Role::Stopped);
+            r.snapshot_saved(Lsn(1));
+            r
+        }
+    }
+}
+
+/// Feeds both the original decoded message and a re-addressed copy matching
+/// each replica's cluster/partition/member/epoch/view into `Replica::receive`.
+fn feed_replica_statuses(message: &Message) {
+    let mut out = Vec::new();
+    for kind in 0..6u8 {
+        let mut replica = make_fuzz_replica_in_status(kind);
+        out.clear();
+        replica.receive(100, message.clone(), &mut out);
+
+        let readdressed = Message::in_epoch(
+            FUZZ_CLUSTER,
+            0,
+            1,
+            0,
+            0,
+            replica.view(),
+            message.body.clone(),
+        );
+        out.clear();
+        replica.receive(101, readdressed, &mut out);
+    }
+}
+
 /// Runs one input at every known peer protocol version.
 pub fn run(data: &[u8]) {
     let bytes = Bytes::copy_from_slice(data);
@@ -171,6 +418,7 @@ pub fn run(data: &[u8]) {
             "{message:?} decodes with a byte after it at version {version}"
         );
         check_carried_payloads(&message);
+        feed_replica_statuses(&message);
     }
     fuzz_raw_payload(data);
 }
@@ -624,6 +872,22 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let mut raw_epoch = vec![254u8];
     raw_epoch.extend_from_slice(&valid_epoch_bytes);
     seeds.push(raw_epoch);
+    // Offset overflow seed for SnapRequest.
+    let overflow_snap_req = Message::new(
+        0x5eed,
+        3,
+        1,
+        2,
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: u64::MAX,
+        },
+    );
+    let mut overflow_bytes = Vec::new();
+    overflow_snap_req
+        .encode_at(version, &mut overflow_bytes)
+        .expect("overflow SnapRequest seed encodes");
+    seeds.push(overflow_bytes);
     seeds
 }
 
@@ -690,7 +954,7 @@ mod tests {
     fn valid_payload_seeds_decode_through_inner_decoders() {
         let version = Versions::RELEASED.highest();
         let corpus = seeds();
-        assert_eq!(corpus.len(), 58);
+        assert_eq!(corpus.len(), 59);
 
         let decode_ok = |idx: usize| {
             Message::decode_at(version, &Bytes::from(corpus[idx].clone())).expect("valid seed")
