@@ -1,7 +1,8 @@
 //! End-to-end binary tests for `zr-ctl archive {verify,head,compare,restore}`.
 //!
-//! Runs with default features and with `--no-default-features` (`!tls`, `!dir`).
+//! Requires the `archive` feature (`--features archive` or `--all-features`).
 
+#![cfg(feature = "archive")]
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -721,8 +722,32 @@ fn restore_full_slice_round_trip_overwrite_guards_and_refusals() {
     let slice_decoded = decode_restored_stream(&fs::read(&slice_out).expect("read slice"));
     assert_eq!(slice_decoded, expected[1..7].to_vec());
 
-    // Past-end restore produces empty 0-byte output cleanly.
+    // Past-end restore without --allow-short fails with exit 1, names head_lsn,
+    // and leaves any existing --out file untouched (even with --force).
     let empty_out = out_dir.join("empty.bin");
+    fs::write(&empty_out, b"keep-past-end").expect("sentinel");
+    let eres_refused = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir),
+        "--from",
+        "100",
+        "--out",
+        s(&empty_out),
+        "--force",
+    ]);
+    assert_eq!(eres_refused.status.code(), Some(1));
+    let eres_err = text(&eres_refused.stderr);
+    assert!(eres_err.contains("head_lsn=9"), "{eres_err}");
+    assert!(eres_err.contains("--allow-short"), "{eres_err}");
+    assert_eq!(
+        fs::read(&empty_out).expect("read sentinel"),
+        b"keep-past-end"
+    );
+    assert!(!has_restore_tmp(&out_dir));
+
+    // Past-end restore WITH --allow-short produces empty 0-byte output and reports short=true.
     let eres = run_ctl(&[
         "archive",
         "restore",
@@ -732,9 +757,98 @@ fn restore_full_slice_round_trip_overwrite_guards_and_refusals() {
         "100",
         "--out",
         s(&empty_out),
+        "--force",
+        "--allow-short",
+        "--json",
     ]);
-    assert_eq!(eres.status.code(), Some(0));
+    assert_eq!(
+        eres.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&eres.stderr)
+    );
+    let ejtxt = text(&eres.stdout);
+    assert_json_line(&ejtxt);
+    assert!(ejtxt.contains("\"head_lsn\":9"), "{ejtxt}");
+    assert!(ejtxt.contains("\"short\":true"), "{ejtxt}");
     assert_eq!(fs::read(&empty_out).expect("read empty").len(), 0);
+
+    // --to beyond head_lsn without --allow-short fails with exit 1, names head_lsn,
+    // and leaves existing --out untouched even with --force.
+    let short_to_out = out_dir.join("short-to.bin");
+    fs::write(&short_to_out, b"keep-short-to").expect("sentinel");
+    let to_refused = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir),
+        "--from",
+        "2",
+        "--to",
+        "25",
+        "--out",
+        s(&short_to_out),
+        "--force",
+    ]);
+    assert_eq!(to_refused.status.code(), Some(1));
+    let to_err = text(&to_refused.stderr);
+    assert!(to_err.contains("head_lsn=9"), "{to_err}");
+    assert!(to_err.contains("--allow-short"), "{to_err}");
+    assert_eq!(
+        fs::read(&short_to_out).expect("read sentinel"),
+        b"keep-short-to"
+    );
+    assert!(!has_restore_tmp(&out_dir));
+
+    // --to beyond head_lsn WITH --allow-short succeeds and reports head_lsn and short=true.
+    let to_ok_text = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir),
+        "--from",
+        "2",
+        "--to",
+        "25",
+        "--out",
+        s(&short_to_out),
+        "--force",
+        "--allow-short",
+    ]);
+    assert_eq!(
+        to_ok_text.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&to_ok_text.stderr)
+    );
+    let to_txt = text(&to_ok_text.stdout);
+    assert!(to_txt.contains("head_lsn=9"), "{to_txt}");
+    assert!(to_txt.contains("short=true"), "{to_txt}");
+    assert_eq!(
+        decode_restored_stream(&fs::read(&short_to_out).expect("read short-to")),
+        expected[1..9].to_vec()
+    );
+
+    let to_ok_json = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir),
+        "--from",
+        "2",
+        "--to",
+        "25",
+        "--out",
+        s(&short_to_out),
+        "--force",
+        "--allow-short",
+        "--json",
+    ]);
+    assert_eq!(to_ok_json.status.code(), Some(0));
+    let to_jtxt = text(&to_ok_json.stdout);
+    assert_json_line(&to_jtxt);
+    assert!(to_jtxt.contains("\"head_lsn\":9"), "{to_jtxt}");
+    assert!(to_jtxt.contains("\"short\":true"), "{to_jtxt}");
 
     // Refuses overwriting existing --out without --force; succeeds with --force.
     fs::write(&slice_out, b"keep-original").expect("sentinel");
@@ -954,6 +1068,7 @@ fn usage_errors_and_help_exit_codes() {
     let help = run_ctl(&["archive", "--help"]);
     assert_eq!(help.status.code(), Some(0));
     assert!(text(&help.stdout).contains("zr-ctl archive"));
+    assert!(text(&help.stdout).contains("--allow-short"));
 
     for bad_args in [
         &["archive"][..],

@@ -2438,7 +2438,7 @@ fn frames_past_the_memory_budget_close_connections_until_others_end() {
 }
 
 #[test]
-fn output_past_the_memory_budget_closes_connections_until_others_end() {
+fn output_past_the_memory_budget_replaces_replies_with_overloaded_until_others_end() {
     // Eight clients that ask four questions each and take 100 bytes of the
     // answers, and room for four clients' worth of the rest.
     let budget = Budget::new(162_000);
@@ -2457,30 +2457,46 @@ fn output_past_the_memory_budget_closes_connections_until_others_end() {
         rig
     };
     let mut rigs: Vec<Rig> = (0..8).map(|_| start(&budget)).collect();
+    let mut want = Refusal::overloaded(1);
+    want.detail = "the server is short of memory".to_string();
     for (i, rig) in rigs.iter_mut().enumerate() {
-        if i < 4 {
-            assert!(!rig.carrier.is_done(), "{i}");
-        } else {
-            assert!(rig.carrier.is_done(), "{i}");
+        assert!(!rig.carrier.is_done(), "{i}");
+        assert!(rig.carrier.is_open(), "{i}");
+    }
+    assert_eq!(budget.refused().replies, 16);
+    let held_four = budget.used();
+    assert!(
+        held_four > 4 * 39_000 && held_four <= 162_000,
+        "{held_four}"
+    );
+
+    // Connections past the budget received Overloaded refusals instead of being closed.
+    for rig in &mut rigs[4..] {
+        let events = rig.read_all();
+        assert_eq!(events.len(), 4);
+        for (idx, event) in events.into_iter().enumerate() {
             assert_eq!(
-                rig.closed(),
-                abandoned("the server is short of memory"),
-                "{i}"
+                event,
+                reply_event((idx + 1) as u64, Reply::Refused(want.clone()))
             );
         }
     }
-    let held = budget.used();
-    assert!(held > 4 * 39_000 && held <= 162_000, "{held}");
 
     // A client that reads its answers gives its part back.
     assert_eq!(rigs[0].read_all().len(), 4);
-    assert_eq!(budget.used(), held / 4 * 3);
+    assert!(budget.used() < held_four);
     // So do clients that leave, and then as many fit as before.
     rigs.clear();
     assert_eq!(budget.used(), 0);
-    let rigs: Vec<Rig> = (0..4).map(|_| start(&budget)).collect();
+    let mut rigs: Vec<Rig> = (0..4).map(|_| start(&budget)).collect();
     assert!(rigs.iter().all(|rig| !rig.carrier.is_done()));
-    assert_eq!(budget.used(), held);
+    assert_eq!(budget.refused().replies, 16);
+    let held = budget.used();
+    assert!(held > 4 * 39_000 && held <= 162_000, "{held}");
+    for rig in &mut rigs {
+        assert_eq!(rig.read_all().len(), 4);
+    }
+    assert_eq!(budget.used(), 0);
 }
 
 /// A `MESSAGE_BATCH` frame that carries `messages` with the shared
@@ -6050,4 +6066,65 @@ fn moved_goes_only_to_clients_that_negotiated_cap_moved() {
         legacy.read(),
         vec![reply_event(1, Reply::Refused(downgraded))]
     );
+}
+
+#[test]
+fn answer_over_budget_share_is_replaced_with_overloaded_and_connection_stays_open() {
+    let server = Budget::new(256 * 1024);
+    let share = server.share(12 * 1024);
+    let mut rig = Rig::open(WireConfig::default());
+    rig.gateway.budget = share.clone();
+    rig.send(&message_frame(&query(1)));
+    rig.send(&message_frame(&query(2)));
+    rig.client.set_window(0);
+    rig.deliver(1, answer(8 * 1024));
+    rig.deliver(2, answer(8 * 1024));
+    assert!(!rig.carrier.is_done());
+    assert!(rig.carrier.is_open());
+    assert_eq!(share.refused().replies, 1);
+    assert_eq!(server.refused().replies, 1);
+    assert_eq!(share.refused().share, 0);
+
+    let events = rig.read_all();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], reply_event(1, answer(8 * 1024)));
+    let mut want = Refusal::overloaded(1);
+    want.detail = "the server is short of memory".to_string();
+    assert_eq!(events[1], reply_event(2, Reply::Refused(want)));
+
+    // Once drained, the connection continues serving normally.
+    rig.client.set_window(usize::MAX);
+    rig.send(&message_frame(&query(3)));
+    rig.deliver(3, answer(64));
+    assert_eq!(rig.read_all(), vec![reply_event(3, answer(64))]);
+    assert!(rig.carrier.is_open());
+}
+
+#[test]
+fn accepted_over_budget_share_is_replaced_with_overloaded() {
+    let server = Budget::new(256 * 1024);
+    let share = server.share(12 * 1024);
+    let mut rig = Rig::open(WireConfig::default());
+    rig.gateway.budget = share.clone();
+    let accepted = |len: usize| Reply::Accepted {
+        position: position(1),
+        body: Bytes::from(vec![b'x'; len]),
+    };
+
+    rig.send(&message_frame(&command(1)));
+    rig.send(&message_frame(&command(2)));
+    rig.client.set_window(0);
+    rig.deliver(1, accepted(8 * 1024));
+    rig.deliver(2, accepted(8 * 1024));
+    assert!(rig.carrier.is_open());
+    assert_eq!(share.refused().replies, 1);
+    assert_eq!(server.refused().replies, 1);
+    assert_eq!(share.refused().share, 0);
+
+    let events = rig.read_all();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], reply_event(1, accepted(8 * 1024)));
+    let mut want = Refusal::overloaded(1);
+    want.detail = "the server is short of memory".to_string();
+    assert_eq!(events[1], reply_event(2, Reply::Refused(want)));
 }

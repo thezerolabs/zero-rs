@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zr_core::{
-    BlobRef, IdemKey, Lsn, Mark, PartitionId, Partitioner, Position, Promise, RefusalCode,
-    RoutingHash,
+    BlobRef, IdemKey, Incarnation, Lsn, Mark, PartitionId, Partitioner, Position, Promise,
+    RefusalCode, RoutingHash,
 };
 use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
 use zr_wire::{ClientConfig, FrameLimits};
@@ -48,10 +48,6 @@ pub const MAX_ATTACH_BACKOFF: Duration = Duration::from_secs(30);
 /// Upper bound on per-partition slots tracked by one [`AffineClient`], keeping
 /// client memory bounded even if a peer advertises a very large partition count.
 const MAX_AFFINE_SLOTS: usize = 4096;
-
-/// Wait slice used when [`AffineClient::recv`] multiplexes across more than
-/// one active connection.
-const MULTI_RECV_SLICE: Duration = Duration::from_millis(1);
 
 /// Optional caller-supplied key transformation matching server-side key
 /// rewriting checks (for example tenant prefixing).
@@ -178,6 +174,8 @@ pub struct AffineClient {
     /// room, kept for `recv`. Its limits are the client's
     /// `set_max_queued` and `set_max_queued_bytes`.
     stashed: Inbox,
+    recv_poll_waits: usize,
+    recv_poll_timeouts: usize,
 }
 
 impl fmt::Debug for AffineClient {
@@ -372,7 +370,19 @@ impl AffineClient {
             send_order: VecDeque::new(),
             recv_cursor: 0,
             stashed,
+            recv_poll_waits: 0,
+            recv_poll_timeouts: 0,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn recv_poll_waits(&self) -> usize {
+        self.recv_poll_waits
+    }
+
+    #[doc(hidden)]
+    pub fn recv_poll_timeouts(&self) -> usize {
+        self.recv_poll_timeouts
     }
 
     /// Whether the server advertised `CAP_AFFINE` and a partition count, so
@@ -461,16 +471,38 @@ impl AffineClient {
         Ok(self.target.addr())
     }
 
+    /// Total `(items, bytes)` currently queued across `stashed`, the ordinary
+    /// connection, and all open attached partition connections.
+    fn total_queued(&self) -> (usize, usize) {
+        let (mut items, mut bytes) = (self.stashed.len(), self.stashed.bytes());
+        let (oi, ob) = self.ordinary.queued_totals();
+        items = items.saturating_add(oi);
+        bytes = bytes.saturating_add(ob);
+        for slot in self.slots.values() {
+            if let Slot::Attached(conn) = slot {
+                let (ci, cb) = conn.queued_totals();
+                items = items.saturating_add(ci);
+                bytes = bytes.saturating_add(cb);
+            }
+        }
+        (items, bytes)
+    }
+
+    /// Total `(items, bytes)` queued everywhere except `exclude`.
+    fn extra_for(&self, exclude: ConnKey) -> (usize, usize) {
+        let (mut items, mut bytes) = self.total_queued();
+        if let Some(conn) = self.conn_ref(exclude) {
+            let (ci, cb) = conn.queued_totals();
+            items = items.saturating_sub(ci);
+            bytes = bytes.saturating_sub(cb);
+        }
+        (items, bytes)
+    }
+
     /// How many replies and pushes have arrived across all open connections
     /// and wait for [`recv`](AffineClient::recv).
     pub fn waiting(&self) -> usize {
-        let mut total = self.stashed.len() + self.ordinary.waiting();
-        for slot in self.slots.values() {
-            if let Slot::Attached(conn) = slot {
-                total += conn.waiting();
-            }
-        }
-        total
+        self.total_queued().0
     }
 
     /// How many bytes of requests are queued and have not been sent yet across
@@ -666,15 +698,15 @@ impl AffineClient {
         Ok(())
     }
 
-    /// Sets the maximum number of replies and pushes queued per connection.
-    /// It also bounds what an [`AffinePipeline`] keeps while it waits for
-    /// room: counted with what the connections hold, once that many wait to
-    /// be received, the pipeline's `send` fails with
-    /// [`io::ErrorKind::WouldBlock`] until the caller receives. What the
-    /// pipeline keeps stays within this number; what one read brought in
-    /// beyond it waits in its connection's queues, within that connection's
-    /// own limits, as with a single [`Client`](crate::Client). The total
-    /// across the client is not held to this number.
+    /// Sets the maximum number of replies and pushes queued across the entire
+    /// client (the ordinary connection, all attached partition connections,
+    /// and any [`AffinePipeline`] buffer combined).
+    ///
+    /// When the global count reaches this limit, decoding stops and leaves any
+    /// remaining unread bytes buffered on their sockets, and sends that must
+    /// wait fail with [`io::ErrorKind::WouldBlock`] until the caller receives.
+    /// When the global queue is empty, at least one item is always decoded so
+    /// a single oversized frame never deadlocks.
     pub fn set_max_queued(&mut self, max: usize) {
         self.settings.max_queued = max;
         self.stashed.set_max(max);
@@ -686,10 +718,13 @@ impl AffineClient {
         }
     }
 
-    /// Sets the maximum bytes of replies and pushes queued per connection.
-    /// Like [`set_max_queued`](AffineClient::set_max_queued), it also bounds
-    /// what an [`AffinePipeline`] keeps while it waits for room, which may
-    /// pass it by the last item kept.
+    /// Sets the maximum bytes of replies and pushes queued across the entire
+    /// client (the ordinary connection, all attached partition connections,
+    /// and any [`AffinePipeline`] buffer combined).
+    ///
+    /// Once queued bytes reach this limit (with at least one item queued),
+    /// decoding stops until the caller receives, leaving unread bytes buffered
+    /// safely on their sockets.
     pub fn set_max_queued_bytes(&mut self, max: usize) {
         self.settings.max_queued_bytes = max;
         self.stashed.set_max_bytes(max);
@@ -767,7 +802,8 @@ impl AffineClient {
     /// ping was sent.
     pub fn keep_alive(&mut self) -> io::Result<bool> {
         let mut pinged = false;
-        match self.ordinary.keep_alive() {
+        let ord_extra = self.extra_for(ConnKey::Ordinary);
+        match self.ordinary.keep_alive_with(Some(ord_extra)) {
             Ok(sent) => pinged |= sent,
             Err(error) => {
                 if self.settings.reconnect.is_none()
@@ -784,8 +820,9 @@ impl AffineClient {
         }
         let partitions: Vec<PartitionId> = self.slots.keys().copied().collect();
         for partition in partitions {
+            let extra = self.extra_for(ConnKey::Partition(partition));
             let outcome = match self.slots.get_mut(&partition) {
-                Some(Slot::Attached(conn)) => conn.keep_alive(),
+                Some(Slot::Attached(conn)) => conn.keep_alive_with(Some(extra)),
                 _ => continue,
             };
             match outcome {
@@ -939,7 +976,7 @@ impl AffineClient {
     /// chunks have been answered, the replies already received are kept with
     /// their request ids and promise metadata for [`recv`](AffineClient::recv).
     pub fn command_batch(&mut self, commands: &[BatchCmd<'_>]) -> io::Result<Vec<Reply>> {
-        self.stashed_room_to_wait()?;
+        self.room_to_wait()?;
         if commands.is_empty() {
             return self.ordinary.command_batch(commands);
         }
@@ -1187,22 +1224,37 @@ impl AffineClient {
     }
 
     /// Waits until `lsn` in `incarnation` is durable on partition 0.
-    pub fn wait_durable(&mut self, incarnation: u32, lsn: Lsn) -> io::Result<()> {
+    pub fn wait_durable(&mut self, incarnation: Incarnation, lsn: Lsn) -> io::Result<()> {
         self.wait_durable_on(Bytes::new(), 0, incarnation, lsn)
             .map(|_| ())
     }
 
     /// Waits until `lsn` in `incarnation` is durable on `partition`.
+    ///
+    /// Swapping `partition` and `incarnation` fails to compile:
+    ///
+    /// ```compile_fail,E0308
+    /// use zero_rs_client::{AffineClient, Incarnation, Lsn, PartitionId};
+    ///
+    /// fn swapped(
+    ///     client: &mut AffineClient,
+    ///     partition: PartitionId,
+    ///     incarnation: Incarnation,
+    ///     lsn: Lsn,
+    /// ) {
+    ///     let _ = client.wait_durable_on("k", incarnation, partition, lsn);
+    /// }
+    /// ```
     pub fn wait_durable_on(
         &mut self,
         key: impl Into<Bytes>,
         partition: PartitionId,
-        incarnation: u32,
+        incarnation: Incarnation,
         lsn: Lsn,
     ) -> io::Result<Position> {
         let mut msg = Message::new(Kind::WaitDurable, 0).with_after(Position { partition, lsn });
         msg.key = key.into();
-        msg.after_incarnation = Some(incarnation);
+        msg.after_incarnation = Some(incarnation.get());
         let reply = self.call_inner(msg)?.reply;
         match reply {
             Reply::Durable { position, .. } => Ok(position),
@@ -1419,42 +1471,12 @@ impl AffineClient {
         self.try_sweep(&keys)
     }
 
-    fn stashed_room_to_wait(&self) -> io::Result<()> {
-        if !self.stashed.is_full() {
-            return Ok(());
-        }
-        if self.stashed.len() >= self.stashed.max() {
-            return Err(receive_first(format!(
-                "{} replies and pushes are waiting to be received and the most allowed is {}",
-                self.stashed.len(),
-                self.stashed.max()
-            )));
-        }
-        Err(receive_first(format!(
-            "replies and pushes of {} bytes are waiting to be received and the most allowed \
-             is {} bytes",
-            self.stashed.bytes(),
-            self.stashed.max_bytes()
-        )))
-    }
-
     /// Fails with [`io::ErrorKind::WouldBlock`] when as many replies and
     /// pushes wait to be received, across the connections and what a
     /// pipeline kept, as `set_max_queued` allows, or as many bytes of them
     /// as `set_max_queued_bytes` allows: the caller is to receive first.
     fn room_to_wait(&self) -> io::Result<()> {
-        let mut items = self.stashed.len();
-        let mut bytes = self.stashed.bytes();
-        let mut count = |conn: &Client| {
-            items += conn.inbox.len() + conn.replay.items();
-            bytes += conn.inbox.bytes() + conn.replay.bytes();
-        };
-        count(&self.ordinary);
-        for slot in self.slots.values() {
-            if let Slot::Attached(conn) = slot {
-                count(conn);
-            }
-        }
+        let (items, bytes) = self.total_queued();
         let (max, max_bytes) = (
             self.settings.max_queued.max(1),
             self.settings.max_queued_bytes,
@@ -1500,7 +1522,7 @@ impl AffineClient {
             .and_then(|limit| started.checked_add(limit));
 
         // Drive reconnection on any down connections with the caller's real
-        // budget (capped at HELLO_WAIT) instead of starving redial to 1 ms.
+        // budget (capped at HELLO_WAIT).
         self.redial_down_conns(&keys, deadline, started)?;
         if let Some(outbound) = self.try_pop_buffered(&keys)? {
             return Ok(outbound);
@@ -1523,7 +1545,31 @@ impl AffineClient {
             return self.blocking_recv_on(key);
         }
 
-        let mut cursor = self.preferred_candidate_index(&candidates);
+        #[cfg(unix)]
+        {
+            self.wait_readable_multi(&candidates, deadline, started)
+        }
+        #[cfg(not(unix))]
+        {
+            self.recv_within_on(
+                candidates[self.recv_cursor % candidates.len()],
+                deadline.map_or(Duration::from_secs(1), |dl| {
+                    dl.saturating_duration_since(Instant::now())
+                }),
+            )
+        }
+    }
+
+    /// Multiplexes across multiple active connections with a single `poll(2)`
+    /// wait bounded by `min(remaining_deadline, earliest_timer_wait)`.
+    #[cfg(unix)]
+    fn wait_readable_multi(
+        &mut self,
+        candidates: &[ConnKey],
+        deadline: Option<Instant>,
+        started: Instant,
+    ) -> io::Result<Outbound> {
+        let mut ready = Vec::with_capacity(candidates.len());
         loop {
             if deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return Err(timed_out("timed out waiting for the server"));
@@ -1532,39 +1578,155 @@ impl AffineClient {
                 .iter()
                 .any(|&key| self.conn_ref(key).is_some_and(Client::is_down))
             {
-                self.redial_down_conns(&candidates, deadline, started)?;
-                if let Some(outbound) = self.try_pop_buffered(&candidates)? {
+                self.redial_down_conns(candidates, deadline, started)?;
+                if let Some(outbound) = self.try_pop_buffered(candidates)? {
                     return Ok(outbound);
                 }
-                if let Some(outbound) = self.try_sweep(&candidates)? {
+                if let Some(outbound) = self.try_sweep(candidates)? {
                     return Ok(outbound);
                 }
             }
-            let slice = match deadline {
-                Some(dl) => {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return Err(timed_out("timed out waiting for the server"));
+
+            let now = Instant::now();
+            let mut wait = deadline.map(|dl| dl.saturating_duration_since(now));
+            let mut due_keys = Vec::new();
+            for &key in candidates {
+                if let Some(conn) = self.conn_ref(key)
+                    && let Some(t) = conn.next_timer_wait(now)
+                {
+                    if t.is_zero() {
+                        due_keys.push(key);
                     }
-                    rem.min(MULTI_RECV_SLICE)
+                    wait = Some(wait.map_or(t, |w| w.min(t)));
                 }
-                None => MULTI_RECV_SLICE,
+            }
+
+            if !due_keys.is_empty() {
+                self.service_due_timers(&due_keys, candidates, started)?;
+                if let Some(outbound) = self.try_pop_buffered(candidates)? {
+                    return Ok(outbound);
+                }
+                continue;
+            }
+
+            if wait.is_some_and(|w| w.is_zero()) {
+                return Err(timed_out("timed out waiting for the server"));
+            }
+
+            let mut fd_keys = Vec::with_capacity(candidates.len());
+            let mut polled = false;
+            let poll_res = {
+                let mut fds = Vec::with_capacity(candidates.len());
+                for &key in candidates {
+                    if let Some(fd) = self.conn_ref(key).and_then(Client::poll_fd) {
+                        fd_keys.push(key);
+                        fds.push(fd);
+                    }
+                }
+                if fds.is_empty() {
+                    None
+                } else {
+                    polled = true;
+                    Some(zr_io::system::wait_readable_fds(&fds, wait, &mut ready))
+                }
             };
-            let key = candidates[cursor % candidates.len()];
-            match self.recv_within_on(key, slice) {
-                Ok(outbound) => return Ok(outbound),
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            if polled {
+                self.recv_poll_waits += 1;
+            }
+            match poll_res {
+                Some(Ok(0)) => {
+                    self.recv_poll_timeouts += 1;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(error),
+                None => {
+                    if let Some(outbound) = self.try_sweep(candidates)? {
+                        return Ok(outbound);
+                    }
                     if deadline.is_some_and(|dl| Instant::now() >= dl) {
                         return Err(timed_out("timed out waiting for the server"));
                     }
-                    if let Some(outbound) = self.try_sweep(&candidates)? {
-                        return Ok(outbound);
-                    }
-                    cursor = (cursor + 1) % candidates.len();
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "no active pollable connection",
+                    ));
                 }
-                Err(error) => return Err(error),
+            }
+
+            if !ready.is_empty() {
+                let start = self.recv_cursor % ready.len();
+                for offset in 0..ready.len() {
+                    let idx = ready[(start + offset) % ready.len()];
+                    let key = fd_keys[idx];
+                    let extra = self.extra_for(key);
+                    let res = match self.conn_mut(key) {
+                        Some(conn) => conn.try_recv_nonblocking_with(Some(extra)),
+                        None => continue,
+                    };
+                    match res {
+                        Ok(Some(outbound)) => {
+                            if let Some(pos) = candidates.iter().position(|&c| c == key) {
+                                self.recv_cursor = (pos + 1) % candidates.len();
+                            }
+                            self.observe_outbound(key, &outbound);
+                            return Ok(outbound);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.observe_recv_error(key, &error);
+                            self.cleanup_if_dead(key);
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(timed_out("timed out waiting for the server"));
+            }
+
+            let after_now = Instant::now();
+            let expired: Vec<ConnKey> = candidates
+                .iter()
+                .copied()
+                .filter(|&key| {
+                    self.conn_ref(key)
+                        .and_then(|c| c.next_timer_wait(after_now))
+                        .is_some_and(|w| w.is_zero())
+                })
+                .collect();
+            if !expired.is_empty() {
+                self.service_due_timers(&expired, candidates, started)?;
+                if let Some(outbound) = self.try_pop_buffered(candidates)? {
+                    return Ok(outbound);
+                }
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn service_due_timers(
+        &mut self,
+        due_keys: &[ConnKey],
+        candidates: &[ConnKey],
+        started: Instant,
+    ) -> io::Result<()> {
+        for &key in due_keys {
+            let extra = self.extra_for(key);
+            let res = match self.conn_mut(key) {
+                Some(conn) => conn.service_timers(started, Some(extra)),
+                None => continue,
+            };
+            if let Err(error) = res {
+                if self.any_waiting(candidates) {
+                    return Ok(());
+                }
+                self.observe_recv_error(key, &error);
+                self.cleanup_if_dead(key);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Pops one already-buffered outbound message across `keys` in fair
@@ -1577,8 +1739,9 @@ impl AffineClient {
         for offset in 0..keys.len() {
             let idx = (start + offset) % keys.len();
             let key = keys[idx];
+            let extra = self.extra_for(key);
             let res = match self.conn_mut(key) {
-                Some(conn) => conn.pop_buffered(),
+                Some(conn) => conn.pop_buffered_with(Some(extra)),
                 None => continue,
             };
             match res {
@@ -1685,8 +1848,9 @@ impl AffineClient {
         for offset in 0..keys.len() {
             let idx = (start + offset) % keys.len();
             let key = keys[idx];
+            let extra = self.extra_for(key);
             let res = match self.conn_mut(key) {
-                Some(conn) => conn.try_recv_nonblocking(),
+                Some(conn) => conn.try_recv_nonblocking_with(Some(extra)),
                 None => continue,
             };
             match res {
@@ -1708,13 +1872,14 @@ impl AffineClient {
 
     /// Performs a blocking `recv()` on one connection.
     fn blocking_recv_on(&mut self, key: ConnKey) -> io::Result<Outbound> {
+        let extra = self.extra_for(key);
         let Some(conn) = self.conn_mut(key) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "partition connection is no longer open",
             ));
         };
-        match conn.recv() {
+        match conn.recv_with_extra(Some(extra)) {
             Ok(outbound) => {
                 self.observe_outbound(key, &outbound);
                 Ok(outbound)
@@ -1727,12 +1892,14 @@ impl AffineClient {
         }
     }
 
-    /// Performs a bounded-slice `recv_within(slice)` on one connection.
+    /// Performs a bounded-slice `recv_within_with(slice, extra)` on one connection.
+    #[cfg(not(unix))]
     fn recv_within_on(&mut self, key: ConnKey, slice: Duration) -> io::Result<Outbound> {
+        let extra = self.extra_for(key);
         let Some(conn) = self.conn_mut(key) else {
             return Err(timed_out("partition connection closed"));
         };
-        match conn.recv_within(slice) {
+        match conn.recv_within_with(slice, Some(extra)) {
             Ok(outbound) => {
                 self.observe_outbound(key, &outbound);
                 Ok(outbound)
@@ -1762,6 +1929,7 @@ impl AffineClient {
                 Ok(res)
             }
             ConnKey::Partition(partition) => {
+                let extra = self.extra_for(ConnKey::Partition(partition));
                 let Some(Slot::Attached(conn)) = self.slots.get_mut(&partition) else {
                     let res = self.call_on_ordinary(message)?;
                     self.record_sync_sub_lifecycle(kind, unsub_id, ConnKey::Ordinary, &res.reply);
@@ -1784,7 +1952,7 @@ impl AffineClient {
                     conn.set_next_request(self.next_request);
                 }
                 let attached = conn.attached_partition();
-                match conn.call_promised(message) {
+                match conn.call_promised_with(message, Some(extra)) {
                     Ok(res) => {
                         let next = conn.next_request();
                         let last = conn.last_request();
@@ -1834,7 +2002,7 @@ impl AffineClient {
                                     fresh.set_next_request(self.next_request);
                                 }
                                 let fresh_attached = fresh.attached_partition();
-                                let res = fresh.call_promised(retry);
+                                let res = fresh.call_promised_with(retry, Some(extra));
                                 let next = fresh.next_request();
                                 let last = fresh.last_request();
                                 self.advance_ids(next, last);
@@ -1908,7 +2076,8 @@ impl AffineClient {
         if kind != Kind::Unsubscribe {
             self.ordinary.set_next_request(self.next_request);
         }
-        match self.ordinary.call_outbound(message) {
+        let extra = self.extra_for(ConnKey::Ordinary);
+        match self.ordinary.call_outbound_with(message, Some(extra)) {
             Ok(res) => {
                 self.sync_ordinary_ids();
                 Ok(res)
@@ -1924,7 +2093,7 @@ impl AffineClient {
                     if kind != Kind::Unsubscribe {
                         self.ordinary.set_next_request(self.next_request);
                     }
-                    let res = self.ordinary.call_outbound(retry);
+                    let res = self.ordinary.call_outbound_with(retry, Some(extra));
                     self.sync_ordinary_ids();
                     res
                 } else {
@@ -1952,12 +2121,13 @@ impl AffineClient {
         partition: PartitionId,
         commands: &[BatchCmd<'_>],
     ) -> io::Result<Vec<Outbound>> {
+        let extra = self.extra_for(ConnKey::Partition(partition));
         let Some(Slot::Attached(conn)) = self.slots.get_mut(&partition) else {
             return self.command_batch_ordinary_all(commands);
         };
         conn.set_next_request(self.next_request);
         let attached = conn.attached_partition();
-        match conn.command_batch_outbound(commands) {
+        match conn.command_batch_outbound_with(commands, Some(extra)) {
             Ok(outbounds) => {
                 let next = conn.next_request();
                 let last = conn.last_request();
@@ -1993,7 +2163,7 @@ impl AffineClient {
                     {
                         fresh.set_next_request(self.next_request);
                         let fresh_attached = fresh.attached_partition();
-                        let res = fresh.command_batch_outbound(commands);
+                        let res = fresh.command_batch_outbound_with(commands, Some(extra));
                         let next = fresh.next_request();
                         let last = fresh.last_request();
                         self.advance_ids(next, last);
@@ -2024,8 +2194,12 @@ impl AffineClient {
         commands: &[BatchCmd<'_>],
     ) -> io::Result<Vec<Outbound>> {
         self.ensure_ordinary()?;
+        let extra = self.extra_for(ConnKey::Ordinary);
         self.ordinary.set_next_request(self.next_request);
-        match self.ordinary.command_batch_outbound(commands) {
+        match self
+            .ordinary
+            .command_batch_outbound_with(commands, Some(extra))
+        {
             Ok(outbounds) => {
                 self.sync_ordinary_ids();
                 Ok(outbounds)
@@ -2039,7 +2213,9 @@ impl AffineClient {
                 self.sync_ordinary_ids();
                 self.refresh_ordinary()?;
                 self.ordinary.set_next_request(self.next_request);
-                let res = self.ordinary.command_batch_outbound(commands);
+                let res = self
+                    .ordinary
+                    .command_batch_outbound_with(commands, Some(extra));
                 self.sync_ordinary_ids();
                 res
             }
@@ -2341,10 +2517,11 @@ impl AffineClient {
             return false;
         }
         let has_subs = self.has_subs_on(ConnKey::Partition(partition));
+        let extra = self.extra_for(ConnKey::Partition(partition));
         let need_drop = match self.slots.get_mut(&partition) {
             Some(Slot::Attached(conn)) => {
                 if !has_subs
-                    && ((conn.is_idle_clean() && conn.probe_idle_closed())
+                    && ((conn.is_idle_clean() && conn.probe_idle_closed_with(Some(extra)))
                         || (conn.is_over() && !conn.has_reconnect() && conn.waiting() == 0))
                 {
                     true
@@ -2475,9 +2652,10 @@ impl AffineClient {
     /// Ensures the ordinary connection has not been closed for idleness before
     /// writing a new request.
     fn ensure_ordinary(&mut self) -> io::Result<()> {
+        let extra = self.extra_for(ConnKey::Ordinary);
         if self.ordinary.is_idle_clean()
             && !self.has_subs_on(ConnKey::Ordinary)
-            && self.ordinary.probe_idle_closed()
+            && self.ordinary.probe_idle_closed_with(Some(extra))
         {
             self.refresh_ordinary()?;
         }
@@ -2637,15 +2815,6 @@ impl AffineClient {
         if out.is_empty() { keys.to_vec() } else { out }
     }
 
-    fn preferred_candidate_index(&self, candidates: &[ConnKey]) -> usize {
-        for &key in &self.send_order {
-            if let Some(pos) = candidates.iter().position(|&c| c == key) {
-                return pos;
-            }
-        }
-        self.recv_cursor % candidates.len().max(1)
-    }
-
     fn cleanup_if_dead(&mut self, key: ConnKey) {
         if let ConnKey::Partition(partition) = key
             && self
@@ -2675,17 +2844,15 @@ impl AffineClient {
 /// attached connection (or the ordinary connection when over attached limits).
 ///
 /// What arrives while `send` or `send_batch` waits for room is kept, in
-/// order, for `recv`. As with [`Pipeline`](crate::Pipeline), what is kept has
-/// a limit: once the replies and pushes waiting to be received, across the
-/// connections and what the pipeline kept, reach
-/// [`AffineClient::set_max_queued`] or
-/// [`AffineClient::set_max_queued_bytes`], the send fails with
-/// [`io::ErrorKind::WouldBlock`], sends nothing, and the caller is to
-/// receive first. Unlike a [`Pipeline`](crate::Pipeline)'s single queue,
-/// each connection decodes what it reads into queues of its own, within
-/// that connection's own limits, as a single [`Client`](crate::Client)
-/// does. So the total may pass the limit by what the last read brought in:
-/// the pipeline keeps at most the limit, and each connection holds its own.
+/// order, for `recv`. As with [`Pipeline`](crate::Pipeline), what is kept
+/// shares a strict combined budget with the ordinary connection and all
+/// attached partition connections: once the total replies and pushes waiting
+/// to be received reach [`AffineClient::set_max_queued`] or
+/// [`AffineClient::set_max_queued_bytes`], decoding stops (leaving unread
+/// bytes buffered safely on the sockets) and `send` fails with
+/// [`io::ErrorKind::WouldBlock`] until the caller receives. When the global
+/// queue is empty, at least one item is always decoded so a single oversized
+/// frame never deadlocks.
 #[derive(Debug)]
 pub struct AffinePipeline<'a> {
     client: &'a mut AffineClient,
@@ -2773,12 +2940,11 @@ impl AffinePipeline<'_> {
     }
 
     /// Waits until `n` more requests fit under the limit, keeping what
-    /// arrives meanwhile for `recv`. What is kept stays within the limits
-    /// on replies and pushes waiting to be received: once what waits, here
-    /// and in the connections, reaches them, it fails with
-    /// [`io::ErrorKind::WouldBlock`], and nothing already read is lost. A
-    /// read before that point may decode more than the room left into its
-    /// connection's queues, within that connection's own limits.
+    /// arrives meanwhile for `recv`. The combined count and bytes across
+    /// `stashed`, the ordinary connection, and all attached connections are
+    /// enforced strictly on every read and decode; once full, `make_room` fails
+    /// with [`io::ErrorKind::WouldBlock`] with unread bytes left safely on
+    /// their sockets.
     fn make_room(&mut self, n: usize) -> io::Result<()> {
         let most = self.max.saturating_sub(n);
         while self.in_flight > most {
@@ -3116,5 +3282,174 @@ mod tests {
         let (chunks, overflow) = split_batch_indices(&messages, &indices, b"", &limits, false, 4);
         assert_eq!(overflow, [3]);
         assert_eq!(chunks, [vec![0, 1], vec![2]]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_recv_with_two_attached_subscriptions_uses_one_poll_wait_and_wakes_immediately() {
+        use std::io::Read as _;
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use zr_wire::frame::{self, ClientFrame, Direction, FrameDecoder, ServerHello};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let push_conn: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+        let push_conn_srv = Arc::clone(&push_conn);
+        let sub_req_p1: Arc<Mutex<Option<RequestId>>> = Arc::new(Mutex::new(None));
+        let sub_req_p1_srv = Arc::clone(&sub_req_p1);
+
+        let srv = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let push_conn = Arc::clone(&push_conn_srv);
+                let sub_req_p1 = Arc::clone(&sub_req_p1_srv);
+                handlers.push(thread::spawn(move || {
+                    let mut preface = [0u8; zr_wire::PREFACE.len()];
+                    if stream.read_exact(&mut preface).is_err() {
+                        return;
+                    }
+                    let mut dec = FrameDecoder::new(Direction::ToServer, FrameLimits::default());
+                    let mut buf = [0u8; 4096];
+                    let mut pending = Vec::new();
+                    let mut attached: Option<PartitionId> = None;
+                    loop {
+                        let n = match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        pending.extend_from_slice(&buf[..n]);
+                        let mut input = pending.as_slice();
+                        while let Ok(Some(raw)) = dec.decode(&mut input) {
+                            match ClientFrame::parse(raw).unwrap() {
+                                ClientFrame::Ping(_) => {
+                                    let mut hello = ServerHello::new();
+                                    hello.capabilities =
+                                        zr_wire::frame::CAPABILITIES | zr_wire::frame::CAP_AFFINE;
+                                    hello.partitions = Some(2);
+                                    let mut out = Vec::new();
+                                    frame::put_server_hello(&mut out, &hello).unwrap();
+                                    stream.write_all(&out).unwrap();
+                                }
+                                ClientFrame::Attach { partition: p } => {
+                                    attached = Some(p);
+                                    let mut out = Vec::new();
+                                    frame::put_attached(
+                                        &mut out,
+                                        &zr_wire::frame::Attached::ok(p, FrameLimits::default()),
+                                    )
+                                    .unwrap();
+                                    stream.write_all(&out).unwrap();
+                                }
+                                ClientFrame::Message(msg) if msg.kind == Kind::Subscribe => {
+                                    let p = attached.unwrap_or(0);
+                                    let mut out = Vec::new();
+                                    frame::put_outbound(
+                                        &mut out,
+                                        &Outbound::new(
+                                            msg.request,
+                                            Reply::Subscribed {
+                                                mark: Mark::whole(Position {
+                                                    partition: p,
+                                                    lsn: Lsn(1),
+                                                }),
+                                            },
+                                        ),
+                                        usize::MAX,
+                                    )
+                                    .unwrap();
+                                    stream.write_all(&out).unwrap();
+                                    if p == 1 {
+                                        *sub_req_p1.lock().unwrap() = Some(msg.request);
+                                        *push_conn.lock().unwrap() =
+                                            Some(stream.try_clone().unwrap());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let consumed = pending.len() - input.len();
+                        pending.drain(..consumed);
+                    }
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let mut affine = AffineClient::connect(addr).unwrap();
+        affine.set_keepalive(None).unwrap();
+        assert_eq!(affine.warm().unwrap(), 2);
+        let p = affine.partitioner().unwrap();
+        let k0 = (0..10_000u32)
+            .map(|i| format!("k-{i}"))
+            .find(|k| p.partition_of(k.as_bytes()) == 0)
+            .unwrap();
+        let k1 = (0..10_000u32)
+            .map(|i| format!("k-{i}"))
+            .find(|k| p.partition_of(k.as_bytes()) == 1)
+            .unwrap();
+        let (_s0, _) = affine.subscribe(k0).unwrap();
+        let (s1, _) = affine.subscribe(k1).unwrap();
+        affine
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+
+        affine.recv_poll_waits = 0;
+        let started = Instant::now();
+        let err = affine.recv().unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed >= Duration::from_millis(120), "elapsed {elapsed:?}");
+        assert_eq!(
+            affine.recv_poll_waits, 1,
+            "idle recv should block in 1 poll wait, got {}",
+            affine.recv_poll_waits
+        );
+
+        let mut writer = push_conn.lock().unwrap().take().unwrap();
+        let req_id = sub_req_p1.lock().unwrap().unwrap();
+        assert_eq!(req_id, s1);
+        let pusher = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            let mut out = Vec::new();
+            frame::put_outbound(
+                &mut out,
+                &Outbound::new(
+                    req_id,
+                    Reply::Push {
+                        topic: Bytes::from_static(b"t"),
+                        place: zr_core::Place::whole(Position {
+                            partition: 1,
+                            lsn: Lsn(2),
+                        }),
+                        body: Bytes::from_static(b"wake"),
+                    },
+                ),
+                usize::MAX,
+            )
+            .unwrap();
+            writer.write_all(&out).unwrap();
+            writer.flush().unwrap();
+        });
+
+        affine.recv_poll_waits = 0;
+        let wake_start = Instant::now();
+        let got = affine.recv().unwrap();
+        let wake_elapsed = wake_start.elapsed();
+        pusher.join().unwrap();
+        assert_eq!(got.request, s1);
+        assert_eq!(affine.recv_poll_waits, 1);
+        assert!(
+            wake_elapsed < Duration::from_millis(120),
+            "push wake took {wake_elapsed:?}"
+        );
+
+        drop(affine);
+        drop(srv);
     }
 }

@@ -14,7 +14,7 @@ use bytes::Bytes;
 use zero_rs_server::{Protocol, Server};
 use zr_auth::token::TokenId;
 use zr_auth::{Acl, Claims, Keys, Kinds, Names, TokenAuth, Who, issue};
-use zr_client::{Client, ClientError, ClientEvent as NativeClientEvent};
+use zr_client::{Client, ClientError, ClientEvent as NativeClientEvent, Incarnation};
 use zr_core::{Lsn, Position, Promise, RefusalCode, RoutingSeed, Timestamp};
 use zr_gateway::{Checks, Kind, Message, Outbound, Reply, RequestId, Slot};
 use zr_io::{Dir, DirLock, Faults, File, IoBuf, Pending, SimClock, SimDisk};
@@ -965,7 +965,7 @@ fn promise_requests_and_automatic_loss_detection_work_behind_acl_and_refuse_when
             other => panic!("expected Accepted, got {other:?}"),
         };
         let wd_err = c
-            .wait_durable(0, pos.lsn)
+            .wait_durable(Incarnation(0), pos.lsn)
             .expect_err("wait_durable without rule must be refused");
         match wd_err
             .get_ref()
@@ -1101,9 +1101,11 @@ fn promise_requests_and_automatic_loss_detection_work_behind_acl_and_refuse_when
     );
 
     // Both `wait_durable` and `boundaries` succeed behind `Kinds::ALL`!
-    client.wait_durable(0, durable_before_cut).unwrap();
     client
-        .wait_durable_on("alice", 0, 0, durable_before_cut)
+        .wait_durable(Incarnation(0), durable_before_cut)
+        .unwrap();
+    client
+        .wait_durable_on("alice", 0, Incarnation(0), durable_before_cut)
         .unwrap();
     assert_eq!(client.boundaries(None).unwrap(), Vec::new());
     assert_eq!(client.boundaries_on("alice", 0, None).unwrap(), Vec::new());

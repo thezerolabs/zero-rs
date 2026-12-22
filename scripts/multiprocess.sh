@@ -37,7 +37,7 @@ cp "$root/crates/zero-rs/tests/fixtures/0.3.1/node_v0_3.rs" \
 (
   cd "$root"
   cargo build --release --locked --offline -p zero-rs-bench --bin zr-ledger
-  cargo build --release --locked --offline -p zero-rs-client --bin zr-ctl
+  cargo build --release --locked --offline -p zero-rs-client --features dir,archive --bin zr-ctl
   ZR_LEDGER_BIN="$target_dir/release/zr-ledger" \
   ZR_CTL_BIN="$target_dir/release/zr-ctl" \
   ZR_V031_NODE_BIN="$v031_target/release/examples/group_node" \

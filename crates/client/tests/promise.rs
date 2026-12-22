@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_client::{
-    Client, ClientConfig, ClientError, ClientEvent, Kind, Lsn, Mark, Message, Outbound,
-    OutboundExt, Place, Position, Promise, Promised, Refusal, RefusalCode, Reply,
+    Client, ClientConfig, ClientError, ClientEvent, Incarnation, Kind, Lsn, Mark, Message,
+    Outbound, OutboundExt, Place, Position, Promise, Promised, Refusal, RefusalCode, Reply,
 };
 use zr_gateway::codec::{decode_message_promised, encode_promised};
 use zr_wire::PREFACE;
@@ -453,7 +453,7 @@ fn the_client_forgets_a_replicated_answer_once_the_durable_point_passes_it() {
         .unwrap();
     assert_eq!(client.kept_answers(), 50);
 
-    client.wait_durable(0, Lsn(190)).unwrap();
+    client.wait_durable(Incarnation(0), Lsn(190)).unwrap();
     assert_eq!(client.kept_answers(), 10);
 
     client
@@ -785,7 +785,7 @@ fn send_with_call_with_wait_durable_boundaries_and_refusal_errors() {
         .unwrap();
     assert_eq!(sub_reply.incarnation(), Some(2));
 
-    let err = client.wait_durable(0, Lsn(7)).unwrap_err();
+    let err = client.wait_durable(Incarnation(0), Lsn(7)).unwrap_err();
     let ce = err
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<ClientError>())
@@ -806,7 +806,7 @@ fn send_with_call_with_wait_durable_boundaries_and_refusal_errors() {
     );
     assert_eq!(client.boundaries(Some(0)).unwrap(), vec![(1, Lsn(8))]);
 
-    let err = client.wait_durable(5, Lsn(1)).unwrap_err();
+    let err = client.wait_durable(Incarnation(5), Lsn(1)).unwrap_err();
     let ce = err
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<ClientError>())
@@ -1037,7 +1037,7 @@ fn not_caught_up_returns_immediately_when_hint_exceeds_read_timeout() {
         .set_read_timeout(Some(Duration::from_millis(60)))
         .unwrap();
     let started = Instant::now();
-    let err = client.wait_durable(2, Lsn(1)).unwrap_err();
+    let err = client.wait_durable(Incarnation(2), Lsn(1)).unwrap_err();
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_millis(500),
@@ -1129,7 +1129,7 @@ fn public_request_methods_report_documented_refusal_shapes_and_error_kinds() {
         assert_eq!(r.retry_after_ms, 125);
     }
 
-    let lost_err = client.wait_durable(0, Lsn(5)).unwrap_err();
+    let lost_err = client.wait_durable(Incarnation(0), Lsn(5)).unwrap_err();
     assert_eq!(lost_err.kind(), io::ErrorKind::Other);
     let lost_ce = lost_err
         .get_ref()
@@ -1144,7 +1144,7 @@ fn public_request_methods_report_documented_refusal_shapes_and_error_kinds() {
     );
     assert!(!lost_ce.is_fatal());
 
-    let ncu_err = client.wait_durable(9, Lsn(1)).unwrap_err();
+    let ncu_err = client.wait_durable(Incarnation(9), Lsn(1)).unwrap_err();
     assert_eq!(ncu_err.kind(), io::ErrorKind::Other);
     let ncu_ce = ncu_err
         .get_ref()
@@ -1159,7 +1159,9 @@ fn public_request_methods_report_documented_refusal_shapes_and_error_kinds() {
     );
     assert!(!ncu_ce.is_fatal());
 
-    let wd_err = client.wait_durable_on("k", 0, 2, Lsn(5)).unwrap_err();
+    let wd_err = client
+        .wait_durable_on("k", 0, Incarnation(2), Lsn(5))
+        .unwrap_err();
     assert_eq!(wd_err.kind(), io::ErrorKind::Other);
     let wd_ce = wd_err
         .get_ref()
@@ -1197,7 +1199,9 @@ fn public_request_methods_report_documented_refusal_shapes_and_error_kinds() {
     assert_eq!(ar.code, RefusalCode::Overloaded);
     assert_eq!(ar.retry_after_ms, 125);
 
-    let awd_err = affine.wait_durable_on("k", 0, 2, Lsn(5)).unwrap_err();
+    let awd_err = affine
+        .wait_durable_on("k", 0, Incarnation(2), Lsn(5))
+        .unwrap_err();
     assert_eq!(awd_err.kind(), io::ErrorKind::Other);
     match awd_err
         .get_ref()

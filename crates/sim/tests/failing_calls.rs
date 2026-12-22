@@ -334,3 +334,45 @@ fn a_full_disk_loses_nothing_and_the_engine_goes_on_once_there_is_room() {
         "only {looked_up} acknowledged commands were looked up"
     );
 }
+
+#[test]
+fn swallowing_failed_dir_sync_breaks_durability_while_propagating_passes() {
+    let run_seed = |seed: u64, swallow: bool| -> Result<(), String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut world = world(SimConfig {
+                seed,
+                segment_size: 4096,
+                ..SimConfig::default()
+            });
+            world.disk().set_swallow_failed_dir_sync(swallow);
+            let mut rng = Rng::new(seed ^ 0xd1);
+            let mut load = Load::new(Mix::plain());
+            for round in 0..5 {
+                world.disk().fail_next_dir_syncs_in(LOG_DIR, 1 + round % 2);
+                work(&mut world, &mut load, &mut rng, 40);
+                world.disk().fail_next_dir_syncs_in(LOG_DIR, 0);
+                recovered(&mut world, &mut load, true);
+            }
+            let _ = load.acknowledged_are_in_the_log(&mut world);
+        }))
+        .map_err(|_| format!("seed {seed} failed (swallow={swallow})"))
+    };
+
+    let seed_set = seeds(12_300, 60);
+    let swallowed_failures = each(seed_set.clone(), |seed| run_seed(seed, true).is_err())
+        .into_iter()
+        .filter(|&failed| failed)
+        .count();
+    let normal_failures = each(seed_set, |seed| run_seed(seed, false).is_err())
+        .into_iter()
+        .filter(|&failed| failed)
+        .count();
+    assert!(
+        swallowed_failures >= 1,
+        "expected swallowing failed dir syncs to violate durability on >= 1 seed"
+    );
+    assert_eq!(
+        normal_failures, 0,
+        "expected propagating failed dir syncs to pass every seed"
+    );
+}

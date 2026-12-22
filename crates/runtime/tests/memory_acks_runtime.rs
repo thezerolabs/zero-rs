@@ -19,7 +19,9 @@ use zero_rs_runtime::{
 };
 use zr_cluster::Versions;
 use zr_core::record::RecordWriter;
-use zr_core::{Lsn, Nanos, Position, RefusalCode, RoutingSeed, SnapshotStore, Timestamp};
+use zr_core::{
+    Incarnation, Lsn, Nanos, Position, RefusalCode, RoutingSeed, SnapshotStore, Timestamp,
+};
 use zr_engine::Core;
 use zr_io::{Clock, Dir, DirLock, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_store::FileSnapshotStore;
@@ -714,7 +716,7 @@ fn run_quorum_integration(quorum: MemoryQuorum, expected_q: u8, cluster_id: u64)
         other => panic!("expected Answer behind durable query, got {other:?}"),
     }
     let wait_pending = match handle
-        .wait_durable(0, 0, pos_mem.lsn)
+        .wait_durable(0, Incarnation(0), pos_mem.lsn)
         .wait_timeout(Duration::from_millis(30))
     {
         Err(pending) => pending,

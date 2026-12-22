@@ -7,8 +7,8 @@ use bytes::Bytes;
 #[cfg(feature = "latency-breakdown")]
 use zr_core::Nanos;
 use zr_core::{
-    App, BlobRef, CodecError, IdemDomain, IdemKey, PartitionId, PartitionRule, Promise, Refusal,
-    RefusalCode,
+    App, BlobRef, CodecError, IdemDomain, IdemKey, Incarnation, PartitionId, PartitionRule,
+    Promise, Refusal, RefusalCode,
 };
 use zr_gateway::message::Promised;
 use zr_gateway::{Backend, Kind, Message, Outbound, Reply, RequestId, codec};
@@ -372,8 +372,15 @@ impl<A: App> Backend for EdgeBackend<A> {
                 })?;
                 #[cfg(feature = "latency-breakdown")]
                 arm_stamps(port, conn, request, current_read_at);
-                port.wait_durable(conn, request, tenant, pos.partition, incarnation, pos.lsn)
-                    .map(|()| is_resident.then_some(pos.partition))
+                port.wait_durable(
+                    conn,
+                    request,
+                    tenant,
+                    pos.partition,
+                    Incarnation(incarnation),
+                    pos.lsn,
+                )
+                .map(|()| is_resident.then_some(pos.partition))
             }
             Kind::Boundaries => {
                 let pos = after

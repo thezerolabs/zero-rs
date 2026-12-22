@@ -7,10 +7,10 @@
 #   readme  scripts/readme-check.py: README.md names the workspace's release, and its links work
 #           on crates.io, which shows it as the zero-rs crate's README
 #   api     docs/API.md covers every published public item and CHANGELOG.md lists every break
-#   clippy  no lint, in any target, with every feature, and for zero-rs-runtime and zero-rs-server
-#           with their default features too
-#   test    the tests of the whole workspace, with every feature, then those of zero-rs-runtime and
-#           zero-rs-server with their default features
+#   clippy  no lint, in any target, with every feature, and for zero-rs-store, zero-rs-client,
+#           zero-rs-runtime and zero-rs-server with their default features too
+#   test    the tests of the whole workspace, with every feature, then those of zero-rs-store,
+#           zero-rs-client, zero-rs-runtime and zero-rs-server with their default features
 #   doc     the documentation builds with no warning
 #   fuzz    scripts/fuzz.sh check: the fuzz workspace's lints and tests, and every seed run once
 #   msrv    the tests of the whole workspace, with every feature, under the toolchain that is the
@@ -142,7 +142,7 @@ step_clippy() {
   cargo clippy --workspace --all-targets --all-features -- -D warnings &&
     # The crates with code under cfg(not(feature = ...)) are linted as built by default too, so
     # the request path an application gets without features is linted (issue #191).
-    cargo clippy -p zero-rs-store -p zero-rs-runtime -p zero-rs-server --all-targets -- -D warnings
+    cargo clippy -p zero-rs-store -p zero-rs-client -p zero-rs-runtime -p zero-rs-server --all-targets -- -D warnings
 }
 
 # run_tests [env-args...]: runs the workspace test suite using cargo-nextest when installed
@@ -165,11 +165,11 @@ step_test() {
   # The default build of the crates with code under cfg(not(feature = ...)) is tested too: it is
   # the request path an application gets without features (issue #191).
   if [ "${GATE_USE_CARGO_TEST:-0}" != 1 ] && command -v cargo-nextest > /dev/null 2>&1; then
-    limited cargo nextest run -p zero-rs-store -p zero-rs-runtime -p zero-rs-server --no-fail-fast --color=never \
+    limited cargo nextest run -p zero-rs-store -p zero-rs-client -p zero-rs-runtime -p zero-rs-server --no-fail-fast --color=never \
       --status-level=fail --final-status-level=slow --success-output=final || _st_rc=$?
-    limited cargo test -p zero-rs-store --doc --no-fail-fast || _st_rc=$?
+    limited cargo test -p zero-rs-store -p zero-rs-client --doc --no-fail-fast || _st_rc=$?
   else
-    limited cargo test -p zero-rs-store -p zero-rs-runtime -p zero-rs-server --no-fail-fast || _st_rc=$?
+    limited cargo test -p zero-rs-store -p zero-rs-client -p zero-rs-runtime -p zero-rs-server --no-fail-fast || _st_rc=$?
   fi
   return "$_st_rc"
 }

@@ -691,8 +691,41 @@ impl AdminToken {
 
     /// The token held in the file at `path`, with the line break that ends
     /// it, if one does, taken off.
+    ///
+    /// On Unix, the file is opened once without following a final-component
+    /// symbolic link and must be a regular file with no group or other
+    /// permission bits (`mode & 0o077 == 0`).
     pub fn from_file(path: impl AsRef<Path>) -> Result<AdminToken, ServerError> {
         let path = path.as_ref();
+        #[cfg(unix)]
+        let mut token = {
+            use std::io::Read as _;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mut file = zr_io::StdDir::open_readonly_nofollow(path)
+                .map_err(|e| ServerError::io(format!("could not read {}", path.display()), e))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| ServerError::io(format!("could not read {}", path.display()), e))?;
+            if !meta.is_file() {
+                return Err(ServerError::Config(format!(
+                    "admin token file {} is not a regular file",
+                    path.display()
+                )));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(ServerError::Config(format!(
+                    "admin token file {} has mode {mode:04o}; group and other permissions must be cleared (0600 or 0400)",
+                    path.display()
+                )));
+            }
+            let mut token = Vec::new();
+            file.read_to_end(&mut token)
+                .map_err(|e| ServerError::io(format!("could not read {}", path.display()), e))?;
+            token
+        };
+        #[cfg(not(unix))]
         let mut token = std::fs::read(path)
             .map_err(|e| ServerError::io(format!("could not read {}", path.display()), e))?;
         while token
@@ -2696,5 +2729,40 @@ mod tests {
 
         config.max_attached = 1;
         config.check_limits().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_token_from_file_rejects_group_or_other_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("zr-admin-token-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+        let raw = "admin-token-mode-test-0123456789\n";
+        std::fs::write(&path, raw).unwrap();
+
+        for bad in [0o644u32, 0o640u32] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bad)).unwrap();
+            let err = AdminToken::from_file(&path).unwrap_err().to_string();
+            let octal = format!("{bad:04o}");
+            assert!(
+                err.contains(&octal),
+                "error for mode {octal} should name the mode, got: {err}"
+            );
+            assert!(
+                err.contains(&path.display().to_string()),
+                "error for mode {octal} should name the path, got: {err}"
+            );
+        }
+
+        for good in [0o600u32, 0o400u32] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(good)).unwrap();
+            let token = AdminToken::from_file(&path).unwrap();
+            assert!(token.matches(raw.trim_end().as_bytes()));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

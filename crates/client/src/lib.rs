@@ -39,6 +39,18 @@
 //! with the process-wide crypto provider when the application has installed
 //! one and `aws-lc-rs`'s otherwise.
 //!
+//! # Cargo features
+//!
+//! - `tls` (default): enables TLS connections (`Client::connect_tls`,
+//!   `AffineClient::connect_tls`, `GroupClient::with_tls`, and `zr-ctl --tls`)
+//!   backed by `rustls`.
+//! - `dir` (optional, off by default): enables offline data-directory
+//!   subcommands in `zr-ctl` (`verify`, `backup`, `restore`, and
+//!   `drop-prepared-above-gap`).
+//! - `archive` (optional, off by default): enables WORM archive subcommands in
+//!   `zr-ctl` (`archive verify`, `archive head`, `archive compare`, and
+//!   `archive restore`).
+//!
 //! # One request at a time
 //!
 //! [`Client::call`] sends one message and waits for its final reply. The
@@ -244,18 +256,23 @@ mod stream;
 #[cfg(feature = "tls")]
 mod tls;
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::hash::BuildHasher as _;
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::ops::ControlFlow;
+#[cfg(unix)]
+use std::os::fd::BorrowedFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 #[cfg(unix)]
@@ -287,8 +304,9 @@ pub use tls::TlsSessionCache;
 
 pub use zr_core::placement::MAX_HOPS;
 pub use zr_core::{
-    BlobRef, Fact, Follow, IdemKey, Lsn, Mark, Next, PartitionId, PartitionRule, Partitioner,
-    Place, PlacementKeyError, Position, Promise, Refusal, RefusalCode, RefusalRoute, Run, RunKind,
+    BlobRef, Fact, Follow, IdemKey, Incarnation, Lsn, Mark, Next, PartitionId, PartitionRule,
+    Partitioner, Place, PlacementKeyError, Position, Promise, Refusal, RefusalCode, RefusalRoute,
+    Run, RunKind,
 };
 pub use zr_gateway::message::Promised;
 pub use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
@@ -355,6 +373,56 @@ const FIRST_REDIAL_PAUSE: Duration = Duration::from_millis(20);
 
 /// The longest pause between attempts to connect again.
 const MAX_REDIAL_PAUSE: Duration = Duration::from_secs(1);
+
+/// Monotonic counter mixed into each client's backoff RNG seed so simultaneous
+/// clients started in the same instant never pick identical jitter sequences.
+static CLIENT_BACKOFF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Per-client SplitMix64 generator used to apply full jitter `[0, pause]` to
+/// reconnect backoff delays.
+#[derive(Clone, Debug)]
+struct BackoffRng {
+    state: u64,
+}
+
+impl BackoffRng {
+    fn from_os() -> BackoffRng {
+        let seq = CLIENT_BACKOFF_SEQ.fetch_add(1, Ordering::Relaxed);
+        // `RandomState::new()` draws OS entropy in std on Unix, matching
+        // `group.rs`. Mixing in `seq` and `SystemTime` guarantees distinct
+        // seeds even across concurrent client creation.
+        let os_a = RandomState::new().hash_one(seq);
+        let os_b = RandomState::new().hash_one(SystemTime::now());
+        let seed = mix64(os_a ^ os_b.rotate_left(17) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        BackoffRng { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        mix64(self.state)
+    }
+
+    /// Returns a uniformly jittered duration in `[0, cap]` (full jitter).
+    fn jitter(&mut self, cap: Duration) -> Duration {
+        let nanos = cap.as_nanos();
+        if nanos == 0 {
+            return Duration::ZERO;
+        }
+        let span = u64::try_from(nanos).unwrap_or(u64::MAX);
+        let pick = if span == u64::MAX {
+            self.next_u64()
+        } else {
+            self.next_u64() % (span + 1)
+        };
+        Duration::from_nanos(pick)
+    }
+}
+
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 
 /// The size of the read buffer when nothing is being read ahead.
 const READ_BUF: usize = 64 * 1024;
@@ -480,6 +548,22 @@ impl ClientStream {
                 io::ErrorKind::AddrNotAvailable,
                 "shared-memory connection has no IP peer address",
             )),
+        }
+    }
+
+    #[cfg(unix)]
+    fn poll_fd(&self) -> Option<BorrowedFd<'_>> {
+        match self {
+            ClientStream::Tcp(stream) => stream.poll_fd(),
+            ClientStream::Shm(_) => None,
+        }
+    }
+
+    fn has_buffered_plaintext(&self) -> bool {
+        match self {
+            ClientStream::Tcp(stream) => stream.has_buffered_plaintext(),
+            #[cfg(unix)]
+            ClientStream::Shm(shm) => shm.rx_pos < shm.rx_buf.len(),
         }
     }
 }
@@ -839,6 +923,13 @@ struct Again {
     why: Arc<str>,
     /// What is still to be sent again on a new connection, in order.
     backlog: VecDeque<RequestId>,
+    /// Per-client RNG for full-jitter reconnect backoff.
+    rng: BackoffRng,
+    /// Current exponential backoff ceiling, reset after a successful adopt.
+    pause: Duration,
+    /// Whether to wait a jittered `[0, FIRST_REDIAL_PAUSE]` delay before the
+    /// first redial attempt following a `GOAWAY`.
+    initial_delay_pending: bool,
 }
 
 impl Again {
@@ -853,6 +944,9 @@ impl Again {
             since: None,
             why: Arc::from(""),
             backlog: VecDeque::new(),
+            rng: BackoffRng::from_os(),
+            pause: FIRST_REDIAL_PAUSE,
+            initial_delay_pending: false,
         }
     }
 
@@ -1945,6 +2039,12 @@ impl Client {
     /// something has been sent within the keepalive interval, while
     /// keepalive is off, or once this side of the connection has been ended.
     pub fn keep_alive(&mut self) -> io::Result<bool> {
+        self.keep_alive_with(None)
+    }
+
+    /// Like [`Client::keep_alive`], enforcing a shared decode queue budget
+    /// when `extra` carries `(items, bytes)` already queued elsewhere.
+    pub(crate) fn keep_alive_with(&mut self, extra: Option<(usize, usize)>) -> io::Result<bool> {
         if let Some(failure) = &self.failed {
             return Err(failure.to_error());
         }
@@ -1957,7 +2057,7 @@ impl Client {
                     continue;
                 }
             }
-            match self.look_after() {
+            match self.look_after_with(extra) {
                 Ok(pinged) => return Ok(pinged),
                 Err(error) => self.recover(error)?,
             }
@@ -1966,10 +2066,10 @@ impl Client {
 
     /// What [`keep_alive`](Client::keep_alive) does on a connection that
     /// is up. Returns whether a ping went out.
-    fn look_after(&mut self) -> io::Result<bool> {
+    fn look_after_with(&mut self, extra: Option<(usize, usize)>) -> io::Result<bool> {
         let overdue = self.pong_overdue();
         let room = self.read_ahead()?;
-        self.take_arrived()?;
+        self.take_arrived_with(extra)?;
         if self.rpos == self.rlen
             && self.codec.pending() == 0
             && let Some(error) = self.read_ended()
@@ -2158,8 +2258,17 @@ impl Client {
     /// [`ClientError::OutcomeUnknown`] with the request's id. The client
     /// goes on.
     pub fn recv(&mut self) -> io::Result<Outbound> {
-        let outbound = self.take_next()?;
-        self.delivered(outbound)
+        self.recv_with_extra(None)
+    }
+
+    /// Like [`Client::recv`], enforcing a shared decode queue budget when
+    /// `extra` carries `(items, bytes)` already queued elsewhere.
+    pub(crate) fn recv_with_extra(
+        &mut self,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<Outbound> {
+        let outbound = self.take_next_inner(true, extra)?;
+        self.delivered_with(outbound, extra)
     }
 
     /// Attempts to return the next already-arrived or non-blockingly readable
@@ -2168,21 +2277,25 @@ impl Client {
     /// Returns `Ok(None)` when no complete message is immediately available.
     /// Queued requests are not flushed by this call.
     pub fn try_recv(&mut self) -> io::Result<Option<Outbound>> {
-        self.try_recv_nonblocking()
+        self.try_recv_nonblocking_with(None)
     }
 
     /// The next reply or push, as [`recv`](Client::recv) returns it but
     /// with the client's own word for a request it may not send again left
     /// as it is.
     fn take_next(&mut self) -> io::Result<Outbound> {
-        self.take_next_inner(true)
+        self.take_next_inner(true, None)
     }
 
-    fn take_next_inner(&mut self, allow_redial: bool) -> io::Result<Outbound> {
+    fn take_next_inner(
+        &mut self,
+        allow_redial: bool,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<Outbound> {
         if let Some(outbound) = self.inbox.pop() {
             return Ok(outbound);
         }
-        let received = self.wait_inner(Instant::now(), allow_redial, |event| match event {
+        let received = self.wait_inner(Instant::now(), allow_redial, extra, |event| match event {
             WireEvent::Outbound(outbound) => ControlFlow::Break(outbound),
             other => ControlFlow::Continue(other),
         });
@@ -2230,9 +2343,15 @@ impl Client {
         self.call_outbound(message).map(|outbound| outbound.reply)
     }
 
-    /// Sends one message and waits for its reply and promise metadata.
-    pub(crate) fn call_promised(&mut self, message: Message) -> io::Result<PromisedReply> {
-        self.call_outbound(message).map(PromisedReply::from)
+    /// Sends one message and waits for its reply and promise metadata,
+    /// enforcing a shared decode queue budget when `extra` is `Some`.
+    pub(crate) fn call_promised_with(
+        &mut self,
+        message: Message,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<PromisedReply> {
+        self.call_outbound_with(message, extra)
+            .map(PromisedReply::from)
     }
 
     /// Whether the connection has been quiet long enough that an idle close
@@ -2300,23 +2419,33 @@ impl Client {
 
     /// Waits until `lsn` in `incarnation` is durable on partition 0. For other
     /// partitions on a multi-partition server, use [`Client::wait_durable_on`].
-    pub fn wait_durable(&mut self, incarnation: u32, lsn: Lsn) -> io::Result<()> {
+    pub fn wait_durable(&mut self, incarnation: Incarnation, lsn: Lsn) -> io::Result<()> {
         self.wait_durable_on(Bytes::new(), 0, incarnation, lsn)
             .map(|_| ())
     }
 
     /// Waits until `lsn` in `incarnation` is durable on `partition`, carrying
     /// `key` for gateway partition routing checks.
+    ///
+    /// Swapping `partition` and `incarnation` fails to compile:
+    ///
+    /// ```compile_fail,E0308
+    /// use zero_rs_client::{Client, Incarnation, Lsn, PartitionId};
+    ///
+    /// fn swapped(client: &mut Client, partition: PartitionId, incarnation: Incarnation, lsn: Lsn) {
+    ///     let _ = client.wait_durable_on("k", incarnation, partition, lsn);
+    /// }
+    /// ```
     pub fn wait_durable_on(
         &mut self,
         key: impl Into<Bytes>,
         partition: PartitionId,
-        incarnation: u32,
+        incarnation: Incarnation,
         lsn: Lsn,
     ) -> io::Result<Position> {
         let mut msg = Message::new(Kind::WaitDurable, 0).with_after(Position { partition, lsn });
         msg.key = key.into();
-        msg.after_incarnation = Some(incarnation);
+        msg.after_incarnation = Some(incarnation.get());
         let outbound = self.call_outbound(msg)?;
         match outbound.reply {
             Reply::Durable { position, .. } => Ok(position),
@@ -2370,7 +2499,17 @@ impl Client {
     /// Sends one message and waits for its matching outbound reply, retrying
     /// `NotCaughtUp` after the server's hint and turning `PositionLost` (and
     /// exhausted `NotCaughtUp`) into [`ClientError`] values inside `io::Error`.
-    pub(crate) fn call_outbound(&mut self, mut message: Message) -> io::Result<Outbound> {
+    pub(crate) fn call_outbound(&mut self, message: Message) -> io::Result<Outbound> {
+        self.call_outbound_with(message, None)
+    }
+
+    /// Like [`Client::call_outbound`], enforcing a shared decode queue budget
+    /// when `extra` carries `(items, bytes)` already queued elsewhere.
+    pub(crate) fn call_outbound_with(
+        &mut self,
+        mut message: Message,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<Outbound> {
         let started = Instant::now();
         let first = message.kind == Kind::Subscribe;
         let retryable = self.supports_promises()
@@ -2378,10 +2517,10 @@ impl Client {
             && (message.after_incarnation.is_some() || message.kind == Kind::WaitDurable);
         let mut attempts = 0usize;
         loop {
-            self.room_to_wait()?;
+            self.room_to_wait_with(extra)?;
             let saved = retryable.then(|| message.clone());
             let request = self.send(message)?;
-            let outbound = self.outbound_to_from(started, request, first)?;
+            let outbound = self.outbound_to_from_with(started, request, first, extra)?;
             match &outbound.reply {
                 Reply::Refused(r) if r.code == RefusalCode::PositionLost => {
                     if let (Some(incarnation), Some(boundary)) = (r.incarnation, r.boundary) {
@@ -2469,15 +2608,16 @@ impl Client {
     /// through `recv` when they arrive. The commands are sent as
     /// [`send_batch`](Client::send_batch) sends them.
     pub fn command_batch(&mut self, commands: &[BatchCmd<'_>]) -> io::Result<Vec<Reply>> {
-        self.command_batch_outbound(commands)
+        self.command_batch_outbound_with(commands, None)
             .map(|v| v.into_iter().map(|o| o.reply).collect())
     }
 
-    pub(crate) fn command_batch_outbound(
+    pub(crate) fn command_batch_outbound_with(
         &mut self,
         commands: &[BatchCmd<'_>],
+        extra: Option<(usize, usize)>,
     ) -> io::Result<Vec<Outbound>> {
-        self.room_to_wait()?;
+        self.room_to_wait_with(extra)?;
         let mut messages: Vec<Message> = commands.iter().map(BatchCmd::message).collect();
         self.send_batch(&mut messages)?;
         // Commands are given ids one after another.
@@ -2489,7 +2629,7 @@ impl Client {
                 let at = request.wrapping_sub(first) as usize;
                 (at < collected.len() && collected[at].is_none()).then_some(at)
             };
-            let waited = self.wait(|event| match event {
+            let waited = self.wait_inner(Instant::now(), true, extra, |event| match event {
                 WireEvent::Outbound(outbound)
                     if outbound.reply.is_final() && slot(outbound.request).is_some() =>
                 {
@@ -2513,7 +2653,7 @@ impl Client {
             }
         }
         if self.promises.has_pending_boundaries() {
-            self.resolve_boundaries();
+            self.resolve_boundaries_with(extra);
         }
         Ok(collected.into_iter().flatten().collect())
     }
@@ -2779,6 +2919,115 @@ impl Client {
         }
     }
 
+    /// Total `(items, bytes)` currently queued in this connection's inbox and
+    /// reconnect replay buffer.
+    pub(crate) fn queued_totals(&self) -> (usize, usize) {
+        (
+            self.inbox.len().saturating_add(self.replay.items()),
+            self.inbox.bytes().saturating_add(self.replay.bytes()),
+        )
+    }
+
+    /// Borrowed socket descriptor for readiness waiting via `poll(2)`, when
+    /// this connection has an active, readable OS socket.
+    #[cfg(unix)]
+    pub(crate) fn poll_fd(&self) -> Option<BorrowedFd<'_>> {
+        if self.down || self.failed.is_some() || self.read_end.is_some() {
+            return None;
+        }
+        self.stream.poll_fd()
+    }
+
+    /// Whether unread replies, raw bytes, pending batch entries, or buffered
+    /// TLS/stream plaintext are already present on this connection.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn has_buffered_input(&self) -> bool {
+        self.inbox.len() > 0
+            || self.replay.items() > 0
+            || self.rpos < self.rlen
+            || self.codec.pending() > 0
+            || self.stream.has_buffered_plaintext()
+    }
+
+    /// Remaining duration until this connection's next keepalive or pong-wait
+    /// timer expires, if any timer is active.
+    #[cfg(unix)]
+    pub(crate) fn next_timer_wait(&self, now: Instant) -> Option<Duration> {
+        if self.down || self.failed.is_some() {
+            return Some(Duration::ZERO);
+        }
+        let can_ping = !self.codec.awaiting_attach() && !self.codec.awaiting_hello();
+        let mut wait: Option<Duration> = None;
+        if can_ping
+            && self.write_end.is_none()
+            && !self.codec.output_is_full()
+            && let Some(every) = self.keepalive()
+        {
+            let rem = (self.last_sent + every).saturating_duration_since(now);
+            wait = Some(rem);
+        }
+        if let (Some(due), Some(pong_wait)) = (self.ping_due, self.pong_wait) {
+            let rem = (due + pong_wait).saturating_duration_since(now);
+            wait = Some(wait.map_or(rem, |w| w.min(rem)));
+        }
+        wait
+    }
+
+    /// Services due keepalive and pong-wait timers on this connection without
+    /// blocking for a reply, respecting a shared decode budget when `extra` is
+    /// provided.
+    #[cfg(unix)]
+    pub(crate) fn service_timers(
+        &mut self,
+        started: Instant,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<()> {
+        if let Some(failure) = &self.failed {
+            return Err(failure.to_error());
+        }
+        if self.down {
+            return Ok(());
+        }
+        if let Err(error) = self.service_timers_inner(started, extra) {
+            self.recover(error)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn service_timers_inner(
+        &mut self,
+        started: Instant,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<()> {
+        let overdue = self.pong_overdue();
+        let room = if self.can_queue_more(extra) {
+            let r = self.read_ahead()?;
+            self.take_arrived_with(extra)?;
+            r
+        } else {
+            false
+        };
+        if self.rpos == self.rlen
+            && self.codec.pending() == 0
+            && let Some(error) = self.read_ended()
+        {
+            return Err(error);
+        }
+        if overdue && room && self.ping_due.is_some() {
+            return Err(self.silent());
+        }
+        let can_ping = !self.codec.awaiting_attach() && !self.codec.awaiting_hello();
+        let quiet = |every: Duration| self.last_sent.elapsed() >= every;
+        if can_ping && self.write_end.is_none() && self.keepalive().is_some_and(quiet) {
+            self.keepalive_ping(started)?;
+            if self.rpos < self.rlen && self.can_queue_more(extra) {
+                self.take_arrived_with(extra)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Checks without blocking whether an idle connection has already been
     /// closed by the server (`GOAWAY` or EOF) before writing a new request.
     ///
@@ -2790,6 +3039,10 @@ impl Client {
     /// observed, transitions the connection to `down` so the next call redials
     /// and re-attaches before sending.
     pub(crate) fn probe_idle_closed(&mut self) -> bool {
+        self.probe_idle_closed_with(None)
+    }
+
+    pub(crate) fn probe_idle_closed_with(&mut self, extra: Option<(usize, usize)>) -> bool {
         if let Some(failure) = self.failed.as_ref().or(self.write_end.as_ref()) {
             return self.again.is_none() && Client::is_idle_failure(failure);
         }
@@ -2805,7 +3058,9 @@ impl Client {
         if self.last_sent.elapsed() < threshold {
             return false;
         }
-        let read_res = self.read_ahead().and_then(|_| self.take_arrived());
+        let read_res = self
+            .read_ahead()
+            .and_then(|_| self.take_arrived_with(extra));
         if let Err(error) = read_res {
             if self.again.is_some() {
                 let _ = self.recover(error);
@@ -2828,13 +3083,16 @@ impl Client {
 
     /// Pops one already-decoded outbound message from the local inbox or
     /// replay queue without performing any socket I/O.
-    pub(crate) fn pop_buffered(&mut self) -> io::Result<Option<Outbound>> {
+    pub(crate) fn pop_buffered_with(
+        &mut self,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<Option<Outbound>> {
         if let Some(outbound) = self.inbox.pop() {
-            return self.delivered(outbound).map(Some);
+            return self.delivered_with(outbound, extra).map(Some);
         }
         while let Some(event) = self.replay.pop() {
             if let WireEvent::Outbound(outbound) = event {
-                return self.delivered(outbound).map(Some);
+                return self.delivered_with(outbound, extra).map(Some);
             }
         }
         Ok(None)
@@ -2860,27 +3118,34 @@ impl Client {
     }
 
     /// Attempts to return one already-arrived or non-blockingly readable
-    /// outbound message without waiting for the server.
-    pub(crate) fn try_recv_nonblocking(&mut self) -> io::Result<Option<Outbound>> {
-        if let Some(outbound) = self.pop_buffered()? {
+    /// outbound message without waiting for the server, enforcing a shared
+    /// decode queue budget when `extra` carries `(items, bytes)` already
+    /// queued elsewhere.
+    pub(crate) fn try_recv_nonblocking_with(
+        &mut self,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<Option<Outbound>> {
+        if let Some(outbound) = self.pop_buffered_with(extra)? {
             return Ok(Some(outbound));
         }
         if let Some(failure) = &self.failed {
             return Err(failure.to_error());
         }
-        if self.down {
+        if self.down || !self.can_queue_more(extra) {
             return Ok(None);
         }
-        let read_res = self.read_ahead().and_then(|_| self.take_arrived());
+        let read_res = self
+            .read_ahead()
+            .and_then(|_| self.take_arrived_with(extra));
         if let Err(error) = read_res {
             let recovered = self.recover(error);
-            if let Some(outbound) = self.pop_buffered()? {
+            if let Some(outbound) = self.pop_buffered_with(extra)? {
                 return Ok(Some(outbound));
             }
             recovered?;
             return Ok(None);
         }
-        if let Some(outbound) = self.pop_buffered()? {
+        if let Some(outbound) = self.pop_buffered_with(extra)? {
             return Ok(Some(outbound));
         }
         if self.rpos == self.rlen
@@ -2888,7 +3153,7 @@ impl Client {
             && let Some(error) = self.read_ended()
         {
             let recovered = self.recover(error);
-            if let Some(outbound) = self.pop_buffered()? {
+            if let Some(outbound) = self.pop_buffered_with(extra)? {
                 return Ok(Some(outbound));
             }
             recovered?;
@@ -2902,14 +3167,19 @@ impl Client {
     /// driving a short-slice reconnect and restoring the caller's read timeout
     /// before [`delivered`](Client::delivered) so boundary resolution is never
     /// starved by a short polling slice.
-    pub(crate) fn recv_within(&mut self, timeout: Duration) -> io::Result<Outbound> {
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn recv_within_with(
+        &mut self,
+        timeout: Duration,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<Outbound> {
         let prev = self.read_timeout;
         let bound = prev.map_or(timeout, |limit| limit.min(timeout));
         self.read_timeout = Some(bound.max(Duration::from_millis(1)));
-        let taken = self.take_next_inner(false);
+        let taken = self.take_next_inner(false, extra);
         self.read_timeout = prev;
         let outbound = taken?;
-        self.delivered(outbound)
+        self.delivered_with(outbound, extra)
     }
 
     /// Checks that requests can still be sent, and sends what is queued if
@@ -2980,28 +3250,74 @@ impl Client {
         Ok(request)
     }
 
+    /// Whether one more decoded outbound message may be queued without
+    /// exceeding `max_queued` or `max_queued_bytes` across this connection's
+    /// inbox plus optional `extra` `(items, bytes)` queued elsewhere.
+    ///
+    /// Always returns `true` when the global count is `0` so a single
+    /// oversized reply never deadlocks.
+    pub(crate) fn can_queue_more(&self, extra: Option<(usize, usize)>) -> bool {
+        let (extra_items, extra_bytes) = extra.unwrap_or((0, 0));
+        let total_items = extra_items.saturating_add(self.inbox.len());
+        let total_bytes = extra_bytes.saturating_add(self.inbox.bytes());
+        if total_items == 0 {
+            return true;
+        }
+        total_items < self.inbox.max() && total_bytes < self.inbox.max_bytes()
+    }
+
+    /// Variant of [`can_queue_more`](Client::can_queue_more) that also counts
+    /// this connection's reconnect `replay` buffer when `extra` is supplied,
+    /// ensuring `take_arrived_with` never decodes past the shared budget while
+    /// salvaged items await delivery.
+    fn can_queue_more_with_replay(&self, extra: Option<(usize, usize)>) -> bool {
+        if extra.is_none() {
+            return self.can_queue_more(None);
+        }
+        let (extra_items, extra_bytes) = extra.unwrap_or((0, 0));
+        let total_items = extra_items
+            .saturating_add(self.inbox.len())
+            .saturating_add(self.replay.items());
+        let total_bytes = extra_bytes
+            .saturating_add(self.inbox.bytes())
+            .saturating_add(self.replay.bytes());
+        if total_items == 0 {
+            return true;
+        }
+        total_items < self.inbox.max() && total_bytes < self.inbox.max_bytes()
+    }
+
     /// Checks that a call may wait for its reply. While it waits, what
     /// arrives for others has to go to the queue.
     pub(crate) fn room_to_wait(&self) -> io::Result<()> {
-        if self.inbox.is_full() {
-            return Err(self.queue_full());
+        self.room_to_wait_with(None)
+    }
+
+    pub(crate) fn room_to_wait_with(&self, extra: Option<(usize, usize)>) -> io::Result<()> {
+        if !self.can_queue_more(extra) {
+            return Err(self.queue_full_with(extra));
         }
         Ok(())
     }
 
     /// The error for a queue that has no room.
     fn queue_full(&self) -> io::Error {
-        if self.inbox.len() >= self.inbox.max() {
+        self.queue_full_with(None)
+    }
+
+    fn queue_full_with(&self, extra: Option<(usize, usize)>) -> io::Error {
+        let (extra_items, extra_bytes) = extra.unwrap_or((0, 0));
+        let total_items = extra_items.saturating_add(self.inbox.len());
+        let total_bytes = extra_bytes.saturating_add(self.inbox.bytes());
+        if total_items >= self.inbox.max() {
             return receive_first(format!(
-                "{} replies and pushes are waiting to be received and the most allowed is {}",
-                self.inbox.len(),
+                "{total_items} replies and pushes are waiting to be received and the most allowed is {}",
                 self.inbox.max()
             ));
         }
         receive_first(format!(
-            "replies and pushes of {} bytes are waiting to be received and the most allowed \
+            "replies and pushes of {total_bytes} bytes are waiting to be received and the most allowed \
              is {} bytes",
-            self.inbox.bytes(),
             self.inbox.max_bytes()
         ))
     }
@@ -3009,24 +3325,20 @@ impl Client {
     /// Waits for a reply to `request`: the first one if `first`, otherwise
     /// the final one.
     fn reply_to(&mut self, request: RequestId, first: bool) -> io::Result<Reply> {
-        self.outbound_to(request, first)
+        self.outbound_to_from_with(Instant::now(), request, first, None)
             .map(|outbound| outbound.reply)
-    }
-
-    /// Waits for an outbound message answering `request`.
-    fn outbound_to(&mut self, request: RequestId, first: bool) -> io::Result<Outbound> {
-        self.outbound_to_from(Instant::now(), request, first)
     }
 
     /// Waits for an outbound message answering `request`, measuring any read
     /// timeout from `started`.
-    fn outbound_to_from(
+    fn outbound_to_from_with(
         &mut self,
         started: Instant,
         request: RequestId,
         first: bool,
+        extra: Option<(usize, usize)>,
     ) -> io::Result<Outbound> {
-        let outbound = self.wait_from(started, |event| match event {
+        let outbound = self.wait_inner(started, true, extra, |event| match event {
             WireEvent::Outbound(outbound)
                 if outbound.request == request && (first || outbound.reply.is_final()) =>
             {
@@ -3034,7 +3346,7 @@ impl Client {
             }
             other => ControlFlow::Continue(other),
         })?;
-        self.delivered(outbound)
+        self.delivered_with(outbound, extra)
     }
 
     /// Takes events from the server until `pick` breaks with what the caller
@@ -3051,21 +3363,14 @@ impl Client {
         &mut self,
         pick: impl FnMut(WireEvent) -> ControlFlow<T, WireEvent>,
     ) -> io::Result<T> {
-        self.wait_from(Instant::now(), pick)
-    }
-
-    fn wait_from<T>(
-        &mut self,
-        started: Instant,
-        pick: impl FnMut(WireEvent) -> ControlFlow<T, WireEvent>,
-    ) -> io::Result<T> {
-        self.wait_inner(started, true, pick)
+        self.wait_inner(Instant::now(), true, None, pick)
     }
 
     fn wait_inner<T>(
         &mut self,
         started: Instant,
         allow_redial: bool,
+        extra: Option<(usize, usize)>,
         mut pick: impl FnMut(WireEvent) -> ControlFlow<T, WireEvent>,
     ) -> io::Result<T> {
         if let Some(failure) = &self.failed
@@ -3076,8 +3381,8 @@ impl Client {
         loop {
             // What has been read already comes first.
             loop {
-                if self.inbox.is_full() {
-                    return Err(self.queue_full());
+                if self.replay.is_empty() && !self.can_queue_more(extra) {
+                    return Err(self.queue_full_with(extra));
                 }
                 let event = match self.next_event() {
                     Ok(Some(event)) => event,
@@ -3200,9 +3505,17 @@ impl Client {
     /// into the error the caller gets for it, and resolves any incarnation
     /// boundaries needed to report lost kept answers.
     fn delivered(&mut self, outbound: Outbound) -> io::Result<Outbound> {
+        self.delivered_with(outbound, None)
+    }
+
+    fn delivered_with(
+        &mut self,
+        outbound: Outbound,
+        extra: Option<(usize, usize)>,
+    ) -> io::Result<Outbound> {
         let outbound = self.check_outcome_unknown(outbound)?;
         if self.promises.has_pending_boundaries() {
-            self.resolve_boundaries();
+            self.resolve_boundaries_with(extra);
         }
         Ok(outbound)
     }
@@ -3219,6 +3532,10 @@ impl Client {
     /// failure stays recorded in `self.failed` / `self.write_end` for the next
     /// call.
     fn resolve_boundaries(&mut self) {
+        self.resolve_boundaries_with(None);
+    }
+
+    fn resolve_boundaries_with(&mut self, extra: Option<(usize, usize)>) {
         if self.promises.resolving
             || self.write_end.is_some()
             || self.finished
@@ -3231,7 +3548,7 @@ impl Client {
         let saved_last = self.last_request;
         let mut deferred = Vec::new();
         while let Some((partition, since, key)) = self.promises.next_pending_fetch() {
-            if self.inbox.is_full() {
+            if !self.can_queue_more(extra) {
                 deferred.push(partition);
                 break;
             }
@@ -3245,7 +3562,7 @@ impl Client {
                 deferred.push(partition);
                 break;
             };
-            let Ok(answer) = self.wait(|event| match event {
+            let Ok(answer) = self.wait_inner(Instant::now(), true, extra, |event| match event {
                 WireEvent::Outbound(out) if out.request == request && out.reply.is_final() => {
                     ControlFlow::Break(out)
                 }
@@ -3289,6 +3606,12 @@ impl Client {
         {
             return Err(error);
         }
+        let is_goaway = matches!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ClientError>()),
+            Some(ClientError::GoneAway { .. })
+        );
         let why = match error
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<ClientError>())
@@ -3297,6 +3620,9 @@ impl Client {
             _ => error.to_string(),
         };
         self.lose(why);
+        if is_goaway && let Some(again) = self.again.as_deref_mut() {
+            again.initial_delay_pending = true;
+        }
         Ok(())
     }
 
@@ -3335,6 +3661,7 @@ impl Client {
             if again.since.is_none() {
                 again.since = Some(Instant::now());
                 again.why = why;
+                again.pause = FIRST_REDIAL_PAUSE;
             }
         }
         self.promises.clear_in_flight_keys();
@@ -3374,7 +3701,7 @@ impl Client {
         if let Some(failure) = &self.failed {
             return Err(failure.to_error());
         }
-        let Some(again) = self.again.as_deref() else {
+        let Some(again) = self.again.as_deref_mut() else {
             let error = ClientError::OutcomeUnknown {
                 request: None,
                 why: "the connection was lost".into(),
@@ -3385,8 +3712,22 @@ impl Client {
         // A time too long for the clock to count to is never given up at.
         let give_up = again.since.unwrap_or_else(Instant::now).checked_add(within);
         let why = again.why.clone();
-        let mut pause = FIRST_REDIAL_PAUSE;
+        let initial_delay = std::mem::take(&mut again.initial_delay_pending)
+            .then(|| again.rng.jitter(FIRST_REDIAL_PAUSE));
         let mut last = String::new();
+        if let Some(delay) = initial_delay {
+            let end = match (deadline, give_up) {
+                (Some(deadline), Some(give_up)) => Some(deadline.min(give_up)),
+                (deadline, give_up) => deadline.or(give_up),
+            };
+            let sleep_for = match end {
+                Some(end) => delay.min(end.saturating_duration_since(Instant::now())),
+                None => delay,
+            };
+            if !sleep_for.is_zero() {
+                thread::sleep(sleep_for);
+            }
+        }
         loop {
             let now = Instant::now();
             if give_up.is_some_and(|give_up| now >= give_up) {
@@ -3422,9 +3763,18 @@ impl Client {
                 }
                 Err(error) => last = format!(": {error}"),
             }
-            let left = end.map_or(pause, |end| end.saturating_duration_since(Instant::now()));
-            thread::sleep(pause.min(left));
-            pause = (pause * 2).min(MAX_REDIAL_PAUSE);
+            let wait = if let Some(again) = self.again.as_deref_mut() {
+                let cap = again.pause;
+                again.pause = cap.saturating_mul(2).min(MAX_REDIAL_PAUSE);
+                again.rng.jitter(cap)
+            } else {
+                FIRST_REDIAL_PAUSE
+            };
+            let left = end.map_or(wait, |end| end.saturating_duration_since(Instant::now()));
+            let sleep_for = wait.min(left);
+            if !sleep_for.is_zero() {
+                thread::sleep(sleep_for);
+            }
         }
     }
 
@@ -3539,6 +3889,8 @@ impl Client {
             let _ = self.codec.ping(&body);
         }
         if let Some(again) = self.again.as_deref_mut() {
+            again.pause = FIRST_REDIAL_PAUSE;
+            again.initial_delay_pending = false;
             let mut backlog: Vec<RequestId> = again
                 .open
                 .iter()
@@ -3782,9 +4134,10 @@ impl Client {
     }
 
     /// Decodes what has been read into the queue for `recv`, as far as there
-    /// is room in it.
-    fn take_arrived(&mut self) -> io::Result<()> {
-        while !self.inbox.is_full() {
+    /// is room in it across this connection and optional `extra`
+    /// `(items, bytes)` queued elsewhere.
+    fn take_arrived_with(&mut self, extra: Option<(usize, usize)>) -> io::Result<()> {
+        while self.can_queue_more_with_replay(extra) {
             match self.next_event()? {
                 Some(WireEvent::Outbound(outbound)) => self.inbox.push(outbound),
                 Some(WireEvent::GoAway { code, detail }) => {
@@ -4572,5 +4925,88 @@ mod tests {
         let error = client.stream.read(&mut buf).unwrap_err();
         assert!(is_timeout(&error), "{error}");
         assert!(started.elapsed() >= Duration::from_millis(15));
+    }
+
+    #[test]
+    fn backoff_rng_stays_within_cap_and_differs_across_clients() {
+        let mut rngs: Vec<BackoffRng> = (0..16).map(|_| BackoffRng::from_os()).collect();
+        let caps = [Duration::ZERO, FIRST_REDIAL_PAUSE, MAX_REDIAL_PAUSE];
+        for cap in caps {
+            let mut seen = BTreeSet::new();
+            for rng in &mut rngs {
+                for _ in 0..8 {
+                    let wait = rng.jitter(cap);
+                    assert!(wait <= cap, "jitter {wait:?} exceeded cap {cap:?}");
+                }
+                seen.insert(rng.jitter(cap));
+            }
+            if cap > Duration::ZERO {
+                assert!(
+                    seen.len() > 1,
+                    "expected distinct jitter samples across clients for cap {cap:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recv_within_with_and_try_recv_nonblocking_with_respect_shared_budget() {
+        let (mut client, mut server) = pair();
+        client.set_max_queued(4);
+        let mut wire = Vec::new();
+        for req in 1..=3u64 {
+            let out = Outbound::new(
+                req,
+                Reply::Answer {
+                    position: Position {
+                        partition: 0,
+                        lsn: Lsn(req),
+                    },
+                    body: Bytes::from_static(b"ok"),
+                },
+            );
+            let mut body = Vec::new();
+            zr_gateway::codec::encode_outbound(&out, &mut body);
+            let len = u32::try_from(1 + body.len()).unwrap();
+            wire.extend_from_slice(&len.to_le_bytes());
+            wire.push(frame::OUTBOUND);
+            wire.extend_from_slice(&body);
+        }
+        server.write_all(&wire).unwrap();
+        server.flush().unwrap();
+
+        // Wait until all 3 replies arrive in the socket buffer.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.rlen < wire.len() {
+            assert!(Instant::now() < deadline, "mock replies never arrived");
+            assert!(client.read_ahead().unwrap());
+        }
+        assert!(client.has_buffered_input());
+
+        // With 2 items already queued on sibling connections, decoding stops at
+        // 2 more (4 total): 1 returned and 1 left in `inbox`, leaving reply 3
+        // unread in `rbuf`.
+        let first = client
+            .try_recv_nonblocking_with(Some((2, 0)))
+            .unwrap()
+            .expect("first reply");
+        assert_eq!(first.request, 1);
+        assert_eq!(client.waiting(), 1);
+        assert!(client.rpos < client.rlen);
+        assert!(client.has_buffered_input());
+
+        let second = client.pop_buffered_with(Some((2, 0))).unwrap().unwrap();
+        assert_eq!(second.request, 2);
+        assert_eq!(client.waiting(), 0);
+        assert!(client.has_buffered_input());
+
+        // Even with 3 items queued elsewhere, `recv_within_with` returns the
+        // remaining reply directly without pushing past the shared budget.
+        let third = client
+            .recv_within_with(Duration::from_secs(1), Some((3, 0)))
+            .unwrap();
+        assert_eq!(third.request, 3);
+        assert_eq!(client.waiting(), 0);
+        assert!(!client.has_buffered_input());
     }
 }

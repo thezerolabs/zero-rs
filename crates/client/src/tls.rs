@@ -17,10 +17,15 @@
 //!   not complete a record, it fails with [`io::ErrorKind::WouldBlock`], and
 //!   the caller, who knows how long it may still wait, calls again.
 //!
-//! The settings follow those the server builds its own with: the
-//! process-wide crypto provider when the application has installed one, and
-//! `aws-lc-rs`'s otherwise (D208), and TLS 1.3 and 1.2. The certificate checks
-//! are those of rustls, and nothing here turns them off (DX11404).
+//! The crypto provider is the process-wide default when the application has
+//! installed one, and `aws-lc-rs`'s otherwise (D208). The standard `TlsConfig`
+//! (used for `initial` connections via `with_safe_default_protocol_versions`)
+//! accepts TLS 1.3 (preferring hybrid post-quantum `X25519MLKEM768` with the
+//! default provider) and TLS 1.2 classical fallback when connecting to TLS 1.2
+//! servers. By contrast, `fast_resume` builds a TLS 1.3-only client
+//! configuration for resuming cached TLS 1.3 PSK tickets, and `zero-rs-server`
+//! listeners always require TLS 1.3. The certificate checks are those of
+//! rustls, and nothing here turns them off (DX11404).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -233,9 +238,11 @@ fn roots_fingerprint(roots: &RootCertStore) -> Vec<u8> {
     out
 }
 
-/// Paired TLS client configurations (`initial` hybrid PQ + optional
-/// `fast_resume` classical PSK resumption) sharing one certificate verifier and
-/// session store.
+/// Paired TLS client configurations sharing one certificate verifier and
+/// session store: `initial` accepts TLS 1.3 (preferring hybrid PQ
+/// `X25519MLKEM768`) and TLS 1.2 classical fallback, while optional
+/// `fast_resume` is TLS 1.3-only for classical PSK resumption.
+/// (`zero-rs-server` listeners always require TLS 1.3.)
 pub(crate) struct Settings {
     initial: Arc<ClientConfig>,
     fast_resume: Option<Arc<ClientConfig>>,
@@ -436,6 +443,9 @@ pub(crate) struct TlsStream {
     closing: bool,
     /// Whether the server has ended its side with a TLS close.
     closed: bool,
+    /// Decrypted application-data bytes known to remain unread inside `conn`
+    /// after the most recent `process_new_packets` / `reader().read(...)` call.
+    plaintext_remaining: usize,
 }
 
 /// Sentinel error returned internally when a `fast_resume` attempt sees the
@@ -531,6 +541,7 @@ impl TlsStream {
             nonblocking: false,
             closing: false,
             closed: false,
+            plaintext_remaining: 0,
         };
         stream.handshake(deadline, require_resumed)?;
         // A server that knows nothing of ALPN finishes the handshake without
@@ -567,6 +578,12 @@ impl TlsStream {
         Ok(())
     }
 
+    /// Whether decrypted application data is already buffered inside rustls
+    /// and can be read without waiting on the socket.
+    pub(crate) fn has_buffered_plaintext(&self) -> bool {
+        self.plaintext_remaining > 0
+    }
+
     /// Reads bytes the server sent.
     ///
     /// `Ok(0)` is the end of the server's side, whether it ended with a TLS
@@ -588,11 +605,19 @@ impl TlsStream {
         let mut reads = 0;
         loop {
             match self.conn.reader().read(buf) {
-                Ok(n) => return Ok(n),
+                Ok(n) => {
+                    self.plaintext_remaining = self.plaintext_remaining.saturating_sub(n);
+                    return Ok(n);
+                }
                 // The socket ended without a TLS close.
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    self.plaintext_remaining = 0;
+                    return Ok(0);
+                }
                 // Nothing decrypted is waiting.
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.plaintext_remaining = 0;
+                }
                 Err(error) => return Err(error),
             }
             // A socket that waits is read once, so that a call never waits
@@ -727,9 +752,11 @@ impl TlsStream {
         match self.conn.process_new_packets() {
             Ok(state) => {
                 self.closed |= state.peer_has_closed();
+                self.plaintext_remaining = state.plaintext_bytes_to_read();
                 Ok(())
             }
             Err(error) => {
+                self.plaintext_remaining = 0;
                 let _ = self.send_records();
                 Err(tls_error(error))
             }

@@ -11,8 +11,10 @@ use common::{
 };
 use zero_rs_transport::rustls;
 use zero_rs_transport::{
-    ByteLink, LinkLimits, TlsClientLink, TlsLink, client_config, insecure_client_config,
-    server_config,
+    ByteLink, CertTable, Crls, LinkLimits, ServerCerts, TlsClientLink, TlsLink, TlsProfile,
+    TlsSessionResumptionConfig, client_config, insecure_client_config, mutual_server_config,
+    server_config, server_config_from, server_config_from_with_resumption,
+    server_config_with_resumption,
 };
 use zr_base::Rng;
 use zr_gateway::{
@@ -1134,4 +1136,81 @@ fn a_quiet_run_delivers_everything_whatever_the_limits() {
         wire.run(&mut client, &mut server);
         assert!(client.wants_shutdown() && server.wants_shutdown());
     }
+}
+
+#[test]
+fn tls_1_3_only_builders_reject_tls_1_2_while_server_config_from_accepts_it() {
+    let (chain, key) = identity();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(chain[0].clone()).unwrap();
+
+    let tls12_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls12_cfg = rustls::ClientConfig::builder_with_provider(tls12_provider)
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    tls12_cfg.alpn_protocols = vec![HTTP1.to_vec()];
+    let tls12_cfg = Arc::new(tls12_cfg);
+
+    let entropy = zr_base::SimRng::new(0x0371_1200);
+    let resumption = TlsSessionResumptionConfig::default();
+    let certs = Arc::new(ServerCerts::new(
+        CertTable::new(chain.clone(), key.clone_key()).unwrap(),
+    ));
+
+    let srv_resumption = server_config_with_resumption(
+        chain.clone(),
+        key.clone_key(),
+        &[H2, HTTP1],
+        TlsProfile::HybridPq,
+        &resumption,
+        &entropy,
+    )
+    .unwrap();
+    let srv_from_resumption = server_config_from_with_resumption(
+        certs.clone(),
+        None,
+        &[H2, HTTP1],
+        TlsProfile::HybridPq,
+        &resumption,
+        &entropy,
+    )
+    .unwrap();
+    let srv_mutual =
+        mutual_server_config(chain, key, roots, Crls::default(), &[H2, HTTP1]).unwrap();
+
+    for (label, srv_cfg) in [
+        ("server_config_with_resumption", srv_resumption),
+        ("server_config_from_with_resumption", srv_from_resumption),
+        ("mutual_server_config", srv_mutual),
+    ] {
+        let mut client =
+            TlsClientLink::new(tls12_cfg.clone(), "localhost", ConnInfo::memory(1)).unwrap();
+        let mut server = TlsLink::new(srv_cfg, ConnInfo::memory(2)).unwrap();
+        let mut wire = Wire::new();
+        wire.run(&mut client, &mut server);
+        let cli_events = events(&mut client);
+        let srv_events = events(&mut server);
+        assert!(
+            !cli_events.contains(&ConnEvent::Connected),
+            "{label} should reject TLS 1.2 client, got client events {cli_events:?}"
+        );
+        assert!(
+            !srv_events.contains(&ConnEvent::Connected),
+            "{label} should reject TLS 1.2 client, got server events {srv_events:?}"
+        );
+    }
+
+    let srv_from = server_config_from(certs, None, &[H2, HTTP1], false).unwrap();
+    let mut client = TlsClientLink::new(tls12_cfg, "localhost", ConnInfo::memory(1)).unwrap();
+    let mut server = TlsLink::new(srv_from, ConnInfo::memory(2)).unwrap();
+    let mut wire = Wire::new();
+    wire.run(&mut client, &mut server);
+    assert_eq!(events(&mut client), vec![ConnEvent::Connected]);
+    assert_eq!(events(&mut server), vec![ConnEvent::Connected]);
+    assert_eq!(
+        server.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
 }

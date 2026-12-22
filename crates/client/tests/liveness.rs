@@ -1342,3 +1342,158 @@ fn with_reconnect_a_caller_that_only_sends_across_losses_is_told_to_receive_firs
     drop(proxy);
     live.stop();
 }
+
+#[test]
+fn twenty_reconnecting_clients_spread_attempts_after_simultaneous_goaway() {
+    use std::collections::BTreeSet;
+    use std::sync::Barrier;
+    use zr_wire::frame::{self, ServerHello};
+
+    const CLIENTS: usize = 20;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ready_to_goaway = Arc::new(Barrier::new(CLIENTS));
+    let goaway_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let reconnect_offsets: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let server = {
+        let ready_to_goaway = Arc::clone(&ready_to_goaway);
+        let goaway_at = Arc::clone(&goaway_at);
+        let reconnect_offsets = Arc::clone(&reconnect_offsets);
+        thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..CLIENTS {
+                let (mut stream, _) = listener.accept().unwrap();
+                let barrier = Arc::clone(&ready_to_goaway);
+                let goaway_at = Arc::clone(&goaway_at);
+                handlers.push(thread::spawn(move || {
+                    let mut opening = [0u8; PREFACE.len() + 5 + frame::CLIENT_HELLO_LEN];
+                    stream.read_exact(&mut opening).unwrap();
+                    let mut hello = Vec::new();
+                    frame::put_server_hello(&mut hello, &ServerHello::new()).unwrap();
+                    stream.write_all(&hello).unwrap();
+                    stream.flush().unwrap();
+
+                    // Wait for the client's query frame so every client is
+                    // blocked waiting for its reply when GOAWAY fires.
+                    let mut hdr = [0u8; 4];
+                    stream.read_exact(&mut hdr).unwrap();
+                    let len = u32::from_le_bytes(hdr) as usize;
+                    let mut body = vec![0u8; len];
+                    stream.read_exact(&mut body).unwrap();
+
+                    barrier.wait();
+                    {
+                        let mut slot = lock(&goaway_at);
+                        slot.get_or_insert_with(Instant::now);
+                    }
+                    let mut goaway = Vec::new();
+                    frame::put_goaway(
+                        &mut goaway,
+                        zr_core::RefusalCode::ShuttingDown,
+                        "restarting",
+                    );
+                    let _ = stream.write_all(&goaway);
+                    let _ = stream.flush();
+                }));
+            }
+
+            // Accept the 20 reconnecting sockets and answer their replayed query.
+            for _ in 0..CLIENTS {
+                let (mut stream, _) = listener.accept().unwrap();
+                let accepted_at = Instant::now();
+                let origin = lock(&goaway_at).unwrap_or(accepted_at);
+                lock(&reconnect_offsets).push(accepted_at.saturating_duration_since(origin));
+
+                let reconnect_offsets = Arc::clone(&reconnect_offsets);
+                let _ = &reconnect_offsets;
+                handlers.push(thread::spawn(move || {
+                    let mut opening = [0u8; PREFACE.len() + 5 + frame::CLIENT_HELLO_LEN];
+                    stream.read_exact(&mut opening).unwrap();
+                    let mut hello = Vec::new();
+                    frame::put_server_hello(&mut hello, &ServerHello::new()).unwrap();
+                    stream.write_all(&hello).unwrap();
+                    stream.flush().unwrap();
+
+                    let mut hdr = [0u8; 4];
+                    stream.read_exact(&mut hdr).unwrap();
+                    let len = u32::from_le_bytes(hdr) as usize;
+                    let mut body = vec![0u8; len];
+                    stream.read_exact(&mut body).unwrap();
+                    let mut dec = FrameDecoder::new(Direction::ToServer, FrameLimits::default());
+                    let mut full = Vec::with_capacity(4 + len);
+                    full.extend_from_slice(&hdr);
+                    full.extend_from_slice(&body);
+                    let mut slice = full.as_slice();
+                    let raw = dec.decode(&mut slice).unwrap().unwrap();
+                    let ClientFrame::Message(msg) = ClientFrame::parse(raw).unwrap() else {
+                        panic!("expected replayed query message");
+                    };
+                    let mut out = Vec::new();
+                    frame::put_outbound(
+                        &mut out,
+                        &Outbound::new(
+                            msg.request,
+                            Reply::Answer {
+                                position: Position {
+                                    partition: 0,
+                                    lsn: zr_core::Lsn(1),
+                                },
+                                body: bytes::Bytes::from_static(b"ok"),
+                            },
+                        ),
+                        usize::MAX,
+                    )
+                    .unwrap();
+                    stream.write_all(&out).unwrap();
+                    stream.flush().unwrap();
+                }));
+            }
+
+            for h in handlers {
+                h.join().unwrap();
+            }
+        })
+    };
+
+    let clients: Vec<_> = (0..CLIENTS)
+        .map(|_| {
+            let mut c = Client::connect(addr).unwrap();
+            c.set_keepalive(None).unwrap();
+            c.set_reconnect(Some(Duration::from_secs(5))).unwrap();
+            c
+        })
+        .collect();
+
+    let handles: Vec<_> = clients
+        .into_iter()
+        .map(|mut c| {
+            thread::spawn(move || {
+                let reply = c.query("balance", "alice", "").unwrap();
+                assert!(matches!(reply, Reply::Answer { .. }), "{reply:?}");
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    server.join().unwrap();
+
+    let mut offsets = lock(&reconnect_offsets).clone();
+    offsets.sort();
+    assert_eq!(offsets.len(), CLIENTS);
+    let min = offsets[0];
+    let max = offsets[CLIENTS - 1];
+    let spread = max.saturating_sub(min);
+    let buckets: BTreeSet<u128> = offsets.iter().map(|d| d.as_millis() / 2).collect();
+    assert!(
+        max < Duration::from_secs(1),
+        "reconnect took too long: min={min:?}, max={max:?}, offsets={offsets:?}"
+    );
+    assert!(
+        spread >= Duration::from_millis(4) && buckets.len() >= 4,
+        "expected jittered reconnect spread across [0, 20 ms], got spread={spread:?}, buckets={buckets:?}, offsets={offsets:?}"
+    );
+}

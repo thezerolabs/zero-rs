@@ -791,8 +791,10 @@ primary):
 - **`--apply`.** Runs planned moves **one at a time**, each forgetting its
   retired source unless `--keep` is set, and transfers leaders directly
   (`--now` is accepted as a compatibility alias for `--apply`'s immediate
-  leader transfers). It does not run `forget --all-safe` up front, and no
-  rebalance ever starts automatically.
+  leader transfers). Any move whose retired source could not be forgotten
+  immediately (unknown or unreachable admin address) is listed under
+  `forget pending` in `--apply`'s final report. It does not run
+  `forget --all-safe` up front, and no rebalance ever starts automatically.
 
 ## 9. Scope of changes in `crates/cluster`
 

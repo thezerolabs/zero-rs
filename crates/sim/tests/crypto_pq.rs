@@ -128,7 +128,7 @@ fn es256_keygen_is_bit_for_bit_deterministic_and_roundtrips_fixed_and_asn1() {
         );
         assert_ne!(kp_a.public_key_bytes(), kp_other.public_key_bytes());
 
-        let sig_fixed = sign_es256(&kp_a, &rng_a, PAYLOAD).unwrap();
+        let sig_fixed = sign_es256(&kp_a, PAYLOAD).unwrap();
         assert_eq!(sig_fixed.len(), ES256_SIGNATURE_LEN);
         let spki = kp_a.public_key_spki_der().unwrap();
         assert!(verify_es256(kp_a.public_key_bytes(), PAYLOAD, &sig_fixed).is_ok());
@@ -138,7 +138,7 @@ fn es256_keygen_is_bit_for_bit_deterministic_and_roundtrips_fixed_and_asn1() {
             Err(CryptoError::VerificationFailed)
         );
 
-        let sig_asn1 = kp_b.sign_asn1(&rng_b, PAYLOAD).unwrap();
+        let sig_asn1 = kp_b.sign_asn1(PAYLOAD).unwrap();
         assert!(verify_es256_asn1(kp_a.public_key_bytes(), PAYLOAD, &sig_asn1).is_ok());
         assert!(verify_signature(SignatureAlg::Es256Asn1, &spki, PAYLOAD, &sig_asn1).is_ok());
         assert_eq!(
@@ -226,6 +226,17 @@ fn injected_sim_rng_gives_bit_for_bit_identical_seal_auth_and_transport_outputs(
         ct
     };
     assert_eq!(run_ticket(), run_ticket());
+
+    // 4. zr-wire: every Entropy-taking key generator repeats bit-for-bit from the same seed.
+    let run_wire_keygen = || {
+        let rng = SimRng::new(seed);
+        (
+            MlDsa65KeyPair::generate(&rng).unwrap().to_pkcs8().unwrap(),
+            Ed25519KeyPair::generate(&rng).unwrap().to_pkcs8().unwrap(),
+            Es256KeyPair::generate(&rng).unwrap().to_pkcs8().unwrap(),
+        )
+    };
+    assert_eq!(run_wire_keygen(), run_wire_keygen());
 
     let group_a = QuicGroup::with_entropy(4, &SimRng::new(seed)).unwrap();
     let group_b = QuicGroup::with_entropy(4, &SimRng::new(seed)).unwrap();

@@ -71,10 +71,13 @@ pub struct WireConfig {
     pub max_subscriptions: usize,
     /// The most output, in bytes, that may wait for the connection to take
     /// it. While that much is waiting the carrier reads no more requests. A
-    /// reply to a request is queued all the same, but if a push leaves more
-    /// than this waiting, the client is taken to be too slow for its
-    /// subscriptions and the connection is closed. Never taken to be less
-    /// than 1.
+    /// reply to a request that fits the connection's memory budget
+    /// ([`Budget::admit_reply`](zr_gateway::Budget::admit_reply)) is queued
+    /// all the same; one that does not fit is replaced by an `Overloaded`
+    /// refusal (`"the server is short of memory"`) while keeping the
+    /// connection open. If a push leaves more than this waiting, the client
+    /// is taken to be too slow for its subscriptions and the connection is
+    /// closed. Never taken to be less than 1.
     pub max_pending_output: usize,
     /// How long the connection may go without a complete frame from the
     /// client before it is closed. A client with nothing to say sends a

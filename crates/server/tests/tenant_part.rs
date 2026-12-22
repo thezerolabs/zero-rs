@@ -183,3 +183,111 @@ fn a_tenant_the_servers_checks_name_leaves_another_half_of_the_rest_of_the_share
     server.shutdown();
     runtime.shutdown();
 }
+
+#[test]
+fn unsubscribe_with_empty_tenant_is_counted_under_its_subscriptions_tenant() {
+    struct TenantExceptUnsubscribe;
+
+    impl Check for TenantExceptUnsubscribe {
+        fn name(&self) -> &'static str {
+            "tenant except unsubscribe"
+        }
+
+        fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+            if message.kind != zr_gateway::Kind::Unsubscribe {
+                message.tenant = message.credential.clone();
+            }
+            Verdict::Pass
+        }
+    }
+
+    let log = MemLog::new();
+    let runtime = Runtime::builder(Ledger)
+        .storage(HeldLog(log.clone()))
+        .configure(|cfg| {
+            cfg.request_queue = 64;
+            cfg.engine.max_waiting = 4;
+        })
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, "127.0.0.1:0".parse().unwrap())
+        .checks(|_| Checks::new().with(Slot::Tenant, Box::new(TenantExceptUnsubscribe)))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Native).unwrap();
+    let handle = runtime.handle();
+    let mut a = connect_as(addr, "a");
+    let mut b = connect_as(addr, "b");
+    let mut anon = Client::connect(addr).unwrap();
+    anon.set_read_timeout(Some(LONG)).unwrap();
+
+    // Subscribe as tenant "a" so the port records tenant "a" for this subscription.
+    let sub_id = a.send(Message::subscribe(0, "savings")).unwrap();
+    match a.recv().unwrap().reply {
+        Reply::Subscribed { .. } => {}
+        other => panic!("expected Subscribed, got {other:?}"),
+    }
+
+    // Default single-port share is 28; tenant "a"'s part is 14.
+    assert_eq!(handle.share(), Some(28));
+    log.hold(true);
+    let calls = fill_engine(&handle);
+
+    // Fill 13 of tenant "a"'s 14 queue slots, then send an unsubscribe whose
+    // check leaves `tenant` empty. It must take tenant "a"'s 14th slot.
+    for _ in 0..13 {
+        a.send(Message::command(0, "deposit", "savings", "5"))
+            .unwrap();
+    }
+    wait_for("13 queued commands for tenant a", || handle.queued(0) == 13);
+    a.send(Message::unsubscribe(sub_id, "savings")).unwrap();
+    wait_for("unsubscribe to enter partition queue", || {
+        handle.queued(0) == 14
+    });
+
+    // Tenant "a"'s next command must be refused at its part of the share.
+    a.send(Message::command(0, "deposit", "savings", "5"))
+        .unwrap();
+    match a.recv().unwrap().reply {
+        Reply::Refused(refusal) => {
+            assert_eq!(refusal.code, RefusalCode::Overloaded);
+            assert_eq!(
+                refusal.detail,
+                "the tenant has its whole part of this edge's share of the partition's queue in use"
+            );
+        }
+        other => panic!("expected tenant a refusal, got {other:?}"),
+    }
+
+    // Tenant "b" and unauthenticated NO_TENANT remain unaffected.
+    b.send(Message::command(0, "deposit", "savings", "5"))
+        .unwrap();
+    anon.send(Message::command(0, "deposit", "savings", "5"))
+        .unwrap();
+    wait_for("tenant b and NO_TENANT commands queued", || {
+        handle.queued(0) == 16
+    });
+
+    log.hold(false);
+    // Drain 13 Accepted + 1 Unsubscribed on client `a` (ignoring Push items before unsubscribe).
+    let (mut acc_a, mut unsub_a) = (0, 0);
+    while acc_a < 13 || unsub_a < 1 {
+        match a.recv().unwrap().reply {
+            Reply::Accepted { .. } => acc_a += 1,
+            Reply::Unsubscribed => unsub_a += 1,
+            Reply::Push { .. } => {}
+            other => panic!("unexpected reply on tenant a: {other:?}"),
+        }
+    }
+    assert_eq!((acc_a, unsub_a), (13, 1));
+    accepted(&mut b, 1);
+    accepted(&mut anon, 1);
+    for call in calls {
+        assert!(matches!(call.wait(), Outcome::Accepted { .. }));
+    }
+    wait_for("the queue to drain", || handle.queued(0) == 0);
+
+    server.shutdown();
+    runtime.shutdown();
+}

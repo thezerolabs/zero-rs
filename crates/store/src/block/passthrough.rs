@@ -888,4 +888,38 @@ mod tests {
         let runner = reopened.into_device().into_runner();
         assert!(runner.write_calls > 0);
     }
+
+    #[test]
+    fn clamped_max_transfer_bytes_bounds_max_units_per_cmd_and_chunks_writes() {
+        let clamped = zr_io::nvme::clamp_transfer_bytes(Some(1 << 20), 4096, Some(16), None, 4096);
+        assert_eq!(clamped, 16 * 1024);
+        let geom = NvmeGeometry {
+            nsid: 1,
+            block_bytes: 4096,
+            total_blocks: 32,
+            max_transfer_bytes: clamped,
+        };
+        let mut dev = NvmeBlockDevice::new(RecordingNvmeRunner::new(geom, 0), 4096).unwrap();
+        assert_eq!(dev.max_units_per_cmd(), 4);
+
+        // Single transfer of exactly max_units_per_cmd issues one command.
+        let exact = vec![0x11u8; 4 * 4096];
+        dev.write_units_fua(0, &exact).unwrap();
+        assert_eq!(dev.runner().recorded().len(), 1);
+        assert_eq!(dev.runner().recorded()[0].block_count(), 4);
+
+        // Larger transfer chunks cleanly at max_units_per_cmd (4 + 4 + 2).
+        dev.runner().clear_recorded();
+        let larger = vec![0x22u8; 10 * 4096];
+        dev.write_units_fua(4, &larger).unwrap();
+        let cmds = dev.runner().recorded();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0].block_count(), 4);
+        assert_eq!(cmds[1].block_count(), 4);
+        assert_eq!(cmds[2].block_count(), 2);
+
+        let mut read_back = vec![0u8; larger.len()];
+        dev.read_units(4, &mut read_back).unwrap();
+        assert_eq!(read_back, larger);
+    }
 }

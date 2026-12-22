@@ -39,10 +39,26 @@
 //! The configurations are built with rustls's process-wide default
 //! provider when the application has installed one
 //! ([`rustls::crypto::CryptoProvider::install_default`]), and with
-//! `aws-lc-rs` configured for hybrid post-quantum TLS 1.3
+//! `aws-lc-rs` configured with hybrid post-quantum key exchange
 //! (`X25519MLKEM768` prioritized first with classical fallback,
 //! [`pq_crypto_provider`]) otherwise. QUIC needs a provider that has
 //! `TLS13_AES_128_GCM_SHA256`.
+//!
+//! Protocol versions depend on the builder:
+//!
+//! - [`server_config`], [`server_config_with_session_cache`],
+//!   [`server_config_from`], [`server_config_from_with_session_cache`],
+//!   [`client_config`], and [`insecure_client_config`] accept **TLS 1.3 and
+//!   TLS 1.2**.
+//! - [`server_config_with_resumption`], [`server_config_with_resumption_clock`],
+//!   [`server_config_from_with_resumption`],
+//!   [`server_config_from_with_resumption_clock`],
+//!   [`client_config_with_resumption`], [`fast_resumption_client_config`],
+//!   [`mutual_server_config`], [`mutual_client_config`], and
+//!   [`mutual_client_config_from`] accept **TLS 1.3 only**.
+//!
+//! QUIC/HTTP/3, peer links, and all `zero-rs-server` TLS listeners (which are
+//! built with [`server_config_from_with_resumption`]) accept **TLS 1.3 only**.
 //! The TLS library itself is re-exported as [`rustls`], its certificate
 //! and key types as [`pki_types`], and the post-quantum/classical signature
 //! helpers as [`crypto`].
