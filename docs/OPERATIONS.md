@@ -1603,8 +1603,9 @@ Replicated group partitions scrub using `ReplicaConfig::scrub_interval` (default
 peers automatically (D319).
 
 Each damaged unit is reported once and skipped on later passes while the process
-runs. Segments released or blobs removed mid-pass are counted as skipped, not
-damaged.
+runs. Unreleased sealed WAL segment files missing on disk are reported once as
+damage (`"segment missing"` at offset `0`). Segments released by retention or
+blobs removed mid-pass are counted as skipped, not damaged.
 
 **Snapshot-covered damage at startup (revising D296 and D481):**
 When opening a single-node log, if the second-to-last segment contains damage

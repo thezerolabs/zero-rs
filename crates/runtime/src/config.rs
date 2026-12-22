@@ -130,6 +130,9 @@ impl RuntimeWatermarkConfig {
         if self.evict_target_pct >= self.warn_pct {
             return Err("storage_watermark evict_target_pct must be strictly below warn_pct");
         }
+        if self.hysteresis_pct >= self.warn_pct {
+            return Err("storage_watermark hysteresis_pct must be strictly below warn_pct");
+        }
         if self.poll_interval.is_zero() {
             return Err("storage_watermark poll_interval must be greater than zero");
         }

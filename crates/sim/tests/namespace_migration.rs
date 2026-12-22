@@ -179,6 +179,7 @@ fn open_disk_partition(
                 ttl_ms: 300_000,
                 bloom_partitions: 4,
                 bloom_slice_counters: 2_048,
+                ..TtlIdemConfig::default()
             },
             initial_epoch,
             hlc_node_id,

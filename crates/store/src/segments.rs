@@ -84,7 +84,8 @@ use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 use crate::batches::files::{record_for, write_part};
 use crate::batches::mark::{BULK_MARK, DoubtMark, MARK, MarkPolicy};
 use crate::batches::{
-    BATCH_AT, SECTOR, batch_file, batch_of, part_file, part_of, read_all, refuse_legacy,
+    BATCH_AT, DEFAULT_MAX_BATCH_BYTES, ReadFile, SECTOR, batch_file, batch_of,
+    max_batch_file_bytes, part_file, part_of, read_bounded, refuse_legacy,
 };
 pub use crate::batches::{BootStats, Held, RECEIVED_SNAPSHOT, StoreStats};
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
@@ -811,6 +812,8 @@ struct Shared {
     layout: Layout,
     /// The byte length of each segment file.
     segment_bytes: u64,
+    /// Maximum `.frame` file size read from the park into memory.
+    max_file_bytes: u64,
     /// The first position a reader may ask for: the one after the last
     /// released.
     start: AtomicU64,
@@ -2010,6 +2013,10 @@ pub struct SegmentStore {
     deferred_unlink_park: Vec<u64>,
 }
 
+fn default_max_batch_bytes(shape: Shape) -> usize {
+    DEFAULT_MAX_BATCH_BYTES.min(shape.segment_bytes().min(usize::MAX as u64) as usize)
+}
+
 impl SegmentStore {
     /// Formats the superblock of a new replica: view 0 of the cluster and
     /// partition given, written once so that both copies are whole.
@@ -2101,8 +2108,20 @@ impl SegmentStore {
         shape: Shape,
         config: SegmentConfig,
     ) -> io::Result<(SegmentStore, Boot, BootStats)> {
+        Self::boot_with_max_batch_bytes(log, meta, shape, config, default_max_batch_bytes(shape))
+    }
+
+    /// Opens the store with explicit [`SegmentConfig`] options and an explicit
+    /// upper bound `max_batch_bytes` on parked batch frames read into memory.
+    pub fn boot_with_max_batch_bytes(
+        log: Arc<dyn Dir>,
+        meta: Arc<dyn Dir>,
+        shape: Shape,
+        config: SegmentConfig,
+        max_batch_bytes: usize,
+    ) -> io::Result<(SegmentStore, Boot, BootStats)> {
         config.validate(shape)?;
-        match Self::start_from(log, meta, shape, config, None, false)? {
+        match Self::start_from(log, meta, shape, config, max_batch_bytes, None, false)? {
             Some(started) => Ok(started),
             None => Err(io::Error::other("the start stopped before it was done")),
         }
@@ -2116,7 +2135,15 @@ impl SegmentStore {
         shape: Shape,
         stop: Option<u64>,
     ) -> io::Result<Option<Started>> {
-        Self::start_from(log, meta, shape, SegmentConfig::default(), stop, false)
+        Self::start_from(
+            log,
+            meta,
+            shape,
+            SegmentConfig::default(),
+            default_max_batch_bytes(shape),
+            stop,
+            false,
+        )
     }
 
     /// The start, which has marked the superblock as recovering itself if
@@ -2126,6 +2153,7 @@ impl SegmentStore {
         meta: Arc<dyn Dir>,
         shape: Shape,
         config: SegmentConfig,
+        max_batch_bytes: usize,
         stop: Option<u64>,
         marked: bool,
     ) -> io::Result<Option<Started>> {
@@ -2352,7 +2380,13 @@ impl SegmentStore {
                                     || matches!(it.kind, ItemKind::Frame { .. }))
                         })
                 });
-                if fixed && let Some(end) = park::headed_end(&*park, raw_last.first)? {
+                if fixed
+                    && let Some(end) = park::headed_end(
+                        &*park,
+                        raw_last.first,
+                        max_batch_file_bytes(max_batch_bytes),
+                    )?
+                {
                     last.first = raw_last.first;
                     classed.open = false;
                     classed.last = Some(end.min(base));
@@ -2385,7 +2419,7 @@ impl SegmentStore {
             };
             superblock.write(&recovering).map_err(log_io)?;
             drop(superblock);
-            let again = Self::start_from(log, meta, shape, config, stop, true)?;
+            let again = Self::start_from(log, meta, shape, config, max_batch_bytes, stop, true)?;
             return Ok(again.map(|(store, boot, mut stats)| {
                 stats.untrusted += 1;
                 (store, boot, stats)
@@ -2657,6 +2691,7 @@ impl SegmentStore {
             dir: log,
             layout,
             segment_bytes: u64::from(shape.segment_units()).saturating_mul(layout.unit() as u64),
+            max_file_bytes: max_batch_file_bytes(max_batch_bytes),
             start: AtomicU64::new(1),
             seg_end: AtomicU64::new(0),
             segs: Mutex::new(Vec::new()),
@@ -2729,9 +2764,14 @@ impl SegmentStore {
             tail_faulty,
         };
         let park_policy = store.disk.park_policy;
-        let walked = park::walk(&*store.disk.park, &ends, true, park_policy, |first| {
-            store.find(first).is_some()
-        })?;
+        let walked = park::walk(
+            &*store.disk.park,
+            &ends,
+            true,
+            park_policy,
+            store.shared.max_file_bytes,
+            |first| store.find(first).is_some(),
+        )?;
         store.disk.park_mark.seed(&walked.mark_read);
         if !store.disk.carry(&walked.ios, &mut done, stop)? {
             return Ok(None);
@@ -2886,7 +2926,9 @@ impl SegmentStore {
         {
             match self.disk.park.open(&batch_file(first)) {
                 Ok(file) => {
-                    if let Ok(bytes) = read_all(&*file) {
+                    if let Ok(ReadFile::Bytes(bytes)) =
+                        read_bounded(&*file, self.shared.max_file_bytes)
+                    {
                         let frame = frame_of(&bytes);
                         return Ok(parse_incarnation_batch_body(frame)
                             .ok()
@@ -4453,10 +4495,10 @@ impl SegmentStore {
             .disk
             .park
             .open(&batch_file(first))
-            .and_then(|file| read_all(&*file))
+            .and_then(|file| read_bounded(&*file, self.shared.max_file_bytes))
         {
-            Ok(raw) => raw,
-            Err(_) => {
+            Ok(ReadFile::Bytes(raw)) => raw,
+            Ok(ReadFile::TooLong(_)) | Err(_) => {
                 if let Some(entry) = self.park.entries.get_mut(&first) {
                     entry.intact = false;
                 }
@@ -7054,7 +7096,9 @@ impl SegmentStore {
         {
             match self.disk.park.open(&batch_file(first)) {
                 Ok(file) => {
-                    if let Ok(bytes) = read_all(&*file) {
+                    if let Ok(ReadFile::Bytes(bytes)) =
+                        read_bounded(&*file, self.shared.max_file_bytes)
+                    {
                         let frame = Bytes::copy_from_slice(frame_of(&bytes));
                         return Ok(DiskDone::Read(Some(frame)));
                     }
@@ -7226,8 +7270,11 @@ impl SegmentReader {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Got::Nothing),
             Err(_) => return Ok(Got::Bad(first, "cannot be opened in the park")),
         };
-        let bytes = match read_all(&*file) {
-            Ok(bytes) => bytes,
+        let bytes = match read_bounded(&*file, self.shared.max_file_bytes) {
+            Ok(ReadFile::Bytes(bytes)) => bytes,
+            Ok(ReadFile::TooLong(_)) => {
+                return Ok(Got::Bad(first, "exceeds maximum batch size in the park"));
+            }
             Err(_) => return Ok(Got::Bad(first, "cannot be read in the park")),
         };
         let frame = frame_of(&bytes);
@@ -16348,7 +16395,15 @@ mod tests {
             open_at: Some(7),
             tail_faulty: None,
         };
-        let walked = park::walk(&*park, &ends, true, MarkPolicy::Every, |_| false).unwrap();
+        let walked = park::walk(
+            &*park,
+            &ends,
+            true,
+            MarkPolicy::Every,
+            max_batch_file_bytes(DEFAULT_MAX_BATCH_BYTES),
+            |_| false,
+        )
+        .unwrap();
         assert!(walked.park.entries.is_empty());
         assert_eq!(parked_bytes(&disk, 7), None);
         let bad_ends = park::Ends {
@@ -16357,7 +16412,17 @@ mod tests {
             open_at: None,
             tail_faulty: None,
         };
-        assert!(park::walk(&*park, &bad_ends, true, MarkPolicy::Every, |_| false).is_err());
+        assert!(
+            park::walk(
+                &*park,
+                &bad_ends,
+                true,
+                MarkPolicy::Every,
+                max_batch_file_bytes(DEFAULT_MAX_BATCH_BYTES),
+                |_| false,
+            )
+            .is_err()
+        );
         assert_eq!(parked_bytes(&disk, 7), None);
     }
 
@@ -16387,8 +16452,15 @@ mod tests {
                 open_at: None,
                 tail_faulty: None,
             };
-            let walked =
-                park::walk(&*park, &ends, true, MarkPolicy::BelowHighest, |_| false).unwrap();
+            let walked = park::walk(
+                &*park,
+                &ends,
+                true,
+                MarkPolicy::BelowHighest,
+                max_batch_file_bytes(DEFAULT_MAX_BATCH_BYTES),
+                |_| false,
+            )
+            .unwrap();
             assert_eq!(walked.uncopied, 1);
             assert!(walked.remaining.contains(&7));
             assert!(!walked.remaining.contains(&5));

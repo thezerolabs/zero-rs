@@ -1927,7 +1927,10 @@ fn build_runtime_watermark(
     let source: Arc<dyn zr_wal::DiskUsageSource> = match (explicit_source, fs_path) {
         (Some(source), _) => source,
         (None, Some(path)) => match wm_cfg.total_bytes {
-            Some(total) => Arc::new(zr_wal::PathDiskUsage::new(path.to_path_buf(), total)),
+            Some(total) => Arc::new(zr_wal::PathDiskUsage::for_directory_quota(
+                path.to_path_buf(),
+                total,
+            )),
             None => Arc::new(
                 zr_wal::PathDiskUsage::from_filesystem(path)
                     .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?,

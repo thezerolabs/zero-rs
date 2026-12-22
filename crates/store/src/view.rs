@@ -3415,6 +3415,9 @@ pub struct ViewReport {
     pub journals_checked: u64,
     /// Number of journal records (`ZRVR` / `ZRVC`) checked.
     pub records_checked: u64,
+    /// Number of damaged journal records (and skipped damaged copies) superseded
+    /// by a following valid `ZRVC` copy record (D514).
+    pub superseded_records: u64,
     /// Total bytes read and checked.
     pub bytes_checked: u64,
     /// Highest generation present in the directory, if any.
@@ -3529,6 +3532,7 @@ pub fn verify_view(dir: &dyn Dir) -> io::Result<ViewReport> {
             start_cp,
             &mut buf,
             &mut report.records_checked,
+            &mut report.superseded_records,
             &mut report.bytes_checked,
         )? {
             Ok(end_cp) => {
@@ -3660,13 +3664,17 @@ pub fn scan_copied_view(dir: &dyn Dir, live: bool) -> io::Result<(Lsn, Option<St
 
     let mut at = layout.start;
     let mut last_original: Option<(u64, u32)> = None;
+    let mut unpadded: Option<(u64, u64, String)> = None;
 
     while at < len {
         let mut hdr = [0u8; RECORD_HEADER];
-        let bad_record: Option<String> = if len - at < RECORD_HEADER as u64
-            || !read_full(&*file, at, &mut hdr)?
-        {
-            Some(format!("journal record header at offset {at} is truncated"))
+        let mut damaged: Option<String> = None;
+        let mut fatal: Option<String> = None;
+        let mut valid_batch: Option<(u64, u32, u64)> = None;
+        let mut valid_copy: Option<(u64, u64, u32, Result<u64, String>)> = None;
+
+        if len - at < RECORD_HEADER as u64 || !read_full(&*file, at, &mut hdr)? {
+            damaged = Some(format!("journal record header at offset {at} is truncated"));
         } else if let Some(kind) = record_kind(&hdr, generation, at) {
             let most = match kind {
                 RecordKind::Batch => MAX_BATCH_BYTES as u64,
@@ -3676,9 +3684,9 @@ pub fn scan_copied_view(dir: &dyn Dir, live: bool) -> io::Result<(Lsn, Option<St
             let stored_crc = le_u32(&hdr, 8);
             let payload_at = at + RECORD_HEADER as u64;
             if payload_len > most || payload_len > len - payload_at {
-                Some(format!(
+                damaged = Some(format!(
                     "journal record at offset {at} declares {payload_len} bytes past file end or limit"
-                ))
+                ));
             } else {
                 match kind {
                     RecordKind::Batch => {
@@ -3693,31 +3701,31 @@ pub fn scan_copied_view(dir: &dyn Dir, live: bool) -> io::Result<(Lsn, Option<St
                             &mut bytes_checked,
                         )?;
                         if crc != stored_crc {
-                            Some(format!(
+                            damaged = Some(format!(
                                 "journal record at offset {at} fails its checksum (expected {stored_crc:08x}, found {crc:08x})"
-                            ))
+                            ));
                         } else {
                             match res {
                                 Ok(next_cp) => {
-                                    checkpoint = next_cp;
-                                    last_original = Some((at, crc));
-                                    None
+                                    valid_batch = Some((next_cp, crc, payload_at + payload_len));
                                 }
-                                Err(why) => Some(format!("journal record at offset {at} {why}")),
+                                Err(why) => {
+                                    fatal = Some(format!("journal record at offset {at} {why}"));
+                                }
                             }
                         }
                     }
                     RecordKind::Copy => {
                         if payload_len < COPY_PREFIX as u64 {
-                            Some(format!(
+                            fatal = Some(format!(
                                 "copy record at offset {at} is too short to name a record"
-                            ))
+                            ));
                         } else {
                             let mut prefix = [0u8; COPY_PREFIX];
                             if !read_full(&*file, payload_at, &mut prefix)? {
-                                Some(format!(
+                                damaged = Some(format!(
                                     "copy record at offset {at} ended inside its prefix"
-                                ))
+                                ));
                             } else {
                                 let named = le_u64(&prefix, 0);
                                 let inner_at = payload_at + COPY_PREFIX as u64;
@@ -3741,27 +3749,16 @@ pub fn scan_copied_view(dir: &dyn Dir, live: bool) -> io::Result<(Lsn, Option<St
                                     &mut full_crc,
                                     &mut 0,
                                 )? {
-                                    Some(format!("copy record at offset {at} ended unexpectedly"))
+                                    damaged = Some(format!(
+                                        "copy record at offset {at} ended unexpectedly"
+                                    ));
                                 } else if full_crc != stored_crc {
-                                    Some(format!(
+                                    damaged = Some(format!(
                                         "copy record at offset {at} fails its checksum (expected {stored_crc:08x}, found {full_crc:08x})"
-                                    ))
-                                } else if let Err(why) = res {
-                                    Some(format!("copy record at offset {at} {why}"))
+                                    ));
                                 } else {
-                                    match last_original {
-                                        Some((orig_off, orig_crc))
-                                            if orig_off == named && orig_crc == inner_crc =>
-                                        {
-                                            None
-                                        }
-                                        Some((orig_off, _)) if orig_off == named => Some(format!(
-                                            "copy record at offset {at} holds different payload than record at {named}"
-                                        )),
-                                        _ => Some(format!(
-                                            "copy record at offset {at} does not match the preceding record (names {named})"
-                                        )),
-                                    }
+                                    valid_copy =
+                                        Some((named, payload_at + payload_len, inner_crc, res));
                                 }
                             }
                         }
@@ -3769,26 +3766,140 @@ pub fn scan_copied_view(dir: &dyn Dir, live: bool) -> io::Result<(Lsn, Option<St
                 }
             }
         } else {
-            Some(format!("journal record at offset {at} is damaged or torn"))
-        };
-
-        if let Some(why) = bad_record {
-            let search_from = layout.next(at + 1);
-            if search_from < len
-                && find_record_header(&*file, generation, search_from, len, layout.unit)?.is_some()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{jname}: {why} before a later valid record"),
-                ));
-            }
-            file.set_len(at)?;
-            file.sync()?;
-            return Ok((Lsn(checkpoint), Some(jname)));
+            damaged = Some(format!("journal record at offset {at} is damaged or torn"));
         }
 
-        let payload_len = u64::from(le_u32(&hdr, 4));
-        let rec_end = at + RECORD_HEADER as u64 + payload_len;
+        if let Some(why) = fatal {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{jname}: {why}"),
+            ));
+        }
+
+        let rec_end = if let Some((next_cp, crc, rec_end)) = valid_batch {
+            if let Some((_, _, why)) = unpadded.take() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{jname}: {why}"),
+                ));
+            }
+            checkpoint = next_cp;
+            last_original = Some((at, crc));
+            rec_end
+        } else if let Some((named, rec_end, inner_crc, inner_res)) = valid_copy {
+            // Non-zero padding before a Copy is allowed (D514).
+            unpadded = None;
+            if let Err(why) = inner_res {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{jname}: copy record at offset {at} {why}"),
+                ));
+            }
+            match last_original {
+                Some((orig_off, orig_crc)) if orig_off == named && orig_crc == inner_crc => {}
+                Some((orig_off, _)) if orig_off == named => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{jname}: copy record at offset {at} holds different payload than record at {named}"
+                        ),
+                    ));
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{jname}: copy record at offset {at} does not match the preceding record (names {named})"
+                        ),
+                    ));
+                }
+            }
+            rec_end
+        } else {
+            let why = damaged.unwrap_or_default();
+            match stream_copy_after_damage(
+                &*file,
+                generation,
+                layout,
+                at,
+                len,
+                &mut buf,
+                &mut bytes_checked,
+            )? {
+                Ok(Some(copy)) => {
+                    let before = last_original.map(|(orig, _)| orig);
+                    let names = match record_kind_at(&*file, generation, at, len)? {
+                        Some(RecordKind::Copy) => [before, None],
+                        _ => [Some(at), before],
+                    };
+                    if !names.contains(&Some(copy.named)) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "{jname}: the record at offset {at} is damaged, and the copy after it at offset {} names offset {}",
+                                copy.at, copy.named
+                            ),
+                        ));
+                    }
+                    let follows = last_original.filter(|(orig, _)| *orig == copy.named);
+                    match follows {
+                        Some((_, orig_crc)) if orig_crc != copy.inner_crc => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "{jname}: copy record at offset {} holds different payload than record at {}",
+                                    copy.at, copy.named
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                        None => match copy.inner_cp {
+                            Ok(next_cp) if next_cp < checkpoint => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "{jname}: copy record at offset {} moves checkpoint back from {checkpoint} to {next_cp}",
+                                        copy.at
+                                    ),
+                                ));
+                            }
+                            Ok(next_cp) => checkpoint = next_cp,
+                            Err(inner_why) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "{jname}: copy record at offset {} {inner_why}",
+                                        copy.at
+                                    ),
+                                ));
+                            }
+                        },
+                    }
+                    last_original = Some((copy.named, copy.inner_crc));
+                    unpadded = None;
+                    at = copy.at;
+                    copy.at + copy.total
+                }
+                Ok(None) => {
+                    if let Some((prev_end, prev_next, _)) = unpadded.take()
+                        && prev_next > prev_end
+                    {
+                        let zeros = vec![0u8; (prev_next - prev_end) as usize];
+                        file.write_at(prev_end, &zeros)?;
+                    }
+                    file.set_len(at)?;
+                    file.sync()?;
+                    return Ok((Lsn(checkpoint), Some(jname)));
+                }
+                Err((_, follow_why)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{jname}: {why}; {follow_why}"),
+                    ));
+                }
+            }
+        };
+
         let next = layout.next(rec_end);
         let pad_truncated = next > len;
         let pad_nonzero = if pad_truncated {
@@ -3802,17 +3913,7 @@ pub fn scan_copied_view(dir: &dyn Dir, live: bool) -> io::Result<(Lsn, Option<St
                 &mut bytes_checked,
             )?
         };
-        if pad_truncated || pad_nonzero.is_some() {
-            if next < len
-                && find_record_header(&*file, generation, next, len, layout.unit)?.is_some()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{jname}: non-zero padding after record at offset {at} before a later valid record"
-                    ),
-                ));
-            }
+        if pad_truncated {
             if next > rec_end {
                 let zeros = vec![0u8; (next - rec_end) as usize];
                 file.write_at(rec_end, &zeros)?;
@@ -3821,7 +3922,24 @@ pub fn scan_copied_view(dir: &dyn Dir, live: bool) -> io::Result<(Lsn, Option<St
             file.sync()?;
             return Ok((Lsn(checkpoint), Some(jname)));
         }
+        if let Some(nz) = pad_nonzero {
+            unpadded = Some((
+                rec_end,
+                next,
+                format!("padding after record at offset {at} is non-zero at offset {nz}"),
+            ));
+        }
         at = next;
+    }
+
+    if let Some((prev_end, prev_next, _)) = unpadded {
+        if prev_next > prev_end {
+            let zeros = vec![0u8; (prev_next - prev_end) as usize];
+            file.write_at(prev_end, &zeros)?;
+        }
+        file.set_len(prev_next)?;
+        file.sync()?;
+        return Ok((Lsn(checkpoint), Some(jname)));
     }
 
     Ok((Lsn(checkpoint), None))
@@ -4023,6 +4141,96 @@ fn verify_base_streaming(
     Ok(Ok(header_cp))
 }
 
+struct FoundCopy {
+    at: u64,
+    total: u64,
+    named: u64,
+    inner_crc: u32,
+    inner_cp: Result<u64, String>,
+    skipped_copies: u64,
+}
+
+/// Scans past a damaged record at `end` in bounded memory looking for a
+/// CRC-valid `ZRVC` copy record (D514), matching `copy_after_damage`.
+fn stream_copy_after_damage(
+    file: &dyn File,
+    generation: u64,
+    layout: Layout,
+    end: u64,
+    len: u64,
+    buf: &mut [u8],
+    bytes_checked: &mut u64,
+) -> io::Result<Result<Option<FoundCopy>, (u64, String)>> {
+    let mut from = layout.next(end + 1);
+    let mut skipped = 0u64;
+    while let Some(found) = find_record_header(file, generation, from, len, layout.unit)? {
+        if record_kind_at(file, generation, found, len)? == Some(RecordKind::Batch) {
+            return Ok(Err((
+                found,
+                format!(
+                    "the record at offset {end} is damaged and another record follows it at offset {found}"
+                ),
+            )));
+        }
+        let mut hdr = [0u8; RECORD_HEADER];
+        if !read_full(file, found, &mut hdr)? {
+            skipped += 1;
+            from = layout.next(found + 1);
+            continue;
+        }
+        *bytes_checked += RECORD_HEADER as u64;
+        let payload_len = u64::from(le_u32(&hdr, 4));
+        let stored_crc = le_u32(&hdr, 8);
+        let payload_at = found + RECORD_HEADER as u64;
+        if payload_len < COPY_PREFIX as u64
+            || payload_len > (MAX_BATCH_BYTES + COPY_PREFIX) as u64
+            || payload_len > len - payload_at
+        {
+            skipped += 1;
+            from = layout.next(found + 1);
+            continue;
+        }
+        let mut prefix = [0u8; COPY_PREFIX];
+        if !read_full(file, payload_at, &mut prefix)? {
+            skipped += 1;
+            from = layout.next(found + 1);
+            continue;
+        }
+        *bytes_checked += COPY_PREFIX as u64;
+        let named = le_u64(&prefix, 0);
+        let inner_at = payload_at + COPY_PREFIX as u64;
+        let inner_len = payload_len - COPY_PREFIX as u64;
+        let mut full_crc = crc32c(&prefix);
+        let mut inner_crc = 0u32;
+        let inner_cp = stream_check_record_payload(
+            file,
+            inner_at,
+            inner_len,
+            0,
+            buf,
+            &mut inner_crc,
+            bytes_checked,
+        )?;
+        if !stream_crc_range(file, inner_at, inner_len, buf, &mut full_crc, &mut 0)?
+            || full_crc != stored_crc
+        {
+            skipped += 1;
+            from = layout.next(found + 1);
+            continue;
+        }
+        return Ok(Ok(Some(FoundCopy {
+            at: found,
+            total: RECORD_HEADER as u64 + payload_len,
+            named,
+            inner_crc,
+            inner_cp,
+            skipped_copies: skipped,
+        })));
+    }
+    Ok(Ok(None))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn verify_journal_streaming(
     dir: &dyn Dir,
     name: &str,
@@ -4030,6 +4238,7 @@ fn verify_journal_streaming(
     start_cp: u64,
     buf: &mut [u8],
     records_checked: &mut u64,
+    superseded_records: &mut u64,
     bytes_checked: &mut u64,
 ) -> io::Result<Result<u64, (u64, String)>> {
     let file = dir.open(name)?;
@@ -4046,142 +4255,321 @@ fn verify_journal_streaming(
     let mut at = layout.start;
     let mut checkpoint = start_cp;
     let mut last_original: Option<(u64, u32)> = None;
+    let mut unpadded: Option<(u64, String)> = None;
 
     while at < len {
+        let mut hdr = [0u8; RECORD_HEADER];
+        let mut damaged: Option<(u64, String)> = None;
+        let mut valid_batch: Option<(u64, u32, u64)> = None;
+        let mut valid_copy: Option<(u64, u64, u32, Result<u64, String>)> = None;
+
         if len - at < RECORD_HEADER as u64 {
-            return Ok(Err((
+            damaged = Some((
                 at,
                 format!("journal record header at offset {at} is truncated"),
-            )));
-        }
-        let mut hdr = [0u8; RECORD_HEADER];
-        if !read_full(&*file, at, &mut hdr)? {
-            return Ok(Err((
+            ));
+        } else if !read_full(&*file, at, &mut hdr)? {
+            damaged = Some((
                 at,
                 format!("journal ended inside record header at offset {at}"),
-            )));
-        }
-        *bytes_checked += RECORD_HEADER as u64;
-        let Some(kind) = record_kind(&hdr, generation, at) else {
-            return Ok(Err((
-                at,
-                format!("journal record at offset {at} is damaged or torn"),
-            )));
-        };
-        let most = match kind {
-            RecordKind::Batch => MAX_BATCH_BYTES as u64,
-            RecordKind::Copy => (MAX_BATCH_BYTES + COPY_PREFIX) as u64,
-        };
-        let payload_len = u64::from(le_u32(&hdr, 4));
-        let stored_crc = le_u32(&hdr, 8);
-        let payload_at = at + RECORD_HEADER as u64;
-        if payload_len > most || payload_len > len - payload_at {
-            return Ok(Err((
-                at,
-                format!(
-                    "journal record at offset {at} declares {payload_len} bytes past file end or limit"
-                ),
-            )));
-        }
-        match kind {
-            RecordKind::Batch => {
-                let mut crc = 0u32;
-                let res = stream_check_record_payload(
+            ));
+        } else {
+            *bytes_checked += RECORD_HEADER as u64;
+            let Some(kind) = record_kind(&hdr, generation, at) else {
+                let orig_why = format!("journal record at offset {at} is damaged or torn");
+                match stream_copy_after_damage(
                     &*file,
-                    payload_at,
-                    payload_len,
-                    checkpoint,
+                    generation,
+                    layout,
+                    at,
+                    len,
                     buf,
-                    &mut crc,
                     bytes_checked,
-                )?;
-                if crc != stored_crc {
-                    return Ok(Err((
-                        at,
-                        format!(
-                            "journal record at offset {at} fails its checksum (expected {stored_crc:08x}, found {crc:08x})"
-                        ),
-                    )));
-                }
-                match res {
-                    Ok(next_cp) => {
-                        checkpoint = next_cp;
-                        last_original = Some((at, crc));
+                )? {
+                    Ok(Some(copy)) => {
+                        let before = last_original.map(|(orig, _)| orig);
+                        let names = [Some(at), before];
+                        if !names.contains(&Some(copy.named)) {
+                            return Ok(Err((
+                                copy.at,
+                                format!(
+                                    "the record at offset {at} is damaged, and the copy after it at offset {} names offset {}",
+                                    copy.at, copy.named
+                                ),
+                            )));
+                        }
+                        let follows = last_original.filter(|(orig, _)| *orig == copy.named);
+                        match follows {
+                            Some((_, orig_crc)) if orig_crc != copy.inner_crc => {
+                                return Ok(Err((
+                                    copy.at,
+                                    format!(
+                                        "copy record at offset {} holds different payload than record at {}",
+                                        copy.at, copy.named
+                                    ),
+                                )));
+                            }
+                            Some(_) => {}
+                            None => match copy.inner_cp {
+                                Ok(next_cp) if next_cp < checkpoint => {
+                                    return Ok(Err((
+                                        copy.at,
+                                        format!(
+                                            "copy record at offset {} moves checkpoint back from {checkpoint} to {next_cp}",
+                                            copy.at
+                                        ),
+                                    )));
+                                }
+                                Ok(next_cp) => checkpoint = next_cp,
+                                Err(why) => {
+                                    return Ok(Err((
+                                        copy.at,
+                                        format!("copy record at offset {} {why}", copy.at),
+                                    )));
+                                }
+                            },
+                        }
+                        last_original = Some((copy.named, copy.inner_crc));
+                        *superseded_records += 1 + copy.skipped_copies;
+                        *records_checked += 1;
+                        unpadded = None;
+                        let rec_end = copy.at + copy.total;
+                        let next = layout.next(rec_end);
+                        if next > len {
+                            return Ok(Err((
+                                rec_end,
+                                format!(
+                                    "padding after record at offset {} is truncated ({len} < {next})",
+                                    copy.at
+                                ),
+                            )));
+                        }
+                        if let Some(nz) = first_nonzero_range(
+                            &*file,
+                            rec_end,
+                            next - rec_end,
+                            buf,
+                            bytes_checked,
+                        )? {
+                            unpadded = Some((
+                                nz,
+                                format!(
+                                    "padding after record at offset {} is non-zero at offset {nz}",
+                                    copy.at
+                                ),
+                            ));
+                        }
+                        at = next;
+                        continue;
                     }
-                    Err(why) => {
-                        return Ok(Err((at, format!("journal record at offset {at} {why}"))));
+                    Ok(None) => return Ok(Err((at, orig_why))),
+                    Err((follow_off, follow_why)) => {
+                        return Ok(Err((follow_off, format!("{orig_why}; {follow_why}"))));
+                    }
+                }
+            };
+            let most = match kind {
+                RecordKind::Batch => MAX_BATCH_BYTES as u64,
+                RecordKind::Copy => (MAX_BATCH_BYTES + COPY_PREFIX) as u64,
+            };
+            let payload_len = u64::from(le_u32(&hdr, 4));
+            let stored_crc = le_u32(&hdr, 8);
+            let payload_at = at + RECORD_HEADER as u64;
+            if payload_len > most || payload_len > len - payload_at {
+                damaged = Some((
+                    at,
+                    format!(
+                        "journal record at offset {at} declares {payload_len} bytes past file end or limit"
+                    ),
+                ));
+            } else {
+                match kind {
+                    RecordKind::Batch => {
+                        let mut crc = 0u32;
+                        let res = stream_check_record_payload(
+                            &*file,
+                            payload_at,
+                            payload_len,
+                            checkpoint,
+                            buf,
+                            &mut crc,
+                            bytes_checked,
+                        )?;
+                        if crc != stored_crc {
+                            damaged = Some((
+                                at,
+                                format!(
+                                    "journal record at offset {at} fails its checksum (expected {stored_crc:08x}, found {crc:08x})"
+                                ),
+                            ));
+                        } else {
+                            match res {
+                                Ok(next_cp) => {
+                                    valid_batch = Some((next_cp, crc, payload_at + payload_len));
+                                }
+                                Err(why) => {
+                                    return Ok(Err((
+                                        at,
+                                        format!("journal record at offset {at} {why}"),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    RecordKind::Copy => {
+                        if payload_len < COPY_PREFIX as u64 {
+                            return Ok(Err((
+                                at,
+                                format!("copy record at offset {at} is too short to name a record"),
+                            )));
+                        }
+                        let mut prefix = [0u8; COPY_PREFIX];
+                        if !read_full(&*file, payload_at, &mut prefix)? {
+                            damaged = Some((
+                                payload_at,
+                                format!("copy record at offset {at} ended inside its prefix"),
+                            ));
+                        } else {
+                            *bytes_checked += COPY_PREFIX as u64;
+                            let named = le_u64(&prefix, 0);
+                            let inner_at = payload_at + COPY_PREFIX as u64;
+                            let inner_len = payload_len - COPY_PREFIX as u64;
+                            let mut full_crc = crc32c(&prefix);
+                            let mut inner_crc = 0u32;
+                            let res = stream_check_record_payload(
+                                &*file,
+                                inner_at,
+                                inner_len,
+                                0,
+                                buf,
+                                &mut inner_crc,
+                                bytes_checked,
+                            )?;
+                            if !stream_crc_range(
+                                &*file,
+                                inner_at,
+                                inner_len,
+                                buf,
+                                &mut full_crc,
+                                &mut 0,
+                            )? {
+                                damaged = Some((
+                                    inner_at,
+                                    format!("copy record at offset {at} ended unexpectedly"),
+                                ));
+                            } else if full_crc != stored_crc {
+                                damaged = Some((
+                                    at,
+                                    format!(
+                                        "copy record at offset {at} fails its checksum (expected {stored_crc:08x}, found {full_crc:08x})"
+                                    ),
+                                ));
+                            } else {
+                                valid_copy =
+                                    Some((named, payload_at + payload_len, inner_crc, res));
+                            }
+                        }
                     }
                 }
             }
-            RecordKind::Copy => {
-                if payload_len < COPY_PREFIX as u64 {
-                    return Ok(Err((
-                        at,
-                        format!("copy record at offset {at} is too short to name a record"),
-                    )));
-                }
-                let mut prefix = [0u8; COPY_PREFIX];
-                if !read_full(&*file, payload_at, &mut prefix)? {
-                    return Ok(Err((
-                        payload_at,
-                        format!("copy record at offset {at} ended inside its prefix"),
-                    )));
-                }
-                *bytes_checked += COPY_PREFIX as u64;
-                let named = le_u64(&prefix, 0);
-                let inner_at = payload_at + COPY_PREFIX as u64;
-                let inner_len = payload_len - COPY_PREFIX as u64;
-                let mut full_crc = crc32c(&prefix);
-                let mut inner_crc = 0u32;
-                let res = stream_check_record_payload(
-                    &*file,
-                    inner_at,
-                    inner_len,
-                    0,
-                    buf,
-                    &mut inner_crc,
-                    bytes_checked,
-                )?;
-                if !stream_crc_range(&*file, inner_at, inner_len, buf, &mut full_crc, &mut 0)? {
-                    return Ok(Err((
-                        inner_at,
-                        format!("copy record at offset {at} ended unexpectedly"),
-                    )));
-                }
-                if full_crc != stored_crc {
+        }
+
+        let rec_end = if let Some((next_cp, crc, rec_end)) = valid_batch {
+            if let Some((off, why)) = unpadded.take() {
+                return Ok(Err((off, why)));
+            }
+            checkpoint = next_cp;
+            last_original = Some((at, crc));
+            rec_end
+        } else if let Some((named, rec_end, inner_crc, inner_res)) = valid_copy {
+            unpadded = None;
+            if let Err(why) = inner_res {
+                return Ok(Err((at, format!("copy record at offset {at} {why}"))));
+            }
+            match last_original {
+                Some((orig_off, orig_crc)) if orig_off == named && orig_crc == inner_crc => {}
+                Some((orig_off, _)) if orig_off == named => {
                     return Ok(Err((
                         at,
                         format!(
-                            "copy record at offset {at} fails its checksum (expected {stored_crc:08x}, found {full_crc:08x})"
+                            "copy record at offset {at} holds different payload than record at {named}"
                         ),
                     )));
                 }
-                if let Err(why) = res {
-                    return Ok(Err((at, format!("copy record at offset {at} {why}"))));
-                }
-                match last_original {
-                    Some((orig_off, orig_crc)) if orig_off == named && orig_crc == inner_crc => {}
-                    Some((orig_off, _)) if orig_off == named => {
-                        return Ok(Err((
-                            at,
-                            format!(
-                                "copy record at offset {at} holds different payload than record at {named}"
-                            ),
-                        )));
-                    }
-                    _ => {
-                        return Ok(Err((
-                            at,
-                            format!(
-                                "copy record at offset {at} does not match the preceding record (names {named})"
-                            ),
-                        )));
-                    }
+                _ => {
+                    return Ok(Err((
+                        at,
+                        format!(
+                            "copy record at offset {at} does not match the preceding record (names {named})"
+                        ),
+                    )));
                 }
             }
-        }
+            rec_end
+        } else {
+            let (off, orig_why) = damaged.unwrap();
+            match stream_copy_after_damage(&*file, generation, layout, at, len, buf, bytes_checked)?
+            {
+                Ok(Some(copy)) => {
+                    let before = last_original.map(|(orig, _)| orig);
+                    let names = match record_kind_at(&*file, generation, at, len)? {
+                        Some(RecordKind::Copy) => [before, None],
+                        _ => [Some(at), before],
+                    };
+                    if !names.contains(&Some(copy.named)) {
+                        return Ok(Err((
+                            copy.at,
+                            format!(
+                                "the record at offset {at} is damaged, and the copy after it at offset {} names offset {}",
+                                copy.at, copy.named
+                            ),
+                        )));
+                    }
+                    let follows = last_original.filter(|(orig, _)| *orig == copy.named);
+                    match follows {
+                        Some((_, orig_crc)) if orig_crc != copy.inner_crc => {
+                            return Ok(Err((
+                                copy.at,
+                                format!(
+                                    "copy record at offset {} holds different payload than record at {}",
+                                    copy.at, copy.named
+                                ),
+                            )));
+                        }
+                        Some(_) => {}
+                        None => match copy.inner_cp {
+                            Ok(next_cp) if next_cp < checkpoint => {
+                                return Ok(Err((
+                                    copy.at,
+                                    format!(
+                                        "copy record at offset {} moves checkpoint back from {checkpoint} to {next_cp}",
+                                        copy.at
+                                    ),
+                                )));
+                            }
+                            Ok(next_cp) => checkpoint = next_cp,
+                            Err(why) => {
+                                return Ok(Err((
+                                    copy.at,
+                                    format!("copy record at offset {} {why}", copy.at),
+                                )));
+                            }
+                        },
+                    }
+                    last_original = Some((copy.named, copy.inner_crc));
+                    *superseded_records += 1 + copy.skipped_copies;
+                    unpadded = None;
+                    at = copy.at;
+                    copy.at + copy.total
+                }
+                Ok(None) => return Ok(Err((off, orig_why))),
+                Err((follow_off, follow_why)) => {
+                    return Ok(Err((follow_off, format!("{orig_why}; {follow_why}"))));
+                }
+            }
+        };
+
         *records_checked += 1;
-        let rec_end = payload_at + payload_len;
         let next = layout.next(rec_end);
         if next > len {
             return Ok(Err((
@@ -4191,12 +4579,16 @@ fn verify_journal_streaming(
         }
         if let Some(nz) = first_nonzero_range(&*file, rec_end, next - rec_end, buf, bytes_checked)?
         {
-            return Ok(Err((
+            unpadded = Some((
                 nz,
                 format!("padding after record at offset {at} is non-zero at offset {nz}"),
-            )));
+            ));
         }
         at = next;
+    }
+
+    if let Some((off, why)) = unpadded {
+        return Ok(Err((off, why)));
     }
 
     Ok(Ok(checkpoint))

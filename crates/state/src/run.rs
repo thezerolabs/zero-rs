@@ -869,7 +869,13 @@ impl Run {
         let mut buf = vec![0u8; bs];
         blocks.read(last, &mut buf)?;
         let f = Footer::blocks_named(&buf, id, last)?;
-        let first = last + 1 - f;
+        let first =
+            last.checked_add(1)
+                .and_then(|n| n.checked_sub(f))
+                .ok_or(FormatError::Damaged {
+                    what: "a file's last block",
+                    why: "it names more footer blocks than the file has",
+                })?;
         let mut fb = vec![0u8; f as usize * bs];
         blocks.read(first, &mut fb)?;
         let footer = Footer::read_blocks(&fb, bs, id, first)?;
@@ -880,13 +886,23 @@ impl Run {
             }
             .into());
         }
-        let mut ranges = Vec::with_capacity(footer.counts.ranges as usize);
+        let cap = usize::try_from(footer.counts.ranges)
+            .unwrap_or(usize::MAX)
+            .min(1_024);
+        let mut ranges = Vec::with_capacity(cap);
         for (r, &crc) in footer.range_crcs.iter().enumerate() {
             let slot = footer.data_blocks + r as u32;
             blocks.read(slot, &mut buf)?;
             check_crc(&buf, crc, "a block of ranges")?;
             let rb = RangeBlock::parse(&buf, id, slot)?;
             ranges.extend(rb.iter().map(|(s, e)| (s.to_vec(), e.to_vec())));
+        }
+        if ranges.len() as u64 != footer.counts.ranges {
+            return Err(FormatError::Damaged {
+                what: "a run's ranges",
+                why: "its range blocks do not hold the count its footer names",
+            }
+            .into());
         }
         Ok(Run {
             footer,

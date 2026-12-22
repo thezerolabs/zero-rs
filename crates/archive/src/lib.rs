@@ -66,5 +66,7 @@ pub use format::{
     part_file_name, read_segment_records_from_bytes, read_segment_records_from_file,
     segment_file_name, verify_segment_bytes, verify_segment_file,
 };
+#[doc(hidden)]
+pub use format::{stream_verified_file_records, verify_segment_file_with_buf};
 pub use quota::{ArchiveHealth, ArchiveQuota, DEGRADED_PERCENT, FULL_PERCENT};
 pub use remote::{DirSecondCopy, MemSecondCopy, SecondCopy, SecondCopyKey};

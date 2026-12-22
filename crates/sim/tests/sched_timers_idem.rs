@@ -791,6 +791,7 @@ fn ttl_idempotency_bounded_ram_spillover_hits_and_clean_expiration() {
         ttl_ms: TTL_MS,
         bloom_partitions: 4,
         bloom_slice_counters: 16_384,
+        ..TtlIdemConfig::default()
     };
     let mut idem = EngineTtlIdem::new(store, idem_cfg);
 
@@ -2007,6 +2008,7 @@ fn seeded_drr_timer_wheel_and_idempotency_fault_injection_sweeps() {
             ttl_ms: 60_000,
             bloom_partitions: 4,
             bloom_slice_counters: 1_024,
+            ..TtlIdemConfig::default()
         };
         let t0 = Timestamp(1_000_000 * 1_000_000);
         let t_check = Timestamp(1_030_000 * 1_000_000);
@@ -2245,6 +2247,7 @@ fn run_high_cardinality_ttl_idem_rss_case(
         ttl_ms: TTL_MS,
         bloom_partitions: 4,
         bloom_slice_counters,
+        ..TtlIdemConfig::default()
     };
     let mut idem = EngineTtlIdem::new(store, idem_cfg);
     let t_start = Timestamp(START_MS * 1_000_000);
@@ -2395,4 +2398,126 @@ fn ttl_idempotency_10m_keys_recorded_process_rss_including_disk_store() {
         16 << 20,   // 16 MiB table_bytes
         16 << 20,   // 16 MiB BlockCache
     );
+}
+
+#[test]
+fn disk_version_prefix_scan_zero_allocs_unsealed_and_sealed() {
+    use zr_base::{Entropy, KeyScopeId, SimRng};
+    use zr_seal::{MULTI_SCOPE_KEY_LEN, MultiScopeKeyRing};
+    use zr_state::sealed_block::{BlockScope, DiskStoreSealing};
+
+    const TABLE: TableId = TableId(5);
+    let tables = vec![TableSpec::records(TABLE, "idx").filter_bits(10)];
+
+    for use_sealing in [false, true] {
+        let clock = Arc::new(SimClock::new(1_700_000_000_000_000_000));
+        let disk = SimDisk::new(
+            if use_sealing { 463_002 } else { 463_001 },
+            (*clock).clone(),
+        );
+        let cfg = sim_disk_config(&tables, 64 * 1024, 100_000);
+
+        let sealing = if use_sealing {
+            let key_rng = SimRng::new(463_777);
+            let mut ring = MultiScopeKeyRing::with_entropy(key_rng.fork());
+            let ns = NamespaceId::generate(&key_rng).unwrap();
+            let scope_id = KeyScopeId::generate(&key_rng).unwrap();
+            let key = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
+            ring.insert_aes256_key(ns, scope_id, 1, &key).unwrap();
+            Some(DiskStoreSealing::new(
+                BlockScope::new(ns, scope_id),
+                Arc::new(ring),
+            ))
+        } else {
+            None
+        };
+
+        let mut store = DiskStore::open_with_sealing(
+            disk.dir("p"),
+            disk.dir("d"),
+            &tables,
+            cfg,
+            clock,
+            1_000,
+            sealing,
+        )
+        .expect("open DiskStore");
+
+        let mut expected = BTreeMap::new();
+        let mut lsn = 1u64;
+        for batch in 0..3u32 {
+            for i in 0..80u32 {
+                let k = format!("idx:acct:{:04}", batch * 40 + i).into_bytes();
+                let v = format!("val-{batch}-{i:04}").into_bytes();
+                store.record(Lsn(lsn)).unwrap().put(TABLE, &k, &v);
+                let _ = store.end_record(Vec::new());
+                expected.insert(k, v);
+                lsn += 1;
+            }
+            if batch < 2 {
+                store.freeze_boundary(false, Vec::new());
+                while store.frozen_count() > 0 {
+                    store.flush_next().unwrap();
+                }
+            }
+        }
+        // Keep the newest write in the active memtable.
+        let active_k = b"idx:acct:9999".to_vec();
+        let active_v = b"val-active".to_vec();
+        store
+            .record(Lsn(lsn))
+            .unwrap()
+            .put(TABLE, &active_k, &active_v);
+        let _ = store.end_record(Vec::new());
+        expected.insert(active_k, active_v);
+        let _ = store.publish();
+
+        let ver = store.disk_version();
+        let scan = ver.prefix_scan().expect("DiskVersion::prefix_scan");
+        let bs = ver.block_size();
+        let mut scratch = PrefixScratch::new();
+        scratch.prepare(scan.run_count(), bs, 64, 128);
+
+        // Warm once (also ensures run buffers and any block-cache entries are warmed).
+        let mut warm_count = 0usize;
+        {
+            let mut cur = scan
+                .cursor_index(TABLE, b"acct:", &mut scratch)
+                .expect("warm cursor");
+            while cur.next_entry().expect("warm next").is_some() {
+                warm_count += 1;
+            }
+        }
+        assert_eq!(warm_count, expected.len());
+
+        // Measure steady-state scan + exact lookup allocations.
+        let (scan_rows, exact_ok, allocs) = {
+            let _guard = ALLOC_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            ALLOCATOR.start_here();
+
+            let mut rows = 0usize;
+            {
+                let mut cur = scan
+                    .cursor_index(TABLE, b"acct:", &mut scratch)
+                    .expect("measured cursor");
+                while cur.next_entry().expect("measured next").is_some() {
+                    rows += 1;
+                }
+            }
+            let ok = scan
+                .get_index_exact(TABLE, b"acct:", b"0050", &mut scratch)
+                .expect("measured exact")
+                .is_some();
+
+            let allocs = ALLOCATOR.stop();
+            (rows, ok, allocs)
+        };
+
+        assert_eq!(scan_rows, expected.len());
+        assert!(exact_ok);
+        assert_eq!(
+            allocs, 0,
+            "live DiskStore prefix_scan (use_sealing={use_sealing}) allocated {allocs} times; expected 0"
+        );
+    }
 }

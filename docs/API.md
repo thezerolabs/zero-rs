@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3194 |
+| Externally visible public items | 3195 |
 | Public `enum` types | 397 |
 | Public `struct` types with public fields | 654 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 210 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 211 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 835 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 460 |
+| Decisions — `frozen` (enums & public-field structs) | 834 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 457 |
 
 ## Stability Rules
 
@@ -117,7 +117,7 @@ Source root: `crates/archive/src/lib.rs` (91 public items).
 | `SEGMENT_VERSION` | const | — | constant |
 | `STREAM_READ_BUF_LEN` | const | — | constant |
 | `SealedPrefix` | struct | frozen | fixed value struct (7 pub fields) |
-| `SecondCopy` | trait | — | trait (4 required, 2 default) |
+| `SecondCopy` | trait | — | trait (4 required, 3 default) |
 | `SecondCopyKey` | struct | frozen | fixed value struct (3 pub fields) |
 | `SegmentHeader` | struct | frozen | fixed value struct (4 pub fields) |
 | `SegmentMeta` | struct | frozen | fixed value struct (10 pub fields) |
@@ -272,6 +272,7 @@ Source root: `crates/blob/src/lib.rs` (29 public items).
 | `MemOffWalBlobStore` | struct | opaque | opaque struct (private fields) |
 | `OFF_WAL_BLOB_HEADER_LEN` | const | — | constant |
 | `OffWalBlobError` | enum | frozen | error enum (10 variants) |
+| `OffWalBlobReader` | struct | opaque | opaque struct (private fields) |
 | `OffWalBlobSink` | trait | — | trait (1 required, 1 default) |
 | `OffWalBlobSource` | trait | — | trait (2 required, 2 default) |
 | `StreamSha256` | struct | opaque | opaque struct (private fields) |
@@ -375,7 +376,7 @@ Source root: `crates/cluster/src/lib.rs` (149 public items).
 | `DeltaSyncOutput` | enum | frozen | fixed enum (4 variants) |
 | `DeltaSyncPeer` | struct | opaque | opaque struct (private fields) |
 | `DeltaSyncSession` | struct | opaque | opaque struct (private fields) |
-| `DeltaSyncStats` | struct | frozen | stats/report struct (19 pub fields); read via field access |
+| `DeltaSyncStats` | struct | frozen | stats/report struct (20 pub fields); read via field access |
 | `DestroyReason` | enum | frozen | fixed enum (2 variants) |
 | `DiskDone` | enum | frozen | fixed enum (5 variants) |
 | `DiskOp` | enum | frozen | fixed enum (12 variants) |
@@ -2113,8 +2114,10 @@ Source root: `crates/state/src/lib.rs` (559 public items).
 | `DEFAULT_BLOOM_PARTITIONS` | const | — | constant |
 | `DEFAULT_BLOOM_SLICE_COUNTERS` | const | — | constant |
 | `DEFAULT_EXPORT_PAGE_BYTES` | const | — | constant |
+| `DEFAULT_IDEM_MAX_REPLY_BYTES` | const | — | constant |
 | `DEFAULT_IDEM_PURGE_BATCH` | const | — | constant |
 | `DEFAULT_IDEM_RAM_CAPACITY` | const | — | constant |
+| `DEFAULT_IDEM_RAM_MAX_BYTES` | const | — | constant |
 | `DEFAULT_IDEM_TTL_MS` | const | — | constant |
 | `DEFAULT_IMPORT_BATCH_BYTES` | const | — | constant |
 | `DEFAULT_IMPORT_BATCH_ENTRIES` | const | — | constant |
@@ -2202,7 +2205,7 @@ Source root: `crates/state/src/lib.rs` (559 public items).
 | `TimerBudgetConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
 | `TimerRecord` | struct | frozen | fixed value struct (5 pub fields) |
 | `TimerWheelConfig` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
-| `TtlIdemConfig` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
+| `TtlIdemConfig` | struct | frozen | config/options struct (7 pub fields); construct via `Default`/`new` |
 | `TtlIdemStats` | struct | frozen | stats/report struct (8 pub fields); read via field access |
 | `TtlIdempotencyStore` | struct | opaque | opaque struct (private fields) |
 | `ValueCompaction` | enum | frozen | fixed enum (3 variants) |
@@ -2713,11 +2716,12 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 | `StaticLogOracle` | struct | frozen | fixed value struct (3 pub fields) |
 | `StoreFinding` | struct | frozen | fixed value struct (3 pub fields) |
 | `ViewConfig` | struct | frozen | config/options struct (9 pub fields); construct via `Default`/`new` |
-| `ViewReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (8 pub fields) |
+| `ViewReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (9 pub fields) |
 | `batches::BATCH_AT` | const | — | constant |
 | `batches::BatchReader` | struct | opaque | opaque struct (private fields) |
 | `batches::BatchStore` | struct | opaque | opaque struct (private fields) |
 | `batches::BootStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (10 pub fields) |
+| `batches::DEFAULT_MAX_BATCH_BYTES` | const | — | constant |
 | `batches::DOUBT_MARK` | const | — | constant |
 | `batches::Held` | enum | frozen | fixed enum (5 variants) |
 | `batches::Pending` | struct | opaque | opaque struct (private fields) |
@@ -2745,7 +2749,6 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 | `block::MIN_SEGMENT_SLOTS` | const | — | constant |
 | `block::NvmeBlockDevice` | struct | opaque | opaque struct (private fields) |
 | `block::NvmeCommandRunner` | trait | — | trait (4 required, 1 default) |
-| `block::RecordedWrite` | struct | frozen | fixed value struct (4 pub fields) |
 | `block::RecoveryReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (8 pub fields) |
 | `block::ReleaseReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
 | `block::SECTOR_BYTES` | const | — | constant |
@@ -2758,7 +2761,6 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 | `block::SUPERBLOCK_VERSION` | const | — | constant |
 | `block::SegmentSlot` | struct | frozen | fixed value struct (11 pub fields) |
 | `block::SegmentTable` | struct | frozen | fixed value struct (7 pub fields) |
-| `block::SimBlockDevice` | struct | opaque | opaque struct (private fields) |
 | `block::SlotInspection` | struct | frozen | fixed value struct (9 pub fields) |
 | `block::SlotState` | enum | frozen | fixed enum (3 variants) |
 | `block::Superblock` | struct | frozen | fixed value struct (8 pub fields) |
@@ -2773,7 +2775,6 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 | `block::dump_device_summary` | fn | — | function |
 | `block::dump_device_summary_with` | fn | — | function |
 | `block::table_units_for` | fn | — | function |
-| `dview::BackUnderTest` | trait | — | trait (13 required, 1 default) |
 | `dview::BackupRecordError` | struct | frozen | fixed value struct (3 pub fields) |
 | `dview::DEFAULT_CACHE_BYTES` | const | — | constant |
 | `dview::DEFAULT_CACHE_META_SHARE` | const | — | constant |
@@ -2782,10 +2783,7 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 | `dview::DEFAULT_LEVEL_RATIO` | const | — | constant |
 | `dview::DEFAULT_OPEN_FILES` | const | — | constant |
 | `dview::DEFAULT_PACE` | const | — | constant |
-| `dview::MemBackDisk` | struct | opaque | opaque struct (private fields) |
 | `dview::RunCheckCounts` | struct | frozen | fixed value struct (7 pub fields) |
-| `dview::RunsUnderTest` | struct | opaque | opaque struct (private fields) |
-| `dview::StateRunsUnderTest` | struct | opaque | opaque struct (private fields) |
 | `dview::backup::BACKUP_DIR_PREFIX` | const | — | constant |
 | `dview::backup::BACKUP_HEADER_BYTES` | const | — | constant |
 | `dview::backup::BACKUP_HEADER_SEALED_BYTES` | const | — | constant |
@@ -3081,10 +3079,12 @@ Source root: `crates/wal/src/lib.rs` (157 public items).
 | `BatchMark` | enum | frozen | fixed enum (3 variants) |
 | `CallbackWatermarkListener` | struct | frozen | newtype/tuple value (1 pub field) |
 | `CausalEnvelope` | struct | frozen | fixed value struct (7 pub fields) |
-| `CompactedDeltas` | struct | frozen | fixed value struct (3 pub fields) |
+| `CoalescedDelta` | struct | frozen | public-field struct |
+| `CompactedDeltas` | struct | frozen | fixed value struct (4 pub fields) |
 | `CopiedSegment` | struct | frozen | fixed value struct (9 pub fields) |
 | `CopyStatus` | enum | frozen | fixed enum (6 variants) |
 | `DEFAULT_HYSTERESIS_PCT` | const | — | constant |
+| `DEFAULT_PATH_SAMPLE_CACHE_TTL` | const | — | constant |
 | `DEFAULT_SHED_WATERMARK_PCT` | const | — | constant |
 | `DEFAULT_WARN_WATERMARK_PCT` | const | — | constant |
 | `DEFAULT_WATERMARK_RETRY_AFTER_MS` | const | — | constant |
@@ -3095,7 +3095,7 @@ Source root: `crates/wal/src/lib.rs` (157 public items).
 | `DELTA_WIRE_VER_MAX` | const | — | constant |
 | `DELTA_WIRE_VER_MIN` | const | — | constant |
 | `DELTA_WIRE_VER_PREV` | const | — | constant |
-| `DeltaBatch` | struct | frozen | fixed value struct (6 pub fields) |
+| `DeltaBatch` | struct | frozen | fixed value struct (8 pub fields) |
 | `DeltaCompactor` | trait | — | trait (1 required, 0 default) |
 | `DeltaCursor` | struct | frozen | fixed value struct (3 pub fields) |
 | `DeltaRecord` | struct | frozen | fixed value struct (6 pub fields) |
@@ -3114,6 +3114,7 @@ Source root: `crates/wal/src/lib.rs` (157 public items).
 | `LastWriteWinsCompactor` | struct | unit | unit struct |
 | `LogSecret` | struct | opaque | opaque struct (private fields) |
 | `MAX_DELTA_BATCH_BYTES` | const | — | constant |
+| `MAX_DELTA_BATCH_COALESCED` | const | — | constant |
 | `MAX_DELTA_BATCH_CURSORS` | const | — | constant |
 | `MAX_DELTA_BATCH_RECORDS` | const | — | constant |
 | `MAX_ENVELOPE_SCHEMA_VER` | const | — | constant |
@@ -3134,7 +3135,7 @@ Source root: `crates/wal/src/lib.rs` (157 public items).
 | `StorageWatermarkLevel` | enum | frozen | fixed enum (3 variants) |
 | `StorageWatermarkListener` | trait | — | trait (1 required, 0 default) |
 | `StorageWatermarkMonitor` | struct | opaque | opaque struct (private fields) |
-| `StorageWatermarkStats` | struct | frozen | stats/report struct (10 pub fields); read via field access |
+| `StorageWatermarkStats` | struct | frozen | stats/report struct (11 pub fields); read via field access |
 | `StoreKind` | enum | frozen | fixed enum (2 variants) |
 | `Superblock` | struct | opaque | opaque struct (private fields) |
 | `SuperblockReadOnlyFence` | struct | frozen | fixed value struct (2 pub fields) |
@@ -3147,7 +3148,7 @@ Source root: `crates/wal/src/lib.rs` (157 public items).
 | `WalFinding` | struct | frozen | fixed value struct (3 pub fields) |
 | `WalReader` | struct | opaque | opaque struct (private fields) |
 | `WalReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (15 pub fields) |
-| `WatermarkConfigError` | enum | frozen | error enum (2 variants) |
+| `WatermarkConfigError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (3 variants) |
 | `WatermarkDecision` | enum | frozen | fixed enum (3 variants) |
 | `WatermarkShedError` | struct | frozen | fixed value struct (5 pub fields) |
 | `WatermarkedWal` | struct | opaque | opaque struct (private fields) |

@@ -3642,6 +3642,23 @@ impl Dir for SimDir {
         Ok(())
     }
 
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        let mut d = self.disk.lock();
+        d.dir_at(&self.path)?;
+        let prefix = format!("{}/", self.path);
+        let mut names: Vec<String> = d
+            .dirs
+            .range::<str, _>((Bound::Excluded(prefix.as_str()), Bound::Unbounded))
+            .take_while(|(p, _)| p.starts_with(&prefix))
+            .filter_map(|(p, _)| {
+                let rest = &p[prefix.len()..];
+                (!rest.is_empty() && !rest.contains('/')).then(|| rest.to_string())
+            })
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         let result = (|| {
             let mut file = self.create(name)?;

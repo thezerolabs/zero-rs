@@ -10,7 +10,7 @@ use zr_cluster::{Config, Output, ReadPoint, Replica, Role};
 use zr_core::{App, Lsn, SnapshotStore, Timestamp};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_store::FileSnapshotStore;
-use zr_store::batches::{BatchReader, BatchStore};
+use zr_store::batches::BatchStore;
 use zr_testkit::shelf::{Command, ITEMS, Shelf};
 
 fn compact_cfg() -> EngineConfig {
@@ -50,8 +50,8 @@ impl Single {
         let log = disk.dir("log");
         let meta = disk.dir("meta");
         BatchStore::format(&*log, meta.clone(), 42, 0).unwrap();
-        let (store, boot, _) = BatchStore::boot(log.clone(), meta).unwrap();
-        let open = BatchReader::opener(log);
+        let (store, boot, _) = BatchStore::boot(log, meta).unwrap();
+        let open = store.opener();
         let cfg = Config::new(42, 0, 0, 1, 1);
         let mut out = Vec::new();
         let replica = Replica::new(cfg, boot, 0, &mut out).unwrap();

@@ -64,6 +64,106 @@ const STREAM_CHUNK_LEN: usize = 64 * 1024;
 /// Maximum attempts to pick an unused temporary file name in a scope directory.
 const MAX_TEMP_ATTEMPTS: usize = 1024;
 
+/// Monotonic per-instance prefix so concurrent or restarted store instances
+/// never collide on `tmp-<id:020>.part` names.
+static NEXT_STORE_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct ScopeSubdir {
+    pub(crate) dir: Arc<dyn Dir>,
+    publish_lock: Mutex<()>,
+}
+
+pub(crate) struct StagedOffWalBlob {
+    subdir: Arc<ScopeSubdir>,
+    tmp_name: Option<String>,
+    blob_ref: BlobRef,
+}
+
+impl StagedOffWalBlob {
+    #[allow(dead_code)]
+    pub(crate) fn blob_ref(&self) -> BlobRef {
+        self.blob_ref
+    }
+}
+
+impl Drop for StagedOffWalBlob {
+    fn drop(&mut self) {
+        if let Some(tmp_name) = self.tmp_name.take() {
+            let _ = self.subdir.dir.remove(&tmp_name);
+        }
+    }
+}
+
+/// Returns `true` if `name` matches the temporary staging pattern
+/// `tmp-<20 decimal digits>.part`.
+pub(crate) fn is_temp_part_name(name: &str) -> bool {
+    name.strip_prefix("tmp-")
+        .and_then(|rest| rest.strip_suffix(".part"))
+        .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Parses a canonical scope directory name `ns_<hex32>_ks_<hex32>`.
+pub(crate) fn parse_scope_dir_name(name: &str) -> Option<(NamespaceId, KeyScopeId)> {
+    let rest = name.strip_prefix("ns_")?;
+    let (ns_hex, ks_hex) = rest.split_once("_ks_")?;
+    if ns_hex.len() != 32
+        || ks_hex.len() != 32
+        || !ns_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !ks_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let ns = ns_hex.parse::<NamespaceId>().ok()?;
+    let ks = ks_hex.parse::<KeyScopeId>().ok()?;
+    (ContentAddressedBlobStore::scope_dir_name(ns, ks) == name).then_some((ns, ks))
+}
+
+fn sweep_leftover_temp_files(root: &dyn Dir) {
+    let subdirs = match root.list_subdirs() {
+        Ok(names) => names,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return;
+        }
+        Err(_) => return,
+    };
+    for dir_name in subdirs {
+        if parse_scope_dir_name(&dir_name).is_none() {
+            continue;
+        }
+        let Ok(Some(subdir)) = root.open_subdir(&dir_name) else {
+            continue;
+        };
+        let Ok(entries) = subdir.list() else {
+            continue;
+        };
+        let mut removed_any = false;
+        for entry in entries {
+            if !is_temp_part_name(&entry) {
+                continue;
+            }
+            match subdir.remove(&entry) {
+                Ok(()) => removed_any = true,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return,
+                Err(_) => {}
+            }
+        }
+        if removed_any {
+            let _ = subdir.sync();
+        }
+    }
+}
+
 /// Compact, fixed-size off-WAL reference to a content-addressed blob.
 ///
 /// Serializes to exactly [`BlobRef::ENCODED_LEN`] (`76`) bytes so large binary
@@ -472,6 +572,92 @@ impl<T: OffWalBlobSource + ?Sized> OffWalBlobSource for Arc<T> {
     }
 }
 
+/// Read-only view over a [`ContentAddressedBlobStore`] exposing verified reads
+/// and existence checks without granting write access.
+#[derive(Clone, Copy)]
+pub struct OffWalBlobReader<'a> {
+    store: &'a ContentAddressedBlobStore,
+}
+
+impl fmt::Debug for OffWalBlobReader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OffWalBlobReader")
+            .field("max_blob_bytes", &self.store.max_blob_bytes())
+            .finish()
+    }
+}
+
+impl<'a> OffWalBlobReader<'a> {
+    pub(crate) const fn new(store: &'a ContentAddressedBlobStore) -> Self {
+        Self { store }
+    }
+
+    /// Returns the maximum payload length in bytes configured on the store.
+    #[inline]
+    pub const fn max_blob_bytes(&self) -> u64 {
+        self.store.max_blob_bytes()
+    }
+
+    /// Reads and verifies the blob identified by `blob_ref`.
+    pub fn get_verified(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, OffWalBlobError> {
+        self.store.get_verified(blob_ref)
+    }
+
+    /// Verifies that `blob_ref` belongs to `(expected_namespace, expected_scope)`
+    /// before reading and verifying its payload.
+    pub fn get_verified_in(
+        &self,
+        expected_namespace: NamespaceId,
+        expected_scope: KeyScopeId,
+        blob_ref: &BlobRef,
+    ) -> Result<Vec<u8>, OffWalBlobError> {
+        self.store
+            .get_verified_in(expected_namespace, expected_scope, blob_ref)
+    }
+
+    /// Reads, fully verifies, and streams the payload of `blob_ref` into `writer`.
+    pub fn read_verified_into(
+        &self,
+        blob_ref: &BlobRef,
+        writer: &mut dyn io::Write,
+    ) -> Result<u64, OffWalBlobError> {
+        self.store.read_verified_into(blob_ref, writer)
+    }
+
+    /// Returns `true` if a committed blob file is present for `blob_ref`.
+    pub fn contains(&self, blob_ref: &BlobRef) -> Result<bool, OffWalBlobError> {
+        self.store.contains(blob_ref)
+    }
+}
+
+impl OffWalBlobSource for OffWalBlobReader<'_> {
+    fn get_verified(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, OffWalBlobError> {
+        self.store.get_verified(blob_ref)
+    }
+
+    fn get_verified_in(
+        &self,
+        expected_namespace: NamespaceId,
+        expected_scope: KeyScopeId,
+        blob_ref: &BlobRef,
+    ) -> Result<Vec<u8>, OffWalBlobError> {
+        self.store
+            .get_verified_in(expected_namespace, expected_scope, blob_ref)
+    }
+
+    fn read_verified_into(
+        &self,
+        blob_ref: &BlobRef,
+        writer: &mut dyn io::Write,
+    ) -> Result<u64, OffWalBlobError> {
+        self.store.read_verified_into(blob_ref, writer)
+    }
+
+    fn contains(&self, blob_ref: &BlobRef) -> Result<bool, OffWalBlobError> {
+        self.store.contains(blob_ref)
+    }
+}
+
 /// Local [`Dir`]-backed content-addressed off-WAL blob store.
 ///
 /// Runs identically on real disks ([`zr_io::StdDir`]) and deterministic
@@ -480,26 +666,30 @@ pub struct ContentAddressedBlobStore {
     root: Arc<dyn Dir>,
     max_blob_bytes: u64,
     next_tmp_id: AtomicU64,
-    subdirs: Mutex<HashMap<(NamespaceId, KeyScopeId), Arc<dyn Dir>>>,
+    subdirs: Mutex<HashMap<(NamespaceId, KeyScopeId), Arc<ScopeSubdir>>>,
 }
 
 impl ContentAddressedBlobStore {
     /// Opens an off-WAL blob store rooted at `root` with the default maximum
     /// payload size ([`MAX_BLOB_BYTES`]).
     ///
-    /// Performs no writes on open, so read-only lookups work against
-    /// [`zr_io::ReadOnlyDir`] as well.
+    /// Sweeps any leftover `tmp-*.part` staging files from scope subdirectories
+    /// when writable; performs zero writes or syncs when none exist or when
+    /// backed by a [`zr_io::ReadOnlyDir`].
     pub fn open(root: Arc<dyn Dir>) -> Self {
         Self::open_with_limit(root, MAX_BLOB_BYTES)
     }
 
     /// Opens an off-WAL blob store rooted at `root` enforcing `max_blob_bytes`
-    /// as the maximum payload size accepted by [`OffWalBlobSink::put_stream`].
+    /// as the maximum payload size accepted by [`OffWalBlobSink::put_stream`]
+    /// and verified reads.
     pub fn open_with_limit(root: Arc<dyn Dir>, max_blob_bytes: u64) -> Self {
+        sweep_leftover_temp_files(root.as_ref());
+        let instance = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
         Self {
             root,
             max_blob_bytes: max_blob_bytes.min(MAX_BLOB_BYTES),
-            next_tmp_id: AtomicU64::new(0),
+            next_tmp_id: AtomicU64::new(instance.wrapping_shl(32)),
             subdirs: Mutex::new(HashMap::new()),
         }
     }
@@ -524,23 +714,27 @@ impl ContentAddressedBlobStore {
         &self,
         namespace_id: NamespaceId,
         key_scope: KeyScopeId,
-    ) -> Result<Arc<dyn Dir>, OffWalBlobError> {
+    ) -> Result<Arc<ScopeSubdir>, OffWalBlobError> {
         let mut guard = self.subdirs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(dir) = guard.get(&(namespace_id, key_scope)) {
             return Ok(dir.clone());
         }
         let name = Self::scope_dir_name(namespace_id, key_scope);
-        let dir = self.root.subdir(&name)?;
+        let raw_dir = self.root.subdir(&name)?;
         self.root.sync()?;
-        guard.insert((namespace_id, key_scope), dir.clone());
-        Ok(dir)
+        let scoped = Arc::new(ScopeSubdir {
+            dir: raw_dir,
+            publish_lock: Mutex::new(()),
+        });
+        guard.insert((namespace_id, key_scope), scoped.clone());
+        Ok(scoped)
     }
 
     fn lookup_subdir(
         &self,
         namespace_id: NamespaceId,
         key_scope: KeyScopeId,
-    ) -> Result<Option<Arc<dyn Dir>>, OffWalBlobError> {
+    ) -> Result<Option<Arc<ScopeSubdir>>, OffWalBlobError> {
         if let Some(dir) = self
             .subdirs
             .lock()
@@ -552,12 +746,18 @@ impl ContentAddressedBlobStore {
         }
         let name = Self::scope_dir_name(namespace_id, key_scope);
         match self.root.open_subdir(&name) {
-            Ok(Some(dir)) => {
-                self.subdirs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert((namespace_id, key_scope), dir.clone());
-                Ok(Some(dir))
+            Ok(Some(raw_dir)) => {
+                let mut guard = self.subdirs.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = guard
+                    .entry((namespace_id, key_scope))
+                    .or_insert_with(|| {
+                        Arc::new(ScopeSubdir {
+                            dir: raw_dir,
+                            publish_lock: Mutex::new(()),
+                        })
+                    })
+                    .clone();
+                Ok(Some(entry))
             }
             Ok(None) => Ok(None),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -583,18 +783,16 @@ impl ContentAddressedBlobStore {
             "exhausted temporary file names in off-WAL blob directory",
         )))
     }
-}
 
-impl OffWalBlobSink for ContentAddressedBlobStore {
-    fn put_stream(
+    pub(crate) fn stage_stream(
         &self,
         namespace_id: NamespaceId,
         key_scope: KeyScopeId,
         key_gen: u32,
         reader: &mut dyn io::Read,
-    ) -> Result<BlobRef, OffWalBlobError> {
+    ) -> Result<StagedOffWalBlob, OffWalBlobError> {
         let subdir = self.ensure_subdir(namespace_id, key_scope)?;
-        let (tmp_name, mut file) = self.create_temp_file(subdir.as_ref())?;
+        let (tmp_name, mut file) = self.create_temp_file(subdir.dir.as_ref())?;
 
         let write_result = (|| -> Result<BlobRef, OffWalBlobError> {
             let mut hasher = Sha256::new();
@@ -638,44 +836,89 @@ impl OffWalBlobSink for ContentAddressedBlobStore {
         let blob_ref = match write_result {
             Ok(blob_ref) => blob_ref,
             Err(err) => {
-                let _ = subdir.remove(&tmp_name);
+                let _ = subdir.dir.remove(&tmp_name);
                 return Err(err);
             }
         };
 
-        let final_name = Self::blob_file_name(&blob_ref.hash, blob_ref.key_gen);
-        if subdir.exists(&final_name)?
-            && let Ok(existing) = subdir.open(&final_name)
-            && verify_blob_file(existing.as_ref(), &blob_ref).is_ok()
-        {
-            // Identical verified blob is already durably committed; deduplicate.
-            let _ = subdir.remove(&tmp_name);
-            return Ok(blob_ref);
-        }
+        Ok(StagedOffWalBlob {
+            subdir,
+            tmp_name: Some(tmp_name),
+            blob_ref,
+        })
+    }
 
-        if let Err(err) = subdir.rename(&tmp_name, &final_name) {
-            let _ = subdir.remove(&tmp_name);
+    pub(crate) fn commit_staged(
+        &self,
+        mut staged: StagedOffWalBlob,
+    ) -> Result<BlobRef, OffWalBlobError> {
+        let Some(tmp_name) = staged.tmp_name.take() else {
+            return Err(OffWalBlobError::Io(io::Error::other(
+                "staged off-WAL blob already committed",
+            )));
+        };
+        let blob_ref = staged.blob_ref;
+        let final_name = Self::blob_file_name(&blob_ref.hash, blob_ref.key_gen);
+        let _publish = staged
+            .subdir
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = staged.subdir.dir.rename(&tmp_name, &final_name) {
+            let _ = staged.subdir.dir.remove(&tmp_name);
             return Err(OffWalBlobError::Io(err));
         }
-        subdir.sync()?;
+        staged.subdir.dir.sync()?;
         Ok(blob_ref)
+    }
+
+    fn open_blob_file(&self, blob_ref: &BlobRef) -> Result<Box<dyn File>, OffWalBlobError> {
+        if blob_ref.size > self.max_blob_bytes {
+            return Err(OffWalBlobError::TooLarge {
+                size: blob_ref.size,
+                max: self.max_blob_bytes,
+            });
+        }
+        let Some(subdir) = self.lookup_subdir(blob_ref.namespace_id, blob_ref.key_scope)? else {
+            return Err(OffWalBlobError::NotFound(*blob_ref));
+        };
+        let final_name = Self::blob_file_name(&blob_ref.hash, blob_ref.key_gen);
+        match subdir.dir.open(&final_name) {
+            Ok(file) => Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Err(OffWalBlobError::NotFound(*blob_ref))
+            }
+            Err(err) => Err(OffWalBlobError::Io(err)),
+        }
+    }
+}
+
+impl OffWalBlobSink for ContentAddressedBlobStore {
+    fn put_stream(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        key_gen: u32,
+        reader: &mut dyn io::Read,
+    ) -> Result<BlobRef, OffWalBlobError> {
+        let staged = self.stage_stream(namespace_id, key_scope, key_gen, reader)?;
+        self.commit_staged(staged)
     }
 }
 
 impl OffWalBlobSource for ContentAddressedBlobStore {
     fn get_verified(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, OffWalBlobError> {
-        let Some(subdir) = self.lookup_subdir(blob_ref.namespace_id, blob_ref.key_scope)? else {
-            return Err(OffWalBlobError::NotFound(*blob_ref));
-        };
-        let final_name = Self::blob_file_name(&blob_ref.hash, blob_ref.key_gen);
-        let file = match subdir.open(&final_name) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(OffWalBlobError::NotFound(*blob_ref));
-            }
-            Err(err) => return Err(OffWalBlobError::Io(err)),
-        };
+        let file = self.open_blob_file(blob_ref)?;
         read_and_verify_blob_file(file.as_ref(), blob_ref)
+    }
+
+    fn read_verified_into(
+        &self,
+        blob_ref: &BlobRef,
+        writer: &mut dyn io::Write,
+    ) -> Result<u64, OffWalBlobError> {
+        let file = self.open_blob_file(blob_ref)?;
+        stream_and_verify_blob_file(file.as_ref(), blob_ref, writer)
     }
 
     fn contains(&self, blob_ref: &BlobRef) -> Result<bool, OffWalBlobError> {
@@ -683,12 +926,12 @@ impl OffWalBlobSource for ContentAddressedBlobStore {
             return Ok(false);
         };
         let final_name = Self::blob_file_name(&blob_ref.hash, blob_ref.key_gen);
-        Ok(subdir.exists(&final_name)?)
+        Ok(subdir.dir.exists(&final_name)?)
     }
 }
 
 type MemBlobKey = (NamespaceId, KeyScopeId, [u8; 32], u32);
-type MemBlobEntry = (BlobRef, Vec<u8>);
+type MemBlobEntry = (BlobRef, Arc<[u8]>);
 
 /// In-memory content-addressed off-WAL blob store for unit tests and ephemeral
 /// staging pipelines.
@@ -771,13 +1014,19 @@ impl OffWalBlobSink for MemOffWalBlobStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(key)
-            .or_insert((blob_ref, payload));
+            .or_insert_with(|| (blob_ref, Arc::from(payload)));
         Ok(blob_ref)
     }
 }
 
-impl OffWalBlobSource for MemOffWalBlobStore {
-    fn get_verified(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, OffWalBlobError> {
+impl MemOffWalBlobStore {
+    fn load_verified_arc(&self, blob_ref: &BlobRef) -> Result<Arc<[u8]>, OffWalBlobError> {
+        if blob_ref.size > self.max_blob_bytes {
+            return Err(OffWalBlobError::TooLarge {
+                size: blob_ref.size,
+                max: self.max_blob_bytes,
+            });
+        }
         let key = (
             blob_ref.namespace_id,
             blob_ref.key_scope,
@@ -789,7 +1038,7 @@ impl OffWalBlobSource for MemOffWalBlobStore {
             let Some((stored_ref, payload)) = guard.get(&key) else {
                 return Err(OffWalBlobError::NotFound(*blob_ref));
             };
-            (*stored_ref, payload.clone())
+            (*stored_ref, Arc::clone(payload))
         };
         check_ref_metadata(&stored_ref, blob_ref)?;
         if payload.len() as u64 != blob_ref.size {
@@ -798,7 +1047,7 @@ impl OffWalBlobSource for MemOffWalBlobStore {
                 actual: payload.len() as u64,
             });
         }
-        let actual_hash: [u8; 32] = Sha256::digest(&payload).into();
+        let actual_hash: [u8; 32] = Sha256::digest(&*payload).into();
         if actual_hash != blob_ref.hash {
             return Err(OffWalBlobError::HashMismatch {
                 expected: blob_ref.hash,
@@ -806,6 +1055,22 @@ impl OffWalBlobSource for MemOffWalBlobStore {
             });
         }
         Ok(payload)
+    }
+}
+
+impl OffWalBlobSource for MemOffWalBlobStore {
+    fn get_verified(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, OffWalBlobError> {
+        Ok(self.load_verified_arc(blob_ref)?.to_vec())
+    }
+
+    fn read_verified_into(
+        &self,
+        blob_ref: &BlobRef,
+        writer: &mut dyn io::Write,
+    ) -> Result<u64, OffWalBlobError> {
+        let payload = self.load_verified_arc(blob_ref)?;
+        writer.write_all(&payload)?;
+        Ok(payload.len() as u64)
     }
 
     fn contains(&self, blob_ref: &BlobRef) -> Result<bool, OffWalBlobError> {
@@ -834,7 +1099,9 @@ fn encode_blob_header(blob_ref: &BlobRef) -> [u8; OFF_WAL_BLOB_HEADER_LEN] {
     header
 }
 
-fn decode_blob_header(header: &[u8; OFF_WAL_BLOB_HEADER_LEN]) -> Result<BlobRef, OffWalBlobError> {
+pub(crate) fn decode_blob_header(
+    header: &[u8; OFF_WAL_BLOB_HEADER_LEN],
+) -> Result<BlobRef, OffWalBlobError> {
     if header[0..4] != BLOB_ENVELOPE_MAGIC {
         return Err(OffWalBlobError::CorruptEnvelope {
             detail: "invalid off-WAL blob envelope magic".to_string(),
@@ -896,7 +1163,7 @@ fn check_ref_metadata(stored: &BlobRef, requested: &BlobRef) -> Result<(), OffWa
     Ok(())
 }
 
-fn read_exact_at(file: &dyn File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_exact_at(file: &dyn File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     let mut done = 0usize;
     while done < buf.len() {
         let n = file.read_at(offset + done as u64, &mut buf[done..])?;
@@ -939,10 +1206,22 @@ fn verify_blob_header_and_len(file: &dyn File, blob_ref: &BlobRef) -> Result<(),
     Ok(())
 }
 
-fn verify_blob_file(file: &dyn File, blob_ref: &BlobRef) -> Result<(), OffWalBlobError> {
+fn stream_and_verify_blob_file(
+    file: &dyn File,
+    blob_ref: &BlobRef,
+    writer: &mut dyn io::Write,
+) -> Result<u64, OffWalBlobError> {
+    let mut buf = vec![0u8; STREAM_CHUNK_LEN];
+    let expected_file_len = (OFF_WAL_BLOB_HEADER_LEN as u64)
+        .checked_add(blob_ref.size)
+        .ok_or(OffWalBlobError::TooLarge {
+            size: blob_ref.size,
+            max: MAX_BLOB_BYTES,
+        })?;
+
+    // Pass 1: verify header, exact length, and full SHA-256 before writing any byte.
     verify_blob_header_and_len(file, blob_ref)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; STREAM_CHUNK_LEN];
     let mut read_so_far: u64 = 0;
     while read_so_far < blob_ref.size {
         let want = (blob_ref.size - read_so_far).min(buf.len() as u64) as usize;
@@ -960,6 +1239,13 @@ fn verify_blob_file(file: &dyn File, blob_ref: &BlobRef) -> Result<(), OffWalBlo
         hasher.update(&buf[..got]);
         read_so_far += got as u64;
     }
+    let pass1_end_len = file.len()?;
+    if pass1_end_len != expected_file_len {
+        return Err(OffWalBlobError::SizeMismatch {
+            expected: blob_ref.size,
+            actual: pass1_end_len.saturating_sub(OFF_WAL_BLOB_HEADER_LEN as u64),
+        });
+    }
     let actual_hash: [u8; 32] = hasher.finalize().into();
     if actual_hash != blob_ref.hash {
         return Err(OffWalBlobError::HashMismatch {
@@ -967,7 +1253,44 @@ fn verify_blob_file(file: &dyn File, blob_ref: &BlobRef) -> Result<(), OffWalBlo
             actual: actual_hash,
         });
     }
-    Ok(())
+
+    // Pass 2: re-verify header/length, stream through the same 64 KiB buffer,
+    // and re-verify length and full SHA-256 at EOF against concurrent mutation.
+    verify_blob_header_and_len(file, blob_ref)?;
+    let mut pass2_hasher = Sha256::new();
+    let mut written: u64 = 0;
+    while written < blob_ref.size {
+        let want = (blob_ref.size - written).min(buf.len() as u64) as usize;
+        let got = read_exact_at(
+            file,
+            OFF_WAL_BLOB_HEADER_LEN as u64 + written,
+            &mut buf[..want],
+        )?;
+        if got == 0 {
+            return Err(OffWalBlobError::SizeMismatch {
+                expected: blob_ref.size,
+                actual: written,
+            });
+        }
+        pass2_hasher.update(&buf[..got]);
+        writer.write_all(&buf[..got])?;
+        written += got as u64;
+    }
+    let end_file_len = file.len()?;
+    if end_file_len != expected_file_len {
+        return Err(OffWalBlobError::SizeMismatch {
+            expected: blob_ref.size,
+            actual: end_file_len.saturating_sub(OFF_WAL_BLOB_HEADER_LEN as u64),
+        });
+    }
+    let pass2_hash: [u8; 32] = pass2_hasher.finalize().into();
+    if pass2_hash != blob_ref.hash {
+        return Err(OffWalBlobError::HashMismatch {
+            expected: blob_ref.hash,
+            actual: pass2_hash,
+        });
+    }
+    Ok(written)
 }
 
 fn read_and_verify_blob_file(
@@ -1124,9 +1447,184 @@ mod tests {
             store.get_verified_in(ns_a, ks, &blob_ref).unwrap(),
             b"hello"
         );
+        let mut streamed = Vec::new();
+        assert_eq!(
+            store.read_verified_into(&blob_ref, &mut streamed).unwrap(),
+            5
+        );
+        assert_eq!(streamed, b"hello");
         assert!(matches!(
             store.get_verified_in(ns_b, ks, &blob_ref),
             Err(OffWalBlobError::NamespaceMismatch { .. })
         ));
+        let mut oversize = blob_ref;
+        oversize.size = 17;
+        assert!(matches!(
+            store.get_verified(&oversize),
+            Err(OffWalBlobError::TooLarge { size: 17, max: 16 })
+        ));
+        assert!(matches!(
+            store.read_verified_into(&oversize, &mut Vec::new()),
+            Err(OffWalBlobError::TooLarge { size: 17, max: 16 })
+        ));
+    }
+
+    #[test]
+    fn concurrent_duplicate_put_survives_crash_before_first_dir_sync() {
+        use std::sync::Barrier;
+        use zr_io::{DirLock, Pending};
+
+        struct BarrierDir {
+            inner: Arc<dyn Dir>,
+            stage_barrier: Arc<Barrier>,
+            renames_seen: Arc<Mutex<usize>>,
+        }
+
+        impl Dir for BarrierDir {
+            fn list(&self) -> io::Result<Vec<String>> {
+                self.inner.list()
+            }
+            fn list_subdirs(&self) -> io::Result<Vec<String>> {
+                self.inner.list_subdirs()
+            }
+            fn exists(&self, name: &str) -> io::Result<bool> {
+                self.inner.exists(name)
+            }
+            fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+                self.inner.open(name)
+            }
+            fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+                let file = self.inner.create(name)?;
+                if is_temp_part_name(name) {
+                    // Both concurrent callers create their own temp file before either commits.
+                    self.stage_barrier.wait();
+                }
+                Ok(file)
+            }
+            fn remove(&self, name: &str) -> io::Result<()> {
+                self.inner.remove(name)
+            }
+            fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+                self.inner.rename(from, to)?;
+                *self.renames_seen.lock().unwrap() += 1;
+                Ok(())
+            }
+            fn sync(&self) -> io::Result<()> {
+                let seen = *self.renames_seen.lock().unwrap();
+                if seen == 1 {
+                    return Err(io::Error::other("injected first dir sync failure"));
+                }
+                self.inner.sync()
+            }
+            fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+                let child = self.inner.subdir(name)?;
+                Ok(Arc::new(Self {
+                    inner: child,
+                    stage_barrier: Arc::clone(&self.stage_barrier),
+                    renames_seen: Arc::clone(&self.renames_seen),
+                }))
+            }
+            fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+                Ok(self.inner.open_subdir(name)?.map(|child| {
+                    Arc::new(Self {
+                        inner: child,
+                        stage_barrier: Arc::clone(&self.stage_barrier),
+                        renames_seen: Arc::clone(&self.renames_seen),
+                    }) as Arc<dyn Dir>
+                }))
+            }
+            fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+                self.inner.begin_prepare(name, len)
+            }
+            fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+                self.inner.lock(name)
+            }
+            fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+                self.inner.lock_anywhere(name)
+            }
+            fn write_unit(&self) -> usize {
+                self.inner.write_unit()
+            }
+        }
+
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(470, clock);
+        let root = disk.dir("off_wal");
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(2);
+        let payload = b"durable-after-second-put".to_vec();
+
+        // Pre-create scope subdir so root.sync() in ensure_subdir does not hit the wrapper.
+        let _ = root
+            .subdir(&ContentAddressedBlobStore::scope_dir_name(ns, ks))
+            .unwrap();
+        root.sync().unwrap();
+
+        let renames_seen = Arc::new(Mutex::new(0usize));
+        let wrapped: Arc<dyn Dir> = Arc::new(BarrierDir {
+            inner: Arc::clone(&root),
+            stage_barrier: Arc::new(Barrier::new(2)),
+            renames_seen: Arc::clone(&renames_seen),
+        });
+        let store = Arc::new(ContentAddressedBlobStore::open(wrapped));
+
+        let s1 = Arc::clone(&store);
+        let p1 = payload.clone();
+        let t1 = std::thread::spawn(move || s1.put_bytes(ns, ks, 1, &p1));
+        let s2 = Arc::clone(&store);
+        let p2 = payload.clone();
+        let t2 = std::thread::spawn(move || s2.put_bytes(ns, ks, 1, &p2));
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert_eq!(*renames_seen.lock().unwrap(), 2);
+
+        let committed = match (r1, r2) {
+            (Ok(b), Err(_)) | (Err(_), Ok(b)) => b,
+            other => panic!("expected one failed first sync and one durable commit, got {other:?}"),
+        };
+
+        // Simulate crash/reopen via disk.crash() (drops unsynced ops).
+        disk.crash();
+        let reopened = ContentAddressedBlobStore::open(disk.dir("off_wal"));
+        assert!(reopened.contains(&committed).unwrap());
+        assert_eq!(reopened.get_verified(&committed).unwrap(), payload);
+    }
+
+    #[test]
+    fn leftover_temp_parts_swept_on_writable_open_and_readonly_open_succeeds() {
+        use zr_io::ReadOnlyDir;
+
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(471, clock);
+        let root = disk.dir("off_wal");
+        let ns = NamespaceId::new(5);
+        let ks = KeyScopeId::new(6);
+        let scope_name = ContentAddressedBlobStore::scope_dir_name(ns, ks);
+        let subdir = root.subdir(&scope_name).unwrap();
+        root.sync().unwrap();
+
+        let temp_name = "tmp-00000000000000000042.part";
+        let mut f = subdir.create(temp_name).unwrap();
+        f.write_at(0, b"partial").unwrap();
+        f.sync().unwrap();
+        drop(f);
+        subdir.sync().unwrap();
+
+        // ReadOnlyDir open must succeed without mutating or failing.
+        let ro: Arc<dyn Dir> = ReadOnlyDir::wrap(Arc::clone(&root));
+        let _ro_store = ContentAddressedBlobStore::open(ro);
+        assert!(subdir.exists(temp_name).unwrap());
+
+        // Writable reopen must sweep the leftover tmp-*.part file and sync.
+        let _rw_store = ContentAddressedBlobStore::open(Arc::clone(&root));
+        assert!(!subdir.exists(temp_name).unwrap());
+        disk.crash();
+        assert!(
+            !disk
+                .dir(&format!("off_wal/{scope_name}"))
+                .exists(temp_name)
+                .unwrap()
+        );
     }
 }

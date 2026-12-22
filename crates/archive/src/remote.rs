@@ -135,6 +135,20 @@ pub trait SecondCopy: Send + Sync {
     /// Reads back the complete bytes stored under `key`.
     fn get(&self, key: &SecondCopyKey) -> Result<Vec<u8>, ArchiveError>;
 
+    /// Reads back the bytes stored under `key`, rejecting objects larger than
+    /// `max_bytes` with [`ArchiveError::Corrupt`].
+    fn get_bounded(&self, key: &SecondCopyKey, max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
+        let bytes = self.get(key)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(ArchiveError::Corrupt(format!(
+                "second copy object {} length {} exceeds bound {max_bytes}",
+                key.object_name(),
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
     /// Returns `true` if an object is currently stored under `key`.
     fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError>;
 
@@ -306,6 +320,23 @@ impl SecondCopy for MemSecondCopy {
         map.get(&name)
             .cloned()
             .ok_or_else(|| ArchiveError::SecondCopy(format!("object not found: {name}")))
+    }
+
+    fn get_bounded(&self, key: &SecondCopyKey, max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
+        let name = key.object_name();
+        let map = self.lock()?;
+        let Some(existing) = map.get(&name) else {
+            return Err(ArchiveError::SecondCopy(format!(
+                "object not found: {name}"
+            )));
+        };
+        if existing.len() as u64 > max_bytes {
+            return Err(ArchiveError::Corrupt(format!(
+                "second copy object {name} length {} exceeds bound {max_bytes}",
+                existing.len()
+            )));
+        }
+        Ok(existing.clone())
     }
 
     fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {
@@ -568,6 +599,31 @@ impl SecondCopy for DirSecondCopy {
         };
         let len = file.len().map_err(ArchiveError::from_io)?;
         read_exact_len_file(file.as_ref(), len, &object_name)
+    }
+
+    fn get_bounded(&self, key: &SecondCopyKey, max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
+        let object_name = key.object_name();
+        let part_name = SecondCopyKey::partition_dir_name(key.partition);
+        let file_name = key.segment_object_file_name();
+        let Some(part_dir) = self
+            .root
+            .open_subdir(&part_name)
+            .map_err(ArchiveError::from_io)?
+        else {
+            return Err(ArchiveError::SecondCopy(format!(
+                "object not found: {object_name}"
+            )));
+        };
+        let file = match part_dir.open(&file_name) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(ArchiveError::SecondCopy(format!(
+                    "object not found: {object_name}"
+                )));
+            }
+            Err(err) => return Err(ArchiveError::from_io(err)),
+        };
+        read_whole_bounded(file.as_ref(), max_bytes, &object_name)
     }
 
     fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {

@@ -41,9 +41,10 @@
 //! position after its last.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
+use std::collections::BTreeMap;
 use zr_cluster::{Boot, DiskDone, DiskOp, FoundIncarnation, OpenReader};
 use zr_core::{LogError, LogReader, Lsn};
 use zr_io::{Dir, File};
@@ -56,7 +57,7 @@ use zr_wal::{StoreKind, Superblock, SuperblockState};
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
 
-use files::{BatchFiles, FileJob};
+use files::{BatchEntry, BatchFiles, FileJob};
 use mark::MarkPolicy;
 
 pub(crate) mod files;
@@ -65,6 +66,16 @@ pub(crate) mod mark;
 /// Where a batch starts in its file. The sector before it holds the
 /// persist record.
 pub const BATCH_AT: u64 = 512;
+
+/// Default maximum batch frame size in bytes (1 MiB) accepted by
+/// [`BatchStore`], [`BatchReader`], and [`SegmentStore`](crate::segments::SegmentStore)'s park.
+pub const DEFAULT_MAX_BATCH_BYTES: usize = 1 << 20;
+
+/// Maximum on-disk byte length of a batch file carrying a frame up to
+/// `max_batch_bytes` bytes after the persist record sector.
+pub(crate) fn max_batch_file_bytes(max_batch_bytes: usize) -> u64 {
+    BATCH_AT.saturating_add(max_batch_bytes as u64)
+}
 
 /// The file in the snapshot directory that a snapshot received from a peer
 /// is written to, until it is checked and installed.
@@ -194,12 +205,25 @@ pub enum Held {
     },
 }
 
-/// All the bytes of `file`.
-pub(crate) fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
-    let len = file.len()? as usize;
-    let mut bytes = vec![0u8; len];
+/// Outcome of [`read_bounded`]: either all bytes read, or the file's length
+/// exceeded `max_bytes` before any buffer was allocated.
+pub(crate) enum ReadFile {
+    Bytes(Vec<u8>),
+    TooLong(u64),
+}
+
+/// Reads all bytes of `file` only if its length is at most `max_bytes`,
+/// checking `file.len()` before allocating.
+pub(crate) fn read_bounded(file: &dyn File, max_bytes: u64) -> io::Result<ReadFile> {
+    let len = file.len()?;
+    if len > max_bytes {
+        return Ok(ReadFile::TooLong(len));
+    }
+    let len_usize = usize::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file length exceeds usize"))?;
+    let mut bytes = vec![0u8; len_usize];
     let mut got = 0;
-    while got < len {
+    while got < len_usize {
         let n = file.read_at(got as u64, &mut bytes[got..])?;
         if n == 0 {
             bytes.truncate(got);
@@ -207,7 +231,7 @@ pub(crate) fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
         }
         got += n;
     }
-    Ok(bytes)
+    Ok(ReadFile::Bytes(bytes))
 }
 
 fn log_io(e: LogError) -> io::Error {
@@ -442,6 +466,16 @@ impl BatchStore {
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
     ) -> io::Result<(BatchStore, Boot, BootStats)> {
+        Self::boot_with_max_batch_bytes(log, meta, DEFAULT_MAX_BATCH_BYTES)
+    }
+
+    /// Opens the store with an explicit upper bound `max_batch_bytes` on the
+    /// length of any batch frame read into memory or reserved in `spare.part`.
+    pub fn boot_with_max_batch_bytes(
+        log: Arc<dyn Dir>,
+        meta: Arc<dyn Dir>,
+        max_batch_bytes: usize,
+    ) -> io::Result<(BatchStore, Boot, BootStats)> {
         let listed = list_without_legacy(&*log)?;
         let mut stats = BootStats::default();
         let mut superblock = match Superblock::open_with_area(meta.clone()) {
@@ -466,7 +500,11 @@ impl BatchStore {
         } else {
             0
         };
-        let mut files = BatchFiles::new(log, MarkPolicy::BelowHighest);
+        let mut files = BatchFiles::new(
+            log,
+            MarkPolicy::BelowHighest,
+            max_batch_file_bytes(max_batch_bytes),
+        );
         let (batches, held, boot_incarnations) = files.boot(listed, base, &mut stats)?;
         let area = trusted
             .then(|| superblock.area())
@@ -632,6 +670,59 @@ impl BatchStore {
     /// store nobody asks holds nothing that grows.
     pub fn track_held(&mut self) {
         self.tracked = true;
+    }
+
+    /// Opens a [`BatchReader`] sharing this store's in-memory batch index so
+    /// reads, seeks, anchors, and `held_bytes` never list the log directory.
+    pub fn reader(&self) -> BatchReader {
+        BatchReader {
+            log: self.files.dir(),
+            index: Some(self.files.index()),
+            max_file_bytes: self.files.max_file_bytes(),
+            seen: None,
+        }
+    }
+
+    /// Opens a [`BatchReader`] reading from `log` while sharing this store's
+    /// in-memory batch index.
+    pub fn reader_with_dir(&self, log: Arc<dyn Dir>) -> BatchReader {
+        BatchReader {
+            log,
+            index: Some(self.files.index()),
+            max_file_bytes: self.files.max_file_bytes(),
+            seen: None,
+        }
+    }
+
+    /// Returns an [`OpenReader`] factory producing readers backed by this
+    /// store's in-memory batch index.
+    pub fn opener(&self) -> OpenReader {
+        let log = self.files.dir();
+        let index = self.files.index();
+        let max_file_bytes = self.files.max_file_bytes();
+        Arc::new(move || {
+            Ok(Box::new(BatchReader {
+                log: log.clone(),
+                index: Some(Arc::clone(&index)),
+                max_file_bytes,
+                seen: None,
+            }) as Box<dyn LogReader>)
+        })
+    }
+
+    /// Returns an [`OpenReader`] factory reading from `log` while sharing this
+    /// store's in-memory batch index.
+    pub fn opener_with_dir(&self, log: Arc<dyn Dir>) -> OpenReader {
+        let index = self.files.index();
+        let max_file_bytes = self.files.max_file_bytes();
+        Arc::new(move || {
+            Ok(Box::new(BatchReader {
+                log: log.clone(),
+                index: Some(Arc::clone(&index)),
+                max_file_bytes,
+                seen: None,
+            }) as Box<dyn LogReader>)
+        })
     }
 
     /// The changes in which batches it holds durable since this was last
@@ -810,6 +901,11 @@ impl BatchStore {
 /// damaged is reported as [`LogError::Corrupt`].
 pub struct BatchReader {
     log: Arc<dyn Dir>,
+    /// Shared index maintained by [`BatchStore`]; `None` for standalone offline
+    /// readers, which fall back to listing the directory.
+    index: Option<Arc<RwLock<BTreeMap<u64, BatchEntry>>>>,
+    /// Maximum batch file size (including persist record sector) read into memory.
+    max_file_bytes: u64,
     /// The first and last positions of the batch read last.
     seen: Option<(u64, u64)>,
 }
@@ -817,31 +913,64 @@ pub struct BatchReader {
 impl BatchReader {
     /// A reader of the batches in `log`.
     pub fn new(log: Arc<dyn Dir>) -> BatchReader {
-        BatchReader { log, seen: None }
+        Self::new_with_max_batch_bytes(log, DEFAULT_MAX_BATCH_BYTES)
+    }
+
+    /// A reader of the batches in `log` rejecting files larger than
+    /// `BATCH_AT + max_batch_bytes` before allocating.
+    pub fn new_with_max_batch_bytes(log: Arc<dyn Dir>, max_batch_bytes: usize) -> BatchReader {
+        BatchReader {
+            log,
+            index: None,
+            max_file_bytes: max_batch_file_bytes(max_batch_bytes),
+            seen: None,
+        }
     }
 
     /// Opens readers of the batches in `log`.
     pub fn opener(log: Arc<dyn Dir>) -> OpenReader {
-        Arc::new(move || Ok(Box::new(BatchReader::new(log.clone())) as Box<dyn LogReader>))
+        Self::opener_with_max_batch_bytes(log, DEFAULT_MAX_BATCH_BYTES)
+    }
+
+    /// Opens readers of the batches in `log` rejecting files larger than
+    /// `BATCH_AT + max_batch_bytes` before allocating.
+    pub fn opener_with_max_batch_bytes(log: Arc<dyn Dir>, max_batch_bytes: usize) -> OpenReader {
+        Arc::new(move || {
+            Ok(Box::new(BatchReader::new_with_max_batch_bytes(
+                log.clone(),
+                max_batch_bytes,
+            )) as Box<dyn LogReader>)
+        })
     }
 
     /// The batch that holds `lsn`: its first position and its frame.
     fn batch(&mut self, lsn: u64) -> Result<Option<(u64, Vec<u8>)>, LogError> {
-        let first = match self.seen {
-            Some((first, last)) if first <= lsn && lsn <= last => first,
-            Some((_, last)) if lsn == last + 1 => lsn,
-            _ => {
-                let found = self
-                    .log
-                    .list()?
-                    .iter()
-                    .filter_map(|name| batch_of(name))
-                    .filter(|&first| first <= lsn)
-                    .max();
-                let Some(first) = found else {
-                    return Ok(None);
-                };
-                first
+        let first = if let Some(index) = &self.index {
+            let idx = index.read().unwrap_or_else(|e| e.into_inner());
+            let Some((&first, entry)) = idx.range(..=lsn).next_back() else {
+                return Ok(None);
+            };
+            if entry.last.is_some_and(|last| last < lsn) {
+                return Ok(None);
+            }
+            first
+        } else {
+            match self.seen {
+                Some((first, last)) if first <= lsn && lsn <= last => first,
+                Some((_, last)) if lsn == last + 1 => lsn,
+                _ => {
+                    let found = self
+                        .log
+                        .list()?
+                        .iter()
+                        .filter_map(|name| batch_of(name))
+                        .filter(|&first| first <= lsn)
+                        .max();
+                    let Some(first) = found else {
+                        return Ok(None);
+                    };
+                    first
+                }
             }
         };
         let file = match self.log.open(&batch_file(first)) {
@@ -854,10 +983,24 @@ impl BatchReader {
                 });
             }
         };
-        let bytes = read_all(&*file).map_err(|e| LogError::Corrupt {
-            lsn: Lsn(first),
-            detail: format!("failed to read batch file: {e}"),
-        })?;
+        let bytes = match read_bounded(&*file, self.max_file_bytes) {
+            Ok(ReadFile::Bytes(bytes)) => bytes,
+            Ok(ReadFile::TooLong(len)) => {
+                return Err(LogError::Corrupt {
+                    lsn: Lsn(first),
+                    detail: format!(
+                        "batch file length {len} exceeds maximum {}",
+                        self.max_file_bytes
+                    ),
+                });
+            }
+            Err(e) => {
+                return Err(LogError::Corrupt {
+                    lsn: Lsn(first),
+                    detail: format!("failed to read batch file: {e}"),
+                });
+            }
+        };
         let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]).to_vec();
         Ok(Some((first, frame)))
     }
@@ -913,6 +1056,19 @@ impl LogReader for BatchReader {
     fn held_bytes(&self, from: Lsn) -> Option<u64> {
         if from == Lsn(u64::MAX) {
             return Some(0);
+        }
+        if let Some(index) = &self.index {
+            let idx = index.read().unwrap_or_else(|e| e.into_inner());
+            let start_first = idx.range(..=from.0).next_back().map(|(&first, _)| first);
+            let range_start = start_first.unwrap_or(from.0);
+            let mut total = 0u64;
+            for (&first, entry) in idx.range(range_start..) {
+                if Some(first) == start_first && entry.last.is_some_and(|last| last < from.0) {
+                    continue;
+                }
+                total = total.saturating_add(entry.len);
+            }
+            return Some(total);
         }
         let names = self.log.list().ok()?;
         let mut firsts: Vec<u64> = names.iter().filter_map(|name| batch_of(name)).collect();

@@ -27,20 +27,29 @@
 //! commit that would freeze a table waits in [`Back::wait`].
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "simulator"))]
 use std::fmt;
 use std::io;
 use std::mem;
 use std::ops::Bound;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Weak};
+#[cfg(any(test, feature = "simulator"))]
+use std::sync::{Condvar, Mutex, MutexGuard};
 
+#[cfg(any(test, feature = "simulator"))]
 use zr_base::crc32c;
 use zr_core::{Lsn, StoreError};
 use zr_io::Dir;
 
+use super::DiskViewConfig;
+#[cfg(any(test, feature = "simulator"))]
+use super::DiskViewStore;
 use super::back::{
-    Back, BackError, BackStats, BackVersion, BackupInfo, ChangeIter, Damage, Entry, FoundBy,
-    Identity, JournalMark, LogAnchor, Owed,
+    Back, BackError, BackStats, BackVersion, BackupInfo, Damage, FoundBy, Identity, JournalMark,
+    LogAnchor, Owed,
 };
+#[cfg(any(test, feature = "simulator"))]
+use super::back::{ChangeIter, Entry};
 use super::backup;
 use super::block::check_max_entry_for_unit;
 use super::cache::RunCaches;
@@ -54,14 +63,18 @@ use super::merge::{
     CompletedMerge, MergeError, MergeProgress, PendingMerge, remove_runs_best_effort,
 };
 use super::pace::StepBudget;
+#[cfg(any(test, feature = "simulator"))]
+use super::run::RunCheckCounts;
 use super::run::{
-    FinishError, FinishStep, RunCheckCounts, RunConfig, RunMeta, RunWriter, parse_run_name,
-    parse_run_tmp_name, run_file_name, run_tmp_name, unit_for_dir,
+    FinishError, FinishStep, RunConfig, RunMeta, RunWriter, parse_run_name, parse_run_tmp_name,
+    run_file_name, run_tmp_name, unit_for_dir,
 };
-use super::table::{Change, Table};
+#[cfg(any(test, feature = "simulator"))]
+use super::table::Change;
+use super::table::Table;
+#[cfg(any(test, feature = "simulator"))]
 use super::under_test::BackUnderTest;
 use super::version::{LazyRun, RunVersion};
-use super::{DiskViewConfig, DiskViewStore};
 use crate::util::{no_room as io_no_room, parse_number, remove_if_present};
 
 /// Default level-0 hard stop count (`l0_stop`).
@@ -982,6 +995,7 @@ impl RunBack {
 
     /// Flushes only the pending table to completion (used by test fault hooks
     /// simulating a failed sync whose table reached the disk).
+    #[cfg(any(test, feature = "simulator"))]
     fn finish_flush_only(&mut self) -> Result<(), BackError> {
         let mut ctx = StepBudget::uncapped();
         while self.flush.is_some() {
@@ -1763,11 +1777,13 @@ impl Back for RunBack {
 
 /// Fault and pacing controller wrapping the real on-disk `RunBack` so the
 /// front's generic test suites can run against sorted runs unchanged.
+#[cfg(any(test, feature = "simulator"))]
 #[derive(Clone)]
 pub struct RunsUnderTest {
     inner: Arc<(Mutex<TestHooks>, Condvar)>,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 #[derive(Debug)]
 struct TestHooks {
     steps: u32,
@@ -1782,18 +1798,21 @@ struct TestHooks {
     misplaced_backup: bool,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl fmt::Debug for RunsUnderTest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunsUnderTest").finish_non_exhaustive()
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl Default for RunsUnderTest {
     fn default() -> Self {
         Self::taking(1)
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl RunsUnderTest {
     fn lock(&self) -> MutexGuard<'_, TestHooks> {
         self.inner
@@ -1850,6 +1869,7 @@ impl RunsUnderTest {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl BackUnderTest for RunsUnderTest {
     fn taking(steps: u32) -> Self {
         Self {
@@ -1934,11 +1954,13 @@ impl BackUnderTest for RunsUnderTest {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 pub(crate) struct TestRunSettings {
     pub inner: RunBackSettings,
     pub hooks: RunsUnderTest,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 pub(crate) struct TestRunBack {
     inner: RunBack,
     hooks: RunsUnderTest,
@@ -1949,6 +1971,7 @@ pub(crate) struct TestRunBack {
     stopped: bool,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl TestRunBack {
     fn wrap_version(inner: Arc<dyn BackVersion>, hooks: &RunsUnderTest) -> Arc<TestRunVersion> {
         Arc::new(TestRunVersion {
@@ -1968,6 +1991,7 @@ impl TestRunBack {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl Back for TestRunBack {
     type Settings = TestRunSettings;
 
@@ -2214,11 +2238,13 @@ impl Back for TestRunBack {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 struct TestRunVersion {
     inner: Arc<dyn BackVersion>,
     hooks: RunsUnderTest,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl BackVersion for TestRunVersion {
     fn position(&self) -> Lsn {
         self.inner.position()
@@ -2289,6 +2315,7 @@ impl BackVersion for TestRunVersion {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 struct TestRunIter<'a> {
     inner: Box<dyn ChangeIter + 'a>,
     version: &'a dyn BackVersion,
@@ -2297,6 +2324,7 @@ struct TestRunIter<'a> {
     cur_val: Option<Vec<u8>>,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl ChangeIter for TestRunIter<'_> {
     fn next(&mut self) -> Result<Option<Entry<'_>>, BackError> {
         let Some((key, val)) = self.inner.next()? else {

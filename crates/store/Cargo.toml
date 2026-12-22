@@ -23,3 +23,19 @@ simulator = []
 
 [dev-dependencies]
 zr-testkit.workspace = true
+
+[[test]]
+name = "dview_front"
+required-features = ["simulator"]
+
+[[test]]
+name = "dview_faults"
+required-features = ["simulator"]
+
+[[test]]
+name = "block"
+required-features = ["simulator"]
+
+[[test]]
+name = "superblock_area"
+required-features = ["simulator"]

@@ -1089,13 +1089,12 @@ pub(crate) fn link_backup(
         Err(e) => return Err(BackError::Store(e)),
     };
     let bk_name = backup_dir_name(gen_num);
-    let bk_dir = dir.subdir(&bk_name)?;
-    dir.sync()?;
-
     if !index_corrupt && !prior_gens.contains(&gen_num) {
         let combined = prune_index_for_insert(dir, &prior_gens, gen_num)?;
         write_backup_index(dir, &combined, unit_bytes)?;
     }
+    let bk_dir = dir.subdir(&bk_name)?;
+    dir.sync()?;
 
     // Check whether a complete backup of this exact immutable generation already
     // exists (verifying full decoded manifest CRCs, all run lengths, and zero
@@ -1198,19 +1197,46 @@ pub(crate) fn link_backup(
     }
 
     // 4. Remove files of every older backup generation (manifest removed and
-    //    synced first), then write/shrink BACKUPS to `[gen_num]`.
+    //    synced first), remove their empty subdirectories (plus any empty
+    //    `backup-*` subdirectories left behind), then write/shrink BACKUPS to
+    //    `[gen_num]` (or sync the directory if only empty directories were swept).
     let mut had_older = false;
+    let mut removed_any = false;
     for old_gen in prior_gens {
         if old_gen == gen_num {
             continue;
         }
         had_older = true;
-        if let Some(old_dir) = dir.open_subdir(&backup_dir_name(old_gen))? {
+        let old_name = backup_dir_name(old_gen);
+        if let Some(old_dir) = dir.open_subdir(&old_name)? {
             clear_backup_dir(&*old_dir)?;
+            drop(old_dir);
+            if remove_empty_subdir_best_effort(dir, &old_name)? {
+                removed_any = true;
+            }
+        }
+    }
+    let subdirs = match dir.list_subdirs() {
+        Ok(subs) => subs,
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Vec::new(),
+        Err(e) => return Err(BackError::Store(StoreError::Io(e))),
+    };
+    for sub in subdirs {
+        if !sub.starts_with(BACKUP_DIR_PREFIX) || sub == bk_name {
+            continue;
+        }
+        if let Some(old_dir) = dir.open_subdir(&sub)? {
+            let is_empty = old_dir.list()?.is_empty();
+            drop(old_dir);
+            if is_empty && remove_empty_subdir_best_effort(dir, &sub)? {
+                removed_any = true;
+            }
         }
     }
     if had_older || index_corrupt {
         write_backup_index(dir, &[gen_num], unit_bytes)?;
+    } else if removed_any {
+        dir.sync()?;
     }
 
     Ok(BackupInfo {
@@ -1219,6 +1245,23 @@ pub(crate) fn link_backup(
         generation: gen_num,
         runs: manifest.runs.len() as u64,
     })
+}
+
+/// Removes an empty subdirectory, returning `Ok(true)` if removed or
+/// `Ok(false)` when absent or unsupported by the directory backend.
+pub(crate) fn remove_empty_subdir_best_effort(dir: &dyn Dir, name: &str) -> io::Result<bool> {
+    match dir.remove_empty_subdir(name) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Failure when streaming a single run file from one directory to another.

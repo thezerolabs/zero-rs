@@ -1396,3 +1396,65 @@ fn end_to_end_evict_delete_all_local_rebuild_verify_and_restore_via_second_copy(
         expected
     );
 }
+
+#[test]
+fn verify_and_restore_reject_1tib_sparse_second_copy_object() {
+    let tmp = TempDir::new("sparse-1tib");
+    let arch_dir = tmp.sub("arch");
+    let sc_dir = tmp.sub("sc");
+
+    let cfg = fixed_cfg(0, 1, 0);
+    let mut archive = open_std_archive(&arch_dir, cfg);
+    for seq in 1..=3u64 {
+        archive
+            .append(Lsn(seq), Timestamp(seq * 10), &[seq as u8; 10])
+            .expect("append");
+    }
+    archive.flush_segment().expect("flush");
+
+    let sc = DirSecondCopy::open_local(&sc_dir).expect("open sc");
+    let key = archive.copy_and_verify(Lsn(1), &sc).expect("copy");
+    archive.evict_local(Lsn(1)).expect("evict");
+    drop(archive);
+
+    // Replace the remote segment file with a 1 TiB sparse file (0 data blocks).
+    let obj_path = sc_dir.join(key.object_name());
+    let f = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&obj_path)
+        .expect("open remote obj");
+    f.set_len(1u64 << 40).expect("set_len 1 TiB sparse");
+    f.sync_all().expect("sync sparse");
+    drop(f);
+
+    let verify_out = run_ctl(&[
+        "--json",
+        "archive",
+        "verify",
+        "--dir",
+        s(&arch_dir),
+        "--second-copy",
+        s(&sc_dir),
+    ]);
+    assert_eq!(verify_out.status.code(), Some(1));
+    let vtxt = text(&verify_out.stdout);
+    assert_json_line(&vtxt);
+    assert!(vtxt.contains("\"kind\":\"remote_mismatch\""), "{vtxt}");
+
+    let restore_path = tmp.path.join("out.bin");
+    let restore_out = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&arch_dir),
+        "--second-copy",
+        s(&sc_dir),
+        "--from",
+        "1",
+        "--out",
+        s(&restore_path),
+    ]);
+    assert_eq!(restore_out.status.code(), Some(1));
+    assert!(!restore_path.exists());
+}

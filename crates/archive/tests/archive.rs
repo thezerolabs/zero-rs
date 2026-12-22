@@ -2666,3 +2666,291 @@ fn rebuild_from_second_copy_handles_manifest_stale_manifest_no_manifest_paging_a
     assert_eq!(gap_rep.gaps[0].last_lsn, Lsn(11));
     assert!(!gap_rep.head.is_whole);
 }
+
+#[test]
+fn oversized_second_copy_object_is_rejected_without_reading_or_allocating() {
+    use std::io;
+    use zr_io::{DirLock, File, Pending};
+
+    const ONE_TIB: u64 = 1 << 40;
+
+    struct SparsePanicFile;
+    impl File for SparsePanicFile {
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<usize> {
+            panic!("oversized second-copy object must be rejected before read_at");
+        }
+        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        fn len(&self) -> io::Result<u64> {
+            Ok(ONE_TIB)
+        }
+        fn set_len(&mut self, _len: u64) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn begin_write_sync(&mut self, _offset: u64, _buf: zr_io::IoBuf) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, io::Result<()>)> {
+            None
+        }
+        fn write_unit(&self) -> usize {
+            1
+        }
+    }
+
+    struct SparseOverrideDir {
+        inner: Arc<dyn Dir>,
+        target_name: String,
+    }
+    impl Dir for SparseOverrideDir {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            if name == self.target_name {
+                Ok(Box::new(SparsePanicFile))
+            } else {
+                self.inner.open(name)
+            }
+        }
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.inner.create(name)
+        }
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            Ok(Arc::new(Self {
+                inner: self.inner.subdir(name)?,
+                target_name: self.target_name.clone(),
+            }))
+        }
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            Ok(self.inner.open_subdir(name)?.map(|child| {
+                Arc::new(Self {
+                    inner: child,
+                    target_name: self.target_name.clone(),
+                }) as Arc<dyn Dir>
+            }))
+        }
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+        fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+            self.inner.lock(name)
+        }
+        fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    let disk = SimDisk::new(4720, SimClock::new(0));
+    let cfg = ArchiveConfig::new(
+        0,
+        1,
+        CutPolicy {
+            max_segment_bytes: 256,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut archive = Archive::open(disk.dir("arch"), cfg).unwrap();
+    archive.append(Lsn(1), Timestamp(10), b"alpha").unwrap();
+    archive.flush_segment().unwrap();
+
+    let sc_root = disk.dir("sc");
+    let real_sc = DirSecondCopy::new(Arc::clone(&sc_root));
+    let key = archive.copy_and_verify(Lsn(1), &real_sc).unwrap();
+    let seg_obj_file = key.segment_object_file_name();
+
+    let sparse_sc = DirSecondCopy::new(Arc::new(SparseOverrideDir {
+        inner: sc_root,
+        target_name: seg_obj_file,
+    }));
+
+    // copy_and_verify over DirSecondCopy refuses the oversized existing object without reading.
+    assert!(matches!(
+        archive.copy_and_verify(Lsn(1), &sparse_sc),
+        Err(ArchiveError::SecondCopy(_))
+    ));
+
+    // A remote whose put succeeds but whose get_bounded rejects the readback returns Corrupt.
+    struct PutOkGetOversize(DirSecondCopy);
+    impl SecondCopy for PutOkGetOversize {
+        fn put(&self, _key: &SecondCopyKey, _bytes: &[u8]) -> Result<(), ArchiveError> {
+            Ok(())
+        }
+        fn get(&self, _key: &SecondCopyKey) -> Result<Vec<u8>, ArchiveError> {
+            panic!("copy_and_verify must call get_bounded, not unbounded get");
+        }
+        fn get_bounded(
+            &self,
+            key: &SecondCopyKey,
+            max_bytes: u64,
+        ) -> Result<Vec<u8>, ArchiveError> {
+            self.0.get_bounded(key, max_bytes)
+        }
+        fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {
+            self.0.exists(key)
+        }
+        fn list(&self, partition: u32) -> Result<Vec<SecondCopyKey>, ArchiveError> {
+            self.0.list(partition)
+        }
+    }
+    let put_ok_sparse = PutOkGetOversize(DirSecondCopy::new(Arc::new(SparseOverrideDir {
+        inner: Arc::clone(&disk.dir("sc")),
+        target_name: key.segment_object_file_name(),
+    })));
+    assert!(matches!(
+        archive.copy_and_verify(Lsn(1), &put_ok_sparse),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    // Evict local copy so verify/restore hit SecondCopy.
+    archive.evict_local(Lsn(1)).unwrap();
+
+    // verify_archive classifies Corrupt from get_bounded as RemoteMismatch.
+    let rep = archive.verify_archive(Some(&sparse_sc));
+    assert_eq!(rep.damage.len(), 1);
+    assert_eq!(rep.damage[0].kind, DamageKind::RemoteMismatch);
+
+    // restore_each fails closed with Corrupt.
+    assert!(matches!(
+        archive.restore_each(Lsn(1), Some(&sparse_sc), |_| Ok(())),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    // rebuild_from_second_copy fails closed with Corrupt without allocating 1 TiB.
+    assert!(matches!(
+        Archive::rebuild_from_second_copy(disk.dir("rebuilt"), RebuildConfig::new(0), &sparse_sc),
+        Err(ArchiveError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn stream_verified_file_records_rejects_mid_pass_mutations_and_swaps() {
+    use std::io;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zero_rs_archive::{stream_verified_file_records, verify_segment_file_with_buf};
+    use zr_io::File;
+
+    struct MutateOnReadFile {
+        data: Arc<Mutex<Vec<u8>>>,
+        reads: AtomicUsize,
+        mutate_at: usize,
+        replacement: Vec<u8>,
+    }
+
+    impl File for MutateOnReadFile {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let idx = self.reads.fetch_add(1, Ordering::SeqCst);
+            let mut bytes = self.data.lock().unwrap();
+            if idx == self.mutate_at {
+                bytes.copy_from_slice(&self.replacement);
+            }
+            let start = offset as usize;
+            if start >= bytes.len() {
+                return Ok(0);
+            }
+            let take = (bytes.len() - start).min(buf.len());
+            buf[..take].copy_from_slice(&bytes[start..start + take]);
+            Ok(take)
+        }
+        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        fn len(&self) -> io::Result<u64> {
+            Ok(self.data.lock().unwrap().len() as u64)
+        }
+        fn set_len(&mut self, _len: u64) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn begin_write_sync(&mut self, _offset: u64, _buf: zr_io::IoBuf) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, io::Result<()>)> {
+            None
+        }
+        fn write_unit(&self) -> usize {
+            1
+        }
+    }
+
+    let orig = build_valid_segment(
+        0,
+        1,
+        GENESIS_DIGEST,
+        &[
+            (Lsn(1), Timestamp(100), b"skipped-rec"),
+            (Lsn(2), Timestamp(200), b"deliv-rec-2"),
+            (Lsn(3), Timestamp(300), b"deliv-rec-3"),
+        ],
+    );
+    let alt_same_len = build_valid_segment(
+        0,
+        1,
+        GENESIS_DIGEST,
+        &[
+            (Lsn(1), Timestamp(100), b"SKIPPED-REC"),
+            (Lsn(2), Timestamp(200), b"DELIV-REC-2"),
+            (Lsn(3), Timestamp(300), b"DELIV-REC-3"),
+        ],
+    );
+    assert_eq!(orig.len(), alt_same_len.len());
+
+    let rec1_payload_off = SEGMENT_HEADER_LEN + RECORD_HEADER_LEN;
+    let rec2_hdr_off = rec1_payload_off + b"skipped-rec".len();
+    let rec2_ts_off = rec2_hdr_off + 8;
+    let rec2_payload_off = rec2_hdr_off + RECORD_HEADER_LEN;
+
+    let mut flip_payload = orig.clone();
+    flip_payload[rec2_payload_off] ^= 0x02;
+
+    let mut flip_ts = orig.clone();
+    flip_ts[rec2_ts_off] ^= 0x01;
+
+    let mut flip_skipped = orig.clone();
+    flip_skipped[rec1_payload_off] ^= 0x04;
+
+    for (label, replacement) in [
+        ("delivered-payload", flip_payload),
+        ("delivered-timestamp", flip_ts),
+        ("skipped-record", flip_skipped),
+        ("equal-length-valid-swap", alt_same_len),
+    ] {
+        let f = MutateOnReadFile {
+            data: Arc::new(Mutex::new(orig.clone())),
+            reads: AtomicUsize::new(0),
+            mutate_at: 1, // Trigger right as Pass 2 starts.
+            replacement,
+        };
+        let mut buf = vec![0u8; STREAM_READ_BUF_LEN];
+        let verified = verify_segment_file_with_buf(&f, Some(0), Some(1), &mut buf).unwrap();
+        let err = stream_verified_file_records(&f, &verified, Lsn(2), &mut buf, &mut |_| Ok(()))
+            .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::DigestMismatch { .. }),
+            "case={label}: expected DigestMismatch, got {err:?}"
+        );
+    }
+}

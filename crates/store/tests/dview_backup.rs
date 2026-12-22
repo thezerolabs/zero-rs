@@ -253,6 +253,12 @@ impl Dir for LargeUnitDir {
             }) as Arc<dyn Dir>
         }))
     }
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_empty_subdir(name)
+    }
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        self.inner.list_subdirs()
+    }
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.inner.begin_prepare(name, len)
     }
@@ -402,8 +408,11 @@ fn backup_by_hardlinks_writes_record_sync_order_pin_and_replaces_older() {
         "older backup manifest must be cleared once newer backup completes"
     );
     assert!(
-        bk1_dir.list().expect("list old bk").is_empty(),
-        "older backup files must be unlinked"
+        disk.dir(DIR)
+            .open_subdir(&bk1_name)
+            .expect("open old bk")
+            .is_none(),
+        "older backup directory must be removed once newer backup completes"
     );
     let complete = list_complete_backups(&*disk.dir(DIR)).expect("list complete");
     assert_eq!(complete.len(), 1);
@@ -3045,4 +3054,66 @@ fn later_format_versions_refuse_naming_version_without_damage_or_directory_chang
         assert!(reopened.damage().is_some());
         assert!(dir.exists("DAMAGE").unwrap());
     }
+}
+
+#[test]
+fn ten_backups_leave_only_newest_backup_dir_and_journal() {
+    fn exercise(dir: Arc<dyn Dir>, use_state: bool) {
+        let unit = dir.write_unit();
+        let cfg = config_for_unit(unit);
+        let mut store = if use_state {
+            DiskViewStore::open_state(Arc::clone(&dir), cfg).expect("open state")
+        } else {
+            DiskViewStore::open_runs(Arc::clone(&dir), cfg).expect("open runs")
+        };
+        // Pre-plant an empty orphan backup directory.
+        drop(
+            dir.subdir("backup-999999")
+                .expect("plant empty orphan backup"),
+        );
+        dir.sync().expect("sync orphan");
+
+        let mut last_gen = 0u64;
+        for round in 1..=10u64 {
+            let base_lsn = (round - 1) * 2;
+            for step in 1..=2u64 {
+                let lsn = base_lsn + step;
+                store
+                    .commit(
+                        &put_batch(format!("k/{lsn:03}"), vec![round as u8; 256]),
+                        Lsn(lsn),
+                    )
+                    .expect("commit");
+            }
+            let res = store.backup_linked(1, None).expect("backup_linked");
+            last_gen = res.generation;
+        }
+        let mut subdirs = dir.list_subdirs().expect("list_subdirs");
+        subdirs.sort();
+        let mut expected = vec![backup_dir_name(last_gen), "journal".to_string()];
+        expected.sort();
+        assert_eq!(subdirs, expected, "unexpected backup dirs left behind");
+        drop(store);
+    }
+
+    let sim_runs = SimDisk::new(48201, SimClock::new(0));
+    exercise(sim_runs.dir(DIR), false);
+    let sim_state = SimDisk::new(48202, SimClock::new(0));
+    exercise(sim_state.dir(DIR), true);
+
+    let root = std::env::temp_dir().join(format!("zr-bk-sweep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let runs_path = root.join("runs");
+    let state_path = root.join("state");
+    std::fs::create_dir_all(&runs_path).expect("mkdir runs");
+    std::fs::create_dir_all(&state_path).expect("mkdir state");
+    let opts = StdOptions {
+        sync: SyncMode::Full,
+        ..StdOptions::default()
+    };
+    let os_runs: Arc<dyn Dir> = StdDir::open(&runs_path, opts).expect("open std runs");
+    exercise(os_runs, false);
+    let os_state: Arc<dyn Dir> = StdDir::open(&state_path, opts).expect("open std state");
+    exercise(os_state, true);
+    let _ = std::fs::remove_dir_all(&root);
 }

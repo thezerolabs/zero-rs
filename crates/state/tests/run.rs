@@ -738,3 +738,73 @@ fn run_builder_with_capacity_and_footer_hash_match_opened_run() {
     .unwrap();
     assert_eq!(built.footer_hash(), opened.footer_hash(&img).unwrap());
 }
+
+#[test]
+fn run_open_rejects_oversized_footer_count_and_mismatched_range_count() {
+    let s = settings(Parity::OneInSixteen);
+    let mut b = RunBuilder::with_capacity(spec(11, true), &s, BS * 8);
+    b.add(Op::Put, &key(1, 1), b"val").unwrap();
+    b.add_range(&key(1, 10), &key(1, 20)).unwrap();
+    let built = b.finish().unwrap();
+
+    // 1. Tamper the last content block's footer count to `u16::MAX` with valid frame CRC.
+    let mut bad_count = built.image.clone();
+    let last_slot = built.layout.content() - 1;
+    let at = last_slot as usize * BS;
+    block::seal(
+        &mut bad_count[at..at + BS],
+        built.footer.id,
+        last_slot,
+        BlockKind::Footer,
+        u16::MAX,
+    );
+    let bad_img = Image {
+        bytes: &bad_count,
+        block_size: BS,
+    };
+    let err = Run::open(
+        &bad_img,
+        built.footer.id,
+        bad_count.len() as u64,
+        BS,
+        s.parity,
+    )
+    .expect_err("u16::MAX footer block count must fail Run::open");
+    assert!(matches!(
+        err,
+        RunError::Format(zero_rs_state::format::FormatError::Damaged { .. })
+    ));
+
+    // 2. Re-checksummed footer declaring `counts.ranges = 2` (and matching table range sum)
+    //    over a valid range block containing only 1 range entry.
+    let mut f = built.footer.clone();
+    f.counts.ranges = 2;
+    f.tables[0].ranges = 2;
+    let fbytes = f.encode();
+    let mut bad_ranges = built.image.clone();
+    let first_footer = built.footer.first_footer_slot();
+    let f_at = first_footer as usize * BS;
+    Footer::write_blocks(
+        &fbytes,
+        &mut bad_ranges[f_at..f_at + BS],
+        BS,
+        built.footer.id,
+        first_footer,
+    );
+    let bad_ranges_img = Image {
+        bytes: &bad_ranges,
+        block_size: BS,
+    };
+    let err = Run::open(
+        &bad_ranges_img,
+        built.footer.id,
+        bad_ranges.len() as u64,
+        BS,
+        s.parity,
+    )
+    .expect_err("mismatched range entry count must fail Run::open");
+    assert!(matches!(
+        err,
+        RunError::Format(zero_rs_state::format::FormatError::Damaged { .. })
+    ));
+}

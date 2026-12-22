@@ -32,18 +32,19 @@
 //! * [`NvmeBlockDevice`] adapts a Linux NVMe pass-through namespace
 //!   ([`zr_io::nvme::NvmeNamespace`]) or test [`NvmeCommandRunner`] with zero
 //!   `unsafe` code in this crate.
-//! * [`SimBlockDevice`] keeps an in-memory image with write-trace recording,
-//!   prefix/suffix/sector torn-write snapshot reconstruction, and fault
-//!   injection for deterministic crash testing.
+//! * `SimBlockDevice` (under `feature = "simulator"`) keeps an in-memory image
+//!   with write-trace recording, prefix/suffix/sector torn-write snapshot
+//!   reconstruction, and fault injection for deterministic crash testing.
 
 pub mod device;
 pub mod format;
 pub mod passthrough;
 pub mod store;
 
-pub use device::{
-    BlockDevice, FileBlockDevice, RecordedWrite, SECTOR_BYTES, SimBlockDevice, check_block_range,
-};
+pub use device::{BlockDevice, FileBlockDevice, SECTOR_BYTES, check_block_range};
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
+pub use device::{RecordedWrite, SimBlockDevice};
 pub use format::{
     BlockConfig, BlockGeometry, ClusterMeta, MAX_SEGMENT_SLOTS, MAX_SEGMENT_UNITS,
     MIN_SEGMENT_SLOTS, SLOT_ENTRY_BYTES, SUPERBLOCK_A_LBA, SUPERBLOCK_B_LBA,

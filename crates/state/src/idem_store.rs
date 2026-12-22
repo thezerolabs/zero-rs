@@ -58,6 +58,12 @@ pub const DEFAULT_IDEM_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 /// Default capacity of the hot RAM ring in entries.
 pub const DEFAULT_IDEM_RAM_CAPACITY: usize = 4_096;
 
+/// Default maximum total cached reply bytes held inside the hot RAM ring (64 MiB).
+pub const DEFAULT_IDEM_RAM_MAX_BYTES: usize = 64 << 20;
+
+/// Default maximum reply size eligible for idempotency storage (256 MiB, D147).
+pub const DEFAULT_IDEM_MAX_REPLY_BYTES: usize = 256 << 20;
+
 /// Default number of disjoint partitions in [`CountingBloomFilter`].
 pub const DEFAULT_BLOOM_PARTITIONS: usize = 4;
 
@@ -413,6 +419,10 @@ pub struct TtlIdemConfig {
     pub table: TableId,
     /// Maximum number of recent entries kept in the bounded hot RAM ring.
     pub ram_capacity: usize,
+    /// Maximum total cached reply bytes held inside the hot RAM ring.
+    pub ram_max_bytes: usize,
+    /// Maximum reply size eligible for idempotency storage (D147).
+    pub max_reply_bytes: usize,
     /// Default entry time-to-live in milliseconds (default 24 hours).
     pub ttl_ms: u64,
     /// Number of disjoint hash partitions in the counting Bloom filter.
@@ -436,6 +446,18 @@ impl TtlIdemConfig {
         self.bloom_slice_counters = slice_counters;
         self
     }
+
+    /// Sets the maximum total cached reply bytes kept in the hot RAM ring.
+    pub const fn with_ram_max_bytes(mut self, ram_max_bytes: usize) -> Self {
+        self.ram_max_bytes = ram_max_bytes;
+        self
+    }
+
+    /// Sets the maximum reply size eligible for idempotency storage (D147).
+    pub const fn with_max_reply_bytes(mut self, max_reply_bytes: usize) -> Self {
+        self.max_reply_bytes = max_reply_bytes;
+        self
+    }
 }
 
 impl Default for TtlIdemConfig {
@@ -443,6 +465,8 @@ impl Default for TtlIdemConfig {
         Self {
             table: IDEM_TABLE_ID,
             ram_capacity: DEFAULT_IDEM_RAM_CAPACITY,
+            ram_max_bytes: DEFAULT_IDEM_RAM_MAX_BYTES,
+            max_reply_bytes: DEFAULT_IDEM_MAX_REPLY_BYTES,
             ttl_ms: DEFAULT_IDEM_TTL_MS,
             bloom_partitions: DEFAULT_BLOOM_PARTITIONS,
             bloom_slice_counters: DEFAULT_BLOOM_SLICE_COUNTERS,
@@ -526,6 +550,7 @@ pub struct TtlIdempotencyStore {
     index_table: Box<[u32]>,
     index_mask: usize,
     ring_cursor: usize,
+    evict_cursor: usize,
     ram_live: usize,
     ram_reply_bytes: usize,
     /// Number of expiry index keys currently live in `zr-state` spillover.
@@ -561,6 +586,7 @@ impl TtlIdempotencyStore {
             index_table,
             index_mask: index_len - 1,
             ring_cursor: 0,
+            evict_cursor: 0,
             ram_live: 0,
             ram_reply_bytes: 0,
             spilled_count: 0,
@@ -615,36 +641,66 @@ impl TtlIdempotencyStore {
         }
         persisted_ram.sort_by_key(|(_, _, _, lsn, _)| lsn.0);
 
-        for (ns, key_32, expires_at_ms, lsn, reply) in persisted_ram {
-            if expires_at_ms > now_ms {
+        let mut live_candidates: Vec<PersistedRamRow> = Vec::with_capacity(persisted_ram.len());
+        for row in persisted_ram {
+            if row.2 > now_ms {
                 unexpired += 1;
-                if self.config.ram_capacity > 0 && self.ram_live < self.config.ram_capacity {
-                    let cursor = self.ring_cursor;
-                    let empty_pos = match self.find_ram_probe(ns, &key_32) {
-                        Err(pos) => pos,
-                        Ok((pos, _)) => pos,
-                    };
-                    let slot = &mut self.ring[cursor];
-                    slot.occupied = true;
-                    slot.namespace_id = ns;
-                    slot.key = key_32;
-                    slot.expires_at_ms = expires_at_ms;
-                    slot.lsn = lsn;
-                    write_reusable_reply(&mut slot.reply, &reply);
-                    self.index_table[empty_pos] = cursor as u32;
-                    self.ram_live += 1;
-                    self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
-                    self.bloom.insert(ns, &key_32);
-                    self.ring_cursor = (cursor + 1) % self.config.ram_capacity;
+                if row.4.len() <= self.config.max_reply_bytes {
+                    live_candidates.push(row);
                 } else {
-                    self.bloom.insert(ns, &key_32);
+                    self.bloom.insert(row.0, &row.1);
                     self.ram_overflow_count += 1;
                 }
             } else {
+                self.bloom.insert(row.0, &row.1);
+                self.ram_overflow_count += 1;
+            }
+        }
+
+        // Load only the newest contiguous suffix that fits within both
+        // `ram_capacity` and `ram_max_bytes`.
+        let mut keep_from = live_candidates.len();
+        let mut suffix_bytes = 0usize;
+        if self.config.ram_capacity > 0 && self.config.ram_max_bytes > 0 {
+            for (suffix_count, idx) in (0..live_candidates.len()).rev().enumerate() {
+                let rlen = live_candidates[idx].4.len();
+                if suffix_count >= self.config.ram_capacity
+                    || suffix_bytes.saturating_add(rlen) > self.config.ram_max_bytes
+                {
+                    break;
+                }
+                suffix_bytes = suffix_bytes.saturating_add(rlen);
+                keep_from = idx;
+            }
+        }
+
+        let mut iter = live_candidates.into_iter();
+        for _ in 0..keep_from {
+            if let Some((ns, key_32, _, _, _)) = iter.next() {
                 self.bloom.insert(ns, &key_32);
                 self.ram_overflow_count += 1;
             }
         }
+        for (ns, key_32, expires_at_ms, lsn, reply) in iter {
+            let cursor = self.ring_cursor;
+            let empty_pos = match self.find_ram_probe(ns, &key_32) {
+                Err(pos) => pos,
+                Ok((pos, _)) => pos,
+            };
+            let slot = &mut self.ring[cursor];
+            slot.occupied = true;
+            slot.namespace_id = ns;
+            slot.key = key_32;
+            slot.expires_at_ms = expires_at_ms;
+            slot.lsn = lsn;
+            write_reusable_reply(&mut slot.reply, &reply);
+            self.index_table[empty_pos] = cursor as u32;
+            self.ram_live += 1;
+            self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
+            self.bloom.insert(ns, &key_32);
+            self.ring_cursor = (cursor + 1) % self.config.ram_capacity;
+        }
+        self.evict_cursor = 0;
         Ok(unexpired)
     }
 
@@ -747,11 +803,38 @@ impl TtlIdempotencyStore {
         if ttl_ms == 0 {
             return Ok(());
         }
+        // D147: replies larger than `max_reply_bytes` are never remembered,
+        // remove any stale same-key copy, and never evict any other entry.
+        if reply.len() > self.config.max_reply_bytes {
+            self.forget_entry(store, namespace_id, &key_32)?;
+            return Ok(());
+        }
         let expires_at_ms = now_ms.saturating_add(ttl_ms);
 
-        // If RAM capacity is 0, write directly to `zr-state` spillover.
-        if self.config.ram_capacity == 0 {
-            if self.ram_overflow_count > 0 {
+        // If RAM caching is disabled or this reply alone exceeds `ram_max_bytes`,
+        // spill directly to `zr-state` without evicting hot RAM ring entries.
+        if self.config.ram_capacity == 0
+            || self.config.ram_max_bytes == 0
+            || reply.len() > self.config.ram_max_bytes
+        {
+            let removed_from_ring = if self.config.ram_capacity > 0
+                && let Ok((pos, slot_idx)) = self.find_ram_probe(namespace_id, &key_32)
+            {
+                let idx = slot_idx as usize;
+                self.delete_ram_hash_at(pos);
+                self.ram_reply_bytes = self
+                    .ram_reply_bytes
+                    .saturating_sub(self.ring[idx].reply.len());
+                self.ring[idx].occupied = false;
+                release_slot_reply(&mut self.ring[idx].reply);
+                self.ram_live -= 1;
+                self.bloom.remove(namespace_id, &key_32);
+                self.advance_evict_cursor();
+                true
+            } else {
+                false
+            };
+            if self.ram_overflow_count > 0 && !removed_from_ring {
                 let _ = self.delete_overflow_ram_entry(store, namespace_id, &key_32)?;
             }
             let replaced =
@@ -764,24 +847,115 @@ impl TtlIdempotencyStore {
 
         // Update in place if this key is already resident in the hot RAM ring.
         if let Ok((_, slot_idx)) = self.find_ram_probe(namespace_id, &key_32) {
-            let old_exp = self.ring[slot_idx as usize].expires_at_ms;
+            let idx = slot_idx as usize;
+            let old_exp = self.ring[idx].expires_at_ms;
+            let old_len = self.ring[idx].reply.len();
             if expires_at_ms < old_exp && self.spilled_count > 0 {
                 let _ = self.delete_shadowed_spilled_entry(store, namespace_id, &key_32)?;
             }
-            self.persist_ram_slot_to_store(
-                store,
-                namespace_id,
-                &key_32,
-                expires_at_ms,
-                lsn,
-                reply,
-            )?;
-            let slot = &mut self.ring[slot_idx as usize];
-            self.ram_reply_bytes = self.ram_reply_bytes.saturating_sub(slot.reply.len());
+            let mut projected = self
+                .ram_reply_bytes
+                .saturating_sub(old_len)
+                .saturating_add(reply.len());
+            if projected <= self.config.ram_max_bytes {
+                self.persist_ram_slot_to_store(
+                    store,
+                    namespace_id,
+                    &key_32,
+                    expires_at_ms,
+                    lsn,
+                    reply,
+                )?;
+                let slot = &mut self.ring[idx];
+                self.ram_reply_bytes = self.ram_reply_bytes.saturating_sub(old_len);
+                slot.expires_at_ms = expires_at_ms;
+                slot.lsn = lsn;
+                write_reusable_reply(&mut slot.reply, reply);
+                self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
+                return Ok(());
+            }
+
+            // Evict oldest occupied slots (excluding `idx`) in FIFO order until
+            // the updated reply fits inside `ram_max_bytes`.
+            let cap = self.config.ram_capacity;
+            let mut evict_slots: Vec<usize> = Vec::new();
+            let mut ev = self.evict_cursor;
+            for _ in 0..cap {
+                if projected <= self.config.ram_max_bytes {
+                    break;
+                }
+                if ev != idx && self.ring[ev].occupied {
+                    projected = projected.saturating_sub(self.ring[ev].reply.len());
+                    evict_slots.push(ev);
+                }
+                ev = (ev + 1) % cap;
+            }
+            type EvictedSlotMeta = (usize, NamespaceId, [u8; 32], u64, Vec<u8>);
+            let mut evicted_meta: Vec<EvictedSlotMeta> = Vec::with_capacity(evict_slots.len());
+            for sidx in evict_slots {
+                let s = &self.ring[sidx];
+                let mut val_buf = Vec::new();
+                if s.expires_at_ms > now_ms {
+                    encode_value_into(s.expires_at_ms, s.lsn, &s.reply, &mut val_buf)?;
+                }
+                evicted_meta.push((sidx, s.namespace_id, s.key, s.expires_at_ms, val_buf));
+            }
+            for &(_, old_ns, old_key, old_exp, _) in &evicted_meta {
+                if old_exp <= now_ms {
+                    let _ = self.delete_shadowed_spilled_entry(store, old_ns, &old_key)?;
+                }
+            }
+            encode_value_into(expires_at_ms, lsn, reply, &mut self.scratch_val)?;
+            let new_ram_key = encode_idem_ram_key(namespace_id, &key_32);
+            let next_lsn = Lsn(store.position().0.saturating_add(1));
+            let Some(writer) = store.record_durable(next_lsn) else {
+                return Err(StoreError::Invalid(
+                    "state store refused RAM-ring idempotency persistence write".into(),
+                ));
+            };
+            for &(_, old_ns, old_key, old_exp, ref old_val_buf) in &evicted_meta {
+                writer.delete(self.config.table, &encode_idem_ram_key(old_ns, &old_key));
+                if old_exp > now_ms {
+                    writer.put(
+                        self.config.table,
+                        &encode_idem_key(old_ns, &old_key),
+                        old_val_buf,
+                    );
+                    writer.put(
+                        self.config.table,
+                        &encode_idem_exp_key(old_exp, &old_key, old_ns),
+                        &[],
+                    );
+                }
+            }
+            writer.put(self.config.table, &new_ram_key, &self.scratch_val);
+            store.commit_durable()?;
+
+            for &(sidx, old_ns, old_key, old_exp, _) in &evicted_meta {
+                if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
+                    self.delete_ram_hash_at(pos);
+                }
+                self.ram_reply_bytes = self
+                    .ram_reply_bytes
+                    .saturating_sub(self.ring[sidx].reply.len());
+                self.ring[sidx].occupied = false;
+                release_slot_reply(&mut self.ring[sidx].reply);
+                self.ram_live -= 1;
+                if old_exp > now_ms {
+                    self.spilled_count += 1;
+                    self.stats.spilled_total += 1;
+                } else {
+                    self.bloom.remove(old_ns, &old_key);
+                    self.stats.ram_expirations += 1;
+                }
+            }
+            let slot = &mut self.ring[idx];
+            self.ram_reply_bytes = self.ram_reply_bytes.saturating_sub(old_len);
             slot.expires_at_ms = expires_at_ms;
             slot.lsn = lsn;
             write_reusable_reply(&mut slot.reply, reply);
             self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
+            self.advance_evict_cursor();
             return Ok(());
         }
 
@@ -793,26 +967,43 @@ impl TtlIdempotencyStore {
         // RAM entry can never later resurrect a stale longer-TTL spillover copy.
         let _ = self.delete_shadowed_spilled_entry(store, namespace_id, &key_32)?;
 
-        // Rotate the next slot in the hot RAM ring and persist both the new RAM
-        // backing record and any rotated spillover/deletion in one atomic batch.
+        // Collect the slot being rotated at `ring_cursor` (if occupied) plus any
+        // additional FIFO slots from `evict_cursor` needed to keep
+        // `ram_reply_bytes <= ram_max_bytes`.
+        let cap = self.config.ram_capacity;
         let cursor = self.ring_cursor;
-        let mut old_val_buf = Vec::new();
-        let rotated = if self.ring[cursor].occupied {
-            let old_ns = self.ring[cursor].namespace_id;
-            let old_key = self.ring[cursor].key;
-            let old_exp = self.ring[cursor].expires_at_ms;
-            let old_lsn = self.ring[cursor].lsn;
-            if old_exp > now_ms {
-                encode_value_into(old_exp, old_lsn, &self.ring[cursor].reply, &mut old_val_buf)?;
+        let mut projected = self.ram_reply_bytes;
+        let mut evict_slots: Vec<usize> = Vec::new();
+        if self.ring[cursor].occupied {
+            projected = projected.saturating_sub(self.ring[cursor].reply.len());
+            evict_slots.push(cursor);
+        }
+        let mut ev = self.evict_cursor;
+        for _ in 0..cap {
+            if projected.saturating_add(reply.len()) <= self.config.ram_max_bytes {
+                break;
             }
-            Some((old_ns, old_key, old_exp))
-        } else {
-            None
-        };
-        if let Some((old_ns, old_key, old_exp)) = rotated
-            && old_exp <= now_ms
-        {
-            let _ = self.delete_shadowed_spilled_entry(store, old_ns, &old_key)?;
+            if ev != cursor && self.ring[ev].occupied {
+                projected = projected.saturating_sub(self.ring[ev].reply.len());
+                evict_slots.push(ev);
+            }
+            ev = (ev + 1) % cap;
+        }
+
+        type EvictedSlotMeta = (usize, NamespaceId, [u8; 32], u64, Vec<u8>);
+        let mut evicted_meta: Vec<EvictedSlotMeta> = Vec::with_capacity(evict_slots.len());
+        for sidx in evict_slots {
+            let s = &self.ring[sidx];
+            let mut val_buf = Vec::new();
+            if s.expires_at_ms > now_ms {
+                encode_value_into(s.expires_at_ms, s.lsn, &s.reply, &mut val_buf)?;
+            }
+            evicted_meta.push((sidx, s.namespace_id, s.key, s.expires_at_ms, val_buf));
+        }
+        for &(_, old_ns, old_key, old_exp, _) in &evicted_meta {
+            if old_exp <= now_ms {
+                let _ = self.delete_shadowed_spilled_entry(store, old_ns, &old_key)?;
+            }
         }
 
         encode_value_into(expires_at_ms, lsn, reply, &mut self.scratch_val)?;
@@ -823,13 +1014,13 @@ impl TtlIdempotencyStore {
                 "state store refused RAM-ring idempotency persistence write".into(),
             ));
         };
-        if let Some((old_ns, old_key, old_exp)) = rotated {
+        for &(_, old_ns, old_key, old_exp, ref old_val_buf) in &evicted_meta {
             writer.delete(self.config.table, &encode_idem_ram_key(old_ns, &old_key));
             if old_exp > now_ms {
                 writer.put(
                     self.config.table,
                     &encode_idem_key(old_ns, &old_key),
-                    &old_val_buf,
+                    old_val_buf,
                 );
                 writer.put(
                     self.config.table,
@@ -841,14 +1032,15 @@ impl TtlIdempotencyStore {
         writer.put(self.config.table, &new_ram_key, &self.scratch_val);
         store.commit_durable()?;
 
-        if let Some((old_ns, old_key, old_exp)) = rotated {
+        for &(sidx, old_ns, old_key, old_exp, _) in &evicted_meta {
             if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
                 self.delete_ram_hash_at(pos);
             }
             self.ram_reply_bytes = self
                 .ram_reply_bytes
-                .saturating_sub(self.ring[cursor].reply.len());
-            self.ring[cursor].occupied = false;
+                .saturating_sub(self.ring[sidx].reply.len());
+            self.ring[sidx].occupied = false;
+            release_slot_reply(&mut self.ring[sidx].reply);
             self.ram_live -= 1;
             if old_exp > now_ms {
                 self.spilled_count += 1;
@@ -875,7 +1067,8 @@ impl TtlIdempotencyStore {
         self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
         self.bloom.insert(namespace_id, &key_32);
 
-        self.ring_cursor = (cursor + 1) % self.config.ram_capacity;
+        self.ring_cursor = (cursor + 1) % cap;
+        self.advance_evict_cursor();
         Ok(())
     }
 
@@ -899,7 +1092,7 @@ impl TtlIdempotencyStore {
             return Ok(entries.into_iter().count());
         }
         let ram_cap = self.config.ram_capacity;
-        if ram_cap == 0 {
+        if ram_cap == 0 || self.config.ram_max_bytes == 0 {
             let mut total = 0usize;
             for (ns, key_32, lsn, reply) in entries {
                 self.record_with_ttl(store, ns, key_32, lsn, reply, now_ms, ttl_ms)?;
@@ -912,12 +1105,14 @@ impl TtlIdempotencyStore {
         let chunk_limit = ram_cap.min(2_048);
         let mut staged: Vec<(NamespaceId, [u8; 32], Lsn, &'a [u8])> =
             Vec::with_capacity(chunk_limit);
+        let mut staged_bytes = 0usize;
         let mut old_val_buf = Vec::new();
         let mut total = 0usize;
 
         let flush_staged = |this: &mut Self,
                             store: &mut S,
                             staged: &mut Vec<(NamespaceId, [u8; 32], Lsn, &'a [u8])>,
+                            staged_bytes: &mut usize,
                             old_val_buf: &mut Vec<u8>|
          -> Result<(), StoreError> {
             if staged.is_empty() {
@@ -991,6 +1186,7 @@ impl TtlIdempotencyStore {
                         .ram_reply_bytes
                         .saturating_sub(this.ring[cursor].reply.len());
                     this.ring[cursor].occupied = false;
+                    release_slot_reply(&mut this.ring[cursor].reply);
                     this.ram_live -= 1;
                     if old_exp > now_ms {
                         this.spilled_count += 1;
@@ -1017,13 +1213,35 @@ impl TtlIdempotencyStore {
                 this.bloom.insert(ns, &key_32);
                 this.ring_cursor = (cursor + 1) % ram_cap;
             }
+            this.advance_evict_cursor();
             staged.clear();
+            *staged_bytes = 0;
             Ok(())
         };
 
         let mut staged_hashes: std::collections::HashSet<(NamespaceId, [u8; 32])> =
             std::collections::HashSet::with_capacity(chunk_limit);
         for (ns, key_32, lsn, reply) in entries {
+            let exceeds_limits = reply.len() > self.config.max_reply_bytes
+                || reply.len() > self.config.ram_max_bytes
+                || self
+                    .ram_reply_bytes
+                    .saturating_add(staged_bytes)
+                    .saturating_add(reply.len())
+                    > self.config.ram_max_bytes;
+            if exceeds_limits {
+                flush_staged(
+                    self,
+                    store,
+                    &mut staged,
+                    &mut staged_bytes,
+                    &mut old_val_buf,
+                )?;
+                staged_hashes.clear();
+                self.record_with_ttl(store, ns, key_32, lsn, reply, now_ms, ttl_ms)?;
+                total += 1;
+                continue;
+            }
             let collides_in_staged = staged_hashes.contains(&(ns, key_32));
             let existing_in_store = !collides_in_staged
                 && self.bloom.may_contain(ns, &key_32)
@@ -1043,20 +1261,39 @@ impl TtlIdempotencyStore {
                             .get(self.config.table, &idem_k, &mut self.scratch_val)?
                     }));
             if collides_in_staged || existing_in_store {
-                flush_staged(self, store, &mut staged, &mut old_val_buf)?;
+                flush_staged(
+                    self,
+                    store,
+                    &mut staged,
+                    &mut staged_bytes,
+                    &mut old_val_buf,
+                )?;
                 staged_hashes.clear();
                 self.record_with_ttl(store, ns, key_32, lsn, reply, now_ms, ttl_ms)?;
             } else {
                 staged_hashes.insert((ns, key_32));
+                staged_bytes = staged_bytes.saturating_add(reply.len());
                 staged.push((ns, key_32, lsn, reply));
                 if staged.len() >= chunk_limit {
-                    flush_staged(self, store, &mut staged, &mut old_val_buf)?;
+                    flush_staged(
+                        self,
+                        store,
+                        &mut staged,
+                        &mut staged_bytes,
+                        &mut old_val_buf,
+                    )?;
                     staged_hashes.clear();
                 }
             }
             total += 1;
         }
-        flush_staged(self, store, &mut staged, &mut old_val_buf)?;
+        flush_staged(
+            self,
+            store,
+            &mut staged,
+            &mut staged_bytes,
+            &mut old_val_buf,
+        )?;
         Ok(total)
     }
 
@@ -1097,8 +1334,9 @@ impl TtlIdempotencyStore {
                 .ram_reply_bytes
                 .saturating_sub(self.ring[idx].reply.len());
             self.ring[idx].occupied = false;
-            self.ring[idx].reply.clear();
+            release_slot_reply(&mut self.ring[idx].reply);
             self.ram_live -= 1;
+            self.advance_evict_cursor();
             self.bloom.remove(namespace_id, &key_32);
             self.stats.lazy_expirations += 1;
             self.delete_ram_slot_from_store(store, namespace_id, &key_32)?;
@@ -1517,6 +1755,7 @@ impl TtlIdempotencyStore {
 
             struct ImportPlan {
                 idx: usize,
+                too_large: bool,
                 in_ring: bool,
                 has_overflow: bool,
                 replaced: bool,
@@ -1529,9 +1768,12 @@ impl TtlIdempotencyStore {
                     if last_idx.get(&(rec.namespace_id, rec.key_32)) != Some(&i) {
                         continue;
                     }
-                    let _ = u32::try_from(rec.reply.len()).map_err(|_| {
-                        StoreError::Invalid("idempotency reply exceeds u32::MAX bytes".into())
-                    })?;
+                    let too_large = rec.reply.len() > self.config.max_reply_bytes;
+                    if !too_large {
+                        let _ = u32::try_from(rec.reply.len()).map_err(|_| {
+                            StoreError::Invalid("idempotency reply exceeds u32::MAX bytes".into())
+                        })?;
+                    }
                     let in_ring = self.find_ram_probe(rec.namespace_id, &rec.key_32).is_ok();
                     let has_overflow = !in_ring
                         && self.ram_overflow_count > 0
@@ -1553,14 +1795,21 @@ impl TtlIdempotencyStore {
                             old_exp = decode_value_expiry(&self.scratch_val);
                         }
                     }
+                    if too_large && !in_ring && !has_overflow && !replaced {
+                        continue;
+                    }
                     plan.push(ImportPlan {
                         idx: i,
+                        too_large,
                         in_ring,
                         has_overflow,
                         replaced,
                         old_exp,
                     });
                 }
+            }
+            if plan.is_empty() {
+                continue;
             }
 
             let next_lsn = Lsn(store.position().0.saturating_add(1));
@@ -1574,6 +1823,18 @@ impl TtlIdempotencyStore {
                     let rec = &slice[item.idx];
                     if item.in_ring || item.has_overflow {
                         writer.delete(table, &encode_idem_ram_key(rec.namespace_id, &rec.key_32));
+                    }
+                    if item.too_large {
+                        if item.replaced {
+                            writer.delete(table, &encode_idem_key(rec.namespace_id, &rec.key_32));
+                            if let Some(prev_exp) = item.old_exp {
+                                writer.delete(
+                                    table,
+                                    &encode_idem_exp_key(prev_exp, &rec.key_32, rec.namespace_id),
+                                );
+                            }
+                        }
+                        continue;
                     }
                     if let Some(prev_exp) = item.old_exp
                         && prev_exp != rec.expires_at_ms
@@ -1614,7 +1875,7 @@ impl TtlIdempotencyStore {
                         .ram_reply_bytes
                         .saturating_sub(self.ring[slot_idx].reply.len());
                     self.ring[slot_idx].occupied = false;
-                    self.ring[slot_idx].reply.clear();
+                    release_slot_reply(&mut self.ring[slot_idx].reply);
                     self.ram_live -= 1;
                     self.bloom.remove(rec.namespace_id, &rec.key_32);
                 }
@@ -1622,13 +1883,21 @@ impl TtlIdempotencyStore {
                     self.ram_overflow_count = self.ram_overflow_count.saturating_sub(1);
                     self.bloom.remove(rec.namespace_id, &rec.key_32);
                 }
-                if !item.replaced {
-                    self.spilled_count += 1;
-                    self.bloom.insert(rec.namespace_id, &rec.key_32);
+                if item.too_large {
+                    if item.replaced {
+                        self.spilled_count = self.spilled_count.saturating_sub(1);
+                        self.bloom.remove(rec.namespace_id, &rec.key_32);
+                    }
+                } else {
+                    if !item.replaced {
+                        self.spilled_count += 1;
+                        self.bloom.insert(rec.namespace_id, &rec.key_32);
+                    }
+                    self.stats.spilled_total += 1;
+                    imported += 1;
                 }
-                self.stats.spilled_total += 1;
             }
-            imported += plan.len();
+            self.advance_evict_cursor();
         }
         Ok(imported)
     }
@@ -1676,13 +1945,14 @@ impl TtlIdempotencyStore {
                     .ram_reply_bytes
                     .saturating_sub(self.ring[idx].reply.len());
                 self.ring[idx].occupied = false;
-                self.ring[idx].reply.clear();
+                release_slot_reply(&mut self.ring[idx].reply);
                 self.ram_live -= 1;
                 self.bloom.remove(namespace_id, &key_32);
                 removed_from_ring.insert(key_32);
                 removed_ram += 1;
             }
         }
+        self.advance_evict_cursor();
 
         // 2. Page strictly `idem:<namespace_id><00..=FF>` in bounded batches,
         //    deriving each exact `idem_exp:` key directly from value bytes 1..9
@@ -1970,13 +2240,107 @@ impl TtlIdempotencyStore {
         Ok(true)
     }
 
+    fn forget_entry<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        key_32: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        let in_ring =
+            self.config.ram_capacity > 0 && self.find_ram_probe(namespace_id, key_32).is_ok();
+        let has_overflow = !in_ring
+            && self.ram_overflow_count > 0
+            && self.bloom.may_contain(namespace_id, key_32)
+            && {
+                let ram_k = encode_idem_ram_key(namespace_id, key_32);
+                self.scratch_val.clear();
+                store
+                    .version()
+                    .get(self.config.table, &ram_k, &mut self.scratch_val)?
+            };
+        let mut has_spilled = false;
+        let mut old_exp = None;
+        if self.spilled_count > 0 && self.bloom.may_contain(namespace_id, key_32) {
+            let idem_k = encode_idem_key(namespace_id, key_32);
+            self.scratch_val.clear();
+            if store
+                .version()
+                .get(self.config.table, &idem_k, &mut self.scratch_val)?
+            {
+                has_spilled = true;
+                old_exp = decode_value_expiry(&self.scratch_val);
+            }
+        }
+        if !in_ring && !has_overflow && !has_spilled {
+            return Ok(());
+        }
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record_durable(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused idempotency deletion for oversized reply".into(),
+            ));
+        };
+        if in_ring || has_overflow {
+            writer.delete(
+                self.config.table,
+                &encode_idem_ram_key(namespace_id, key_32),
+            );
+        }
+        if has_spilled {
+            writer.delete(self.config.table, &encode_idem_key(namespace_id, key_32));
+            if let Some(prev_exp) = old_exp {
+                writer.delete(
+                    self.config.table,
+                    &encode_idem_exp_key(prev_exp, key_32, namespace_id),
+                );
+            }
+        }
+        store.commit_durable()?;
+        if in_ring && let Ok((pos, slot_idx)) = self.find_ram_probe(namespace_id, key_32) {
+            let idx = slot_idx as usize;
+            self.delete_ram_hash_at(pos);
+            self.ram_reply_bytes = self
+                .ram_reply_bytes
+                .saturating_sub(self.ring[idx].reply.len());
+            self.ring[idx].occupied = false;
+            release_slot_reply(&mut self.ring[idx].reply);
+            self.ram_live -= 1;
+            self.bloom.remove(namespace_id, key_32);
+            self.advance_evict_cursor();
+        }
+        if has_overflow {
+            self.ram_overflow_count = self.ram_overflow_count.saturating_sub(1);
+            self.bloom.remove(namespace_id, key_32);
+        }
+        if has_spilled {
+            self.spilled_count = self.spilled_count.saturating_sub(1);
+            self.bloom.remove(namespace_id, key_32);
+        }
+        Ok(())
+    }
+
+    fn advance_evict_cursor(&mut self) {
+        let cap = self.config.ram_capacity;
+        if cap == 0 || self.ram_live == 0 {
+            self.evict_cursor = 0;
+            return;
+        }
+        for _ in 0..cap {
+            if self.ring[self.evict_cursor].occupied {
+                return;
+            }
+            self.evict_cursor = (self.evict_cursor + 1) % cap;
+        }
+    }
+
     fn clear_ram(&mut self) {
         for slot in &mut self.ring {
             slot.occupied = false;
-            slot.reply.clear();
+            release_slot_reply(&mut slot.reply);
         }
         self.index_table.fill(NONE);
         self.ring_cursor = 0;
+        self.evict_cursor = 0;
         self.ram_live = 0;
         self.ram_reply_bytes = 0;
     }
@@ -2031,6 +2395,14 @@ impl TtlIdempotencyStore {
 }
 
 #[inline]
+fn release_slot_reply(reply: &mut Vec<u8>) {
+    reply.clear();
+    if reply.capacity() > REPLY_BUF_SHRINK_THRESHOLD {
+        reply.shrink_to(64);
+    }
+}
+
+#[inline]
 fn write_reusable_reply(dst: &mut Vec<u8>, src: &[u8]) {
     dst.clear();
     dst.extend_from_slice(src);
@@ -2060,6 +2432,7 @@ mod tests {
             ttl_ms: 1_000,
             bloom_partitions: 4,
             bloom_slice_counters: 256,
+            ..TtlIdemConfig::default()
         };
         let mut idem = TtlIdempotencyStore::new(cfg);
         let ns = NamespaceId::new(1);
@@ -2110,6 +2483,7 @@ mod tests {
             ttl_ms: 100,
             bloom_partitions: 4,
             bloom_slice_counters: 128,
+            ..TtlIdemConfig::default()
         };
         let mut idem = TtlIdempotencyStore::new(cfg);
         let ns = NamespaceId::new(9);
@@ -2150,6 +2524,7 @@ mod tests {
             ttl_ms: 5_000,
             bloom_partitions: 4,
             bloom_slice_counters: 128,
+            ..TtlIdemConfig::default()
         };
         let ns = NamespaceId::new(5);
         let mut idem = TtlIdempotencyStore::new(cfg);
@@ -2202,6 +2577,7 @@ mod tests {
             ttl_ms: 1_000,
             bloom_partitions: 4,
             bloom_slice_counters: 128,
+            ..TtlIdemConfig::default()
         };
         let mut idem = TtlIdempotencyStore::new(cfg);
         let ns = NamespaceId::new(4);
@@ -2242,6 +2618,7 @@ mod tests {
             ttl_ms: 10_000,
             bloom_partitions: 4,
             bloom_slice_counters: 128,
+            ..TtlIdemConfig::default()
         };
         let mut idem = TtlIdempotencyStore::new(cfg);
         let ns = NamespaceId::new(12);
@@ -2383,5 +2760,233 @@ mod tests {
         for i in 10_000_000..10_010_000u64 {
             assert!(!rotating.may_contain(ns, &key_n(i)));
         }
+    }
+
+    #[test]
+    fn ram_max_bytes_spills_fifo_shrinks_buffers_and_recovers_newest_suffix() {
+        let mut store = MemStore::new(&[idem_table_spec(IDEM_TABLE_ID)]);
+        let ns = NamespaceId::new(42);
+        let cfg = TtlIdemConfig {
+            table: IDEM_TABLE_ID,
+            ram_capacity: 8,
+            ram_max_bytes: 12_000,
+            max_reply_bytes: 20_000,
+            ttl_ms: 10_000,
+            bloom_partitions: 4,
+            bloom_slice_counters: 256,
+        };
+        let mut idem = TtlIdempotencyStore::new(cfg);
+
+        // Two 5,000-byte replies fit in RAM (10,000 <= 12,000).
+        let big_a = vec![b'a'; 5_000];
+        let big_b = vec![b'b'; 5_000];
+        let big_c = vec![b'c'; 5_000];
+        idem.record(&mut store, ns, key_n(1), Lsn(1), &big_a, 100)
+            .unwrap();
+        idem.record(&mut store, ns, key_n(2), Lsn(2), &big_b, 100)
+            .unwrap();
+        assert_eq!(idem.ram_len(), 2);
+        assert_eq!(idem.ram_reply_bytes(), 10_000);
+        assert_eq!(idem.spilled_count(), 0);
+
+        // Third 5,000-byte reply evicts oldest (key 1) FIFO and shrinks its buffer.
+        idem.record(&mut store, ns, key_n(3), Lsn(3), &big_c, 100)
+            .unwrap();
+        assert_eq!(idem.ram_len(), 2);
+        assert_eq!(idem.ram_reply_bytes(), 10_000);
+        assert_eq!(idem.spilled_count(), 1);
+        assert!(
+            idem.ring[0].reply.capacity() <= 64,
+            "evicted oversized buffer must shrink, got {}",
+            idem.ring[0].reply.capacity()
+        );
+        assert!(
+            idem.get(&mut store, ns, key_n(1), 200)
+                .unwrap()
+                .unwrap()
+                .from_spillover
+        );
+        assert!(
+            !idem
+                .get(&mut store, ns, key_n(2), 200)
+                .unwrap()
+                .unwrap()
+                .from_spillover
+        );
+
+        // Reply larger than `ram_max_bytes` (but <= `max_reply_bytes`) spills directly without
+        // evicting hot RAM ring entries!
+        let direct_spill = vec![b'd'; 15_000];
+        idem.record(&mut store, ns, key_n(4), Lsn(4), &direct_spill, 200)
+            .unwrap();
+        assert_eq!(idem.ram_len(), 2);
+        assert_eq!(idem.ram_reply_bytes(), 10_000);
+        assert_eq!(idem.spilled_count(), 2);
+        assert!(
+            idem.get(&mut store, ns, key_n(4), 250)
+                .unwrap()
+                .unwrap()
+                .from_spillover
+        );
+        assert!(
+            !idem
+                .get(&mut store, ns, key_n(2), 250)
+                .unwrap()
+                .unwrap()
+                .from_spillover
+        );
+        assert!(
+            !idem
+                .get(&mut store, ns, key_n(3), 250)
+                .unwrap()
+                .unwrap()
+                .from_spillover
+        );
+
+        // In-place overwrite growing beyond `ram_max_bytes` evicts the other FIFO slot cleanly.
+        let grown_2 = vec![b'g'; 9_000];
+        idem.record(&mut store, ns, key_n(2), Lsn(5), &grown_2, 300)
+            .unwrap();
+        assert_eq!(idem.ram_len(), 1);
+        assert_eq!(idem.ram_reply_bytes(), 9_000);
+        assert!(
+            idem.get(&mut store, ns, key_n(3), 350)
+                .unwrap()
+                .unwrap()
+                .from_spillover
+        );
+
+        // Overwriting a RAM key with a direct-spill reply removes it from RAM and shrinks its buffer.
+        let over_spill = vec![b's'; 14_000];
+        idem.record(&mut store, ns, key_n(2), Lsn(6), &over_spill, 400)
+            .unwrap();
+        assert_eq!(idem.ram_len(), 0);
+        assert_eq!(idem.ram_reply_bytes(), 0);
+        assert!(idem.ring.iter().all(|s| s.reply.capacity() <= 64));
+        assert!(
+            idem.get(&mut store, ns, key_n(2), 450)
+                .unwrap()
+                .unwrap()
+                .from_spillover
+        );
+
+        // Recovery with tighter `ram_max_bytes` loads only the newest contiguous suffix.
+        let small_batch = vec![b'x'; 2_000];
+        idem.record(&mut store, ns, key_n(10), Lsn(10), &small_batch, 500)
+            .unwrap();
+        idem.record(&mut store, ns, key_n(11), Lsn(11), &small_batch, 500)
+            .unwrap();
+        idem.record(&mut store, ns, key_n(12), Lsn(12), &small_batch, 500)
+            .unwrap();
+        let tight_cfg = cfg.with_ram_max_bytes(4_500);
+        let mut recovered = TtlIdempotencyStore::new(tight_cfg);
+        recovered.recover(&store, 550).unwrap();
+        assert_eq!(recovered.ram_len(), 2);
+        assert_eq!(recovered.ram_reply_bytes(), 4_000);
+        assert!(recovered.find_ram_probe(ns, &key_n(11)).is_ok());
+        assert!(recovered.find_ram_probe(ns, &key_n(12)).is_ok());
+        assert!(recovered.find_ram_probe(ns, &key_n(10)).is_err());
+
+        // Lazy expiry and purge release oversized buffers.
+        let mut exp_store = MemStore::new(&[idem_table_spec(IDEM_TABLE_ID)]);
+        let mut exp_idem = TtlIdempotencyStore::new(cfg);
+        exp_idem
+            .record_with_ttl(&mut exp_store, ns, key_n(20), Lsn(1), &big_a, 100, 50)
+            .unwrap();
+        exp_idem
+            .record_with_ttl(&mut exp_store, ns, key_n(21), Lsn(2), &big_b, 100, 10_000)
+            .unwrap();
+        assert!(
+            exp_idem
+                .get(&mut exp_store, ns, key_n(20), 200)
+                .unwrap()
+                .is_none()
+        );
+        assert!(exp_idem.ring[0].reply.capacity() <= 64);
+        assert!(exp_idem.purge_namespace(&mut exp_store, ns).unwrap() >= 1);
+        assert!(exp_idem.ring.iter().all(|s| s.reply.capacity() <= 64));
+    }
+
+    #[test]
+    fn max_reply_bytes_enforces_d147_without_evicting_other_entries() {
+        let mut store = MemStore::new(&[idem_table_spec(IDEM_TABLE_ID)]);
+        let ns = NamespaceId::new(99);
+        let cfg = TtlIdemConfig {
+            table: IDEM_TABLE_ID,
+            ram_capacity: 4,
+            ram_max_bytes: 1_024,
+            max_reply_bytes: 100,
+            ttl_ms: 5_000,
+            bloom_partitions: 4,
+            bloom_slice_counters: 128,
+        };
+        let mut idem = TtlIdempotencyStore::new(cfg);
+
+        // Seed hot RAM entry and spilled entry.
+        idem.record(&mut store, ns, key_n(1), Lsn(1), b"keep-1", 100)
+            .unwrap();
+        idem.record(&mut store, ns, key_n(2), Lsn(2), b"old-2", 100)
+            .unwrap();
+        idem.import_entry(
+            &mut store,
+            IdemRecord {
+                namespace_id: ns,
+                key_32: key_n(3),
+                lsn: Lsn(3),
+                expires_at_ms: 5_100,
+                reply: b"old-3".to_vec(),
+            },
+            100,
+        )
+        .unwrap();
+
+        let oversized = vec![b'z'; 101];
+        // New oversized key is never remembered and evicts nothing.
+        idem.record(&mut store, ns, key_n(9), Lsn(4), &oversized, 100)
+            .unwrap();
+        assert!(idem.get(&mut store, ns, key_n(9), 200).unwrap().is_none());
+        assert_eq!(
+            idem.get(&mut store, ns, key_n(1), 200)
+                .unwrap()
+                .unwrap()
+                .reply,
+            b"keep-1"
+        );
+
+        // Oversized overwrite removes stale same-key copy in RAM (key 2) without touching key 1.
+        idem.record(&mut store, ns, key_n(2), Lsn(5), &oversized, 200)
+            .unwrap();
+        assert!(idem.get(&mut store, ns, key_n(2), 250).unwrap().is_none());
+        assert_eq!(
+            idem.get(&mut store, ns, key_n(1), 250)
+                .unwrap()
+                .unwrap()
+                .reply,
+            b"keep-1"
+        );
+
+        // Oversized `import_batch` removes stale spilled copy (key 3) and does not count as imported.
+        let imported = idem
+            .import_batch(
+                &mut store,
+                &[IdemRecord {
+                    namespace_id: ns,
+                    key_32: key_n(3),
+                    lsn: Lsn(6),
+                    expires_at_ms: 5_100,
+                    reply: oversized,
+                }],
+                200,
+            )
+            .unwrap();
+        assert_eq!(imported, 0);
+        assert!(idem.get(&mut store, ns, key_n(3), 250).unwrap().is_none());
+        assert_eq!(
+            idem.get(&mut store, ns, key_n(1), 250)
+                .unwrap()
+                .unwrap()
+                .reply,
+            b"keep-1"
+        );
     }
 }

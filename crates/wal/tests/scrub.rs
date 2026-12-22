@@ -523,3 +523,104 @@ fn a_scrub_on_another_thread_while_the_log_is_written_sealed_and_released_finds_
     assert!(passes >= 2, "{passes} passes, {total:?}");
     assert!(total.checked > 0, "{total:?}");
 }
+
+#[test]
+fn missing_middle_segment_reports_missing_and_still_scrubs_segment_below_hole() {
+    let (disk, clock) = sim(21);
+    let mut wal = open_in(disk.dir("wal"), 4096).unwrap();
+    fill(&mut wal, &clock, 5, 4, 100);
+    let names = segment_names(&disk);
+    let below = &names[0];
+    let missing = &names[1];
+    let seg2_first_lsn = Lsn(u64::from_le_bytes(
+        read_file(&disk, missing, 16, 8).try_into().unwrap(),
+    ));
+
+    // Corrupt the segment below the hole and delete the middle segment.
+    let header = read_file(&disk, below, SEG_HEADER, FRAME_HEADER as usize);
+    let stored = u32_at(&header, 36);
+    let body_len = u32_at(&header, 32) as usize;
+    assert!(disk.corrupt("wal", below, SEG_HEADER + FRAME_HEADER + 5, 0x20));
+    let found = crc32c(&read_file(
+        &disk,
+        below,
+        SEG_HEADER + FRAME_HEADER,
+        body_len,
+    ));
+    assert_ne!(found, stored);
+    disk.dir("wal").remove(missing).unwrap();
+    disk.dir("wal").sync().unwrap();
+
+    let mut scrub = wal.scrubber().expect("a log in segments has a scrubber");
+    let (_, damage) = pass(&mut *scrub, 1 << 20, 1_000);
+    assert_eq!(
+        damage,
+        [
+            ScrubDamage {
+                unit: missing.clone(),
+                offset: 0,
+                why: "segment missing".to_string(),
+                expected: String::new(),
+                found: String::new(),
+            },
+            ScrubDamage {
+                unit: below.clone(),
+                offset: SEG_HEADER,
+                why: "batch body fails its checksum".to_string(),
+                expected: format!("{stored:08x}"),
+                found: format!("{found:08x}"),
+            },
+        ]
+    );
+
+    // Subsequent pass remembers both the missing segment and the damaged one.
+    let (_, again) = pass(&mut *scrub, 1 << 20, 1_000);
+    assert_eq!(again, []);
+
+    // Releasing segment 1 advances `first_seq` to the missing segment; the
+    // remembered missing segment is still not re-reported on the next pass.
+    wal.release_before(seg2_first_lsn).unwrap();
+    let (_, after_release) = pass(&mut *scrub, 1 << 20, 1_000);
+    assert_eq!(after_release, []);
+}
+
+#[test]
+fn missing_oldest_unreleased_segment_reports_damage_while_released_segment_is_skipped() {
+    let (disk, clock) = sim(22);
+    let mut wal = open_in(disk.dir("wal"), 4096).unwrap();
+    fill(&mut wal, &clock, 5, 4, 100);
+    let names = segment_names(&disk);
+    let first = &names[0];
+    let second = &names[1];
+    let seg2_first_lsn = Lsn(u64::from_le_bytes(
+        read_file(&disk, second, 16, 8).try_into().unwrap(),
+    ));
+
+    // Delete the oldest unreleased segment without calling `release_before`.
+    disk.dir("wal").remove(first).unwrap();
+    disk.dir("wal").sync().unwrap();
+
+    let mut scrub = wal.scrubber().expect("a log in segments has a scrubber");
+    let (_, damage) = pass(&mut *scrub, 1 << 20, 1_000);
+    assert_eq!(
+        damage,
+        [ScrubDamage {
+            unit: first.clone(),
+            offset: 0,
+            why: "segment missing".to_string(),
+            expected: String::new(),
+            found: String::new(),
+        }]
+    );
+
+    // Re-running before release does not re-report the remembered segment.
+    let (_, again) = pass(&mut *scrub, 1 << 20, 1_000);
+    assert_eq!(again, []);
+
+    // Once released, a fresh scrubber starts from `first_seq` and skips it cleanly.
+    wal.release_before(seg2_first_lsn).unwrap();
+    let mut fresh_scrub = wal.scrubber().expect("a log in segments has a scrubber");
+    let (total, after_release) = pass(&mut *fresh_scrub, 1 << 20, 1_000);
+    assert_eq!(after_release, []);
+    assert_eq!(total.skipped, 0);
+}

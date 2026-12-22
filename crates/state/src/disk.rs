@@ -263,7 +263,7 @@ const MEM_TAG_ADD: u8 = 3;
 
 /// Borrowed view of one point entry stored inside a [`MemTable`]'s copy-on-write [`Tree`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum MemEntryRef<'a> {
+pub(crate) enum MemEntryRef<'a> {
     Put(&'a [u8]),
     Delete,
     Add(&'a [u8]),
@@ -271,7 +271,7 @@ enum MemEntryRef<'a> {
 
 impl<'a> MemEntryRef<'a> {
     #[inline]
-    fn decode(raw: &'a [u8]) -> Option<Self> {
+    pub(crate) fn decode(raw: &'a [u8]) -> Option<Self> {
         let (&tag, body) = raw.split_first()?;
         match tag {
             MEM_TAG_PUT => Some(Self::Put(body)),
@@ -289,7 +289,7 @@ impl<'a> MemEntryRef<'a> {
 /// Within one table (as within one run file), each key holds at most one point entry, and any
 /// point entry is newer than any range deletion covering it.
 #[derive(Clone, Default)]
-struct MemTable {
+pub(crate) struct MemTable {
     entries: Tree,
     ranges: Arc<[(Vec<u8>, Vec<u8>)]>,
     range_logical_bytes: u64,
@@ -381,12 +381,16 @@ impl MemTable {
         self.recompute_logical_bytes();
     }
 
-    fn deletes(&self, ikey: &[u8]) -> bool {
+    pub(crate) fn deletes(&self, ikey: &[u8]) -> bool {
         erase::covers(&self.ranges, ikey)
     }
 
-    fn get(&self, ikey: &[u8]) -> Option<MemEntryRef<'_>> {
+    pub(crate) fn get(&self, ikey: &[u8]) -> Option<MemEntryRef<'_>> {
         self.entries.get(ikey).and_then(MemEntryRef::decode)
+    }
+
+    pub(crate) fn seek_forward(&self, lower: &[u8]) -> crate::tree::TreeFwdCursor<'_> {
+        self.entries.seek_forward(lower)
     }
 
     fn for_each_entry<E>(
@@ -807,6 +811,63 @@ impl DiskVersion {
             .collect()
     }
 
+    /// Builds a reusable [`crate::prefix_index::PrefixScan`] over this version's
+    /// active/frozen memtables and installed run files (clipping active progressive
+    /// merges at their cursor and reading blocks through `BlockCache::copy_into`
+    /// and [`FileBlocks`], transparently decrypting [`DiskStoreSealing`] runs with
+    /// zero per-block heap allocations).
+    pub fn prefix_scan(&self) -> Result<crate::prefix_index::PrefixScan<'_>, StoreError> {
+        let mut scan = crate::prefix_index::PrefixScan::new().with_settings(&self.settings);
+        scan.push_disk_memtable(&self.active);
+        for mt in self.frozen.iter() {
+            scan.push_disk_memtable(mt);
+        }
+        let bs = self.settings.block_size as usize;
+        let mut attach =
+            |meta: &FileMeta, clip_start: Option<Vec<u8>>, clip_end: Option<Vec<u8>>| {
+                let run = self
+                    .meta_cache
+                    .get_or_open(&*self.dir, meta, &self.settings, self.reads)
+                    .map_err(run_err_to_store)?;
+                let file = self.dir.open(&meta.id.file_name())?;
+                let data_blocks = run.footer().data_blocks;
+                let blocks = crate::prefix_index::OwnedRunBlocks::new(
+                    file,
+                    Arc::clone(&self.cache),
+                    meta.id,
+                    bs,
+                    data_blocks,
+                    self.reads,
+                );
+                scan.push_shared_run(run, blocks, clip_start, clip_end);
+                Ok::<(), StoreError>(())
+            };
+        for level in &self.runs.levels {
+            for slot in level {
+                match slot {
+                    LevelSlot::Run(g) => {
+                        for meta in &g.files {
+                            attach(meta, None, None)?;
+                        }
+                    }
+                    LevelSlot::Merging(m) => {
+                        if let Some(c) = &m.cursor {
+                            for meta in &m.outputs {
+                                attach(meta, None, Some(c.clone()))?;
+                            }
+                        }
+                        for g in &m.inputs {
+                            for meta in &g.files {
+                                attach(meta, m.cursor.clone(), None)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(scan)
+    }
+
     fn lanes_of(&self, table: TableId) -> usize {
         self.tables
             .binary_search_by_key(&table, |t| t.id)
@@ -1044,62 +1105,72 @@ impl StateVersion for DiskVersion {
     }
 
     fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {
-        #[cfg(debug_assertions)]
         let _no_locks = crate::cache::forbid_store_locks();
 
-        let ikey = encode_key(table, key);
+        let mut key_buf = [0u8; crate::format::KEY_MAX];
+        let Some(ikey_len) = key.len().checked_add(2) else {
+            return Err(NotLoaded);
+        };
+        if ikey_len > key_buf.len() {
+            return Err(NotLoaded);
+        }
+        key_buf[0..2].copy_from_slice(&table.0.to_be_bytes());
+        key_buf[2..ikey_len].copy_from_slice(key);
+        let ikey = &key_buf[..ikey_len];
+
         for mt in std::iter::once(&self.active).chain(self.frozen.iter()) {
-            match mt.get(&ikey) {
+            match mt.get(ikey) {
                 Some(MemEntryRef::Put(v)) => return Ok(Some(v)),
                 Some(MemEntryRef::Delete) => return Ok(None),
                 Some(MemEntryRef::Add(v)) => {
-                    if mt.deletes(&ikey) {
+                    if mt.deletes(ikey) {
                         return Ok(Some(v));
                     }
                     // Counter operand may fold over older layers; defer to `get()`.
                     return Err(NotLoaded);
                 }
-                None if mt.deletes(&ikey) => return Ok(None),
+                None if mt.deletes(ikey) => return Ok(None),
                 None => {}
             }
         }
-        let candidates = self.runs.candidate_files(&ikey);
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-        let hash = filter::key_hash(&ikey);
-        for meta in candidates {
-            let direct = self.direct_runs.get(&meta.id).ok_or(NotLoaded)?;
+        let hash = filter::key_hash(ikey);
+        let mut result: Result<Option<&[u8]>, NotLoaded> = Ok(None);
+        self.runs.for_each_candidate_file(ikey, |meta| {
+            let Some(direct) = self.direct_runs.get(&meta.id) else {
+                result = Err(NotLoaded);
+                return false;
+            };
             let run = &direct.run;
             let footer = run.footer();
             let Ok(t_idx) = footer.tables.binary_search_by_key(&table.0, |t| t.table) else {
-                continue;
+                return true;
             };
             let tr = &footer.tables[t_idx];
-            if ikey.as_slice() < tr.first_key.as_slice() || ikey.as_slice() > tr.last_key.as_slice()
-            {
-                continue;
-            };
+            if ikey < tr.first_key.as_slice() || ikey > tr.last_key.as_slice() {
+                return true;
+            }
             if tr.entries == 0 {
-                if run.deletes(&ikey) {
-                    return Ok(None);
+                if run.deletes(ikey) {
+                    result = Ok(None);
+                    return false;
                 }
-                continue;
+                return true;
             }
             let parts = &footer.parts;
             let from = parts.partition_point(|p| p.table < table.0);
             let to = parts.partition_point(|p| p.table <= table.0);
             if from >= to {
                 // Table declared with 0 filter bits: cannot prove absence without disk.
-                return Err(NotLoaded);
+                result = Err(NotLoaded);
+                return false;
             }
-            let idx =
-                from + parts[from..to].partition_point(|p| p.last_key.as_slice() < ikey.as_slice());
-            if idx == to || ikey.as_slice() < parts[idx].first_key.as_slice() {
-                if run.deletes(&ikey) {
-                    return Ok(None);
+            let idx = from + parts[from..to].partition_point(|p| p.last_key.as_slice() < ikey);
+            if idx == to || ikey < parts[idx].first_key.as_slice() {
+                if run.deletes(ikey) {
+                    result = Ok(None);
+                    return false;
                 }
-                continue;
+                return true;
             }
             let p = &parts[idx];
             let part = match direct
@@ -1118,23 +1189,31 @@ impl StateVersion for DiskVersion {
                 }
                 None => {
                     self.cache.note_direct_part_probe(footer.id, p.slot, false);
-                    return Err(NotLoaded);
+                    result = Err(NotLoaded);
+                    return false;
                 }
             };
             // A held part whose trailer does not carry the checksum the footer names is not
             // this file's: the load reads it again.
             if block::trailer_crc(&part) != p.crc {
-                return Err(NotLoaded);
+                result = Err(NotLoaded);
+                return false;
             }
-            let fp = FilterPart::body(&part).map_err(|_| NotLoaded)?;
+            let Ok(fp) = FilterPart::body(&part) else {
+                result = Err(NotLoaded);
+                return false;
+            };
             if fp.may_contain(hash) {
-                return Err(NotLoaded);
+                result = Err(NotLoaded);
+                return false;
             }
-            if run.deletes(&ikey) {
-                return Ok(None);
+            if run.deletes(ikey) {
+                result = Ok(None);
+                return false;
             }
-        }
-        Ok(None)
+            true
+        });
+        result
     }
 
     fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, StoreError> {
@@ -3944,18 +4023,10 @@ impl DiskStore {
         }
     }
 
-    /// Forgets run files that were unlinked: their verified footers, and the filter parts and
-    /// index blocks this store's handle holds of them, so that the pinned half keeps its room
-    /// for live files. Their data blocks are left to the data clock, which takes blocks not
-    /// asked for first.
+    /// Forgets run files that were unlinked: their verified footers and all blocks
+    /// (filter parts, index blocks, and data blocks) this store's handle holds of them.
     fn forget_runs(&mut self, ids: &[FileId]) {
-        for &id in ids {
-            if let Some(run) = self.meta_cache.get(id) {
-                let footer = run.footer();
-                self.cache
-                    .remove(id, footer.first_part_slot()..footer.first_footer_slot());
-            }
-        }
+        self.cache.forget_files(ids);
         self.meta_cache.remove_many(ids);
         self.remove_direct_runs(ids);
     }

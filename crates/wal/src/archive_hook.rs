@@ -33,6 +33,11 @@
 //! digest, WAL batch seal, body CRC-32C, LSN continuity, and cross-segment
 //! hash chain to reconstruct exact point-in-time state on a fresh recovery
 //! instance.
+//!
+//! Note: the envelope CRC-32C checksums and unkeyed SHA-256 digest detect
+//! accidental corruption, truncation, and silent bit-rot; they are not keyed
+//! MACs and do not defend against an adversary who can rewrite both payload
+//! bytes and checksums inside the archive files.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -42,7 +47,7 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use zr_base::{batch_chain_hash, crc32c};
-use zr_core::Lsn;
+use zr_core::{Lsn, PartitionId};
 use zr_io::{Dir, File};
 
 use crate::format::{
@@ -71,7 +76,10 @@ const _: () = assert!(SEALED_ENVELOPE_TRAILER_LEN == 8);
 
 /// Immutable, checksummed, self-verifying sealed WAL segment suitable for WORM
 /// object-lock archival and asynchronous cross-region disaster-recovery shipping.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Envelope checksums and the unkeyed SHA-256 digest guard against accidental
+/// corruption and bit-rot, not an adversary able to rewrite archive files.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SealedWalSegment {
     /// Monotonic WAL segment sequence number.
     pub segment_seq: u64,
@@ -84,6 +92,18 @@ pub struct SealedWalSegment {
     /// Self-verifying binary envelope containing the header, raw WAL segment
     /// bytes, SHA-256 digest, CRC-32C checksums, and integrity trailer.
     pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for SealedWalSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedWalSegment")
+            .field("segment_seq", &self.segment_seq)
+            .field("first_lsn", &self.first_lsn)
+            .field("last_lsn", &self.last_lsn)
+            .field("content_sha256", &hex_32(&self.content_sha256))
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
 }
 
 impl SealedWalSegment {
@@ -337,9 +357,25 @@ impl<T: WalArchiveCallback + ?Sized> WalArchiveCallback for Arc<T> {
 
 /// In-memory WORM archive enforcing write-once immutability and checksum
 /// verification on both write and readback.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemWormArchive {
     segments: Mutex<BTreeMap<u64, SealedWalSegment>>,
+}
+
+impl fmt::Debug for MemWormArchive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sequences: Vec<u64> = self
+            .segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        f.debug_struct("MemWormArchive")
+            .field("segment_count", &sequences.len())
+            .field("sequences", &sequences)
+            .finish()
+    }
 }
 
 impl MemWormArchive {
@@ -461,76 +497,251 @@ impl WalArchiveCallback for MemWormArchive {
     }
 }
 
-/// [`Dir`]-backed WORM archive storing each sealed segment atomically as
-/// `NNNNNNNNNN.wseg` and enforcing write-once immutability plus full checksum
-/// and SHA-256 verification on readback.
+/// [`Dir`]-backed WORM archive storing each sealed segment atomically inside a
+/// `(cluster_id, partition)` scope subdirectory as
+/// `c{cluster_id:016x}-p{partition:010}/c{cluster_id:016x}-p{partition:010}-{segment_seq:010}.wseg`
+/// and enforcing write-once immutability plus checksum and SHA-256 verification
+/// on readback.
 ///
 /// Runs identically on real disks ([`zr_io::StdDir`]) and deterministic
 /// simulated disks ([`zr_io::SimDisk`]).
 pub struct DirWormArchive {
     dir: Arc<dyn Dir>,
+    cluster_id: u64,
+    partition: PartitionId,
+    explicit_cluster_id: Option<u64>,
     write_lock: Mutex<()>,
     next_tmp_id: AtomicU64,
+    tmp_salt: u64,
 }
 
 impl DirWormArchive {
-    /// Opens a directory-backed WORM archive rooted at `dir`.
+    /// Opens a directory-backed WORM archive rooted at `dir` under the default
+    /// scope `(cluster_id = 0, partition = 0)` without enforcing a segment
+    /// header cluster-id match.
+    ///
+    /// Read and overwrite checks also recognize legacy flat `NNNNNNNNNN.wseg`
+    /// files directly inside `dir` when using this default scope.
     pub fn open(dir: Arc<dyn Dir>) -> Self {
         Self {
             dir,
+            cluster_id: 0,
+            partition: 0,
+            explicit_cluster_id: None,
             write_lock: Mutex::new(()),
             next_tmp_id: AtomicU64::new(0),
+            tmp_salt: instance_tmp_salt(),
         }
     }
 
-    /// Returns the deterministic file name of archived segment `segment_seq`.
-    pub fn segment_file_name(segment_seq: u64) -> String {
-        format!("{segment_seq:010}.wseg")
+    /// Opens a directory-backed WORM archive rooted at `dir` scoped strictly to
+    /// `(cluster_id, partition)`.
+    ///
+    /// Segments written or read through this handle must match `cluster_id`
+    /// (for chained segment formats, or whenever `cluster_id != 0`).
+    pub fn open_for_partition(dir: Arc<dyn Dir>, cluster_id: u64, partition: PartitionId) -> Self {
+        Self {
+            dir,
+            cluster_id,
+            partition,
+            explicit_cluster_id: Some(cluster_id),
+            write_lock: Mutex::new(()),
+            next_tmp_id: AtomicU64::new(0),
+            tmp_salt: instance_tmp_salt(),
+        }
     }
 
-    /// Reads and verifies archived segment `segment_seq` from disk.
+    /// Returns the cluster id component of this archive's scope.
+    pub const fn cluster_id(&self) -> u64 {
+        self.cluster_id
+    }
+
+    /// Returns the partition id component of this archive's scope.
+    pub const fn partition(&self) -> PartitionId {
+        self.partition
+    }
+
+    /// Returns the subdirectory name for `(cluster_id, partition)`.
+    pub fn scope_dir_name_for(cluster_id: u64, partition: PartitionId) -> String {
+        format!("c{cluster_id:016x}-p{partition:010}")
+    }
+
+    /// Returns this archive handle's scope subdirectory name.
+    pub fn scope_dir_name(&self) -> String {
+        Self::scope_dir_name_for(self.cluster_id, self.partition)
+    }
+
+    /// Returns the scoped file name for `(cluster_id, partition, segment_seq)`.
+    pub fn scoped_segment_file_name(
+        cluster_id: u64,
+        partition: PartitionId,
+        segment_seq: u64,
+    ) -> String {
+        format!("c{cluster_id:016x}-p{partition:010}-{segment_seq:010}.wseg")
+    }
+
+    /// Returns the deterministic file name of archived segment `segment_seq`
+    /// under the default `(0, 0)` scope.
+    pub fn segment_file_name(segment_seq: u64) -> String {
+        Self::scoped_segment_file_name(0, 0, segment_seq)
+    }
+
+    /// Returns the deterministic file name of archived segment `segment_seq`
+    /// for this archive handle's `(cluster_id, partition)` scope.
+    pub fn file_name_for(&self, segment_seq: u64) -> String {
+        Self::scoped_segment_file_name(self.cluster_id, self.partition, segment_seq)
+    }
+
+    fn is_default_scope(&self) -> bool {
+        self.explicit_cluster_id.is_none() && self.cluster_id == 0 && self.partition == 0
+    }
+
+    fn check_cluster_scope(
+        &self,
+        segment_seq: u64,
+        seg_hdr: &SegHeader,
+    ) -> Result<(), ArchiveHookError> {
+        if let Some(expected_cluster) = self.explicit_cluster_id
+            && (seg_hdr.format.chained() || expected_cluster != 0)
+            && seg_hdr.cluster_id != expected_cluster
+        {
+            return Err(ArchiveHookError::IntegrityViolation {
+                segment_seq,
+                detail: format!(
+                    "segment cluster id {} does not match archive scope cluster id {expected_cluster}",
+                    seg_hdr.cluster_id
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn open_scope_subdir_readonly(&self) -> Result<Option<Arc<dyn Dir>>, ArchiveHookError> {
+        let scope = self.scope_dir_name();
+        match self.dir.open_subdir(&scope) {
+            Ok(opt) => Ok(opt),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(None),
+            Err(err) => Err(ArchiveHookError::Io(err)),
+        }
+    }
+
+    fn compare_existing(
+        &self,
+        dir: &dyn Dir,
+        name: &str,
+        segment: &SealedWalSegment,
+    ) -> Result<(), ArchiveHookError> {
+        let existing_file = dir.open(name)?;
+        let existing_bytes = read_file_all(existing_file.as_ref())?;
+        if existing_bytes == segment.bytes {
+            return Ok(());
+        }
+        match SealedWalSegment::from_envelope_bytes(existing_bytes) {
+            Ok(existing) => Err(ArchiveHookError::WormOverwriteRejected {
+                segment_seq: segment.segment_seq,
+                existing_sha256: existing.content_sha256,
+                candidate_sha256: segment.content_sha256,
+            }),
+            Err(err) => Err(ArchiveHookError::IntegrityViolation {
+                segment_seq: segment.segment_seq,
+                detail: format!(
+                    "existing immutable archive file `{name}` is corrupt and cannot be overwritten: {err}"
+                ),
+            }),
+        }
+    }
+
+    /// Reads and verifies archived segment `segment_seq` from disk without
+    /// creating any subdirectories.
     pub fn get(&self, segment_seq: u64) -> Result<SealedWalSegment, ArchiveHookError> {
-        let name = Self::segment_file_name(segment_seq);
-        let file = match self.dir.open(&name) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(ArchiveHookError::NotFound(segment_seq));
+        let scoped_name = self.file_name_for(segment_seq);
+        let opened = if let Some(scope_dir) = self.open_scope_subdir_readonly()? {
+            match scope_dir.open(&scoped_name) {
+                Ok(file) => Some((scoped_name.clone(), file)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(ArchiveHookError::Io(err)),
             }
-            Err(err) => return Err(ArchiveHookError::Io(err)),
+        } else {
+            None
+        };
+        let (name, file) = match opened {
+            Some(pair) => pair,
+            None if self.is_default_scope() => {
+                let legacy_name = legacy_segment_file_name(segment_seq);
+                match self.dir.open(&legacy_name) {
+                    Ok(file) => (legacy_name, file),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Err(ArchiveHookError::NotFound(segment_seq));
+                    }
+                    Err(err) => return Err(ArchiveHookError::Io(err)),
+                }
+            }
+            None => return Err(ArchiveHookError::NotFound(segment_seq)),
         };
         let bytes = read_file_all(file.as_ref())?;
-        let decoded = SealedWalSegment::from_envelope_bytes(bytes).map_err(|err| {
+        let parsed = parse_and_verify_envelope(&bytes).map_err(|err| {
             ArchiveHookError::IntegrityViolation {
                 segment_seq,
                 detail: err.to_string(),
             }
         })?;
-        if decoded.segment_seq != segment_seq {
+        if parsed.segment_seq != segment_seq {
             return Err(ArchiveHookError::IntegrityViolation {
                 segment_seq,
                 detail: format!(
                     "archive file `{name}` contains segment {} instead of {segment_seq}",
-                    decoded.segment_seq
+                    parsed.segment_seq
                 ),
             });
         }
-        Ok(decoded)
+        self.check_cluster_scope(segment_seq, &parsed.seg_hdr)?;
+        Ok(SealedWalSegment {
+            segment_seq: parsed.segment_seq,
+            first_lsn: parsed.first_lsn,
+            last_lsn: parsed.last_lsn,
+            content_sha256: parsed.content_sha256,
+            bytes,
+        })
     }
 
-    /// Returns `true` if a file for `segment_seq` exists in the archive directory.
+    /// Returns `true` if a file for `segment_seq` exists in the archive scope
+    /// without creating any subdirectories.
     pub fn contains(&self, segment_seq: u64) -> Result<bool, ArchiveHookError> {
-        Ok(self.dir.exists(&Self::segment_file_name(segment_seq))?)
+        let scoped_name = self.file_name_for(segment_seq);
+        if let Some(scope_dir) = self.open_scope_subdir_readonly()?
+            && scope_dir.exists(&scoped_name)?
+        {
+            return Ok(true);
+        }
+        if self.is_default_scope() {
+            return Ok(self.dir.exists(&legacy_segment_file_name(segment_seq))?);
+        }
+        Ok(false)
     }
 
-    /// Lists all archived segment sequence numbers in ascending order.
+    /// Lists all archived segment sequence numbers in ascending order without
+    /// creating any subdirectories.
     pub fn list_sequences(&self) -> Result<Vec<u64>, ArchiveHookError> {
-        let mut seqs: Vec<u64> = self
-            .dir
-            .list()?
-            .into_iter()
-            .filter_map(|name| parse_worm_file_name(&name))
-            .collect();
+        let scope_prefix = self.scope_dir_name();
+        let mut seqs = Vec::new();
+        if let Some(scope_dir) = self.open_scope_subdir_readonly()? {
+            seqs.extend(
+                scope_dir
+                    .list()?
+                    .into_iter()
+                    .filter_map(|name| parse_scoped_worm_file_name(&name, &scope_prefix)),
+            );
+        }
+        if self.is_default_scope() {
+            seqs.extend(
+                self.dir
+                    .list()?
+                    .into_iter()
+                    .filter_map(|name| parse_worm_file_name(&name)),
+            );
+        }
         seqs.sort_unstable();
+        seqs.dedup();
         Ok(seqs)
     }
 
@@ -570,7 +781,10 @@ impl DirWormArchive {
     ) -> Result<(String, Box<dyn File>), ArchiveHookError> {
         for _ in 0..MAX_TEMP_ATTEMPTS {
             let id = self.next_tmp_id.fetch_add(1, Ordering::Relaxed);
-            let name = format!("tmp-{segment_seq:010}-{id:016x}.part");
+            let nonce = self
+                .tmp_salt
+                .wrapping_add(id.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let name = format!("tmp-{segment_seq:010}-{nonce:016x}.part");
             match self.dir.create(&name) {
                 Ok(file) => return Ok((name, file)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -586,38 +800,38 @@ impl DirWormArchive {
 
 impl WalArchiveCallback for DirWormArchive {
     fn on_segment_sealed(&self, segment: SealedWalSegment) -> Result<(), ArchiveHookError> {
-        segment
-            .verify()
-            .map_err(|err| ArchiveHookError::IntegrityViolation {
-                segment_seq: segment.segment_seq,
-                detail: err.to_string(),
-            })?;
+        let parsed =
+            segment
+                .verify_and_parse()
+                .map_err(|err| ArchiveHookError::IntegrityViolation {
+                    segment_seq: segment.segment_seq,
+                    detail: err.to_string(),
+                })?;
+        self.check_cluster_scope(segment.segment_seq, &parsed.seg_hdr)?;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let final_name = Self::segment_file_name(segment.segment_seq);
-        if self.dir.exists(&final_name)? {
-            let existing_file = self.dir.open(&final_name)?;
-            let existing_bytes = read_file_all(existing_file.as_ref())?;
-            if existing_bytes == segment.bytes {
-                return Ok(());
-            }
-            match SealedWalSegment::from_envelope_bytes(existing_bytes) {
-                Ok(existing) => {
-                    return Err(ArchiveHookError::WormOverwriteRejected {
-                        segment_seq: segment.segment_seq,
-                        existing_sha256: existing.content_sha256,
-                        candidate_sha256: segment.content_sha256,
-                    });
-                }
-                Err(err) => {
-                    return Err(ArchiveHookError::IntegrityViolation {
-                        segment_seq: segment.segment_seq,
-                        detail: format!(
-                            "existing immutable archive file `{final_name}` is corrupt and cannot be overwritten: {err}"
-                        ),
-                    });
-                }
+        let scope_name = self.scope_dir_name();
+        let final_name = self.file_name_for(segment.segment_seq);
+
+        if let Some(scope_dir) = self.open_scope_subdir_readonly()?
+            && scope_dir.exists(&final_name)?
+        {
+            return self.compare_existing(scope_dir.as_ref(), &final_name, &segment);
+        }
+        if self.is_default_scope() {
+            let legacy_name = legacy_segment_file_name(segment.segment_seq);
+            if self.dir.exists(&legacy_name)? {
+                return self.compare_existing(self.dir.as_ref(), &legacy_name, &segment);
             }
         }
+
+        let scope_dir = match self.open_scope_subdir_readonly()? {
+            Some(sub) => sub,
+            None => {
+                let sub = self.dir.subdir(&scope_name)?;
+                self.dir.sync()?;
+                sub
+            }
+        };
 
         let (tmp_name, mut file) = self.create_temp_file(segment.segment_seq)?;
         let write_outcome = file.write_at(0, &segment.bytes).and_then(|()| file.sync());
@@ -626,12 +840,24 @@ impl WalArchiveCallback for DirWormArchive {
             let _ = self.dir.remove(&tmp_name);
             return Err(ArchiveHookError::Io(err));
         }
-        if let Err(err) = self.dir.rename(&tmp_name, &final_name) {
-            let _ = self.dir.remove(&tmp_name);
-            return Err(ArchiveHookError::Io(err));
+        match self.dir.link_into(&tmp_name, &scope_name, &final_name) {
+            Ok(()) => {
+                scope_dir
+                    .sync()
+                    .and_then(|()| self.dir.remove(&tmp_name))
+                    .and_then(|()| self.dir.sync())
+                    .map_err(ArchiveHookError::Io)?;
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = self.dir.remove(&tmp_name);
+                self.compare_existing(scope_dir.as_ref(), &final_name, &segment)
+            }
+            Err(err) => {
+                let _ = self.dir.remove(&tmp_name);
+                Err(ArchiveHookError::Io(err))
+            }
         }
-        self.dir.sync()?;
-        Ok(())
     }
 }
 
@@ -653,6 +879,18 @@ impl WormArchiveSink {
     /// Creates a [`Dir`]-backed WORM archive sink rooted at `dir`.
     pub fn open_dir(dir: Arc<dyn Dir>) -> Self {
         Self::Dir(DirWormArchive::open(dir))
+    }
+
+    /// Creates a [`Dir`]-backed WORM archive sink rooted at `dir` scoped to
+    /// `(cluster_id, partition)`.
+    pub fn open_dir_for_partition(
+        dir: Arc<dyn Dir>,
+        cluster_id: u64,
+        partition: PartitionId,
+    ) -> Self {
+        Self::Dir(DirWormArchive::open_for_partition(
+            dir, cluster_id, partition,
+        ))
     }
 
     /// Reads and verifies archived segment `segment_seq`.
@@ -1740,12 +1978,30 @@ fn parse_and_verify_envelope(bytes: &[u8]) -> Result<ParsedEnvelope<'_>, Archive
     })
 }
 
+fn instance_tmp_salt() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.finish()
+}
+
+fn legacy_segment_file_name(segment_seq: u64) -> String {
+    format!("{segment_seq:010}.wseg")
+}
+
 fn parse_worm_file_name(name: &str) -> Option<u64> {
     let digits = name.strip_suffix(".wseg")?;
     if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     digits.parse().ok()
+}
+
+fn parse_scoped_worm_file_name(name: &str, scope_prefix: &str) -> Option<u64> {
+    let rest = name.strip_prefix(scope_prefix)?.strip_prefix('-')?;
+    parse_worm_file_name(rest)
 }
 
 fn read_file_all(file: &dyn File) -> io::Result<Vec<u8>> {
@@ -2322,9 +2578,10 @@ mod tests {
         assert_eq!(full_last, Some(Lsn(total_records)));
         assert_eq!(full_seen, total_records);
 
+        let last_seg_dir = format!("worm/{}", dir_worm.scope_dir_name());
         let last_seg_file = DirWormArchive::segment_file_name(total_segments as u64);
         assert!(worm_disk.corrupt(
-            "worm",
+            &last_seg_dir,
             &last_seg_file,
             SEALED_ENVELOPE_HEADER_LEN as u64 + 70,
             0x01,
@@ -2343,5 +2600,214 @@ mod tests {
             .unwrap();
         assert_eq!(pitr_last, Some(Lsn(8)));
         assert_eq!(pitr_count, 8);
+    }
+
+    #[test]
+    fn debug_formatting_redacts_wal_log_secret_in_segment_and_mem_archive() {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(71, clock.clone());
+        let secret_bits: u64 = 0x7a3c_91e5_42b8_0fd6;
+        let secret = LogSecret::new(secret_bits);
+        let mut wal = Wal::open_with_secret(
+            disk.dir("wal"),
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+            secret,
+        )
+        .unwrap();
+        append_sync(&mut wal, &clock, &[&[0x42; 128]]);
+        let seg = wal.seal_active_segment().unwrap().unwrap();
+        assert_eq!(
+            &seg.raw_segment_bytes().unwrap()[48..56],
+            &secret_bits.to_le_bytes()
+        );
+        assert_eq!(
+            &seg.bytes[SEALED_ENVELOPE_HEADER_LEN + 48..SEALED_ENVELOPE_HEADER_LEN + 56],
+            &secret_bits.to_le_bytes()
+        );
+
+        let archive = MemWormArchive::new();
+        archive.on_segment_sealed(seg.clone()).unwrap();
+
+        let dec = format!("{secret_bits}");
+        let hex_lo = format!("{secret_bits:x}");
+        let hex_hi = format!("{secret_bits:X}");
+
+        for rendered in [
+            format!("{seg:?}"),
+            format!("{seg:#?}"),
+            format!("{archive:?}"),
+            format!("{archive:#?}"),
+        ] {
+            assert!(
+                !rendered.contains(&dec),
+                "leaked decimal secret: {rendered}"
+            );
+            assert!(
+                !rendered.contains(&hex_lo),
+                "leaked lower hex secret: {rendered}"
+            );
+            assert!(
+                !rendered.contains(&hex_hi),
+                "leaked upper hex secret: {rendered}"
+            );
+        }
+        assert!(format!("{seg:?}").contains(&hex_32(&seg.content_sha256)));
+        assert!(format!("{seg:?}").contains("bytes_len"));
+        assert!(format!("{archive:?}").contains("segment_count"));
+        assert!(format!("{archive:?}").contains("sequences"));
+    }
+
+    #[test]
+    fn dir_worm_archive_refuses_two_instance_collisions_and_isolates_scopes() {
+        use std::sync::Barrier;
+
+        let clock = SimClock::new(0);
+        let disk_a = SimDisk::new(72, clock.clone());
+        let disk_b = SimDisk::new(73, clock.clone());
+        let worm_disk = SimDisk::new(74, clock.clone());
+        let root = worm_disk.dir("worm");
+
+        let mut wal_a = Wal::open_with_secret(
+            disk_a.dir("wal"),
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+            LogSecret::new(0x1111_2222_3333_4444),
+        )
+        .unwrap();
+        append_sync(&mut wal_a, &clock, &[&[0xaa; 512]]);
+        let seg_a = wal_a.seal_active_segment().unwrap().unwrap();
+
+        let mut wal_b = Wal::open_with_secret(
+            disk_b.dir("wal"),
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+            LogSecret::new(0x5555_6666_7777_8888),
+        )
+        .unwrap();
+        append_sync(&mut wal_b, &clock, &[&[0xbb; 512]]);
+        let seg_b = wal_b.seal_active_segment().unwrap().unwrap();
+
+        // Read-only probes on a fresh directory create no scope subdirectories.
+        let probe = DirWormArchive::open_for_partition(root.clone(), 1, 0);
+        assert!(matches!(probe.get(1), Err(ArchiveHookError::NotFound(1))));
+        assert!(!probe.contains(1).unwrap());
+        assert!(probe.list_sequences().unwrap().is_empty());
+        assert!(root.list_subdirs().unwrap().is_empty());
+
+        // Sequential collision across two separate instances.
+        let inst1 = DirWormArchive::open(root.clone());
+        let inst2 = DirWormArchive::open(root.clone());
+        inst1.on_segment_sealed(seg_a.clone()).unwrap();
+        inst2.on_segment_sealed(seg_a.clone()).unwrap();
+        assert!(matches!(
+            inst2.on_segment_sealed(seg_b.clone()),
+            Err(ArchiveHookError::WormOverwriteRejected { segment_seq: 1, .. })
+        ));
+        assert_eq!(inst1.get(1).unwrap(), seg_a);
+
+        // Concurrent collision across two separate instances targeting a fresh root.
+        let conc_root = worm_disk.dir("worm_conc");
+        let c1 = Arc::new(DirWormArchive::open(conc_root.clone()));
+        let c2 = Arc::new(DirWormArchive::open(conc_root.clone()));
+        let barrier = Arc::new(Barrier::new(2));
+        let t1 = {
+            let c1 = c1.clone();
+            let barrier = barrier.clone();
+            let seg = seg_a.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                c1.on_segment_sealed(seg)
+            })
+        };
+        let t2 = {
+            let c2 = c2.clone();
+            let barrier = barrier.clone();
+            let seg = seg_b.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                c2.on_segment_sealed(seg)
+            })
+        };
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        match (r1, r2) {
+            (Ok(()), Err(ArchiveHookError::WormOverwriteRejected { segment_seq: 1, .. })) => {
+                assert_eq!(c1.get(1).unwrap(), seg_a);
+            }
+            (Err(ArchiveHookError::WormOverwriteRejected { segment_seq: 1, .. }), Ok(())) => {
+                assert_eq!(c2.get(1).unwrap(), seg_b);
+            }
+            other => {
+                panic!("expected exactly one winner and one overwrite rejection, got {other:?}")
+            }
+        }
+
+        // Shared root isolates multiple (cluster_id, partition) scopes and rejects wrong cluster ids.
+        let shared_root = worm_disk.dir("worm_shared");
+        let make_cluster_seg = |seed: u64, cluster_id: u64, byte: u8| {
+            let d = SimDisk::new(seed, clock.clone());
+            let dir = d.dir("wal");
+            let secret = LogSecret::new(seed ^ 0xa5a5_5a5a);
+            let mut f = dir.create(&segment_name(1)).unwrap();
+            f.set_len(4096).unwrap();
+            let mut hdr = Vec::with_capacity(SEG_HEADER);
+            SegHeader {
+                format: Format::V5,
+                seq: 1,
+                first: Lsn(1),
+                size: 4096,
+                cluster_id,
+                prev_chain_hash: 0,
+                secret,
+                kind: SegKind::Fresh,
+            }
+            .encode(&mut hdr);
+            f.write_at(0, &hdr).unwrap();
+            f.sync().unwrap();
+            dir.sync().unwrap();
+            let mut wal = Wal::open_with_secret(
+                dir,
+                WalConfig {
+                    segment_size: 4096,
+                    ..WalConfig::default()
+                },
+                secret,
+            )
+            .unwrap();
+            append_sync(&mut wal, &clock, &[&[byte; 256]]);
+            wal.seal_active_segment().unwrap().unwrap()
+        };
+
+        let s_c1_p0 = make_cluster_seg(81, 1, 0x10);
+        let s_c1_p1 = make_cluster_seg(82, 1, 0x20);
+        let s_c2_p0 = make_cluster_seg(83, 2, 0x30);
+
+        let a_c1_p0 = WormArchiveSink::open_dir_for_partition(shared_root.clone(), 1, 0);
+        let a_c1_p1 = WormArchiveSink::open_dir_for_partition(shared_root.clone(), 1, 1);
+        let a_c2_p0 = WormArchiveSink::open_dir_for_partition(shared_root.clone(), 2, 0);
+
+        a_c1_p0.on_segment_sealed(s_c1_p0.clone()).unwrap();
+        a_c1_p1.on_segment_sealed(s_c1_p1.clone()).unwrap();
+        a_c2_p0.on_segment_sealed(s_c2_p0.clone()).unwrap();
+
+        assert_eq!(a_c1_p0.get(1).unwrap(), s_c1_p0);
+        assert_eq!(a_c1_p1.get(1).unwrap(), s_c1_p1);
+        assert_eq!(a_c2_p0.get(1).unwrap(), s_c2_p0);
+        assert_eq!(a_c1_p0.list_sequences().unwrap(), vec![1]);
+        assert_eq!(a_c1_p1.list_sequences().unwrap(), vec![1]);
+        assert_eq!(a_c2_p0.list_sequences().unwrap(), vec![1]);
+
+        let wrong_cluster = DirWormArchive::open_for_partition(shared_root, 99, 0);
+        assert!(matches!(
+            wrong_cluster.on_segment_sealed(s_c1_p0),
+            Err(ArchiveHookError::IntegrityViolation { segment_seq: 1, .. })
+        ));
     }
 }

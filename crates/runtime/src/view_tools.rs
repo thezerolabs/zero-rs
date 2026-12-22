@@ -34,7 +34,7 @@ use zr_store::dview::run::{
     RunError, RunReader, parse_run_name, parse_run_tmp_name, run_file_name, unit_for_dir,
 };
 use zr_store::segments::{PARK_DIR, segment_of};
-use zr_wal::batch::batch_header_hash_for;
+use zr_wal::batch::{BATCH_HEADER, batch_header_hash_for};
 use zr_wal::segments::{
     Anchor, ItemKind, Layout, MIN_SEGMENT_UNITS, ReplicaSegment, class_log_with, scan_segment,
 };
@@ -2656,6 +2656,10 @@ impl Dir for PreLockedDir {
         self.0.remove_empty_subdir(name)
     }
 
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        self.0.list_subdirs()
+    }
+
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
         self.0.begin_prepare(name, len)
     }
@@ -3659,7 +3663,10 @@ fn open_replica_batch_log(
         };
         return Ok(PartitionLog::ReplicaBatches {
             summary,
-            reader: BatchReader::new(batches_ro),
+            reader: BatchReader::new_with_max_batch_bytes(
+                batches_ro,
+                zr_archive::MAX_RECORD_BYTES + BATCH_HEADER,
+            ),
         });
     }
 
@@ -3686,7 +3693,10 @@ fn open_replica_batch_log(
     };
     Ok(PartitionLog::ReplicaBatches {
         summary,
-        reader: BatchReader::new(batches_ro),
+        reader: BatchReader::new_with_max_batch_bytes(
+            batches_ro,
+            zr_archive::MAX_RECORD_BYTES + BATCH_HEADER,
+        ),
     })
 }
 
@@ -4039,7 +4049,10 @@ fn open_replica_segment_log(
         firsts: park_firsts,
     }) = park_info
     {
-        let mut park_reader = BatchReader::new(park_dir.clone());
+        let mut park_reader = BatchReader::new_with_max_batch_bytes(
+            park_dir.clone(),
+            zr_archive::MAX_RECORD_BYTES + BATCH_HEADER,
+        );
         for first in park_firsts {
             let pname = format!("{first:020}.frame");
             let file = park_dir.open(&pname)?;

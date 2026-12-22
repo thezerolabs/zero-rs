@@ -390,7 +390,8 @@ or API breakage.
   - `range(table, KeyRange, limit, visit) -> Result<bool, NotLoaded>` (forward
     or reverse; returns `true` when exhausted)
   - `want(table, key)` (records a key to prefetch without returning a value)
-  Makes no allocation, takes no lock, and issues no syscall.
+  Makes no allocation, takes no lock, and issues no syscall (checked by
+  `crates/engine/tests/resident_store_contract.rs`).
 - **`NotLoaded`:** returned on a cache miss. The engine records the miss itself
   and discards whatever that `decide` or `query` invocation returns.
 - **`StateWrite`** (passed as `&mut dyn StateWrite` in `ApplyCtx.store` — no

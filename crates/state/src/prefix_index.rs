@@ -12,25 +12,31 @@
 //! [`PrefixScan::get_exact`] lookups perform zero heap allocations per entry.
 //!
 //! Because [`PrefixScan`] reads blocks exclusively through the [`Blocks`] trait
-//! into pre-allocated RAM block buffers, it is fully compatible with
-//! block-level run-file encryption (for example via [`DecryptingBlocks`] or any
-//! `BlockSealer`-backed [`Blocks`] implementation that decrypts blocks into RAM
-//! prior to parsing).
+//! into pre-allocated RAM block buffers, it works with block-level run-file
+//! encryption: use [`DecryptingBlocks`] only for length-preserving in-place
+//! transforms, [`SealedBlocks`](crate::sealed_block::SealedBlocks) for
+//! [`SealedRunImage`](crate::sealed_block::SealedRunImage) /
+//! [`BlockSealer`](crate::sealed_block::BlockSealer) runs, and
+//! [`DiskVersion::prefix_scan`](crate::disk::DiskVersion::prefix_scan) for live
+//! sealed [`DiskStore`](crate::disk::DiskStore) instances.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use zr_core::TableId;
 
 use crate::block::{self, BlockKind, DataBlock, Entry, Op};
-use crate::disk::encode_key;
+use crate::cache::{BlockCache, Class};
+use crate::disk::{MemEntryRef, MemTable, encode_key};
 use crate::erase;
 use crate::filter::{self, FilterPart};
-use crate::format::FormatError;
+use crate::format::{COUNTER_LANES_MAX, FileId, FormatError, Settings, table_of};
 use crate::index::IndexBlock;
-use crate::run::{Blocks, Run, RunError};
+use crate::run::{Blocks, FileBlocks, Reads, Run, RunError};
+use crate::tree::TreeFwdCursor;
 
 /// Canonical secondary index key prefix (`idx:`).
 pub const IDX_KEY_PREFIX: &[u8] = b"idx:";
@@ -253,13 +259,15 @@ impl PrefixMemTable {
     }
 }
 
-/// [`Blocks`] adapter that reads raw blocks from `inner` and invokes an
-/// in-place decryption transform `decrypt(slot, block_buf)` in RAM before
-/// [`PrefixScan`] parses sorted block entries.
+/// [`Blocks`] adapter that reads raw blocks from `inner` and invokes a
+/// length-preserving in-place decryption transform `decrypt(slot, block_buf)`
+/// in RAM before [`PrefixScan`] parses sorted block entries.
 ///
-/// Designed for zero-allocation interoperability with block-level run-file
-/// encryption (`BlockSealer` decrypts blocks into the caller's pre-allocated
-/// RAM block buffer).
+/// For length-expanding AEAD-framed [`SealedRunImage`](crate::sealed_block::SealedRunImage)
+/// / [`BlockSealer`](crate::sealed_block::BlockSealer) runs, pass
+/// [`SealedBlocks`](crate::sealed_block::SealedBlocks) directly to
+/// [`PrefixScan::with_run`]. For live sealed [`DiskStore`](crate::disk::DiskStore)
+/// instances, use [`DiskVersion::prefix_scan`](crate::disk::DiskVersion::prefix_scan).
 pub struct DecryptingBlocks<'a, B: Blocks + ?Sized, F> {
     inner: &'a B,
     decrypt: F,
@@ -365,11 +373,129 @@ impl PrefixScratch {
     }
 }
 
+enum MemLayer<'a> {
+    Prefix(&'a PrefixMemTable),
+    Disk(&'a MemTable),
+}
+
+impl MemLayer<'_> {
+    #[inline]
+    fn covers_range_delete(&self, ikey: &[u8]) -> bool {
+        match self {
+            MemLayer::Prefix(m) => m.covers_range_delete(ikey),
+            MemLayer::Disk(m) => m.deletes(ikey),
+        }
+    }
+}
+
+enum RunRef<'a> {
+    Borrowed(&'a Run),
+    Shared(Arc<Run>),
+}
+
+impl RunRef<'_> {
+    #[inline]
+    fn as_run(&self) -> &Run {
+        match self {
+            RunRef::Borrowed(r) => r,
+            RunRef::Shared(r) => r,
+        }
+    }
+}
+
+pub(crate) struct OwnedRunBlocks {
+    file: Box<dyn zr_io::File>,
+    cache: Arc<BlockCache>,
+    run_id: FileId,
+    block_size: usize,
+    data_blocks: u32,
+    reads: Reads,
+}
+
+impl OwnedRunBlocks {
+    pub(crate) fn new(
+        file: Box<dyn zr_io::File>,
+        cache: Arc<BlockCache>,
+        run_id: FileId,
+        block_size: usize,
+        data_blocks: u32,
+        reads: Reads,
+    ) -> Self {
+        Self {
+            file,
+            cache,
+            run_id,
+            block_size,
+            data_blocks,
+            reads,
+        }
+    }
+}
+
+impl Blocks for OwnedRunBlocks {
+    fn read(&self, slot: u32, out: &mut [u8]) -> Result<(), RunError> {
+        if out.len() == self.block_size {
+            let class = if slot < self.data_blocks {
+                Class::Data
+            } else {
+                Class::Part
+            };
+            if self.cache.copy_into(class, self.run_id, slot, out) {
+                return Ok(());
+            }
+        }
+        let fb = FileBlocks::new(&*self.file, self.block_size, self.reads);
+        fb.read(slot, out)
+    }
+}
+
+enum BlocksRef<'a> {
+    Borrowed(&'a dyn Blocks),
+    Owned(OwnedRunBlocks),
+}
+
+impl BlocksRef<'_> {
+    #[inline]
+    fn as_blocks(&self) -> &dyn Blocks {
+        match self {
+            BlocksRef::Borrowed(b) => *b,
+            BlocksRef::Owned(b) => b,
+        }
+    }
+}
+
+struct RunLayer<'a> {
+    run: RunRef<'a>,
+    blocks: BlocksRef<'a>,
+    clip_start: Option<Vec<u8>>,
+    clip_end: Option<Vec<u8>>,
+}
+
+impl RunLayer<'_> {
+    #[inline]
+    fn allows_key(&self, key: &[u8]) -> bool {
+        self.clip_start.as_deref().is_none_or(|lo| key >= lo)
+            && self.clip_end.as_deref().is_none_or(|hi| key < hi)
+    }
+}
+
+#[inline]
+fn counter_lanes_opt(settings: Option<&Settings>, table: TableId, operand: &[u8]) -> usize {
+    match settings {
+        Some(s) => s.table(table.0).map_or(0, |t| usize::from(t.kind)),
+        None => operand
+            .len()
+            .div_ceil(16)
+            .clamp(1, usize::from(COUNTER_LANES_MAX)),
+    }
+}
+
 /// Zero-allocation multi-layer prefix scanner over memtables and sealed run
 /// files ordered newest-to-oldest.
 pub struct PrefixScan<'a> {
-    memtables: Vec<&'a PrefixMemTable>,
-    runs: Vec<(&'a Run, &'a dyn Blocks)>,
+    memtables: Vec<MemLayer<'a>>,
+    runs: Vec<RunLayer<'a>>,
+    settings: Option<&'a Settings>,
 }
 
 impl<'a> Default for PrefixScan<'a> {
@@ -386,37 +512,79 @@ impl<'a> PrefixScan<'a> {
         Self {
             memtables: Vec::new(),
             runs: Vec::new(),
+            settings: None,
         }
+    }
+
+    /// Attaches store [`Settings`] so `Op::Add` counter folding uses each
+    /// table's configured lane count.
+    pub fn with_settings(mut self, settings: &'a Settings) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    /// Sets or replaces store [`Settings`] used for `Op::Add` counter folding.
+    pub fn set_settings(&mut self, settings: &'a Settings) {
+        self.settings = Some(settings);
     }
 
     /// Appends an in-memory memtable layer (call in newest-to-oldest order).
     pub fn with_memtable(mut self, mem: &'a PrefixMemTable) -> Self {
-        self.memtables.push(mem);
+        self.memtables.push(MemLayer::Prefix(mem));
         self
     }
 
     /// Appends a sealed run-file layer backed by `blocks` (call in
     /// newest-to-oldest order).
     pub fn with_run(mut self, run: &'a Run, blocks: &'a dyn Blocks) -> Self {
-        self.runs.push((run, blocks));
+        self.runs.push(RunLayer {
+            run: RunRef::Borrowed(run),
+            blocks: BlocksRef::Borrowed(blocks),
+            clip_start: None,
+            clip_end: None,
+        });
         self
     }
 
     /// Adds an in-memory memtable layer by mutable reference.
     pub fn push_memtable(&mut self, mem: &'a PrefixMemTable) {
-        self.memtables.push(mem);
+        self.memtables.push(MemLayer::Prefix(mem));
+    }
+
+    pub(crate) fn push_disk_memtable(&mut self, mem: &'a MemTable) {
+        self.memtables.push(MemLayer::Disk(mem));
     }
 
     /// Adds a sealed run-file layer by mutable reference.
     pub fn push_run(&mut self, run: &'a Run, blocks: &'a dyn Blocks) {
-        self.runs.push((run, blocks));
+        self.runs.push(RunLayer {
+            run: RunRef::Borrowed(run),
+            blocks: BlocksRef::Borrowed(blocks),
+            clip_start: None,
+            clip_end: None,
+        });
+    }
+
+    pub(crate) fn push_shared_run(
+        &mut self,
+        run: Arc<Run>,
+        blocks: OwnedRunBlocks,
+        clip_start: Option<Vec<u8>>,
+        clip_end: Option<Vec<u8>>,
+    ) {
+        self.runs.push(RunLayer {
+            run: RunRef::Shared(run),
+            blocks: BlocksRef::Owned(blocks),
+            clip_start,
+            clip_end,
+        });
     }
 
     /// Maximum block size across all attached run files (or `0` if none).
     pub fn max_block_size(&self) -> usize {
         self.runs
             .iter()
-            .map(|(r, _)| r.footer().block_size as usize)
+            .map(|r| r.run.as_run().footer().block_size as usize)
             .max()
             .unwrap_or(0)
     }
@@ -498,43 +666,119 @@ impl<'a> PrefixScan<'a> {
                 scratch.index_buf.resize(max_bs, 0);
             }
             scratch.ensure_runs(self.runs.len(), max_bs);
-            for (r, &(run, _)) in self.runs.iter().enumerate() {
-                let bs = run.footer().block_size as usize;
+            for (r, layer) in self.runs.iter().enumerate() {
+                let bs = layer.run.as_run().footer().block_size as usize;
                 if scratch.run_buffers[r].len() != bs {
                     scratch.run_buffers[r].resize(bs, 0);
                 }
             }
         }
 
+        let mut acc: Option<[i128; 4]> = None;
+        let mut acc_lanes = 0usize;
+        let target = scratch.exact_key.as_slice();
         let found = 'lookup: {
             // 1. Check in-memory memtables newest-to-oldest.
             for mem in &self.memtables {
-                match mem.entries.get(scratch.exact_key.as_slice()) {
-                    Some(PrefixMemEntry::Put(v)) => {
-                        scratch.out_value.clear();
-                        scratch.out_value.extend_from_slice(v);
-                        break 'lookup true;
-                    }
-                    Some(PrefixMemEntry::Delete) => break 'lookup false,
-                    None if mem.covers_range_delete(&scratch.exact_key) => break 'lookup false,
-                    None => {}
+                match mem {
+                    MemLayer::Prefix(m) => match m.entries.get(target) {
+                        Some(PrefixMemEntry::Put(v)) => {
+                            if let Some(mut sum) = acc {
+                                if acc_lanes > 0 {
+                                    erase::fold_counter(&mut sum, acc_lanes, v);
+                                }
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                            } else {
+                                scratch.out_value.clear();
+                                scratch.out_value.extend_from_slice(v);
+                            }
+                            break 'lookup true;
+                        }
+                        Some(PrefixMemEntry::Delete) => {
+                            if let Some(sum) = acc {
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                                break 'lookup true;
+                            }
+                            break 'lookup false;
+                        }
+                        None if m.covers_range_delete(target) => {
+                            if let Some(sum) = acc {
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                                break 'lookup true;
+                            }
+                            break 'lookup false;
+                        }
+                        None => {}
+                    },
+                    MemLayer::Disk(m) => match m.get(target) {
+                        Some(MemEntryRef::Put(v)) => {
+                            if let Some(mut sum) = acc {
+                                if acc_lanes > 0 {
+                                    erase::fold_counter(&mut sum, acc_lanes, v);
+                                }
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                            } else {
+                                scratch.out_value.clear();
+                                scratch.out_value.extend_from_slice(v);
+                            }
+                            break 'lookup true;
+                        }
+                        Some(MemEntryRef::Delete) => {
+                            if let Some(sum) = acc {
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                                break 'lookup true;
+                            }
+                            break 'lookup false;
+                        }
+                        Some(MemEntryRef::Add(v)) => {
+                            let lanes = match self.settings {
+                                Some(_) if acc.is_some() => acc_lanes,
+                                _ => acc_lanes.max(counter_lanes_opt(self.settings, table, v)),
+                            };
+                            acc_lanes = lanes;
+                            let sum = acc.get_or_insert([0i128; 4]);
+                            if lanes > 0 {
+                                erase::fold_counter(sum, lanes, v);
+                            }
+                            if m.deletes(target) {
+                                erase::encode_counter_into(sum, lanes, &mut scratch.out_value);
+                                break 'lookup true;
+                            }
+                        }
+                        None if m.deletes(target) => {
+                            if let Some(sum) = acc {
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                                break 'lookup true;
+                            }
+                            break 'lookup false;
+                        }
+                        None => {}
+                    },
                 }
             }
 
             // 2. Check sealed run files newest-to-oldest.
-            let key_hash = filter::key_hash(&scratch.exact_key);
-            for (r, &(run, blocks)) in self.runs.iter().enumerate() {
+            let key_hash = filter::key_hash(target);
+            for (r, layer) in self.runs.iter().enumerate() {
+                if !layer.allows_key(target) {
+                    continue;
+                }
+                let run = layer.run.as_run();
+                let blocks = layer.blocks.as_blocks();
                 let footer = run.footer();
                 let Ok(t_idx) = footer.tables.binary_search_by_key(&table.0, |t| t.table) else {
                     continue;
                 };
                 let tr = &footer.tables[t_idx];
-                let target = scratch.exact_key.as_slice();
                 if target < tr.first_key.as_slice() || target > tr.last_key.as_slice() {
                     continue;
                 }
                 if tr.entries == 0 {
                     if run.deletes(target) {
+                        if let Some(sum) = acc {
+                            erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                            break 'lookup true;
+                        }
                         break 'lookup false;
                     }
                     continue;
@@ -550,6 +794,10 @@ impl<'a> PrefixScan<'a> {
                         from + parts[from..to].partition_point(|p| p.last_key.as_slice() < target);
                     if i == to || target < parts[i].first_key.as_slice() {
                         if run.deletes(target) {
+                            if let Some(sum) = acc {
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                                break 'lookup true;
+                            }
                             break 'lookup false;
                         }
                         continue;
@@ -561,6 +809,10 @@ impl<'a> PrefixScan<'a> {
                     block::check(fbuf, footer.id, p.slot)?;
                     if !FilterPart::body(fbuf)?.may_contain(key_hash) {
                         if run.deletes(target) {
+                            if let Some(sum) = acc {
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                                break 'lookup true;
+                            }
                             break 'lookup false;
                         }
                         continue;
@@ -572,6 +824,10 @@ impl<'a> PrefixScan<'a> {
                 let d = dir.partition_point(|e| e.last_key.as_slice() < target);
                 let Some(dir_entry) = dir.get(d) else {
                     if run.deletes(target) {
+                        if let Some(sum) = acc {
+                            erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                            break 'lookup true;
+                        }
                         break 'lookup false;
                     }
                     continue;
@@ -582,6 +838,10 @@ impl<'a> PrefixScan<'a> {
                 let index = IndexBlock::parse(ibuf, footer.id, dir_entry.slot)?;
                 let Some(be) = index.find(target) else {
                     if run.deletes(target) {
+                        if let Some(sum) = acc {
+                            erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                            break 'lookup true;
+                        }
                         break 'lookup false;
                     }
                     continue;
@@ -597,20 +857,63 @@ impl<'a> PrefixScan<'a> {
                             Some(Entry {
                                 op: Op::Put, value, ..
                             }) => {
-                                scratch.out_value.clear();
-                                scratch.out_value.extend_from_slice(value);
+                                if let Some(mut sum) = acc {
+                                    if acc_lanes > 0 {
+                                        erase::fold_counter(&mut sum, acc_lanes, value);
+                                    }
+                                    erase::encode_counter_into(
+                                        &sum,
+                                        acc_lanes,
+                                        &mut scratch.out_value,
+                                    );
+                                } else {
+                                    scratch.out_value.clear();
+                                    scratch.out_value.extend_from_slice(value);
+                                }
                                 break 'lookup true;
                             }
-                            Some(Entry { op: Op::Delete, .. }) => break 'lookup false,
+                            Some(Entry { op: Op::Delete, .. }) => {
+                                if let Some(sum) = acc {
+                                    erase::encode_counter_into(
+                                        &sum,
+                                        acc_lanes,
+                                        &mut scratch.out_value,
+                                    );
+                                    break 'lookup true;
+                                }
+                                break 'lookup false;
+                            }
                             Some(Entry {
                                 op: Op::Add, value, ..
                             }) => {
-                                scratch.out_value.clear();
-                                scratch.out_value.extend_from_slice(value);
-                                break 'lookup true;
+                                let lanes = match self.settings {
+                                    Some(_) if acc.is_some() => acc_lanes,
+                                    _ => acc_lanes.max(counter_lanes_opt(
+                                        self.settings,
+                                        table,
+                                        value,
+                                    )),
+                                };
+                                acc_lanes = lanes;
+                                let sum = acc.get_or_insert([0i128; 4]);
+                                if lanes > 0 {
+                                    erase::fold_counter(sum, lanes, value);
+                                }
+                                if run.deletes(target) {
+                                    erase::encode_counter_into(sum, lanes, &mut scratch.out_value);
+                                    break 'lookup true;
+                                }
                             }
                             None => {
                                 if run.deletes(target) {
+                                    if let Some(sum) = acc {
+                                        erase::encode_counter_into(
+                                            &sum,
+                                            acc_lanes,
+                                            &mut scratch.out_value,
+                                        );
+                                        break 'lookup true;
+                                    }
                                     break 'lookup false;
                                 }
                             }
@@ -618,6 +921,10 @@ impl<'a> PrefixScan<'a> {
                     }
                     _ if be.last_key != target => {
                         if run.deletes(target) {
+                            if let Some(sum) = acc {
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                                break 'lookup true;
+                            }
                             break 'lookup false;
                         }
                     }
@@ -649,18 +956,73 @@ impl<'a> PrefixScan<'a> {
                             &scratch.large_buffers[r],
                         ) {
                             match entry.op {
-                                Op::Put | Op::Add => {
-                                    scratch.out_value.clear();
-                                    scratch.out_value.extend_from_slice(entry.value);
+                                Op::Put => {
+                                    if let Some(mut sum) = acc {
+                                        if acc_lanes > 0 {
+                                            erase::fold_counter(&mut sum, acc_lanes, entry.value);
+                                        }
+                                        erase::encode_counter_into(
+                                            &sum,
+                                            acc_lanes,
+                                            &mut scratch.out_value,
+                                        );
+                                    } else {
+                                        scratch.out_value.clear();
+                                        scratch.out_value.extend_from_slice(entry.value);
+                                    }
                                     break 'lookup true;
                                 }
-                                Op::Delete => break 'lookup false,
+                                Op::Add => {
+                                    let lanes = match self.settings {
+                                        Some(_) if acc.is_some() => acc_lanes,
+                                        _ => acc_lanes.max(counter_lanes_opt(
+                                            self.settings,
+                                            table,
+                                            entry.value,
+                                        )),
+                                    };
+                                    acc_lanes = lanes;
+                                    let sum = acc.get_or_insert([0i128; 4]);
+                                    if lanes > 0 {
+                                        erase::fold_counter(sum, lanes, entry.value);
+                                    }
+                                    if run.deletes(target) {
+                                        erase::encode_counter_into(
+                                            sum,
+                                            lanes,
+                                            &mut scratch.out_value,
+                                        );
+                                        break 'lookup true;
+                                    }
+                                }
+                                Op::Delete => {
+                                    if let Some(sum) = acc {
+                                        erase::encode_counter_into(
+                                            &sum,
+                                            acc_lanes,
+                                            &mut scratch.out_value,
+                                        );
+                                        break 'lookup true;
+                                    }
+                                    break 'lookup false;
+                                }
                             }
+                        } else if run.deletes(target) {
+                            if let Some(sum) = acc {
+                                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                                break 'lookup true;
+                            }
+                            break 'lookup false;
                         }
                     }
                 }
             }
-            false
+            if let Some(sum) = acc {
+                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                true
+            } else {
+                false
+            }
         };
 
         if found {
@@ -680,8 +1042,8 @@ impl<'a> PrefixScan<'a> {
                 scratch.index_buf.resize(max_bs, 0);
             }
             scratch.ensure_runs(self.runs.len(), max_bs);
-            for (r, &(run, _)) in self.runs.iter().enumerate() {
-                let bs = run.footer().block_size as usize;
+            for (r, layer) in self.runs.iter().enumerate() {
+                let bs = layer.run.as_run().footer().block_size as usize;
                 if scratch.run_buffers[r].len() != bs {
                     scratch.run_buffers[r].resize(bs, 0);
                 }
@@ -690,20 +1052,40 @@ impl<'a> PrefixScan<'a> {
 
         // Open zero-allocation memtable range iterators using inline storage
         // for up to `INLINE_MEM_LAYERS` memtables.
-        let lo = Bound::Included(scratch.lower_key.as_slice());
-        let hi = if scratch.has_upper {
-            Bound::Excluded(scratch.upper_key.as_slice())
-        } else {
-            Bound::Unbounded
+        let lower_slice = scratch.lower_key.as_slice();
+        let upper_slice = scratch.has_upper.then_some(scratch.upper_key.as_slice());
+        let lo = Bound::Included(lower_slice);
+        let hi = match upper_slice {
+            Some(u) => Bound::Excluded(u),
+            None => Bound::Unbounded,
         };
 
         let mut mem_inline: [Option<MemCursor<'a>>; INLINE_MEM_LAYERS] =
             std::array::from_fn(|_| None);
         let mut mem_overflow: Vec<MemCursor<'a>> = Vec::new();
-        for (i, &mem) in self.memtables.iter().enumerate() {
-            let mut iter = mem.entries.range::<[u8], _>((lo, hi));
-            let current = iter.next();
-            let cursor = MemCursor { iter, current };
+        for (i, mem) in self.memtables.iter().enumerate() {
+            let cursor = match mem {
+                MemLayer::Prefix(m) => {
+                    let mut iter = m.entries.range::<[u8], _>((lo, hi));
+                    let current = iter.next();
+                    MemCursor::Prefix { iter, current }
+                }
+                MemLayer::Disk(m) => {
+                    let mut cur = m.seek_forward(lower_slice);
+                    let current = loop {
+                        let Some((k, raw)) = cur.next_below(upper_slice) else {
+                            break None;
+                        };
+                        if let Some(entry) = MemEntryRef::decode(raw) {
+                            break Some((k, entry));
+                        }
+                    };
+                    MemCursor::Disk {
+                        cursor: cur,
+                        current,
+                    }
+                }
+            };
             if i < INLINE_MEM_LAYERS {
                 mem_inline[i] = Some(cursor);
             } else {
@@ -711,15 +1093,28 @@ impl<'a> PrefixScan<'a> {
             }
         }
 
-        // Seek each sealed run file to `lower_key` using reusable scratch buffers.
-        let lower_slice = scratch.lower_key.as_slice();
-        let upper_slice = scratch.has_upper.then_some(scratch.upper_key.as_slice());
-        for (r, &(run, blocks)) in self.runs.iter().enumerate() {
+        // Seek each sealed run file to `lower_key` intersected with any active
+        // merge clip bounds using reusable scratch buffers.
+        for (r, layer) in self.runs.iter().enumerate() {
+            let eff_lo = match layer.clip_start.as_deref() {
+                Some(cs) if cs > lower_slice => cs,
+                _ => lower_slice,
+            };
+            let eff_hi = match (upper_slice, layer.clip_end.as_deref()) {
+                (Some(u), Some(ce)) => Some(u.min(ce)),
+                (Some(u), None) => Some(u),
+                (None, Some(ce)) => Some(ce),
+                (None, None) => None,
+            };
+            if eff_hi.is_some_and(|h| eff_lo >= h) {
+                scratch.run_states[r].active = false;
+                continue;
+            }
             seek_run_layer(
-                run,
-                blocks,
-                lower_slice,
-                upper_slice,
+                layer.run.as_run(),
+                layer.blocks.as_blocks(),
+                eff_lo,
+                eff_hi,
                 &mut scratch.run_states[r],
                 &mut scratch.index_buf,
                 &mut scratch.run_buffers[r],
@@ -730,6 +1125,7 @@ impl<'a> PrefixScan<'a> {
         Ok(PrefixCursor {
             memtables: &self.memtables,
             runs: &self.runs,
+            settings: self.settings,
             mem_inline,
             mem_overflow,
             scratch,
@@ -737,16 +1133,63 @@ impl<'a> PrefixScan<'a> {
     }
 }
 
-/// Active range cursor over one [`PrefixMemTable`].
-struct MemCursor<'a> {
-    iter: btree_map::Range<'a, Vec<u8>, PrefixMemEntry>,
-    current: Option<(&'a Vec<u8>, &'a PrefixMemEntry)>,
+/// Active range cursor over one memtable layer.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline TreeFwdCursor avoids heap allocation on DiskVersion prefix scans"
+)]
+enum MemCursor<'a> {
+    Prefix {
+        iter: btree_map::Range<'a, Vec<u8>, PrefixMemEntry>,
+        current: Option<(&'a Vec<u8>, &'a PrefixMemEntry)>,
+    },
+    Disk {
+        cursor: TreeFwdCursor<'a>,
+        current: Option<(&'a [u8], MemEntryRef<'a>)>,
+    },
 }
 
 impl<'a> MemCursor<'a> {
     #[inline]
-    fn advance(&mut self) {
-        self.current = self.iter.next();
+    fn current_key(&self) -> Option<&'a [u8]> {
+        match self {
+            MemCursor::Prefix { current, .. } => current.map(|(k, _)| k.as_slice()),
+            MemCursor::Disk { current, .. } => current.map(|(k, _)| k),
+        }
+    }
+
+    #[inline]
+    fn current_entry(&self) -> Option<(Op, &'a [u8])> {
+        match self {
+            MemCursor::Prefix { current, .. } => current.map(|(_, e)| match e {
+                PrefixMemEntry::Put(v) => (Op::Put, v.as_slice()),
+                PrefixMemEntry::Delete => (Op::Delete, &[][..]),
+            }),
+            MemCursor::Disk { current, .. } => current.map(|(_, e)| match e {
+                MemEntryRef::Put(v) => (Op::Put, v),
+                MemEntryRef::Delete => (Op::Delete, &[][..]),
+                MemEntryRef::Add(v) => (Op::Add, v),
+            }),
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self, upper: Option<&[u8]>) {
+        match self {
+            MemCursor::Prefix { iter, current } => {
+                *current = iter.next();
+            }
+            MemCursor::Disk { cursor, current } => {
+                *current = loop {
+                    let Some((k, raw)) = cursor.next_below(upper) else {
+                        break None;
+                    };
+                    if let Some(entry) = MemEntryRef::decode(raw) {
+                        break Some((k, entry));
+                    }
+                };
+            }
+        }
     }
 }
 
@@ -754,11 +1197,28 @@ impl<'a> MemCursor<'a> {
 /// files, yielding live `(user_key, value)` pairs matching the scan prefix in
 /// strictly ascending byte order.
 pub struct PrefixCursor<'scan, 'a, 's> {
-    memtables: &'scan [&'a PrefixMemTable],
-    runs: &'scan [(&'a Run, &'a dyn Blocks)],
+    memtables: &'scan [MemLayer<'a>],
+    runs: &'scan [RunLayer<'a>],
+    settings: Option<&'a Settings>,
     mem_inline: [Option<MemCursor<'a>>; INLINE_MEM_LAYERS],
     mem_overflow: Vec<MemCursor<'a>>,
     scratch: &'s mut PrefixScratch,
+}
+
+#[inline]
+fn layer_deletes(
+    memtables: &[MemLayer<'_>],
+    runs: &[RunLayer<'_>],
+    rank: usize,
+    ikey: &[u8],
+) -> bool {
+    let mem_count = memtables.len();
+    if rank < mem_count {
+        memtables[rank].covers_range_delete(ikey)
+    } else {
+        let layer = &runs[rank - mem_count];
+        layer.allows_key(ikey) && layer.run.as_run().deletes(ikey)
+    }
 }
 
 impl<'scan, 'a, 's> PrefixCursor<'scan, 'a, 's> {
@@ -778,15 +1238,14 @@ impl<'scan, 'a, 's> PrefixCursor<'scan, 'a, 's> {
 
             // 1. Inspect memtable layers (ranks `0..mem_count`, newest first).
             for m in 0..mem_count {
-                let cur = if m < INLINE_MEM_LAYERS {
-                    self.mem_inline[m].as_ref().and_then(|c| c.current)
+                let key_opt = if m < INLINE_MEM_LAYERS {
+                    self.mem_inline[m].as_ref().and_then(MemCursor::current_key)
                 } else {
-                    self.mem_overflow[m - INLINE_MEM_LAYERS].current
+                    self.mem_overflow[m - INLINE_MEM_LAYERS].current_key()
                 };
-                let Some((k, _)) = cur else {
+                let Some(key_slice) = key_opt else {
                     continue;
                 };
-                let key_slice = k.as_slice();
                 match winner_key {
                     None => {
                         winner_key = Some(key_slice);
@@ -839,92 +1298,140 @@ impl<'scan, 'a, 's> PrefixCursor<'scan, 'a, 's> {
                 }
             }
 
-            let Some(win_rank) = winner_layer else {
+            if winner_layer.is_none() {
                 break false;
-            };
+            }
 
-            // 3. Extract the winning (newest) entry's key, op, and value into
-            // reusable scratch buffers before releasing borrows and advancing.
+            // 3. Copy the winning key into reusable scratch storage before folding
+            //    all matching layers newest-to-oldest (honoring Op::Add, Delete,
+            //    and range deletions).
             let win_key = winner_key.expect("winner_layer implies winner_key");
             scratch.out_key.clear();
             scratch.out_key.extend_from_slice(win_key);
 
-            let is_live = if win_rank < mem_count {
-                let entry = if win_rank < INLINE_MEM_LAYERS {
-                    self.mem_inline[win_rank]
-                        .as_ref()
-                        .and_then(|c| c.current)
-                        .expect("winner mem layer has current")
-                        .1
-                } else {
-                    self.mem_overflow[win_rank - INLINE_MEM_LAYERS]
-                        .current
-                        .expect("winner mem layer has current")
-                        .1
-                };
-                match entry {
-                    PrefixMemEntry::Put(val) => {
-                        scratch.out_value.clear();
-                        scratch.out_value.extend_from_slice(val);
-                        true
-                    }
-                    PrefixMemEntry::Delete => false,
-                }
-            } else {
-                let r = win_rank - mem_count;
-                let entry = run_current_entry(
-                    &scratch.run_states[r],
-                    &scratch.run_buffers[r],
-                    &scratch.large_buffers[r],
-                )
-                .expect("winner run layer has current");
-                match entry.op {
-                    Op::Put | Op::Add => {
-                        scratch.out_value.clear();
-                        scratch.out_value.extend_from_slice(entry.value);
-                        true
-                    }
-                    Op::Delete => false,
-                }
-            };
+            let ikey = scratch.out_key.as_slice();
+            let win_table = table_of(ikey).map_or(TableId(0), TableId);
+            let mut acc: Option<[i128; 4]> = None;
+            let mut acc_lanes = 0usize;
+            let mut is_live = false;
+            let mut decided = false;
+            let mut checked_up_to = 0usize;
 
-            // 4. Check whether any strictly newer layer (`0..win_rank`) carries
-            // a range deletion covering `scratch.out_key`.
-            let mut shadowed_by_range = false;
-            if is_live {
-                let ikey = scratch.out_key.as_slice();
-                for rank in 0..win_rank {
-                    let covered = if rank < mem_count {
-                        self.memtables[rank].covers_range_delete(ikey)
-                    } else {
-                        self.runs[rank - mem_count].0.deletes(ikey)
-                    };
-                    if covered {
-                        shadowed_by_range = true;
+            for &rank in &scratch.min_layers {
+                for del_rank in checked_up_to..rank {
+                    if layer_deletes(self.memtables, self.runs, del_rank, ikey) {
+                        if let Some(sum) = acc {
+                            erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                            is_live = true;
+                        } else {
+                            is_live = false;
+                        }
+                        decided = true;
                         break;
                     }
                 }
+                if decided {
+                    break;
+                }
+                checked_up_to = rank + 1;
+
+                let (op, val) = if rank < mem_count {
+                    if rank < INLINE_MEM_LAYERS {
+                        self.mem_inline[rank]
+                            .as_ref()
+                            .and_then(MemCursor::current_entry)
+                            .expect("winner mem layer has current")
+                    } else {
+                        self.mem_overflow[rank - INLINE_MEM_LAYERS]
+                            .current_entry()
+                            .expect("winner mem layer has current")
+                    }
+                } else {
+                    let r = rank - mem_count;
+                    let entry = run_current_entry(
+                        &scratch.run_states[r],
+                        &scratch.run_buffers[r],
+                        &scratch.large_buffers[r],
+                    )
+                    .expect("winner run layer has current");
+                    (entry.op, entry.value)
+                };
+
+                match op {
+                    Op::Put => {
+                        if let Some(mut sum) = acc {
+                            if acc_lanes > 0 {
+                                erase::fold_counter(&mut sum, acc_lanes, val);
+                            }
+                            erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                        } else {
+                            scratch.out_value.clear();
+                            scratch.out_value.extend_from_slice(val);
+                        }
+                        is_live = true;
+                        decided = true;
+                        break;
+                    }
+                    Op::Delete => {
+                        if let Some(sum) = acc {
+                            erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                            is_live = true;
+                        } else {
+                            is_live = false;
+                        }
+                        decided = true;
+                        break;
+                    }
+                    Op::Add => {
+                        let lanes = match self.settings {
+                            Some(_) if acc.is_some() => acc_lanes,
+                            _ => acc_lanes.max(counter_lanes_opt(self.settings, win_table, val)),
+                        };
+                        acc_lanes = lanes;
+                        let sum = acc.get_or_insert([0i128; 4]);
+                        if lanes > 0 {
+                            erase::fold_counter(sum, lanes, val);
+                        }
+                        if layer_deletes(self.memtables, self.runs, rank, ikey) {
+                            erase::encode_counter_into(sum, lanes, &mut scratch.out_value);
+                            is_live = true;
+                            decided = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !decided && let Some(sum) = acc {
+                erase::encode_counter_into(&sum, acc_lanes, &mut scratch.out_value);
+                is_live = true;
             }
 
             // 5. Advance every layer currently positioned at `win_key`.
             let upper_has = scratch.has_upper;
             for &rank in &scratch.min_layers {
+                let upper_opt = upper_has.then_some(scratch.upper_key.as_slice());
                 if rank < mem_count {
                     if rank < INLINE_MEM_LAYERS {
                         if let Some(c) = self.mem_inline[rank].as_mut() {
-                            c.advance();
+                            c.advance(upper_opt);
                         }
                     } else {
-                        self.mem_overflow[rank - INLINE_MEM_LAYERS].advance();
+                        self.mem_overflow[rank - INLINE_MEM_LAYERS].advance(upper_opt);
                     }
                 } else {
                     let r = rank - mem_count;
-                    let (run, blocks) = self.runs[r];
-                    let upper_opt = upper_has.then_some(scratch.upper_key.as_slice());
+                    let layer = &self.runs[r];
+                    let eff_hi = match (upper_opt, layer.clip_end.as_deref()) {
+                        (Some(u), Some(ce)) => Some(u.min(ce)),
+                        (Some(u), None) => Some(u),
+                        (None, Some(ce)) => Some(ce),
+                        (None, None) => None,
+                    };
                     advance_run_layer(
-                        run,
-                        blocks,
-                        upper_opt,
+                        layer.run.as_run(),
+                        layer.blocks.as_blocks(),
+                        eff_hi,
                         &mut scratch.run_states[r],
                         &mut scratch.run_buffers[r],
                         &mut scratch.large_buffers[r],
@@ -932,7 +1439,7 @@ impl<'scan, 'a, 's> PrefixCursor<'scan, 'a, 's> {
                 }
             }
 
-            if is_live && !shadowed_by_range {
+            if is_live {
                 break true;
             }
         };
@@ -1440,5 +1947,304 @@ mod tests {
                 .unwrap(),
             Some(b"v5_run2".as_slice())
         );
+    }
+
+    #[test]
+    fn prefix_scan_reads_real_sealed_run_image_via_sealed_blocks() {
+        use crate::sealed_block::{
+            BlockContext, BlockScope, BlockSealError, BlockSealHeader, BlockSealer,
+            SEALED_BLOCK_OVERHEAD, SEALED_NONCE_LEN, SEALED_TAG_LEN, SealedBlocks, SealedRun,
+        };
+        use std::sync::Mutex;
+        use zr_base::{KeyScopeId, NamespaceId};
+
+        struct TestSealer(Mutex<BTreeMap<BlockScope, u32>>);
+        impl TestSealer {
+            fn mask(hdr: &BlockSealHeader, ctx: &BlockContext, i: usize) -> u8 {
+                let h = hdr.encode_framed();
+                let c = ctx.encode();
+                h[i % h.len()] ^ c[i % c.len()] ^ (hdr.key_gen as u8) ^ 0x3C
+            }
+            fn tag(hdr: &BlockSealHeader, ctx: &BlockContext, ct: &[u8]) -> [u8; SEALED_TAG_LEN] {
+                let mut acc = [0x77u8; SEALED_TAG_LEN];
+                for (i, &b) in hdr.encode_framed().iter().enumerate() {
+                    acc[i % SEALED_TAG_LEN] ^= b;
+                }
+                for (i, &b) in ctx.encode().iter().enumerate() {
+                    acc[i % SEALED_TAG_LEN] = acc[i % SEALED_TAG_LEN].wrapping_add(b);
+                }
+                for (i, &b) in ct.iter().enumerate() {
+                    acc[i % SEALED_TAG_LEN] ^= b.rotate_left((i % 5) as u32);
+                }
+                acc
+            }
+        }
+        impl BlockSealer for TestSealer {
+            fn seal_block(
+                &self,
+                scope: BlockScope,
+                context: BlockContext,
+                plaintext: &[u8],
+            ) -> Result<Vec<u8>, BlockSealError> {
+                let kg = self.active_gen(scope)?;
+                let hdr = BlockSealHeader::new(scope.namespace_id, scope.key_scope, kg, 1);
+                let mut out = Vec::with_capacity(SEALED_BLOCK_OVERHEAD + plaintext.len());
+                out.extend_from_slice(&hdr.encode_framed());
+                out.extend_from_slice(&[0x22u8; SEALED_NONCE_LEN]);
+                let start = out.len();
+                for (i, &b) in plaintext.iter().enumerate() {
+                    out.push(b ^ Self::mask(&hdr, &context, i));
+                }
+                out.extend_from_slice(&Self::tag(&hdr, &context, &out[start..]));
+                Ok(out)
+            }
+            fn open_block(
+                &self,
+                context: BlockContext,
+                sealed: &[u8],
+                out: &mut [u8],
+            ) -> Result<BlockSealHeader, BlockSealError> {
+                let (hdr, rest) = BlockSealHeader::decode_framed(sealed)?;
+                let ct_len = rest.len() - SEALED_NONCE_LEN - SEALED_TAG_LEN;
+                let ct = &rest[SEALED_NONCE_LEN..SEALED_NONCE_LEN + ct_len];
+                let tag = &rest[SEALED_NONCE_LEN + ct_len..];
+                if tag != Self::tag(&hdr, &context, ct) {
+                    return Err(BlockSealError::Authentication);
+                }
+                for (i, &b) in ct.iter().enumerate() {
+                    out[i] = b ^ Self::mask(&hdr, &context, i);
+                }
+                Ok(hdr)
+            }
+            fn needs_reencrypt(&self, _: &BlockSealHeader) -> bool {
+                false
+            }
+            fn active_gen(&self, scope: BlockScope) -> Result<u32, BlockSealError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(&scope)
+                    .copied()
+                    .ok_or(BlockSealError::UnknownKey {
+                        namespace_id: scope.namespace_id,
+                        key_scope: scope.key_scope,
+                        key_gen: 0,
+                    })
+            }
+        }
+
+        let scope = BlockScope::new(NamespaceId::new(11), KeyScopeId::new(22));
+        let mut keys = BTreeMap::new();
+        keys.insert(scope, 1);
+        let sealer = TestSealer(Mutex::new(keys));
+        let settings = test_settings();
+        let spec = RunSpec {
+            id: FileId::new(10, 0, 0).unwrap(),
+            level: 0,
+            last_level: false,
+            last: true,
+            first_position: 1,
+            last_position: 1,
+            inputs: Vec::new(),
+        };
+        let mut builder = RunBuilder::with_capacity(spec, &settings, 64 * 1024);
+        builder
+            .add(Op::Put, &encode_key(IDX_TABLE, b"idx:t:001"), b"secret-a")
+            .unwrap();
+        builder
+            .add(Op::Put, &encode_key(IDX_TABLE, b"idx:t:002"), b"secret-b")
+            .unwrap();
+        let sealed_img = builder.finish_sealed(scope, &sealer).unwrap();
+        assert!(!sealed_img.bytes.windows(8).any(|w| w == b"secret-a"));
+
+        let opened = SealedRun::open(&sealed_img, &sealer).unwrap();
+        let sealed_blocks = SealedBlocks::new(&sealed_img, &sealer);
+        let scan = PrefixScan::new().with_run(opened.run(), &sealed_blocks);
+        let mut scratch = PrefixScratch::new();
+        scratch.prepare(1, 4096, 64, 64);
+
+        let mut rows = Vec::new();
+        {
+            let mut cur = scan.cursor_index(IDX_TABLE, b"t:", &mut scratch).unwrap();
+            while let Some((k, v)) = cur.next_entry().unwrap() {
+                rows.push((k.to_vec(), v.to_vec()));
+            }
+        }
+        assert_eq!(
+            rows,
+            vec![
+                (b"idx:t:001".to_vec(), b"secret-a".to_vec()),
+                (b"idx:t:002".to_vec(), b"secret-b".to_vec()),
+            ]
+        );
+        assert_eq!(
+            scan.get_index_exact(IDX_TABLE, b"t:", b"002", &mut scratch)
+                .unwrap(),
+            Some(b"secret-b".as_slice())
+        );
+    }
+
+    #[test]
+    fn prefix_scan_folds_op_add_across_runs_tombstones_range_deletes_and_large_entries() {
+        const CNT_TABLE: TableId = TableId(9);
+        let settings = Settings {
+            block_size: 4096,
+            table_bytes: 64 * 1024,
+            snapshot_every: 1000,
+            tier_ratio: 4,
+            piece_bytes: 64 * 1024,
+            parity: Parity::OneInSixteen,
+            rule_version: 1,
+            tables: vec![TableSettings {
+                id: CNT_TABLE.0,
+                bits: 10,
+                kind: 2,
+                appended: false,
+            }],
+        };
+
+        let enc2 = |a: i128, b: i128| {
+            let mut v = Vec::with_capacity(32);
+            v.extend_from_slice(&a.to_le_bytes());
+            v.extend_from_slice(&b.to_le_bytes());
+            v
+        };
+        let build = |boundary: u64, entries: &[(Op, &[u8], Vec<u8>)], ranges: &[(&[u8], &[u8])]| {
+            let spec = RunSpec {
+                id: FileId::new(boundary, 0, 0).unwrap(),
+                level: 0,
+                last_level: false,
+                last: true,
+                first_position: boundary,
+                last_position: boundary,
+                inputs: Vec::new(),
+            };
+            let mut b = RunBuilder::with_capacity(spec, &settings, 64 * 1024);
+            for (op, k, v) in entries {
+                b.add(*op, &encode_key(CNT_TABLE, k), v).unwrap();
+            }
+            for &(s, e) in ranges {
+                b.add_range(&encode_key(CNT_TABLE, s), &encode_key(CNT_TABLE, e))
+                    .unwrap();
+            }
+            let built = b.finish().unwrap();
+            let img = Image {
+                bytes: &built.image,
+                block_size: settings.block_size as usize,
+            };
+            let run = Run::open(
+                &img,
+                built.footer.id,
+                built.image.len() as u64,
+                settings.block_size as usize,
+                settings.parity,
+            )
+            .unwrap();
+            (built.image, run)
+        };
+
+        // Run 1 (oldest): base Puts/Adds.
+        let (img1, run1) = build(
+            1,
+            &[
+                (Op::Put, b"c:01", enc2(10, 100)),
+                (Op::Add, b"c:02", enc2(5, 50)),
+                (Op::Put, b"c:03", enc2(100, 1000)),
+                (Op::Put, b"c:04", enc2(40, 400)),
+                (Op::Put, b"c:05", enc2(7, 70)),
+            ],
+            &[],
+        );
+        // Run 2 (middle): point Delete on c:03, range delete [c:04, c:05), Add on c:01 and c:05.
+        let (img2, run2) = build(
+            2,
+            &[
+                (Op::Add, b"c:01", enc2(3, -10)),
+                (Op::Delete, b"c:03", Vec::new()),
+                (Op::Add, b"c:05", enc2(2, 20)),
+            ],
+            &[(b"c:04", b"c:05")],
+        );
+        // Run 3 (newest): Adds on c:01, c:02, c:03 (atop Delete -> Put(sum)), c:04 (atop range del -> sum),
+        // and same-run range del beneath Add on c:05 (Add(1,1) survives, kills run2+run1).
+        let (img3, run3) = build(
+            3,
+            &[
+                (Op::Add, b"c:01", enc2(7, 5)),
+                (Op::Add, b"c:02", enc2(1, 2)),
+                (Op::Add, b"c:03", enc2(9, 19)),
+                (Op::Add, b"c:04", enc2(4, 8)),
+                (Op::Add, b"c:05", enc2(1, 1)),
+            ],
+            &[(b"c:05", b"c:06")],
+        );
+
+        // Also include a Put with a large value in run 4 for another key to exercise Large folding.
+        let mut large_val = enc2(50, 500);
+        large_val.resize(6000, 0);
+        let (img4, run4) = build(4, &[(Op::Put, b"c:06", large_val)], &[]);
+        let (img5, run5) = build(5, &[(Op::Add, b"c:06", enc2(11, 22))], &[]);
+
+        let b1 = Image {
+            bytes: &img1,
+            block_size: 4096,
+        };
+        let b2 = Image {
+            bytes: &img2,
+            block_size: 4096,
+        };
+        let b3 = Image {
+            bytes: &img3,
+            block_size: 4096,
+        };
+        let b4 = Image {
+            bytes: &img4,
+            block_size: 4096,
+        };
+        let b5 = Image {
+            bytes: &img5,
+            block_size: 4096,
+        };
+
+        for with_settings in [false, true] {
+            let mut scan = PrefixScan::new()
+                .with_run(&run5, &b5)
+                .with_run(&run4, &b4)
+                .with_run(&run3, &b3)
+                .with_run(&run2, &b2)
+                .with_run(&run1, &b1);
+            if with_settings {
+                scan.set_settings(&settings);
+            }
+            let mut scratch = PrefixScratch::new();
+            scratch.prepare(5, 4096, 64, 8192);
+
+            let expected = vec![
+                (b"c:01".to_vec(), enc2(20, 95)),
+                (b"c:02".to_vec(), enc2(6, 52)),
+                (b"c:03".to_vec(), enc2(9, 19)),
+                (b"c:04".to_vec(), enc2(4, 8)),
+                (b"c:05".to_vec(), enc2(1, 1)),
+                (b"c:06".to_vec(), enc2(61, 522)),
+            ];
+
+            let mut got = Vec::new();
+            {
+                let mut cur = scan
+                    .cursor(CNT_TABLE, PrefixKey::new(b"c:"), &mut scratch)
+                    .unwrap();
+                while let Some((k, v)) = cur.next_entry().unwrap() {
+                    got.push((k.to_vec(), v.to_vec()));
+                }
+            }
+            assert_eq!(got, expected, "with_settings={with_settings}");
+            for (k, v) in &expected {
+                assert_eq!(
+                    scan.get_exact(CNT_TABLE, k, &mut scratch).unwrap(),
+                    Some(v.as_slice()),
+                    "exact mismatch for {k:?} (with_settings={with_settings})"
+                );
+            }
+        }
     }
 }

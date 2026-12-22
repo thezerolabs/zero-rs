@@ -4916,6 +4916,7 @@ mod tests {
                 ttl_ms: 10_000,
                 bloom_partitions: 4,
                 bloom_slice_counters: 128,
+                ..TtlIdemConfig::default()
             },
             initial_epoch: 1,
             hlc_node_id: 1,
@@ -5000,6 +5001,7 @@ mod tests {
                 ttl_ms: 1_000,
                 bloom_partitions: 4,
                 bloom_slice_counters: 128,
+                ..TtlIdemConfig::default()
             },
             initial_epoch: 1,
             hlc_node_id: 1,
@@ -5624,6 +5626,238 @@ mod tests {
             let rep = finish_post_import_migration(&mut src, &mut dst, *failure, &opts).unwrap();
             assert_eq!(rep.reclaim_report.runs_removed, 1);
             assert!(src_dir.list().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn compact_dropped_sealed_runs_handles_partial_remove_open_exists_and_sync_faults() {
+        use std::sync::{Arc, Mutex};
+        use zr_io::{DirLock, File, Pending};
+
+        #[derive(Default)]
+        struct FaultState {
+            files: BTreeMap<String, Vec<u8>>,
+            fail_exists: Option<String>,
+            fail_open: Option<String>,
+            fail_remove: Option<String>,
+            fail_sync: bool,
+            syncs: usize,
+        }
+
+        struct FaultDir(Arc<Mutex<FaultState>>);
+        struct FaultFile(u64);
+
+        impl File for FaultFile {
+            fn len(&self) -> io::Result<u64> {
+                Ok(self.0)
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn write_at(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn sync(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_len(&mut self, _: u64) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn begin_write_sync(&mut self, _: u64, _: zr_io::IoBuf) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, io::Result<()>)> {
+                None
+            }
+            fn wait_write_sync(&mut self, _: Duration) {}
+            fn write_unit(&self) -> usize {
+                1
+            }
+        }
+
+        impl Dir for FaultDir {
+            fn list(&self) -> io::Result<Vec<String>> {
+                Ok(self.0.lock().unwrap().files.keys().cloned().collect())
+            }
+            fn exists(&self, name: &str) -> io::Result<bool> {
+                let st = self.0.lock().unwrap();
+                if st.fail_exists.as_deref() == Some(name) {
+                    return Err(io::Error::other("exists fault"));
+                }
+                Ok(st.files.contains_key(name))
+            }
+            fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+                let st = self.0.lock().unwrap();
+                if st.fail_open.as_deref() == Some(name) {
+                    return Err(io::Error::other("open fault"));
+                }
+                let data = st
+                    .files
+                    .get(name)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                Ok(Box::new(FaultFile(data.len() as u64)))
+            }
+            fn create(&self, _: &str) -> io::Result<Box<dyn File>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn remove(&self, name: &str) -> io::Result<()> {
+                let mut st = self.0.lock().unwrap();
+                if st.fail_remove.as_deref() == Some(name) {
+                    return Err(io::Error::other("remove fault"));
+                }
+                st.files
+                    .remove(name)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                Ok(())
+            }
+            fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn sync(&self) -> io::Result<()> {
+                let mut st = self.0.lock().unwrap();
+                st.syncs += 1;
+                if st.fail_sync {
+                    return Err(io::Error::other("sync fault"));
+                }
+                Ok(())
+            }
+            fn begin_sync(&self) -> Box<dyn Pending> {
+                Box::new(zr_io::Ready(Some(self.sync())))
+            }
+            fn subdir(&self, _: &str) -> io::Result<Arc<dyn Dir>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn begin_prepare(&self, _: &str, _: u64) -> Box<dyn Pending> {
+                Box::new(zr_io::Ready(Some(Err(io::Error::from(
+                    io::ErrorKind::Unsupported,
+                )))))
+            }
+            fn lock(&self, _: &str) -> io::Result<Option<DirLock>> {
+                Ok(None)
+            }
+            fn lock_anywhere(&self, _: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+                Ok((None, None))
+            }
+            fn write_unit(&self) -> usize {
+                1
+            }
+        }
+
+        let dummy_img = |id: u64, ns: NamespaceId, size: usize| SealedRunImage {
+            id: FileId::new(id, 0, 0).unwrap(),
+            scope: BlockScope::new(ns, KeyScopeId::new(1)),
+            plain_block_size: 4096,
+            parity: zr_state::format::Parity::OneInSixteen,
+            total_blocks: 1,
+            header: zr_state::sealed_block::BlockSealHeader::new(ns, KeyScopeId::new(1), 1, 1),
+            bytes: vec![0u8; size],
+        };
+
+        let make_part = || {
+            let store = MemStore::new(&[
+                TableSpec::records(DATA_TABLE, "data").filter_bits(10),
+                TableSpec::records(IDX_TABLE, "idx").filter_bits(10),
+                timer_table_spec(TIMER_TABLE_ID),
+                idem_table_spec(IDEM_TABLE_ID),
+            ]);
+            let cfg = NamespacePartitionConfig {
+                data_table: DATA_TABLE,
+                index_table: IDX_TABLE,
+                timer_wheel: TimerWheelConfig::default(),
+                idem: TtlIdemConfig::default(),
+                initial_epoch: 1,
+                hlc_node_id: 1,
+            };
+            NamespacePartition::new(cfg, store)
+        };
+
+        let ns_keep = NamespaceId::new(1);
+        let ns_drop = NamespaceId::new(2);
+
+        // Partial remove failure + retry
+        let mut part = make_part();
+        part.register_sealed_run("keep.srun".into(), dummy_img(1, ns_keep, 16))
+            .unwrap();
+        part.register_sealed_run("drop1.srun".into(), dummy_img(2, ns_drop, 24))
+            .unwrap();
+        part.register_sealed_run("drop2.srun".into(), dummy_img(3, ns_drop, 32))
+            .unwrap();
+        part.drop_namespace(ns_drop, None).unwrap();
+
+        let state = Arc::new(Mutex::new(FaultState::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert("keep.srun".into(), vec![0u8; 16]);
+            st.files.insert("drop1.srun".into(), vec![0u8; 24]);
+            st.files.insert("drop2.srun".into(), vec![0u8; 32]);
+            st.fail_remove = Some("drop2.srun".into());
+        }
+        let dir = FaultDir(Arc::clone(&state));
+        assert!(part.compact_dropped_sealed_runs(Some(&dir)).is_err());
+        assert_eq!(state.lock().unwrap().syncs, 1);
+        assert_eq!(
+            part.sealed_runs()
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            vec!["keep.srun", "drop2.srun"]
+        );
+
+        state.lock().unwrap().fail_remove = None;
+        let rep = part.compact_dropped_sealed_runs(Some(&dir)).unwrap();
+        assert_eq!(rep.runs_removed, 1);
+        assert_eq!(rep.runs_kept, 1);
+        assert_eq!(part.sealed_runs().len(), 1);
+        assert_eq!(part.sealed_runs()[0].0, "keep.srun");
+
+        // Final sync failure
+        let mut part2 = make_part();
+        part2
+            .register_sealed_run("d.srun".into(), dummy_img(4, ns_drop, 20))
+            .unwrap();
+        part2
+            .register_sealed_run("k.srun".into(), dummy_img(5, ns_keep, 20))
+            .unwrap();
+        part2.drop_namespace(ns_drop, None).unwrap();
+        let state2 = Arc::new(Mutex::new(FaultState::default()));
+        {
+            let mut st = state2.lock().unwrap();
+            st.files.insert("d.srun".into(), vec![0u8; 20]);
+            st.files.insert("k.srun".into(), vec![0u8; 20]);
+            st.fail_sync = true;
+        }
+        let dir2 = FaultDir(Arc::clone(&state2));
+        assert!(part2.compact_dropped_sealed_runs(Some(&dir2)).is_err());
+        assert_eq!(state2.lock().unwrap().syncs, 1);
+        assert_eq!(part2.sealed_runs().len(), 1);
+        assert_eq!(part2.sealed_runs()[0].0, "k.srun");
+
+        // Open / exists failure
+        for fail_open in [true, false] {
+            let mut part3 = make_part();
+            part3
+                .register_sealed_run("d1.srun".into(), dummy_img(6, ns_drop, 12))
+                .unwrap();
+            part3
+                .register_sealed_run("d2.srun".into(), dummy_img(7, ns_drop, 18))
+                .unwrap();
+            part3.drop_namespace(ns_drop, None).unwrap();
+            let state3 = Arc::new(Mutex::new(FaultState::default()));
+            {
+                let mut st = state3.lock().unwrap();
+                st.files.insert("d1.srun".into(), vec![0u8; 12]);
+                st.files.insert("d2.srun".into(), vec![0u8; 18]);
+                if fail_open {
+                    st.fail_open = Some("d2.srun".into());
+                } else {
+                    st.fail_exists = Some("d2.srun".into());
+                }
+            }
+            let dir3 = FaultDir(Arc::clone(&state3));
+            assert!(part3.compact_dropped_sealed_runs(Some(&dir3)).is_err());
+            assert_eq!(state3.lock().unwrap().syncs, 1);
+            assert_eq!(part3.sealed_runs().len(), 1);
+            assert_eq!(part3.sealed_runs()[0].0, "d2.srun");
         }
     }
 }

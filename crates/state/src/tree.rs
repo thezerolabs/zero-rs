@@ -1013,6 +1013,32 @@ impl Tree {
         !matches!(flow, Flow::More)
     }
 
+    /// Returns a zero-allocation stack-backed forward cursor positioned at the
+    /// first entry whose key is `>= lower`.
+    pub(crate) fn seek_forward(&self, lower: &[u8]) -> TreeFwdCursor<'_> {
+        let mut cursor = TreeFwdCursor::empty();
+        let Some(mut node) = self.root.as_deref() else {
+            return cursor;
+        };
+        loop {
+            debug_assert!(cursor.depth < MAX_TREE_DEPTH);
+            match node {
+                Node::Inner(inner) => {
+                    let i = inner.child(lower);
+                    cursor.frames[cursor.depth] = Some(FwdFrame::Inner { inner, next: i + 1 });
+                    cursor.depth += 1;
+                    node = inner.kid(i).as_ref();
+                }
+                Node::Leaf(leaf) => {
+                    let first = leaf.rank(lower, false);
+                    cursor.frames[cursor.depth] = Some(FwdFrame::Leaf { leaf, next: first });
+                    cursor.depth += 1;
+                    return cursor;
+                }
+            }
+        }
+    }
+
     /// Returns a lazy streaming iterator over `(key, value)` pairs within
     /// `(start, end)` in ascending (`!reverse`) or descending (`reverse`) order.
     pub(crate) fn iter_range(
@@ -1035,6 +1061,81 @@ impl Tree {
             reverse,
             done: false,
         }
+    }
+}
+
+const MAX_TREE_DEPTH: usize = 24;
+
+#[derive(Clone, Copy)]
+enum FwdFrame<'a> {
+    Inner { inner: &'a Inner, next: usize },
+    Leaf { leaf: &'a Leaf, next: usize },
+}
+
+/// Zero-allocation stack-backed forward cursor over a [`Tree`].
+pub(crate) struct TreeFwdCursor<'a> {
+    frames: [Option<FwdFrame<'a>>; MAX_TREE_DEPTH],
+    depth: usize,
+}
+
+impl<'a> TreeFwdCursor<'a> {
+    fn empty() -> Self {
+        Self {
+            frames: [None; MAX_TREE_DEPTH],
+            depth: 0,
+        }
+    }
+
+    /// Advances the cursor and returns the next `(key, value)` pair strictly
+    /// below `upper` (when `Some`), or `None` once exhausted or reaching `upper`.
+    pub(crate) fn next_below(&mut self, upper: Option<&[u8]>) -> Option<(&'a [u8], &'a [u8])> {
+        while self.depth > 0 {
+            let top = self.frames[self.depth - 1]
+                .as_mut()
+                .expect("depth > 0 has active frame");
+            match top {
+                FwdFrame::Leaf { leaf, next } => {
+                    if *next >= leaf.len() {
+                        self.depth -= 1;
+                        self.frames[self.depth] = None;
+                        continue;
+                    }
+                    let i = *next;
+                    *next += 1;
+                    let k = leaf.key(i);
+                    if upper.is_some_and(|hi| k >= hi) {
+                        self.depth = 0;
+                        return None;
+                    }
+                    return Some((k, leaf.val(i)));
+                }
+                FwdFrame::Inner { inner, next } => {
+                    if *next >= inner.len {
+                        self.depth -= 1;
+                        self.frames[self.depth] = None;
+                        continue;
+                    }
+                    let i = *next;
+                    *next += 1;
+                    if let Some(kid) = inner.kids[i].as_deref() {
+                        let frame = match kid {
+                            Node::Inner(child_inner) => FwdFrame::Inner {
+                                inner: child_inner,
+                                next: 0,
+                            },
+                            Node::Leaf(child_leaf) => FwdFrame::Leaf {
+                                leaf: child_leaf,
+                                next: 0,
+                            },
+                        };
+                        debug_assert!(self.depth < MAX_TREE_DEPTH);
+                        self.frames[self.depth] = Some(frame);
+                        self.depth += 1;
+                    }
+                }
+            }
+        }
+        None
     }
 }
 

@@ -322,7 +322,7 @@ pub use zr_base::{
 pub use zr_blob::{
     BlobCacheEvictor, BlobCacheStats, BlobEvictionReport, BlobWatermarkError, BlobWatermarkPolicy,
     DEFAULT_BLOB_EVICT_TARGET_PCT, DEFAULT_BLOB_SHED_PCT, DEFAULT_BLOB_WARN_PCT,
-    EvictableBlobCache, WatermarkedBlobStore, on_disk_blob_bytes,
+    EvictableBlobCache, OffWalBlobReader, WatermarkedBlobStore, on_disk_blob_bytes,
 };
 pub use zr_cluster::PeerWireCaps;
 pub use zr_cluster::{

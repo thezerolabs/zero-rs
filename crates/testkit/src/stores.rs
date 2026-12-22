@@ -2123,6 +2123,16 @@ impl Dir for StepDir {
         Ok(self.inner.open_subdir(name)?.map(|d| self.steps.wrap(d)))
     }
 
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        self.steps.step(StepKind::Remove)?;
+        self.inner.remove_empty_subdir(name)
+    }
+
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        self.steps.read()?;
+        self.inner.list_subdirs()
+    }
+
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         match self.steps.step(StepKind::Prepare) {
             Ok(()) => self.inner.begin_prepare(name, len),

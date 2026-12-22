@@ -652,7 +652,23 @@ impl Archive {
                             cfg.partition
                         )));
                     }
-                    let bytes = remote.get(key)?;
+                    let max_bytes = rm_inline_by_lsn
+                        .get(&key.first_lsn)
+                        .filter(|meta| meta.digest == key.digest)
+                        .map(|meta| meta.byte_len)
+                        .unwrap_or_else(|| {
+                            const MAX_SINGLE_RECORD_SEGMENT_BYTES: u64 =
+                                (MAX_RECORD_BYTES + SEGMENT_OVERHEAD_LEN + RECORD_HEADER_LEN)
+                                    as u64;
+                            remote_manifest
+                                .as_ref()
+                                .map_or(MAX_SINGLE_RECORD_SEGMENT_BYTES, |m| {
+                                    m.cut_policy
+                                        .max_segment_bytes
+                                        .max(MAX_SINGLE_RECORD_SEGMENT_BYTES)
+                                })
+                        });
+                    let bytes = remote.get_bounded(key, max_bytes)?;
                     let verified =
                         verify_segment_bytes(&bytes, Some(cfg.partition), expected_incarnation)?;
                     if verified.header.first_lsn != key.first_lsn {
@@ -1251,7 +1267,7 @@ impl Archive {
         };
 
         remote.put(&key, &bytes)?;
-        let readback = remote.get(&key)?;
+        let readback = remote.get_bounded(&key, meta.byte_len)?;
         if readback != bytes {
             if readback.len() as u64 != meta.byte_len {
                 return Err(ArchiveError::Corrupt(format!(
@@ -1967,9 +1983,12 @@ impl Archive {
     ///
     /// Jumps directly in `O(log P)` to the first sealed manifest page covering
     /// `from_lsn`, verifying every touched page and segment end to end before
-    /// delivering any of its records to `visit`. Restoring across any unfilled
-    /// [`GapSpan`] or corrupt/missing segment fails closed. Returns the total
-    /// count of records delivered.
+    /// delivering any of its records to `visit`. Local segments are also
+    /// re-hashed during the streaming delivery pass (checking header, trailer,
+    /// record counts, digest, and file length at start and EOF), so concurrent
+    /// external mutation fails closed at the end of the segment. Restoring
+    /// across any unfilled [`GapSpan`] or corrupt/missing segment fails closed.
+    /// Returns the total count of records delivered.
     pub fn restore_each<S: SecondCopy + ?Sized>(
         &self,
         from_lsn: Lsn,
@@ -2292,7 +2311,7 @@ impl Archive {
                     first_lsn: meta.first_lsn,
                     digest: meta.digest,
                 };
-                match store.get(&key) {
+                match store.get_bounded(&key, meta.byte_len) {
                     Ok(bytes) => {
                         match verify_segment_bytes(
                             &bytes,
@@ -2326,6 +2345,17 @@ impl Archive {
                                 });
                             }
                         }
+                    }
+                    Err(err @ ArchiveError::Corrupt(_)) => {
+                        damage.push(DamageSpan {
+                            first_lsn: meta.first_lsn,
+                            last_lsn: meta.last_lsn,
+                            kind: DamageKind::RemoteMismatch,
+                            detail: format!(
+                                "remote segment {} failed size bound: {err}",
+                                key.object_name()
+                            ),
+                        });
                     }
                     Err(err) => {
                         damage.push(DamageSpan {
@@ -2410,7 +2440,7 @@ impl Archive {
                 first_lsn: meta.first_lsn,
                 digest: meta.digest,
             };
-            let bytes = store.get(&key)?;
+            let bytes = store.get_bounded(&key, meta.byte_len)?;
             let verified = verify_segment_bytes(
                 &bytes,
                 Some(self.manifest.partition),

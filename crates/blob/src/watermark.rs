@@ -14,18 +14,26 @@
 //! [`ContentAddressedBlobStore`] for embedders using [`crate::off_wal`]
 //! outside `Runtime`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 
-use zr_base::{KeyScopeId, NamespaceId};
+use zr_base::{KeyScopeId, NamespaceId, crc32c};
 use zr_io::Dir;
 
 use crate::off_wal::{
-    BlobRef, ContentAddressedBlobStore, OFF_WAL_BLOB_HEADER_LEN, OffWalBlobError, OffWalBlobSink,
-    OffWalBlobSource,
+    BlobRef, ContentAddressedBlobStore, OFF_WAL_BLOB_HEADER_LEN, OffWalBlobError, OffWalBlobReader,
+    OffWalBlobSink, OffWalBlobSource, decode_blob_header, parse_scope_dir_name, read_exact_at,
 };
+
+const PINNED_FILE: &str = "pinned_blobs.bin";
+const PINNED_TMP: &str = "pinned_blobs.tmp";
+const PINNED_MAGIC: [u8; 4] = *b"ZROP";
+const PINNED_VERSION: u32 = 1;
+const PINNED_HEADER_LEN: usize = 4 + 4 + 8;
+const PINNED_TRAILER_LEN: usize = 4;
+const PINNED_MIN_LEN: usize = PINNED_HEADER_LEN + PINNED_TRAILER_LEN;
 
 /// Default blob warning utilization threshold (`80%`).
 pub const DEFAULT_BLOB_WARN_PCT: u8 = 80;
@@ -175,6 +183,51 @@ impl LruCacheState {
         }
     }
 
+    fn record_recovered(&mut self, blob_ref: BlobRef, pinned: bool) {
+        if self.entries.contains_key(&blob_ref) {
+            return;
+        }
+        let disk_bytes = on_disk_blob_bytes(blob_ref.size);
+        let seq = self.alloc_seq();
+        self.entries.insert(
+            blob_ref,
+            CacheEntryMeta {
+                pinned,
+                disk_bytes,
+                lru_seq: seq,
+            },
+        );
+        if pinned {
+            self.pinned_blobs += 1;
+            self.pinned_bytes = self.pinned_bytes.saturating_add(disk_bytes);
+        } else {
+            self.lru_order.insert(seq, blob_ref);
+            self.evictable_blobs += 1;
+            self.evictable_bytes = self.evictable_bytes.saturating_add(disk_bytes);
+        }
+    }
+
+    fn pinned_snapshot(&self, include: Option<BlobRef>, exclude: Option<BlobRef>) -> Vec<BlobRef> {
+        let mut refs: Vec<BlobRef> = self
+            .entries
+            .iter()
+            .filter_map(|(&blob_ref, meta)| {
+                if meta.pinned && exclude != Some(blob_ref) {
+                    Some(blob_ref)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if let Some(extra) = include
+            && !refs.contains(&extra)
+        {
+            refs.push(extra);
+        }
+        refs.sort_by_key(BlobRef::encode);
+        refs
+    }
+
     fn touch(&mut self, blob_ref: &BlobRef) {
         self.cache_hits += 1;
         if let Some(meta) = self.entries.get_mut(blob_ref)
@@ -221,6 +274,22 @@ impl LruCacheState {
         self.evictable_blobs += 1;
         self.evictable_bytes = self.evictable_bytes.saturating_add(meta.disk_bytes);
         true
+    }
+
+    fn restore_unpin(&mut self, blob_ref: &BlobRef, old_seq: u64) {
+        let Some(meta) = self.entries.get_mut(blob_ref) else {
+            return;
+        };
+        if !meta.pinned {
+            return;
+        }
+        meta.pinned = false;
+        meta.lru_seq = old_seq;
+        self.lru_order.insert(old_seq, *blob_ref);
+        self.pinned_blobs = self.pinned_blobs.saturating_sub(1);
+        self.pinned_bytes = self.pinned_bytes.saturating_sub(meta.disk_bytes);
+        self.evictable_blobs += 1;
+        self.evictable_bytes = self.evictable_bytes.saturating_add(meta.disk_bytes);
     }
 
     fn pop_lru_victims(&mut self, target_reclaim_bytes: u64) -> Vec<(BlobRef, CacheEntryMeta)> {
@@ -272,6 +341,189 @@ impl LruCacheState {
     }
 }
 
+fn encode_pinned_blobs(refs: &[BlobRef]) -> Vec<u8> {
+    let mut sorted = refs.to_vec();
+    sorted.sort_by_key(BlobRef::encode);
+    let mut out = Vec::with_capacity(PINNED_MIN_LEN + sorted.len() * BlobRef::ENCODED_LEN);
+    out.extend_from_slice(&PINNED_MAGIC);
+    out.extend_from_slice(&PINNED_VERSION.to_le_bytes());
+    out.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+    for blob_ref in &sorted {
+        blob_ref.encode_into(&mut out);
+    }
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn decode_pinned_blobs(bytes: &[u8]) -> Result<HashSet<BlobRef>, String> {
+    if bytes.len() < PINNED_MIN_LEN {
+        return Err(format!(
+            "{PINNED_FILE} truncated to {} bytes (minimum {PINNED_MIN_LEN})",
+            bytes.len()
+        ));
+    }
+    let body_end = bytes.len() - PINNED_TRAILER_LEN;
+    let stored_crc = u32::from_le_bytes(bytes[body_end..].try_into().expect("4 bytes"));
+    let actual_crc = crc32c(&bytes[..body_end]);
+    if actual_crc != stored_crc {
+        return Err(format!(
+            "{PINNED_FILE} CRC-32C mismatch: expected {stored_crc:#010x}, computed {actual_crc:#010x}"
+        ));
+    }
+    if bytes[0..4] != PINNED_MAGIC {
+        return Err(format!("{PINNED_FILE} has invalid magic bytes"));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    if version != PINNED_VERSION {
+        return Err(format!(
+            "{PINNED_FILE} has format version {version}; this code reads version {PINNED_VERSION}"
+        ));
+    }
+    let count = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
+    let expected_len = count
+        .checked_mul(BlobRef::ENCODED_LEN as u64)
+        .and_then(|n| n.checked_add(PINNED_MIN_LEN as u64));
+    if expected_len != Some(bytes.len() as u64) {
+        return Err(format!(
+            "{PINNED_FILE} length {} does not match count {count}",
+            bytes.len()
+        ));
+    }
+    let mut out = HashSet::with_capacity(usize::try_from(count).unwrap_or(0));
+    let mut pos = PINNED_HEADER_LEN;
+    while pos < body_end {
+        let blob_ref = BlobRef::decode(&bytes[pos..pos + BlobRef::ENCODED_LEN])
+            .map_err(|e| format!("{PINNED_FILE} contains invalid BlobRef: {e}"))?;
+        out.insert(blob_ref);
+        pos += BlobRef::ENCODED_LEN;
+    }
+    Ok(out)
+}
+
+fn read_pinned_file(root: &dyn Dir) -> Result<Option<Vec<u8>>, String> {
+    let file = match root.open(PINNED_FILE) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot open {PINNED_FILE}: {err}")),
+    };
+    let len = file
+        .len()
+        .map_err(|err| format!("cannot stat {PINNED_FILE}: {err}"))?;
+    let len_usize =
+        usize::try_from(len).map_err(|_| format!("{PINNED_FILE} length {len} exceeds usize"))?;
+    let mut bytes = vec![0u8; len_usize];
+    if !bytes.is_empty() {
+        let got = read_exact_at(file.as_ref(), 0, &mut bytes)
+            .map_err(|err| format!("cannot read {PINNED_FILE}: {err}"))?;
+        if got != len_usize {
+            return Err(format!(
+                "{PINNED_FILE} short read: got {got} of {len_usize} bytes"
+            ));
+        }
+    }
+    Ok(Some(bytes))
+}
+
+fn write_pinned_blobs(root: &dyn Dir, refs: &[BlobRef]) -> io::Result<()> {
+    let bytes = encode_pinned_blobs(refs);
+    match root.remove(PINNED_TMP) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut file = root.create(PINNED_TMP)?;
+    if let Err(err) = file.write_at(0, &bytes).and_then(|()| file.sync()) {
+        drop(file);
+        let _ = root.remove(PINNED_TMP);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = root.rename(PINNED_TMP, PINNED_FILE) {
+        let _ = root.remove(PINNED_TMP);
+        return Err(err);
+    }
+    root.sync()
+}
+
+fn sweep_pinned_tmp(root: &dyn Dir) {
+    match root.remove(PINNED_TMP) {
+        Ok(()) => {
+            let _ = root.sync();
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+            ) => {}
+        Err(_) => {}
+    }
+}
+
+fn recover_cache_state(
+    root: &dyn Dir,
+    pinned_refs: &HashSet<BlobRef>,
+    fail_closed: bool,
+) -> (LruCacheState, Vec<BlobRef>) {
+    let mut state = LruCacheState::default();
+    let mut live_pins = Vec::new();
+    let Ok(subdirs) = root.list_subdirs() else {
+        return (state, live_pins);
+    };
+    for dir_name in subdirs {
+        let Some((ns, ks)) = parse_scope_dir_name(&dir_name) else {
+            continue;
+        };
+        let Ok(Some(subdir)) = root.open_subdir(&dir_name) else {
+            continue;
+        };
+        let Ok(mut entries) = subdir.list() else {
+            continue;
+        };
+        entries.sort();
+        for entry in entries {
+            if !entry.ends_with(".blob") {
+                continue;
+            }
+            let Ok(file) = subdir.open(&entry) else {
+                continue;
+            };
+            let Ok(file_len) = file.len() else {
+                continue;
+            };
+            if file_len < OFF_WAL_BLOB_HEADER_LEN as u64 {
+                continue;
+            }
+            let mut header = [0u8; OFF_WAL_BLOB_HEADER_LEN];
+            let Ok(got) = read_exact_at(file.as_ref(), 0, &mut header) else {
+                continue;
+            };
+            if got != OFF_WAL_BLOB_HEADER_LEN {
+                continue;
+            }
+            let Ok(blob_ref) = decode_blob_header(&header) else {
+                continue;
+            };
+            if blob_ref.namespace_id != ns
+                || blob_ref.key_scope != ks
+                || ContentAddressedBlobStore::blob_file_name(&blob_ref.hash, blob_ref.key_gen)
+                    != entry
+                || file_len != on_disk_blob_bytes(blob_ref.size)
+            {
+                continue;
+            }
+            let in_pin_set = pinned_refs.contains(&blob_ref);
+            if in_pin_set {
+                live_pins.push(blob_ref);
+            }
+            state.record_recovered(blob_ref, fail_closed || in_pin_set);
+        }
+    }
+    (state, live_pins)
+}
+
 /// Computes exact on-disk size in bytes of a committed off-WAL blob file
 /// (`OFF_WAL_BLOB_HEADER_LEN + payload_size`).
 #[inline]
@@ -284,15 +536,18 @@ pub const fn on_disk_blob_bytes(payload_size: u64) -> u64 {
 /// Tracks unpinned cached blobs in least-recently-used order so
 /// [`BlobCacheEvictor::evict_to_reclaim`] durably deletes the oldest cached
 /// blob files from disk when storage crosses the `80%` warning watermark,
-/// while pinned critical blobs are never evicted.
+/// while pinned critical blobs are persisted in `pinned_blobs.bin` and never
+/// evicted.
 pub struct EvictableBlobCache {
     root: Arc<dyn Dir>,
     store: ContentAddressedBlobStore,
-    /// Coordinates concurrent blob writes/registrations (shared read lock)
+    /// Coordinates concurrent blob commits/registrations (shared read lock)
     /// against watermark eviction unlinks (exclusive write lock) so an
     /// in-flight eviction can never remove a content-addressed file being
-    /// concurrently written or pinned.
+    /// concurrently committed or pinned.
     evict_gate: RwLock<()>,
+    pins_io_lock: Mutex<()>,
+    pin_recovery_error: Option<String>,
     state: Mutex<LruCacheState>,
 }
 
@@ -300,6 +555,7 @@ impl fmt::Debug for EvictableBlobCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EvictableBlobCache")
             .field("max_blob_bytes", &self.store.max_blob_bytes())
+            .field("pin_recovery_error", &self.pin_recovery_error)
             .field("stats", &self.stats())
             .finish()
     }
@@ -308,25 +564,96 @@ impl fmt::Debug for EvictableBlobCache {
 impl EvictableBlobCache {
     /// Opens an evictable off-WAL blob cache rooted at `root`.
     pub fn open(root: Arc<dyn Dir>) -> Self {
-        let store = ContentAddressedBlobStore::open(Arc::clone(&root));
-        Self {
-            root,
-            store,
-            evict_gate: RwLock::new(()),
-            state: Mutex::new(LruCacheState::default()),
-        }
+        Self::open_with_limit(root, crate::MAX_BLOB_BYTES)
     }
 
     /// Opens an evictable off-WAL blob cache rooted at `root` enforcing
     /// `max_blob_bytes` per blob.
+    ///
+    /// Sweeps any leftover `pinned_blobs.tmp`, recovers persisted pins from
+    /// `pinned_blobs.bin` (failing closed with all recovered blobs pinned if
+    /// unreadable, corrupt, or from another format version), scans scope
+    /// subdirectories reading only 88-byte `ZROB` headers to rebuild LRU state,
+    /// and prunes stale entries from `pinned_blobs.bin`.
     pub fn open_with_limit(root: Arc<dyn Dir>, max_blob_bytes: u64) -> Self {
         let store = ContentAddressedBlobStore::open_with_limit(Arc::clone(&root), max_blob_bytes);
+        sweep_pinned_tmp(root.as_ref());
+
+        let (pinned_refs, pin_recovery_error) = match read_pinned_file(root.as_ref()) {
+            Ok(None) => (HashSet::new(), None),
+            Ok(Some(bytes)) => match decode_pinned_blobs(&bytes) {
+                Ok(refs) => (refs, None),
+                Err(reason) => (HashSet::new(), Some(reason)),
+            },
+            Err(reason) => (HashSet::new(), Some(reason)),
+        };
+
+        let (state, live_pins) =
+            recover_cache_state(root.as_ref(), &pinned_refs, pin_recovery_error.is_some());
+        if pin_recovery_error.is_none() && live_pins.len() < pinned_refs.len() {
+            let _ = write_pinned_blobs(root.as_ref(), &live_pins);
+        }
+
         Self {
             root,
             store,
             evict_gate: RwLock::new(()),
-            state: Mutex::new(LruCacheState::default()),
+            pins_io_lock: Mutex::new(()),
+            pin_recovery_error,
+            state: Mutex::new(state),
         }
+    }
+
+    fn put_stream_with_pin(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        key_gen: u32,
+        reader: &mut dyn io::Read,
+        pinned: bool,
+    ) -> Result<BlobRef, OffWalBlobError> {
+        let staged = self
+            .store
+            .stage_stream(namespace_id, key_scope, key_gen, reader)?;
+        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
+        let blob_ref = self.store.commit_staged(staged)?;
+        if pinned {
+            let _pins_io = self.pins_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reason) = &self.pin_recovery_error {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_write(blob_ref, true);
+                return Err(OffWalBlobError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    reason.clone(),
+                )));
+            }
+            let (already_pinned, snapshot) = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let already = guard.entries.get(&blob_ref).is_some_and(|meta| meta.pinned);
+                let snap = if already {
+                    Vec::new()
+                } else {
+                    guard.pinned_snapshot(Some(blob_ref), None)
+                };
+                (already, snap)
+            };
+            if !already_pinned {
+                write_pinned_blobs(self.root.as_ref(), &snapshot)?;
+            }
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_write(blob_ref, true);
+        } else {
+            let effective_pinned = self.pin_recovery_error.is_some();
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_write(blob_ref, effective_pinned);
+        }
+        Ok(blob_ref)
     }
 
     /// Persists an evictable cached blob under `(namespace_id, key_scope, key_gen)`.
@@ -337,15 +664,8 @@ impl EvictableBlobCache {
         key_gen: u32,
         bytes: &[u8],
     ) -> Result<BlobRef, OffWalBlobError> {
-        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
-        let blob_ref = self
-            .store
-            .put_bytes(namespace_id, key_scope, key_gen, bytes)?;
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_write(blob_ref, false);
-        Ok(blob_ref)
+        let mut cursor = io::Cursor::new(bytes);
+        self.put_stream_with_pin(namespace_id, key_scope, key_gen, &mut cursor, false)
     }
 
     /// Persists a pinned (non-evictable critical) blob under
@@ -357,15 +677,8 @@ impl EvictableBlobCache {
         key_gen: u32,
         bytes: &[u8],
     ) -> Result<BlobRef, OffWalBlobError> {
-        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
-        let blob_ref = self
-            .store
-            .put_bytes(namespace_id, key_scope, key_gen, bytes)?;
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_write(blob_ref, true);
-        Ok(blob_ref)
+        let mut cursor = io::Cursor::new(bytes);
+        self.put_stream_with_pin(namespace_id, key_scope, key_gen, &mut cursor, true)
     }
 
     /// Registers an already-committed on-disk [`BlobRef`] (for instance after
@@ -380,25 +693,99 @@ impl EvictableBlobCache {
         if !self.store.contains(&blob_ref)? {
             return Ok(false);
         }
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_write(blob_ref, pinned);
+        if pinned {
+            let _pins_io = self.pins_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reason) = &self.pin_recovery_error {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_write(blob_ref, true);
+                return Err(OffWalBlobError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    reason.clone(),
+                )));
+            }
+            let (already_pinned, snapshot) = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let already = guard.entries.get(&blob_ref).is_some_and(|meta| meta.pinned);
+                let snap = if already {
+                    Vec::new()
+                } else {
+                    guard.pinned_snapshot(Some(blob_ref), None)
+                };
+                (already, snap)
+            };
+            if !already_pinned {
+                write_pinned_blobs(self.root.as_ref(), &snapshot)?;
+            }
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_write(blob_ref, true);
+        } else {
+            let effective_pinned = self.pin_recovery_error.is_some();
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_write(blob_ref, effective_pinned);
+        }
         Ok(true)
     }
 
-    /// Pins an existing cached blob so watermark eviction will not remove it.
-    /// Returns `false` if `blob_ref` is not tracked in this cache.
+    /// Pins an existing cached blob so watermark eviction will not remove it,
+    /// persisting the updated pin set to `pinned_blobs.bin`. Returns `false`
+    /// if `blob_ref` is not tracked in this cache or persistence fails.
     pub fn pin(&self, blob_ref: &BlobRef) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pin(blob_ref)
+        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
+        let _pins_io = self.pins_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (old_seq, snapshot) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&meta) = guard.entries.get(blob_ref) else {
+                return false;
+            };
+            if meta.pinned {
+                return true;
+            }
+            if self.pin_recovery_error.is_some() {
+                return false;
+            }
+            let old_seq = meta.lru_seq;
+            guard.pin(blob_ref);
+            let snapshot = guard.pinned_snapshot(None, None);
+            (old_seq, snapshot)
+        };
+        if write_pinned_blobs(self.root.as_ref(), &snapshot).is_err() {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_unpin(blob_ref, old_seq);
+            return false;
+        }
+        true
     }
 
-    /// Unpins a tracked blob, making it eligible for LRU watermark eviction.
-    /// Returns `false` if `blob_ref` is not tracked in this cache.
+    /// Unpins a tracked blob, persisting the updated pin set before making it
+    /// eligible for LRU watermark eviction. Returns `false` if `blob_ref` is not
+    /// tracked, pin recovery failed closed, or persistence fails.
     pub fn unpin(&self, blob_ref: &BlobRef) -> bool {
+        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
+        let _pins_io = self.pins_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pin_recovery_error.is_some() {
+            return false;
+        }
+        let snapshot = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&meta) = guard.entries.get(blob_ref) else {
+                return false;
+            };
+            if !meta.pinned {
+                return true;
+            }
+            guard.pinned_snapshot(None, Some(*blob_ref))
+        };
+        if write_pinned_blobs(self.root.as_ref(), &snapshot).is_err() {
+            return false;
+        }
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -420,10 +807,10 @@ impl EvictableBlobCache {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stats()
     }
 
-    /// Read-only access to the underlying [`ContentAddressedBlobStore`].
+    /// Read-only access to the underlying off-WAL blob store.
     #[inline]
-    pub fn store(&self) -> &ContentAddressedBlobStore {
-        &self.store
+    pub fn store(&self) -> OffWalBlobReader<'_> {
+        OffWalBlobReader::new(&self.store)
     }
 
     fn note_write_shed(&self) {
@@ -442,15 +829,7 @@ impl OffWalBlobSink for EvictableBlobCache {
         key_gen: u32,
         reader: &mut dyn io::Read,
     ) -> Result<BlobRef, OffWalBlobError> {
-        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
-        let blob_ref = self
-            .store
-            .put_stream(namespace_id, key_scope, key_gen, reader)?;
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_write(blob_ref, false);
-        Ok(blob_ref)
+        self.put_stream_with_pin(namespace_id, key_scope, key_gen, reader, false)
     }
 }
 
@@ -464,6 +843,19 @@ impl OffWalBlobSource for EvictableBlobCache {
         Ok(payload)
     }
 
+    fn read_verified_into(
+        &self,
+        blob_ref: &BlobRef,
+        writer: &mut dyn io::Write,
+    ) -> Result<u64, OffWalBlobError> {
+        let n = self.store.read_verified_into(blob_ref, writer)?;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(blob_ref);
+        Ok(n)
+    }
+
     fn contains(&self, blob_ref: &BlobRef) -> Result<bool, OffWalBlobError> {
         self.store.contains(blob_ref)
     }
@@ -471,6 +863,9 @@ impl OffWalBlobSource for EvictableBlobCache {
 
 impl BlobCacheEvictor for EvictableBlobCache {
     fn evict_to_reclaim(&self, target_reclaim_bytes: u64) -> io::Result<BlobEvictionReport> {
+        if let Some(reason) = &self.pin_recovery_error {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, reason.clone()));
+        }
         if target_reclaim_bytes == 0 {
             return Ok(BlobEvictionReport {
                 evicted_blobs: 0,
@@ -818,6 +1213,15 @@ impl WatermarkedBlobStore {
         self.cache.get_verified(blob_ref)
     }
 
+    /// Streaming verified read delegating to the underlying [`EvictableBlobCache`].
+    pub fn read_verified_into(
+        &self,
+        blob_ref: &BlobRef,
+        writer: &mut dyn io::Write,
+    ) -> Result<u64, OffWalBlobError> {
+        self.cache.read_verified_into(blob_ref, writer)
+    }
+
     /// Returns `true` if `blob_ref` is present on disk.
     pub fn contains(&self, blob_ref: &BlobRef) -> Result<bool, OffWalBlobError> {
         self.cache.contains(blob_ref)
@@ -860,6 +1264,10 @@ mod tests {
     impl Dir for HookedDir {
         fn list(&self) -> io::Result<Vec<String>> {
             self.inner.list()
+        }
+
+        fn list_subdirs(&self) -> io::Result<Vec<String>> {
+            self.inner.list_subdirs()
         }
 
         fn exists(&self, name: &str) -> io::Result<bool> {
@@ -1098,5 +1506,165 @@ mod tests {
         assert_eq!(cache.get_verified(&pinned_ref).unwrap(), payload);
         assert_eq!(cache.stats().pinned_blobs, 1);
         assert_eq!(cache.stats().evictable_blobs, 0);
+    }
+
+    #[test]
+    fn stalled_put_stream_does_not_block_eviction_or_concurrent_puts() {
+        struct GatedReader {
+            data: Vec<u8>,
+            sent: usize,
+            started: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl io::Read for GatedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.sent == 0 {
+                    let (lock, cvar) = &*self.started;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+
+                    let (rlock, rcvar) = &*self.release;
+                    let mut go = rlock.lock().unwrap();
+                    while !*go {
+                        go = rcvar.wait(go).unwrap();
+                    }
+                }
+                let rem = &self.data[self.sent..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.sent += n;
+                Ok(n)
+            }
+        }
+
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(4880, clock);
+        let cache = Arc::new(EvictableBlobCache::open(disk.dir("blobs")));
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(2);
+
+        let old_cached = cache.put_cached(ns, ks, 1, &[0x10; 2048]).unwrap();
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let put_cache = Arc::clone(&cache);
+        let r_started = Arc::clone(&started);
+        let r_release = Arc::clone(&release);
+        let stalled_thread = std::thread::spawn(move || {
+            let mut reader = GatedReader {
+                data: vec![0x99; 4096],
+                sent: 0,
+                started: r_started,
+                release: r_release,
+            };
+            put_cache.put_stream(ns, ks, 1, &mut reader).unwrap()
+        });
+
+        let (lock, cvar) = &*started;
+        let mut is_started = lock.lock().unwrap();
+        while !*is_started {
+            is_started = cvar.wait(is_started).unwrap();
+        }
+        drop(is_started);
+
+        // Eviction and concurrent puts must complete while put_stream is stalled reading.
+        let report = cache.evict_to_reclaim(u64::MAX).unwrap();
+        assert_eq!(report.evicted_blobs, 1);
+        assert!(!cache.contains(&old_cached).unwrap());
+
+        let concurrent = cache.put_cached(ns, ks, 1, &[0x55; 1024]).unwrap();
+        assert!(cache.contains(&concurrent).unwrap());
+
+        // Release the stalled reader and confirm it commits cleanly.
+        {
+            let (rlock, rcvar) = &*release;
+            *rlock.lock().unwrap() = true;
+            rcvar.notify_all();
+        }
+        let stalled_ref = stalled_thread.join().unwrap();
+        assert!(cache.store().contains(&stalled_ref).unwrap());
+    }
+
+    #[test]
+    fn restarted_cache_rebuilds_lru_and_preserves_pins_and_unpins() {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(4881, clock);
+        let ns = NamespaceId::new(7);
+        let ks = KeyScopeId::new(8);
+
+        let (pinned_keep, unpinned_after, cached_ref) = {
+            let cache = EvictableBlobCache::open(disk.dir("blobs"));
+            let p1 = cache.put_pinned(ns, ks, 1, b"pinned-keep").unwrap();
+            let p2 = cache
+                .put_pinned(ns, ks, 1, b"pinned-then-unpinned")
+                .unwrap();
+            let c1 = cache.put_cached(ns, ks, 1, b"cached-only").unwrap();
+            assert!(cache.unpin(&p2));
+            (p1, p2, c1)
+        };
+
+        let reopened = EvictableBlobCache::open(disk.dir("blobs"));
+        assert_eq!(reopened.stats().critical_writes_total, 0);
+        assert_eq!(reopened.stats().non_critical_writes_total, 0);
+        assert!(reopened.is_pinned(&pinned_keep));
+        assert!(!reopened.is_pinned(&unpinned_after));
+        assert!(!reopened.is_pinned(&cached_ref));
+        assert_eq!(reopened.stats().pinned_blobs, 1);
+        assert_eq!(reopened.stats().evictable_blobs, 2);
+
+        let rep = reopened.evict_to_reclaim(u64::MAX).unwrap();
+        assert_eq!(rep.evicted_blobs, 2);
+        assert!(reopened.contains(&pinned_keep).unwrap());
+        assert!(!reopened.contains(&unpinned_after).unwrap());
+        assert!(!reopened.contains(&cached_ref).unwrap());
+    }
+
+    #[test]
+    fn corrupt_or_later_version_pinned_blobs_file_fails_closed() {
+        let ns = NamespaceId::new(9);
+        let ks = KeyScopeId::new(10);
+
+        for mode in ["corrupt-crc", "version-2"] {
+            let clock = SimClock::new(0);
+            let disk = SimDisk::new(4882, clock);
+            let root = disk.dir("blobs");
+            let c1 = {
+                let cache = EvictableBlobCache::open(Arc::clone(&root));
+                let _p = cache.put_pinned(ns, ks, 1, b"pin-a").unwrap();
+                cache.put_cached(ns, ks, 1, b"cache-b").unwrap()
+            };
+
+            let mut bytes = encode_pinned_blobs(&[]);
+            if mode == "corrupt-crc" {
+                bytes[0] ^= 0xff;
+            } else {
+                bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+                let body_end = bytes.len() - PINNED_TRAILER_LEN;
+                let crc = crc32c(&bytes[..body_end]);
+                bytes[body_end..].copy_from_slice(&crc.to_le_bytes());
+            }
+            let _ = root.remove(PINNED_FILE);
+            let mut f = root.create(PINNED_FILE).unwrap();
+            f.write_at(0, &bytes).unwrap();
+            f.sync().unwrap();
+            drop(f);
+            root.sync().unwrap();
+
+            let reopened = EvictableBlobCache::open(Arc::clone(&root));
+            assert_eq!(reopened.evictable_bytes(), 0, "mode={mode}");
+            assert!(reopened.is_pinned(&c1), "mode={mode}");
+            let err = reopened.evict_to_reclaim(1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "mode={mode}");
+            if mode == "version-2" {
+                assert!(
+                    err.to_string().contains(
+                        "pinned_blobs.bin has format version 2; this code reads version 1"
+                    ),
+                    "err={err}"
+                );
+            }
+            assert!(reopened.contains(&c1).unwrap());
+        }
     }
 }

@@ -13,9 +13,9 @@ use bytes::Bytes;
 use zr_base::Rng;
 use zr_cluster::{Boot, DiskDone, DiskOp, Found, FoundIncarnation, OpenReader};
 use zr_core::{LogError, Nanos};
-use zr_io::{Dir, SimDisk};
+use zr_io::SimDisk;
 pub(crate) use zr_store::batches::Held;
-use zr_store::batches::{self, BatchReader, BatchStore};
+use zr_store::batches::{self, BatchStore};
 pub use zr_store::batches::{BATCH_AT, BootStats, StoreStats, batch_file, batch_of};
 use zr_store::segments::{
     self, Part, PartKind, SegmentConfig, SegmentCounters, SegmentStore, Shape, parts, segment_file,
@@ -223,7 +223,6 @@ impl LogStore {
 enum Inner {
     Batches {
         store: Box<BatchStore>,
-        log: Arc<dyn Dir>,
         pending: Option<batches::Pending>,
     },
     Segments {
@@ -408,12 +407,11 @@ impl ReplicaStore {
         let snap = disk.dir(CLUSTER_SNAP_DIR);
         let (inner, boot, stats) = match store {
             LogStore::Batches => {
-                let (mut store, boot, stats) = BatchStore::boot(log.clone(), meta)?;
+                let (mut store, boot, stats) = BatchStore::boot(log, meta)?;
                 store.keep_snapshots(snap)?;
                 store.track_held();
                 let inner = Inner::Batches {
                     store: Box::new(store),
-                    log,
                     pending: None,
                 };
                 (inner, boot, stats)
@@ -562,7 +560,7 @@ impl ReplicaStore {
     /// opened from the store that runs, and not used once it is gone.
     pub fn opener(&self) -> OpenReader {
         match &self.inner {
-            Inner::Batches { log, .. } => BatchReader::opener(log.clone()),
+            Inner::Batches { store, .. } => store.opener(),
             Inner::Segments { store, .. } => store.opener(),
         }
     }

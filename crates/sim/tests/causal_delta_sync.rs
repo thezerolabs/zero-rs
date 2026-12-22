@@ -1103,6 +1103,8 @@ fn wire_version_n_minus_2_n_minus_1_n_matrix_and_refusal_below_min_supported() {
         high_water_cursors: Vec::new(),
         records: Vec::new(),
         has_more: false,
+        coalesced: false,
+        coalesced_records: Vec::new(),
     };
     let v1_bytes = batch.to_bytes(DELTA_WIRE_VER_MIN).unwrap();
     let v2_bytes = batch.to_bytes(DELTA_WIRE_VER_PREV).unwrap();
@@ -1389,6 +1391,8 @@ fn small_bounded_dedup_capacity_still_suppresses_ancient_duplicate_batches() {
         high_water_cursors: Vec::new(),
         records: vec![evicted_rec],
         has_more: false,
+        coalesced: false,
+        coalesced_records: Vec::new(),
     };
     let sup_before = hub.stats().duplicates_suppressed;
     let outs_11 = hub.on_message(
@@ -1421,6 +1425,8 @@ fn small_bounded_dedup_capacity_still_suppresses_ancient_duplicate_batches() {
         high_water_cursors: Vec::new(),
         records: vec![retry_rec],
         has_more: false,
+        coalesced: false,
+        coalesced_records: Vec::new(),
     };
     let sup_before_idem = hub.stats().duplicates_suppressed;
     let outs_12 = hub.on_message(

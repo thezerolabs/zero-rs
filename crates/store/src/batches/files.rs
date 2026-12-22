@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use zr_cluster::{DiskDone, Found, FoundIncarnation, parse_incarnation_batch_body};
@@ -25,8 +25,8 @@ use crate::util::{no_room, remove_if_present};
 
 use super::mark::{DoubtMark, MarkPolicy, read_mark};
 use super::{
-    BATCH_AT, BootStats, Held, SECTOR, SPARE, SPARE_MARK, StoreStats, batch_file, batch_of,
-    part_file, part_of, read_all,
+    BATCH_AT, BootStats, Held, ReadFile, SECTOR, SPARE, SPARE_MARK, StoreStats, batch_file,
+    batch_of, part_file, part_of, read_bounded,
 };
 
 /// The bytes of zeros the spare is made with at each write.
@@ -100,6 +100,24 @@ pub(crate) fn classify_frame(first: u64, bytes: &[u8]) -> (Option<BatchHeader>, 
             (header, false, mark)
         }
     }
+}
+
+/// Reads only the persist record sector (`0..SECTOR`) of `file` without
+/// touching bytes past byte 512.
+pub(crate) fn probe_persist_record(
+    file: &dyn File,
+    first: u64,
+) -> (Option<BatchHeader>, BatchMark) {
+    let mut sector = [0u8; SECTOR];
+    if matches!(crate::util::read_full(file, 0, &mut sector), Ok(true)) {
+        if sector == SPARE_MARK {
+            return (None, BatchMark::Plain);
+        }
+        if let Record::Whole(h, rm) = record_of(&sector, first) {
+            return (Some(h), rm);
+        }
+    }
+    (None, BatchMark::Plain)
 }
 
 /// Probes the persist record sector (`0..SECTOR`) and frame header
@@ -212,9 +230,10 @@ fn copy_into_spare(
     header: Option<&BatchHeader>,
     mark: BatchMark,
     bytes: &[u8],
+    max_file_bytes: u64,
 ) -> io::Result<(u64, u64)> {
     let had = match log.open(SPARE) {
-        Ok(f) => f.len().unwrap_or(0),
+        Ok(f) => f.len().unwrap_or(0).min(max_file_bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
@@ -226,16 +245,17 @@ fn copy_into_spare(
             drop(spare);
             let _ = remove_if_present(log, SPARE);
             if had > 0 {
-                let _ = make_spare(log, had);
+                let _ = make_spare(log, had, max_file_bytes);
             }
             Err(e)
         }
     }
 }
 
-/// Makes the spare anew: `len` bytes of zeros, synced, or as many of them
-/// as the disk has room for.
-fn make_spare(log: &dyn Dir, len: u64) -> io::Result<()> {
+/// Makes the spare anew: `len` bytes of zeros (clamped to `max_file_bytes`),
+/// synced, or as many of them as the disk has room for.
+fn make_spare(log: &dyn Dir, len: u64, max_file_bytes: u64) -> io::Result<()> {
+    let len = len.min(max_file_bytes);
     let mut spare = log.create(SPARE)?;
     let zeros = vec![0u8; len.min(SPARE_CHUNK as u64) as usize];
     let mut at = 0;
@@ -299,18 +319,25 @@ pub(crate) enum FileJob {
     /// then all removed, and the directory synced once.
     Truncate {
         after: u64,
-        names: Vec<String>,
+        firsts: Vec<u64>,
         emptied: usize,
     },
     /// A removal: the files of the batches that start in its range, lowest
     /// first, each emptied and synced in a phase of its own, then all
     /// removed, and the directory synced once.
-    Remove { names: Vec<String>, emptied: usize },
+    Remove { firsts: Vec<u64>, emptied: usize },
     /// A read of the batch whose file is named by `first`.
     Read { first: u64 },
     /// The files of released batches: removed in one phase, and the
     /// directory synced in the next.
-    Release { names: Vec<String> },
+    Release { firsts: Vec<u64> },
+}
+
+/// In-memory metadata for one `.frame` file tracked in [`BatchFiles::index`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BatchEntry {
+    pub(crate) last: Option<u64>,
+    pub(crate) len: u64,
 }
 
 /// The files of batches in one directory.
@@ -318,6 +345,10 @@ pub(crate) struct BatchFiles {
     dir: Arc<dyn Dir>,
     policy: MarkPolicy,
     mark: DoubtMark,
+    /// Maximum `.frame` file size (persist record sector plus batch frame).
+    max_file_bytes: u64,
+    /// Shared index of every `.frame` file currently present in `dir`.
+    index: Arc<RwLock<BTreeMap<u64, BatchEntry>>>,
     /// Highest batch first seen at boot or renamed since; lowered only by a
     /// completed `Truncate`.
     highest: Option<u64>,
@@ -325,13 +356,27 @@ pub(crate) struct BatchFiles {
 
 impl BatchFiles {
     /// The files of batches in `dir`, marking renames according to `policy`.
-    pub(crate) fn new(dir: Arc<dyn Dir>, policy: MarkPolicy) -> BatchFiles {
+    pub(crate) fn new(dir: Arc<dyn Dir>, policy: MarkPolicy, max_file_bytes: u64) -> BatchFiles {
         BatchFiles {
             dir,
             policy,
             mark: DoubtMark::default(),
+            max_file_bytes,
+            index: Arc::new(RwLock::new(BTreeMap::new())),
             highest: None,
         }
+    }
+
+    pub(crate) fn dir(&self) -> Arc<dyn Dir> {
+        Arc::clone(&self.dir)
+    }
+
+    pub(crate) fn index(&self) -> Arc<RwLock<BTreeMap<u64, BatchEntry>>> {
+        Arc::clone(&self.index)
+    }
+
+    pub(crate) fn max_file_bytes(&self) -> u64 {
+        self.max_file_bytes
     }
 
     fn should_mark(&self, wrote: Wrote, first: u64) -> bool {
@@ -404,6 +449,7 @@ impl BatchFiles {
             stats.marks_unread += 1;
         }
         let mut entries = Vec::with_capacity(non_empty.len());
+        let mut entry_lens = Vec::with_capacity(non_empty.len());
         let mut marks = Vec::with_capacity(non_empty.len());
         let mut inc_bodies: BTreeMap<u64, Option<IncarnationBody>> = BTreeMap::new();
         let mut present = BTreeSet::new();
@@ -411,21 +457,36 @@ impl BatchFiles {
         let mut last_bytes: Option<Option<Vec<u8>>> = None;
         let total = non_empty.len();
         for (i, (first, name)) in non_empty.into_iter().enumerate() {
-            let read = log.open(&name).and_then(|file| read_all(&*file));
-            let (bytes_opt, header, intact, mark) = match read {
-                Ok(bytes) if bytes.is_empty() => {
-                    log.remove(&name)?;
-                    stats.empty += 1;
-                    continue;
-                }
-                Ok(bytes) => {
-                    longest = longest.max(bytes.len() as u64);
-                    let (header, intact, mark) = classify_frame(first, &bytes);
-                    (Some(bytes), header, intact, mark)
-                }
+            let (bytes_opt, file_len, header, intact, mark) = match log.open(&name) {
+                Ok(file) => match read_bounded(&*file, self.max_file_bytes) {
+                    Ok(ReadFile::Bytes(bytes)) if bytes.is_empty() => {
+                        drop(file);
+                        log.remove(&name)?;
+                        stats.empty += 1;
+                        continue;
+                    }
+                    Ok(ReadFile::Bytes(bytes)) => {
+                        let len = bytes.len() as u64;
+                        let (header, intact, mark) = classify_frame(first, &bytes);
+                        if intact {
+                            longest = longest.max(len).min(self.max_file_bytes);
+                        }
+                        (Some(bytes), len, header, intact, mark)
+                    }
+                    Ok(ReadFile::TooLong(len)) => {
+                        let (header, mark) = probe_persist_record(&*file, first);
+                        (None, len, header, false, mark)
+                    }
+                    Err(_) => {
+                        let len = file.len().unwrap_or(0);
+                        drop(file);
+                        let (header, mark) = probe_unreadable_frame(log, first, &name);
+                        (None, len, header, false, mark)
+                    }
+                },
                 Err(_) => {
                     let (header, mark) = probe_unreadable_frame(log, first, &name);
-                    (None, header, false, mark)
+                    (None, 0, header, false, mark)
                 }
             };
             if mark.is_incarnation() {
@@ -447,6 +508,7 @@ impl BatchFiles {
                 intact,
                 marked: mark.is_group(),
             });
+            entry_lens.push(file_len);
             marks.push(mark);
             if i + 1 == total {
                 last_bytes = Some(bytes_opt);
@@ -463,30 +525,65 @@ impl BatchFiles {
         // fresh parts so a failed directory sync cannot swap another batch
         // into place through the spare.
         let last_first = entries.last().map(|e| e.first);
-        for (entry, entry_mark) in entries.iter_mut().zip(marks.iter_mut()) {
+        for ((entry, entry_mark), entry_len) in entries
+            .iter_mut()
+            .zip(marks.iter_mut())
+            .zip(entry_lens.iter_mut())
+        {
             if Some(entry.first) == last_first || !remaining.contains(&entry.first) {
                 continue;
             }
             let name = batch_file(entry.first);
-            let bytes_opt = match log.open(&name).and_then(|file| read_all(&*file)) {
-                Ok(bytes) => {
-                    let (header, intact, mark) = classify_frame(entry.first, &bytes);
-                    entry.header = header;
-                    entry.intact = intact;
-                    entry.marked = mark.is_group();
-                    *entry_mark = mark;
-                    if mark.is_incarnation() {
-                        let body = intact
-                            .then(|| bytes.get(BATCH_AT as usize..))
-                            .flatten()
-                            .and_then(|frame| parse_incarnation_batch_body(frame).ok())
-                            .map(|(_, _, body)| body);
-                        inc_bodies.insert(entry.first, body);
-                    } else {
-                        inc_bodies.remove(&entry.first);
+            let bytes_opt = match log.open(&name) {
+                Ok(file) => match read_bounded(&*file, self.max_file_bytes) {
+                    Ok(ReadFile::Bytes(bytes)) => {
+                        let (header, intact, mark) = classify_frame(entry.first, &bytes);
+                        entry.header = header;
+                        entry.intact = intact;
+                        entry.marked = mark.is_group();
+                        *entry_mark = mark;
+                        *entry_len = bytes.len() as u64;
+                        if mark.is_incarnation() {
+                            let body = intact
+                                .then(|| bytes.get(BATCH_AT as usize..))
+                                .flatten()
+                                .and_then(|frame| parse_incarnation_batch_body(frame).ok())
+                                .map(|(_, _, body)| body);
+                            inc_bodies.insert(entry.first, body);
+                        } else {
+                            inc_bodies.remove(&entry.first);
+                        }
+                        Some(bytes)
                     }
-                    Some(bytes)
-                }
+                    Ok(ReadFile::TooLong(len)) => {
+                        let (header, mark) = probe_persist_record(&*file, entry.first);
+                        entry.header = header;
+                        entry.intact = false;
+                        entry.marked = mark.is_group();
+                        *entry_mark = mark;
+                        *entry_len = len;
+                        if mark.is_incarnation() {
+                            inc_bodies.insert(entry.first, None);
+                        } else {
+                            inc_bodies.remove(&entry.first);
+                        }
+                        None
+                    }
+                    Err(_) => {
+                        drop(file);
+                        let (header, mark) = probe_unreadable_frame(log, entry.first, &name);
+                        entry.header = header;
+                        entry.intact = false;
+                        entry.marked = mark.is_group();
+                        *entry_mark = mark;
+                        if mark.is_incarnation() {
+                            inc_bodies.insert(entry.first, None);
+                        } else {
+                            inc_bodies.remove(&entry.first);
+                        }
+                        None
+                    }
+                },
                 Err(_) => {
                     let (header, mark) = probe_unreadable_frame(log, entry.first, &name);
                     entry.header = header;
@@ -511,7 +608,10 @@ impl BatchFiles {
             ) {
                 Ok(copied_len) => {
                     log.rename(&part_file(entry.first), &name)?;
-                    longest = longest.max(copied_len);
+                    if entry.intact {
+                        longest = longest.max(copied_len).min(self.max_file_bytes);
+                    }
+                    *entry_len = copied_len;
                     remaining.remove(&entry.first);
                     stats.in_doubt += 1;
                 }
@@ -523,13 +623,35 @@ impl BatchFiles {
             }
         }
         let mut copied_unmarked_tail: Option<u64> = None;
-        if let (Some(last), Some(last_mark)) = (entries.last_mut(), marks.last_mut()) {
+        if let (Some(last), Some(last_mark), Some(last_len)) =
+            (entries.last_mut(), marks.last_mut(), entry_lens.last_mut())
+        {
             let name = batch_file(last.first);
             let last_marked = remaining.contains(&last.first);
             let bytes_opt = match last_bytes {
                 Some(cached) => cached,
-                None => match log.open(&name).and_then(|file| read_all(&*file)) {
-                    Ok(bytes) => Some(bytes),
+                None => match log.open(&name) {
+                    Ok(file) => match read_bounded(&*file, self.max_file_bytes) {
+                        Ok(ReadFile::Bytes(bytes)) => Some(bytes),
+                        Ok(ReadFile::TooLong(len)) => {
+                            let (header, mark) = probe_persist_record(&*file, last.first);
+                            last.header = header;
+                            last.intact = false;
+                            last.marked = mark.is_group();
+                            *last_mark = mark;
+                            *last_len = len;
+                            None
+                        }
+                        Err(_) => {
+                            drop(file);
+                            let (header, mark) = probe_unreadable_frame(log, last.first, &name);
+                            last.header = header;
+                            last.intact = false;
+                            last.marked = mark.is_group();
+                            *last_mark = mark;
+                            None
+                        }
+                    },
                     Err(_) => {
                         let (header, mark) = probe_unreadable_frame(log, last.first, &name);
                         last.header = header;
@@ -541,17 +663,26 @@ impl BatchFiles {
                 },
             };
             let copy_bytes = bytes_opt.as_deref().unwrap_or(&[]);
-            match copy_into_spare(log, last.header.as_ref(), *last_mark, copy_bytes) {
+            match copy_into_spare(
+                log,
+                last.header.as_ref(),
+                *last_mark,
+                copy_bytes,
+                self.max_file_bytes,
+            ) {
                 Ok((had, copied_len)) => {
                     log.rename(SPARE, &name)?;
-                    longest = longest.max(copied_len);
+                    if last.intact {
+                        longest = longest.max(copied_len).min(self.max_file_bytes);
+                    }
+                    *last_len = copied_len;
                     if last_marked {
                         remaining.remove(&last.first);
                         stats.in_doubt += 1;
                     } else {
                         copied_unmarked_tail = Some(last.first);
                     }
-                    make_spare(log, had.max(longest))?;
+                    make_spare(log, had.max(longest), self.max_file_bytes)?;
                 }
                 Err(e) if no_room(&e) => {
                     stats.uncopied += 1;
@@ -561,6 +692,8 @@ impl BatchFiles {
                 }
                 Err(e) => return Err(e),
             }
+        } else if log.exists(SPARE)? {
+            remove_if_present(log, SPARE)?;
         }
         // Where the batch after the last one reported starts, if that is
         // known: after the base, in a log that holds no batch.
@@ -587,6 +720,19 @@ impl BatchFiles {
         }
         self.mark = DoubtMark::finish_boot(log, mark_read, remaining)?;
         self.highest = entries.last().map(|e| e.first);
+        {
+            let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+            idx.clear();
+            for (found, len) in entries.iter().zip(entry_lens) {
+                idx.insert(
+                    found.first,
+                    BatchEntry {
+                        last: found.header.map(|h| h.last().0),
+                        len,
+                    },
+                );
+            }
+        }
         let mut held = Vec::new();
         let mut incarnations = Vec::new();
         for (found, &mark) in entries.iter().zip(&marks) {
@@ -614,22 +760,22 @@ impl BatchFiles {
         Ok((entries, held, incarnations))
     }
 
-    /// Scans the directory read-only for every incarnation-marked `.frame`
+    /// Scans the indexed batch files for every incarnation-marked `.frame`
     /// starting above `base` and parses each intact incarnation entry body.
     pub(crate) fn scan_incarnations(&self, base: u64) -> io::Result<Vec<FoundIncarnation>> {
-        let mut names: Vec<(u64, String)> = self
-            .dir
-            .list()?
-            .into_iter()
-            .filter_map(|name| {
-                batch_of(&name)
-                    .filter(|&first| first > base)
-                    .map(|f| (f, name))
-            })
-            .collect();
-        names.sort_unstable();
+        let firsts: Vec<u64> = if base == u64::MAX {
+            Vec::new()
+        } else {
+            self.index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .range(base + 1..)
+                .map(|(&first, _)| first)
+                .collect()
+        };
         let mut out = Vec::new();
-        for (first, name) in names {
+        for first in firsts {
+            let name = batch_file(first);
             let file = match self.dir.open(&name) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -641,8 +787,15 @@ impl BatchFiles {
                     continue;
                 }
             };
-            let bytes = match read_all(&*file) {
-                Ok(bytes) => bytes,
+            let bytes = match read_bounded(&*file, self.max_file_bytes) {
+                Ok(ReadFile::Bytes(bytes)) => bytes,
+                Ok(ReadFile::TooLong(_)) => {
+                    let (_, mark) = probe_persist_record(&*file, first);
+                    if mark.is_incarnation() {
+                        out.push(FoundIncarnation { first, body: None });
+                    }
+                    continue;
+                }
                 Err(_) => {
                     drop(file);
                     let (_, mark) = probe_unreadable_frame(&*self.dir, first, &name);
@@ -744,22 +897,25 @@ impl BatchFiles {
     /// Starts a cut of the batches after `after`.
     pub(crate) fn truncate(&self, after: u64, held: &mut Vec<Held>) -> io::Result<FileJob> {
         held.push(Held::Above { after });
-        let mut left: Vec<(u64, String)> = self
-            .dir
-            .list()?
-            .into_iter()
-            .filter_map(|name| batch_of(&name).map(|first| (first, name)))
-            .filter(|(first, _)| *first > after)
-            .collect();
         // Emptied from the highest down, so that whatever a crash
         // keeps, the batches left have no gap; and only then
         // removed, so that a crash or a failed sync of the
         // directory that undoes a removal brings back an empty
         // file, which a start removes.
-        left.sort_unstable_by(|a, b| b.cmp(a));
+        let mut firsts: Vec<u64> = if after == u64::MAX {
+            Vec::new()
+        } else {
+            self.index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .range(after + 1..)
+                .map(|(&first, _)| first)
+                .collect()
+        };
+        firsts.sort_unstable_by(|a, b| b.cmp(a));
         Ok(FileJob::Truncate {
             after,
-            names: left.into_iter().map(|(_, name)| name).collect(),
+            firsts,
             emptied: 0,
         })
     }
@@ -773,38 +929,34 @@ impl BatchFiles {
         held: &mut Vec<Held>,
     ) -> io::Result<FileJob> {
         held.push(Held::Between { first, last });
-        let mut names: Vec<(u64, String)> = self
-            .dir
-            .list()?
-            .into_iter()
-            .filter_map(|name| batch_of(&name).map(|at| (at, name)))
-            .filter(|(at, _)| (first..=last).contains(at))
-            .collect();
         // Emptied from the lowest up, then removed: a file that a crash or
         // a failed sync of the directory leaves is empty, and a start takes
         // out every empty file wherever it lies.
-        names.sort_unstable();
-        Ok(FileJob::Remove {
-            names: names.into_iter().map(|(_, name)| name).collect(),
-            emptied: 0,
-        })
+        let firsts: Vec<u64> = if first > last {
+            Vec::new()
+        } else {
+            self.index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .range(first..=last)
+                .map(|(&at, _)| at)
+                .collect()
+        };
+        Ok(FileJob::Remove { firsts, emptied: 0 })
     }
 
     /// Starts the removal of the files of the batches that start at or
     /// before `upto`.
     pub(crate) fn release(&self, upto: u64, held: &mut Vec<Held>) -> io::Result<FileJob> {
         held.push(Held::Below { upto });
-        let mut names: Vec<(u64, String)> = self
-            .dir
-            .list()?
-            .into_iter()
-            .filter_map(|name| batch_of(&name).map(|first| (first, name)))
-            .filter(|(first, _)| *first <= upto)
+        let firsts: Vec<u64> = self
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(..=upto)
+            .map(|(&first, _)| first)
             .collect();
-        names.sort_unstable();
-        Ok(FileJob::Release {
-            names: names.into_iter().map(|(_, name)| name).collect(),
-        })
+        Ok(FileJob::Release { firsts })
     }
 
     /// Whether the batch in `frame` takes exactly the place of the batch
@@ -822,18 +974,15 @@ impl BatchFiles {
                 "a batch that does not start where it is to be written",
             ));
         }
-        let mut found = false;
-        let mut next = None;
-        for at in self.dir.list()?.iter().filter_map(|name| batch_of(name)) {
-            if at == first {
-                found = true;
-            } else if at > first && next.is_none_or(|n| at < n) {
-                next = Some(at);
-            }
-        }
-        if !found {
+        let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+        if !idx.contains_key(&first) {
             return Err(refuse("a batch to write over one the store does not hold"));
         }
+        let next = if first == u64::MAX {
+            None
+        } else {
+            idx.range(first + 1..).next().map(|(&at, _)| at)
+        };
         Ok(next.is_none_or(|n| n == header.last().0 + 1))
     }
 
@@ -863,6 +1012,15 @@ impl BatchFiles {
                         self.mark.add(&*self.dir, *first)?;
                     }
                     self.dir.rename(&part_file(*first), &batch_file(*first))?;
+                    let last = decode_replica_batch_header_mark(frame)
+                        .ok()
+                        .filter(|(h, _)| h.first.0 == *first)
+                        .map(|(h, _)| h.last().0);
+                    let len = (SECTOR + frame.len()) as u64;
+                    self.index
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(*first, BatchEntry { last, len });
                     self.highest = Some(self.highest.map_or(*first, |hi| hi.max(*first)));
                     *stage = WriteStage::SyncDir;
                     Ok(None)
@@ -893,6 +1051,10 @@ impl BatchFiles {
                             if file.set_len(0).is_ok() {
                                 let _ = file.sync();
                             }
+                            self.index
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(*first, BatchEntry { last: None, len: 0 });
                             return Err(w2_err);
                         }
                         stats.retried += 1;
@@ -905,70 +1067,96 @@ impl BatchFiles {
             },
             FileJob::Truncate {
                 after,
-                names,
+                firsts,
                 emptied,
             } => {
-                if let Some(name) = names.get(*emptied) {
-                    let mut file = self.dir.open(name)?;
+                if let Some(&first) = firsts.get(*emptied) {
+                    let mut file = self.dir.open(&batch_file(first))?;
                     file.set_len(0)?;
                     file.sync()?;
+                    self.index
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(first, BatchEntry { last: None, len: 0 });
                     *emptied += 1;
                     return Ok(None);
                 }
-                if names.is_empty() {
+                if firsts.is_empty() {
                     self.highest = self.highest.map(|hi| hi.min(*after)).filter(|&hi| hi > 0);
                     return Ok(Some(DiskDone::Done));
                 }
-                for name in names.iter() {
-                    self.dir.remove(name)?;
+                for &first in firsts.iter() {
+                    self.dir.remove(&batch_file(first))?;
                 }
                 self.dir.sync()?;
+                {
+                    let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+                    for &first in firsts.iter() {
+                        idx.remove(&first);
+                    }
+                }
                 self.highest = self.highest.map(|hi| hi.min(*after)).filter(|&hi| hi > 0);
-                stats.removed += names.len() as u64;
+                stats.removed += firsts.len() as u64;
                 Ok(Some(DiskDone::Done))
             }
-            FileJob::Remove { names, emptied } => {
-                if let Some(name) = names.get(*emptied) {
-                    let mut file = self.dir.open(name)?;
+            FileJob::Remove { firsts, emptied } => {
+                if let Some(&first) = firsts.get(*emptied) {
+                    let mut file = self.dir.open(&batch_file(first))?;
                     file.set_len(0)?;
                     file.sync()?;
+                    self.index
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(first, BatchEntry { last: None, len: 0 });
                     *emptied += 1;
                     return Ok(None);
                 }
-                if names.is_empty() {
+                if firsts.is_empty() {
                     return Ok(Some(DiskDone::Done));
                 }
-                for name in names.iter() {
-                    self.dir.remove(name)?;
+                for &first in firsts.iter() {
+                    self.dir.remove(&batch_file(first))?;
                 }
                 self.dir.sync()?;
-                stats.removed += names.len() as u64;
+                {
+                    let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+                    for &first in firsts.iter() {
+                        idx.remove(&first);
+                    }
+                }
+                stats.removed += firsts.len() as u64;
                 Ok(Some(DiskDone::Done))
             }
             FileJob::Read { first } => {
                 stats.read += 1;
                 let bytes = match self.dir.open(&batch_file(*first)) {
-                    Ok(file) => match read_all(&*file) {
-                        Ok(bytes) => {
+                    Ok(file) => match read_bounded(&*file, self.max_file_bytes) {
+                        Ok(ReadFile::Bytes(bytes)) => {
                             let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
                             Some(Bytes::copy_from_slice(frame))
                         }
-                        Err(_) => Some(Bytes::new()),
+                        Ok(ReadFile::TooLong(_)) | Err(_) => Some(Bytes::new()),
                     },
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                     Err(_) => Some(Bytes::new()),
                 };
                 Ok(Some(DiskDone::Read(bytes)))
             }
-            FileJob::Release { names } => {
+            FileJob::Release { firsts } => {
                 if phase == 1 {
                     // Lowest first. Removals a crash undoes are leftovers
                     // the next start removes: the superblock says where
                     // the log starts.
-                    for name in names.iter() {
-                        match self.dir.remove(name) {
-                            Ok(()) => stats.released += 1,
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+                    for &first in firsts.iter() {
+                        match self.dir.remove(&batch_file(first)) {
+                            Ok(()) => {
+                                idx.remove(&first);
+                                stats.released += 1;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                idx.remove(&first);
+                            }
                             Err(e) => return Err(e),
                         }
                     }

@@ -266,6 +266,12 @@ impl DiskSnapshot {
         &self.version
     }
 
+    /// Builds a reusable [`crate::prefix_index::PrefixScan`] over this snapshot's
+    /// memtables and installed run files.
+    pub fn prefix_scan(&self) -> Result<crate::prefix_index::PrefixScan<'_>, StoreError> {
+        self.version.prefix_scan()
+    }
+
     fn kind(&self, table: TableId) -> Result<TableKind, ReadError> {
         let tables = self.version.tables();
         tables

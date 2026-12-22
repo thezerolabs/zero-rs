@@ -16,8 +16,9 @@
 //!   replicated cluster, a file per batch, and its superblock. See
 //!   [`batches`].
 //! * [`SegmentStore`](segments::SegmentStore) keeps the same log in
-//!   segments made ahead and written in place. The simulated cluster runs
-//!   on it; a runtime does not yet. See [`segments`].
+//!   segments made ahead and written in place. Both the simulated cluster and
+//!   the replicated runtime (`GroupConfig::with_segments`) can run on it;
+//!   [`BatchStore`](batches::BatchStore) stays the default. See [`segments`].
 //!
 //! The file-backed stores reach storage only through [`zr_io::Dir`] and
 //! [`zr_io::File`], so they run unchanged on a real disk and on the

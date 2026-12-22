@@ -360,6 +360,12 @@ impl Dir for CountingOpenDir {
             }) as Arc<dyn Dir>
         }))
     }
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_empty_subdir(name)
+    }
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        self.inner.list_subdirs()
+    }
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.inner.begin_prepare(name, len)
     }
@@ -2370,6 +2376,12 @@ impl Dir for FaultInjectDir {
                 flags: self.flags.clone(),
             }) as Arc<dyn Dir>
         }))
+    }
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_empty_subdir(name)
+    }
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        self.inner.list_subdirs()
     }
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.inner.begin_prepare(name, len)

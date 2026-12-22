@@ -1348,10 +1348,11 @@ fn idem_purge_decrements_bloom_for_non_ring_overflow_keys_only() {
     let ns_b = NamespaceId::new(8);
     let now_ms = 1_000u64;
 
-    // `recover()` loads `idem_ram:` entries into `self.ring` in ascending LSN order,
-    // so giving `k0` (lexicographically first) and `kb` the lowest LSNs puts them
-    // inside `self.ring` while `k1` and `k2` remain strictly as `ram_overflow` entries
-    // (the exact layout that triggered the old `.take()` Bloom bug).
+    // `recover()` loads the newest suffix of `idem_ram:` entries into `self.ring`
+    // (sorted by ascending LSN), so giving `k1` and `k2` the lowest LSNs leaves
+    // them strictly as `ram_overflow` entries while `k0` (lexicographically first)
+    // and `kb` enter `self.ring` (the exact layout that triggered the old `.take()`
+    // Bloom bug).
     let k0 = [0x01u8; 32];
     let k1 = [0x02u8; 32];
     let k2 = [0x03u8; 32];
@@ -1362,13 +1363,13 @@ fn idem_purge_decrements_bloom_for_non_ring_overflow_keys_only() {
         ttl_ms: 60_000,
         ..TtlIdemConfig::default()
     });
-    idem.record(&mut store, ns_a, k0, Lsn(1), b"r0", now_ms)
+    idem.record(&mut store, ns_a, k1, Lsn(1), b"r1", now_ms)
         .unwrap();
-    idem.record(&mut store, ns_b, kb, Lsn(2), b"rb", now_ms)
+    idem.record(&mut store, ns_a, k2, Lsn(2), b"r2", now_ms)
         .unwrap();
-    idem.record(&mut store, ns_a, k1, Lsn(3), b"r1", now_ms)
+    idem.record(&mut store, ns_a, k0, Lsn(3), b"r0", now_ms)
         .unwrap();
-    idem.record(&mut store, ns_a, k2, Lsn(4), b"r2", now_ms)
+    idem.record(&mut store, ns_b, kb, Lsn(4), b"rb", now_ms)
         .unwrap();
 
     // Recover with `ram_capacity: 2` so `k0` and `kb` enter `self.ring`, while

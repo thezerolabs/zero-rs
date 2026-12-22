@@ -1069,6 +1069,20 @@ impl Dir for StdDir {
         fs::remove_dir(self.path.join(name))
     }
 
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         if let Err(e) = check_name(name) {
             return Box::new(Ready(Some(Err(e))));

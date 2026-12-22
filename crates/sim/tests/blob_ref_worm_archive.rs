@@ -424,9 +424,10 @@ fn worm_archive_immutability_and_tamper_rejection() {
     ));
 
     // Inject silent bit-rot directly into segment 2's `.wseg` file on the WORM disk.
+    let seg2_dir = format!("worm/{}", DirWormArchive::scope_dir_name_for(0, 0));
     let seg2_file = DirWormArchive::segment_file_name(2);
     assert!(worm_disk.corrupt(
-        "worm",
+        &seg2_dir,
         &seg2_file,
         SEALED_ENVELOPE_HEADER_LEN as u64 + 70,
         0x08

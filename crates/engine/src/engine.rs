@@ -4543,22 +4543,24 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
 
     /// The next outcome that may be released, with the token it is for.
     ///
-    /// A refusal that says nothing about the state (a full queue, a stopped
-    /// engine, a bound on subscriptions) and the reply to a repeat of a
-    /// durable command, which reveals only durable facts, come out at once,
-    /// ahead of whatever waits for the log. Everything else comes out in the
-    /// order it was produced; under [`Durability::Strict`], none of it before
-    /// every record decided before it is durable, or, for an answer to a
-    /// request made with [`Promise::Replicated`] and for every item of a
-    /// subscription made so, where the log's appends complete
-    /// ([`Engine::settled`]). A resume that waits for a check of the log (see
+    /// A refusal decided without resting on undurable state (a full queue, a
+    /// stopped engine, a bound on subscriptions) and the reply to a repeat
+    /// whose original command is already durable, which reveals only durable
+    /// facts, are not held behind the sync barrier and come out ahead of
+    /// whatever waits for the log. Everything else comes out in the order it
+    /// was produced; under [`Durability::Strict`], none of it before every
+    /// record decided before it is durable, or, for an answer to a request
+    /// made with [`Promise::Replicated`] and for every item of a subscription
+    /// made so, where the log's appends complete ([`Engine::settled`]). A
+    /// resume that waits for a check of the log (see
     /// [`Engine::subscribe_after`]) joins that order when the check is
     /// reported, so replies to later requests can come out before its
-    /// `Subscribed`. That includes a refusal
-    /// that rests on the state: of a command the application accepted whose
-    /// record cannot be written, of a read after a position the partition
-    /// has not reached, and of a query the application panicked while
-    /// answering.
+    /// `Subscribed`. Refusals resting on undurable state or on the `assigned`
+    /// LSN — `no_such_position` on `query`, `subscribe`, or `wait_durable`,
+    /// post-`decide` record or timer limit refusals, `App::admit` refusals,
+    /// and panics in `App::query` or `App::admit` — wait for preceding records
+    /// to settle and become `Stopped` (or `NotLeader` on step-down) if that
+    /// write or sync fails.
     pub fn next_outcome(&mut self) -> Option<(T, Outcome<A>)> {
         self.next_released()
             .map(|(token, outcome, _)| (token, outcome))

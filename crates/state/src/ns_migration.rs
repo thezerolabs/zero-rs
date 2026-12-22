@@ -3919,56 +3919,56 @@ pub fn reclaim_dropped_sealed_runs(
     dir: Option<&dyn Dir>,
 ) -> Result<SealedReclaimReport, io::Error> {
     let mut report = SealedReclaimReport::default();
-    let mut retained = Vec::with_capacity(runs.len());
     let mut removed_any_file = false;
+    let mut idx = 0usize;
 
-    let mut iter = std::mem::take(runs).into_iter();
-    while let Some((name, image)) = iter.next() {
-        let len_res: Result<u64, io::Error> = (|| match dir {
-            Some(d) if d.exists(&name)? => d.open(&name)?.len(),
-            _ => Ok(image.bytes.len() as u64),
-        })();
-        let on_disk_len = match len_res {
-            Ok(len) => len,
-            Err(err) => {
-                retained.push((name, image));
-                retained.extend(iter);
-                *runs = retained;
-                return Err(err);
-            }
-        };
-        report.bytes_before = report.bytes_before.saturating_add(on_disk_len);
-
-        if dropped.is_dropped(image.scope.namespace_id) {
-            if let Some(d) = dir {
-                let unlink_res: Result<bool, io::Error> = (|| {
-                    if d.exists(&name)? {
-                        d.remove(&name)?;
-                        Ok(true)
-                    } else {
-                        Ok(false)
-                    }
-                })();
-                match unlink_res {
-                    Ok(removed) => removed_any_file |= removed,
+    while idx < runs.len() {
+        let on_disk_len = match dir {
+            Some(d) => match d.exists(&runs[idx].0) {
+                Ok(true) => match d.open(&runs[idx].0).and_then(|f| f.len()) {
+                    Ok(len) => Some(len),
                     Err(err) => {
-                        retained.push((name, image));
-                        retained.extend(iter);
-                        *runs = retained;
+                        if removed_any_file {
+                            let _ = d.sync();
+                        }
                         return Err(err);
                     }
+                },
+                Ok(false) => None,
+                Err(err) => {
+                    if removed_any_file {
+                        let _ = d.sync();
+                    }
+                    return Err(err);
                 }
+            },
+            None => None,
+        };
+        let bytes_len = on_disk_len.unwrap_or(runs[idx].1.bytes.len() as u64);
+        report.bytes_before = report.bytes_before.saturating_add(bytes_len);
+
+        if dropped.is_dropped(runs[idx].1.scope.namespace_id) {
+            if let Some(d) = dir
+                && on_disk_len.is_some()
+            {
+                if let Err(err) = d.remove(&runs[idx].0) {
+                    if removed_any_file {
+                        let _ = d.sync();
+                    }
+                    return Err(err);
+                }
+                removed_any_file = true;
             }
+            runs.remove(idx);
             report.runs_removed += 1;
-            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(on_disk_len);
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(bytes_len);
         } else {
             report.runs_kept += 1;
-            report.bytes_after = report.bytes_after.saturating_add(on_disk_len);
-            retained.push((name, image));
+            report.bytes_after = report.bytes_after.saturating_add(bytes_len);
+            idx += 1;
         }
     }
 
-    *runs = retained;
     if removed_any_file && let Some(d) = dir {
         d.sync()?;
     }
@@ -4628,5 +4628,228 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out_drop_run.ranges(), &[(r_spanning_start, r_spanning_end)]);
+    }
+
+    #[test]
+    fn reclaim_dropped_sealed_runs_handles_partial_remove_open_exists_and_sync_faults() {
+        use std::sync::{Arc, Mutex};
+        use zr_io::{DirLock, File, Pending};
+
+        #[derive(Default)]
+        struct FaultState {
+            files: BTreeMap<String, Vec<u8>>,
+            exists_calls: BTreeMap<String, usize>,
+            fail_exists: Option<String>,
+            fail_open: Option<String>,
+            fail_remove: Option<String>,
+            fail_sync: bool,
+            syncs: usize,
+        }
+
+        struct FaultDir(Arc<Mutex<FaultState>>);
+
+        struct FaultFile(u64);
+
+        impl File for FaultFile {
+            fn len(&self) -> io::Result<u64> {
+                Ok(self.0)
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn write_at(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn sync(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_len(&mut self, _: u64) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn begin_write_sync(&mut self, _: u64, _: zr_io::IoBuf) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, io::Result<()>)> {
+                None
+            }
+            fn wait_write_sync(&mut self, _: std::time::Duration) {}
+            fn write_unit(&self) -> usize {
+                1
+            }
+        }
+
+        impl Dir for FaultDir {
+            fn list(&self) -> io::Result<Vec<String>> {
+                Ok(self.0.lock().unwrap().files.keys().cloned().collect())
+            }
+            fn exists(&self, name: &str) -> io::Result<bool> {
+                let mut st = self.0.lock().unwrap();
+                *st.exists_calls.entry(name.to_owned()).or_default() += 1;
+                if st.fail_exists.as_deref() == Some(name) {
+                    return Err(io::Error::other("injected exists failure"));
+                }
+                Ok(st.files.contains_key(name))
+            }
+            fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+                let st = self.0.lock().unwrap();
+                if st.fail_open.as_deref() == Some(name) {
+                    return Err(io::Error::other("injected open failure"));
+                }
+                let data = st
+                    .files
+                    .get(name)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                Ok(Box::new(FaultFile(data.len() as u64)))
+            }
+            fn create(&self, _: &str) -> io::Result<Box<dyn File>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn remove(&self, name: &str) -> io::Result<()> {
+                let mut st = self.0.lock().unwrap();
+                if st.fail_remove.as_deref() == Some(name) {
+                    return Err(io::Error::other("injected remove failure"));
+                }
+                st.files
+                    .remove(name)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                Ok(())
+            }
+            fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn sync(&self) -> io::Result<()> {
+                let mut st = self.0.lock().unwrap();
+                st.syncs += 1;
+                if st.fail_sync {
+                    return Err(io::Error::other("injected sync failure"));
+                }
+                Ok(())
+            }
+            fn begin_sync(&self) -> Box<dyn Pending> {
+                Box::new(zr_io::Ready(Some(self.sync())))
+            }
+            fn subdir(&self, _: &str) -> io::Result<Arc<dyn Dir>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn begin_prepare(&self, _: &str, _: u64) -> Box<dyn Pending> {
+                Box::new(zr_io::Ready(Some(Err(io::Error::from(
+                    io::ErrorKind::Unsupported,
+                )))))
+            }
+            fn lock(&self, _: &str) -> io::Result<Option<DirLock>> {
+                Ok(None)
+            }
+            fn lock_anywhere(&self, _: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+                Ok((None, None))
+            }
+            fn write_unit(&self) -> usize {
+                1
+            }
+        }
+
+        let dummy_img = |id: u64, ns: NamespaceId, size: usize| SealedRunImage {
+            id: FileId::new(id, 0, 0).unwrap(),
+            scope: BlockScope::new(ns, KeyScopeId::new(1)),
+            plain_block_size: 4096,
+            parity: crate::format::Parity::OneInSixteen,
+            total_blocks: 1,
+            header: crate::sealed_block::BlockSealHeader::new(ns, KeyScopeId::new(1), 1, 1),
+            bytes: vec![0u8; size],
+        };
+
+        let ns_keep = NamespaceId::new(1);
+        let ns_drop = NamespaceId::new(2);
+        let mut dropped = DroppedNamespaces::new();
+        dropped.mark_dropped(ns_drop, 10);
+
+        // 1. Failing remove on 2nd dropped run calls best-effort sync, keeps active + 2nd dropped run,
+        //    checks `exists` only once per file, and succeeds cleanly on retry.
+        let state = Arc::new(Mutex::new(FaultState::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert("keep.srun".into(), vec![1u8; 32]);
+            st.files.insert("drop1.srun".into(), vec![2u8; 40]);
+            st.files.insert("drop2.srun".into(), vec![3u8; 48]);
+            st.fail_remove = Some("drop2.srun".into());
+        }
+        let dir = FaultDir(Arc::clone(&state));
+        let mut runs = vec![
+            ("keep.srun".to_owned(), dummy_img(1, ns_keep, 32)),
+            ("drop1.srun".to_owned(), dummy_img(2, ns_drop, 40)),
+            ("drop2.srun".to_owned(), dummy_img(3, ns_drop, 48)),
+        ];
+        assert!(reclaim_dropped_sealed_runs(&mut runs, &dropped, Some(&dir)).is_err());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.syncs, 1, "must best-effort sync after partial unlink");
+            assert_eq!(st.exists_calls["keep.srun"], 1);
+            assert_eq!(st.exists_calls["drop1.srun"], 1);
+            assert_eq!(st.exists_calls["drop2.srun"], 1);
+            assert!(!st.files.contains_key("drop1.srun"));
+            assert!(st.files.contains_key("drop2.srun"));
+            assert!(st.files.contains_key("keep.srun"));
+        }
+        assert_eq!(
+            runs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["keep.srun", "drop2.srun"]
+        );
+
+        state.lock().unwrap().fail_remove = None;
+        let rep = reclaim_dropped_sealed_runs(&mut runs, &dropped, Some(&dir)).unwrap();
+        assert_eq!(rep.runs_removed, 1);
+        assert_eq!(rep.runs_kept, 1);
+        assert_eq!(rep.bytes_reclaimed, 48);
+        assert_eq!(
+            runs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["keep.srun"]
+        );
+
+        // 2. Failing `open` and `exists` after removing an earlier dropped run still best-effort syncs.
+        for inject_open in [true, false] {
+            let state = Arc::new(Mutex::new(FaultState::default()));
+            {
+                let mut st = state.lock().unwrap();
+                st.files.insert("d1.srun".into(), vec![0u8; 16]);
+                st.files.insert("d2.srun".into(), vec![0u8; 24]);
+                st.files.insert("k1.srun".into(), vec![0u8; 32]);
+                if inject_open {
+                    st.fail_open = Some("d2.srun".into());
+                } else {
+                    st.fail_exists = Some("d2.srun".into());
+                }
+            }
+            let dir = FaultDir(Arc::clone(&state));
+            let mut runs = vec![
+                ("d1.srun".to_owned(), dummy_img(4, ns_drop, 16)),
+                ("d2.srun".to_owned(), dummy_img(5, ns_drop, 24)),
+                ("k1.srun".to_owned(), dummy_img(6, ns_keep, 32)),
+            ];
+            assert!(reclaim_dropped_sealed_runs(&mut runs, &dropped, Some(&dir)).is_err());
+            assert_eq!(state.lock().unwrap().syncs, 1);
+            assert_eq!(
+                runs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+                vec!["d2.srun", "k1.srun"]
+            );
+        }
+
+        // 3. Failing final `sync` surfaces the error while preserving active runs and dropping unlinked ones.
+        let state = Arc::new(Mutex::new(FaultState::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert("d_only.srun".into(), vec![0u8; 20]);
+            st.files.insert("keep_final.srun".into(), vec![0u8; 30]);
+            st.fail_sync = true;
+        }
+        let dir = FaultDir(Arc::clone(&state));
+        let mut runs = vec![
+            ("d_only.srun".to_owned(), dummy_img(7, ns_drop, 20)),
+            ("keep_final.srun".to_owned(), dummy_img(8, ns_keep, 30)),
+        ];
+        assert!(reclaim_dropped_sealed_runs(&mut runs, &dropped, Some(&dir)).is_err());
+        assert_eq!(state.lock().unwrap().syncs, 1);
+        assert_eq!(
+            runs.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            vec!["keep_final.srun"]
+        );
     }
 }

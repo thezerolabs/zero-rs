@@ -7,11 +7,14 @@
 //! the segment's header, and the chain across the boundary into the next
 //! segment. What it finds it reports; it changes nothing.
 //!
-//! It keeps off the writer's path. It takes no lock: it finds the oldest
-//! segment by opening files, not by asking the log, and reads only segments
-//! below the one being written, through handles of its own, by position.
-//! A segment released under it reads short or not at all, and is passed
-//! over, not reported.
+//! It keeps off the writer's path. It takes no lock: it starts each pass from
+//! the log's atomic `first_seq` bound and reads only segments below the one
+//! being written, through handles of its own, by position. A segment released
+//! under it (`seq < first_seq`) is passed over, not reported; an unreleased
+//! segment that is missing (oldest or middle) is reported as damage
+//! (`"segment missing"`), and when a middle segment is missing the segment
+//! below it is read to its end while the missing segment is remembered so
+//! later passes do not report it again.
 
 use std::io;
 use std::sync::Arc;
@@ -48,8 +51,6 @@ pub(crate) struct WalScrub {
     /// The first segment the pass does not read: the one being written when
     /// it began.
     end: u64,
-    /// The oldest segment there was when the last pass began.
-    oldest: u64,
     /// Segments found damaged, which are not read again.
     damaged: Vec<u64>,
 }
@@ -109,54 +110,18 @@ impl WalScrub {
             passing: false,
             seq: 0,
             end: 0,
-            // The first segment of a log.
-            oldest: 1,
             damaged: Vec::with_capacity(REMEMBERED),
         }
     }
 
-    /// Begins a pass: from the oldest segment there is, to the one being
-    /// written.
+    /// Begins a pass: from the oldest live segment to the one being written.
     fn begin_pass(&mut self) {
         let end = self.shared.headed.load(Ordering::Acquire);
-        // Segments are released from the oldest on, and one emptied for a
-        // release counts as gone, as one a crash brought back empty does:
-        // so those there are, below `end`, are the ones from the oldest on.
-        let mut lo = self.oldest.min(end);
-        if !self.present(lo) {
-            let mut hi = end;
-            lo += 1;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if self.present(mid) {
-                    hi = mid;
-                } else {
-                    lo = mid + 1;
-                }
-            }
-        }
-        self.oldest = lo;
+        let lo = self.shared.first_seq.load(Ordering::SeqCst).min(end);
         self.seq = lo;
         self.end = end;
         self.passing = true;
         self.damaged.retain(|seq| *seq >= lo);
-    }
-
-    /// Whether segment `seq` is there and holds anything. One that cannot be
-    /// opened for another reason is there: its reading reports why.
-    fn present(&self, seq: u64) -> bool {
-        match self.shared.dir.open(&segment_name(seq)) {
-            Ok(file) => !matches!(file.len(), Ok(0)),
-            Err(e) => e.kind() != io::ErrorKind::NotFound,
-        }
-    }
-
-    /// Whether the file of segment `seq`, open as `file`, has been released:
-    /// below the log's first live segment, removed, or emptied to be.
-    fn released(&self, seq: u64, file: &dyn File) -> bool {
-        self.shared.is_released(seq)
-            || matches!(self.shared.dir.exists(&segment_name(seq)), Ok(false))
-            || matches!(file.len(), Ok(0))
     }
 
     /// Opens segment `seq` and reads its header and the next one's.
@@ -167,7 +132,13 @@ impl WalScrub {
         };
         let file = match file {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Opened::Gone,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return if self.shared.is_released(seq) {
+                    Opened::Gone
+                } else {
+                    Opened::Damaged(segment_missing(seq))
+                };
+            }
             Err(e) => return Opened::Damaged(could_not_read(seq, 0, &e)),
         };
         let header = match self.header(seq, &*file) {
@@ -183,8 +154,17 @@ impl WalScrub {
             _ => self.shared.dir.open(&segment_name(next)),
         };
         match opened {
-            // The next one goes only after this one.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Opened::Gone,
+            // The next one goes only after this one; if neither is released,
+            // report the missing segment while still scrubbing `seq` to EOF.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if self.shared.is_released(seq) || self.shared.is_released(next) {
+                    return Opened::Gone;
+                }
+                if !self.damaged.contains(&next) {
+                    self.remember(next);
+                    return self.reading(seq, file, header, segment_missing(next));
+                }
+            }
             Err(e) => {
                 if !self.damaged.contains(&next) {
                     self.remember(next);
@@ -264,7 +244,7 @@ impl WalScrub {
             }
         }
         if got < SEG_HEADER {
-            if self.released(seq, file) {
+            if self.shared.is_released(seq) {
                 return Err(NoHeader::Gone);
             }
             return Err(NoHeader::Damaged(damage(
@@ -276,7 +256,7 @@ impl WalScrub {
             )));
         }
         let Some(header) = SegHeader::decode(&raw) else {
-            if self.released(seq, file) {
+            if self.shared.is_released(seq) {
                 return Err(NoHeader::Gone);
             }
             let stored = u32::from_le_bytes([raw[60], raw[61], raw[62], raw[63]]);
@@ -300,7 +280,7 @@ impl WalScrub {
             }));
         };
         if header.seq != seq {
-            if self.released(seq, file) {
+            if self.shared.is_released(seq) {
                 return Err(NoHeader::Gone);
             }
             return Err(NoHeader::Damaged(damage(
@@ -412,7 +392,7 @@ impl WalScrub {
                 }
                 Some((until, ..)) => {
                     let next = segment.next;
-                    if self.released(seq, self.at.as_ref()?.reader.file()) {
+                    if self.shared.is_released(seq) {
                         out.skipped += 1;
                         self.done();
                         return None;
@@ -435,7 +415,7 @@ impl WalScrub {
                     return None;
                 }
                 let crcs = segment.reader.take_body_crcs();
-                if self.released(seq, self.at.as_ref()?.reader.file()) {
+                if self.shared.is_released(seq) {
                     out.skipped += 1;
                     self.done();
                     return None;
@@ -451,7 +431,7 @@ impl WalScrub {
             // of the log, and writes its zeros again (D512); in a sealed
             // segment it is damage, as for a reader.
             Ok(Scan::Padded { .. }) => {
-                if self.released(seq, self.at.as_ref()?.reader.file()) {
+                if self.shared.is_released(seq) {
                     out.skipped += 1;
                     self.done();
                     return None;
@@ -465,7 +445,7 @@ impl WalScrub {
                 ))
             }
             Err(e) => {
-                if self.released(seq, self.at.as_ref()?.reader.file()) {
+                if self.shared.is_released(seq) {
                     out.skipped += 1;
                     self.done();
                     return None;
@@ -546,6 +526,16 @@ fn damage(seq: u64, offset: u64, why: String, expected: String, found: String) -
         expected,
         found,
     }
+}
+
+fn segment_missing(seq: u64) -> ScrubDamage {
+    damage(
+        seq,
+        0,
+        "segment missing".to_string(),
+        String::new(),
+        String::new(),
+    )
 }
 
 fn could_not_read(seq: u64, offset: u64, e: &io::Error) -> ScrubDamage {
