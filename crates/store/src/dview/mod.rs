@@ -25,10 +25,10 @@
 //!   operator has repaired it.
 //!
 //! The store opens over immutable on-disk sorted runs and a sequential
-//! manifest via [`DiskViewStore::open_runs`], or over an in-memory backend
-//! ([`MemBackDisk`]) via [`DiskViewStore::open`]. The generic tests of the
-//! front run against any backend implementing [`BackUnderTest`], including both
-//! [`MemBackDisk`] and [`RunsUnderTest`].
+//! manifest via [`DiskViewStore::open_runs`], or (under `feature = "simulator"`)
+//! over an in-memory backend (`MemBackDisk`) via `DiskViewStore::open`. The
+//! generic tests of the front run against any backend implementing
+//! `BackUnderTest`, including both `MemBackDisk` and `RunsUnderTest`.
 
 mod back;
 pub mod backup;
@@ -42,6 +42,7 @@ mod journal;
 mod levels;
 pub mod manifest;
 mod mark;
+#[cfg(any(test, feature = "simulator"))]
 mod mem_back;
 mod merge;
 mod pace;
@@ -52,6 +53,7 @@ mod runs;
 mod state_back;
 mod store;
 mod table;
+#[cfg(any(test, feature = "simulator"))]
 mod under_test;
 mod version;
 
@@ -64,11 +66,21 @@ pub use cache::{DEFAULT_CACHE_BYTES, DEFAULT_CACHE_META_SHARE, DEFAULT_OPEN_FILE
 pub use check::{CheckFileKind, CheckFinding, CheckReport, LogPositionConfirmation};
 pub use config::DiskViewConfig;
 pub use levels::{DEFAULT_LEVEL_RATIO, DEFAULT_LEVEL0_RUNS};
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
 pub use mem_back::MemBackDisk;
 pub use pace::DEFAULT_PACE;
 pub use restore::{LogOracle, PEER_AHEAD_GUIDANCE, RestorePath, RestoreReport, StaticLogOracle};
 pub use run::RunCheckCounts;
-pub use runs::{DEFAULT_L0_STOP, RunsUnderTest};
-pub use state_back::{StateRunsUnderTest, StateViewResources};
+pub use runs::DEFAULT_L0_STOP;
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
+pub use runs::RunsUnderTest;
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
+pub use state_back::StateRunsUnderTest;
+pub use state_back::StateViewResources;
 pub use store::{DiskViewStats, DiskViewStore};
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
 pub use under_test::BackUnderTest;

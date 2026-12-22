@@ -29,7 +29,7 @@ use zr_state::{
     ExpiredReason, Page, ReadError, Reader, ReaderSettings, Readers, TablesVersion, View,
 };
 use zr_store::FileSnapshotStore;
-use zr_store::batches::{BatchReader, BatchStore};
+use zr_store::batches::BatchStore;
 use zr_testkit::shelf::{Answer, COUNTS, Command, ITEMS, Query, Shelf, TAGS};
 
 const N: usize = 3;
@@ -355,9 +355,9 @@ impl Cluster {
         let log = d.dir("log");
         let meta = d.dir("meta");
         let snap = d.dir("snap");
-        let (mut store, boot, _) = BatchStore::boot(log.clone(), meta).unwrap();
+        let (mut store, boot, _) = BatchStore::boot(log, meta).unwrap();
         store.keep_snapshots(snap).unwrap();
-        let open = BatchReader::opener(log);
+        let open = store.opener();
         let now = self.clock.now();
         let mut out = Vec::new();
         let replica = Replica::new(replica_cfg(self.seed, i), boot, now, &mut out).unwrap();

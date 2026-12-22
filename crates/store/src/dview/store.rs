@@ -23,18 +23,20 @@ use super::manifest::{
     MANIFEST_TMP, MAX_LEVELS, is_zero_manifest_name, parse_manifest_name, read_manifest_header,
 };
 use super::mark::{self, Health};
+#[cfg(any(test, feature = "simulator"))]
 use super::mem_back::{MemBack, MemBackDisk, MemBackSettings};
 use super::pace::Pacer;
 use super::reader::{Reader, Shared, State};
 use super::restore::{self, LogOracle, RestoreReport};
 use super::run::{parse_run_name, parse_run_tmp_name};
-use super::runs::{
-    RunBack, RunBackSettings, RunsUnderTest, TestRunBack, TestRunSettings, is_zero_run_name,
-};
+use super::runs::{RunBack, RunBackSettings, is_zero_run_name};
+#[cfg(any(test, feature = "simulator"))]
+use super::runs::{RunsUnderTest, TestRunBack, TestRunSettings};
 use super::state_back::{
-    StateBack, StateBackSettings, StateRunsUnderTest, StateViewResources, TestStateBack,
-    TestStateSettings, default_resources, recorded_state_secret,
+    StateBack, StateBackSettings, StateViewResources, default_resources, recorded_state_secret,
 };
+#[cfg(any(test, feature = "simulator"))]
+use super::state_back::{StateRunsUnderTest, TestStateBack, TestStateSettings};
 use super::table::{Account, Table, growth};
 use crate::util::{le_u32, le_u64, stopped};
 
@@ -286,6 +288,17 @@ pub struct DiskViewStats {
 /// that state, and reads the mark and nothing else of the view.
 /// [`DiskViewStore::damage`] gives the text. The store never removes the
 /// mark; the repair is the operator's.
+///
+/// Under default features (without `feature = "simulator"`), the in-memory
+/// test backend (`MemBackDisk`) and `DiskViewStore::open` are omitted:
+#[cfg_attr(
+    not(feature = "simulator"),
+    doc = "```compile_fail\nuse zero_rs_store::dview::{DiskViewStore, MemBackDisk};\nlet _: fn(MemBackDisk) = |_| {};\nlet _ = DiskViewStore::open;\n```"
+)]
+#[cfg_attr(
+    feature = "simulator",
+    doc = "```no_run\nuse zero_rs_store::dview::{DiskViewStore, MemBackDisk};\nlet _: fn(MemBackDisk) = |_| {};\nlet _ = DiskViewStore::open;\n```"
+)]
 pub struct DiskViewStore {
     /// What the store shares with its readers: the tables, and what is
     /// known of damage.
@@ -409,6 +422,8 @@ impl DiskViewStore {
     /// itself finds, in the journal or by the store behind, is recorded
     /// first and gives the same store. [`DiskViewStore::damage`] says
     /// which store was returned.
+    #[cfg(any(test, feature = "simulator"))]
+    #[doc(hidden)]
     pub fn open(
         dir: Arc<dyn Dir>,
         mut config: DiskViewConfig,
@@ -453,6 +468,7 @@ impl DiskViewStore {
 
     /// Opens the view kept in `dir` over sorted runs wrapped by `hooks` for
     /// the generic front test suites.
+    #[cfg(any(test, feature = "simulator"))]
     pub(crate) fn open_runs_under_test(
         dir: Arc<dyn Dir>,
         mut config: DiskViewConfig,
@@ -492,6 +508,7 @@ impl DiskViewStore {
 
     /// Opens the view kept in `dir` over `zero-rs-state` sorted runs wrapped
     /// by `hooks` for the generic front test suites.
+    #[cfg(any(test, feature = "simulator"))]
     pub(crate) fn open_state_under_test(
         dir: Arc<dyn Dir>,
         mut config: DiskViewConfig,

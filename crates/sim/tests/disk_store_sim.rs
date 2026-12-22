@@ -35,7 +35,7 @@ use zr_state::transfer::{
     ChunkOutcome, Cl5Comparator, InstallCleanup, ReceiverConfig, ReceiverError, SenderConfig,
     TransferReceiver,
 };
-use zr_store::batches::{BatchReader, BatchStore};
+use zr_store::batches::BatchStore;
 use zr_testkit::shelf::{Answer, COUNTS, Command, ITEMS, Query, SUM_LIMIT, Shelf, TAGS};
 use zr_wal::{Wal, WalConfig};
 
@@ -1386,8 +1386,8 @@ impl DiskCluster {
         let wd = &self.wal_disks[i];
         let log = wd.dir("log");
         let meta = wd.dir("meta");
-        let (wal_store, boot, _) = BatchStore::boot(log.clone(), meta).expect("boot batch store");
-        let open = BatchReader::opener(log);
+        let (wal_store, boot, _) = BatchStore::boot(log, meta).expect("boot batch store");
+        let open = wal_store.opener();
         let now = self.clock.now();
         let mut out = Vec::new();
         let replica = Replica::new(replica_cfg(self.seed, i, self.n), boot, now, &mut out)

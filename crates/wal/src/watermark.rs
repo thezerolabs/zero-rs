@@ -23,10 +23,13 @@
 //! not spam state-transition events.
 
 use std::fmt;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use zr_core::{Log, LogError, Lsn, Records, Refusal};
 use zr_io::SimDisk;
@@ -49,9 +52,13 @@ pub const DEFAULT_HYSTERESIS_PCT: u8 = 2;
 /// a [`Refusal`].
 pub const DEFAULT_WATERMARK_RETRY_AFTER_MS: u32 = 250;
 
+/// Default cache lifetime for [`PathDiskUsage`] OS `statfs`/`statvfs` samples.
+pub const DEFAULT_PATH_SAMPLE_CACHE_TTL: Duration = Duration::from_millis(25);
+
 /// Configuration validation error returned by [`StorageWatermarkConfig::validate`]
 /// and [`StorageWatermarkMonitor::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WatermarkConfigError {
     /// `total_bytes` was configured as `0`.
     ZeroTotalBytes,
@@ -61,6 +68,13 @@ pub enum WatermarkConfigError {
         warn_pct: u8,
         /// Configured shedding threshold percentage.
         shed_pct: u8,
+    },
+    /// `hysteresis_pct` did not satisfy `hysteresis_pct < warn_pct`.
+    InvalidHysteresis {
+        /// Configured downward hysteresis margin percentage.
+        hysteresis_pct: u8,
+        /// Configured warning threshold percentage.
+        warn_pct: u8,
     },
 }
 
@@ -74,6 +88,14 @@ impl fmt::Display for WatermarkConfigError {
                 f,
                 "storage watermark thresholds must satisfy 0 < warn_pct < shed_pct <= 100 \
                  (got warn_pct={warn_pct}, shed_pct={shed_pct})"
+            ),
+            Self::InvalidHysteresis {
+                hysteresis_pct,
+                warn_pct,
+            } => write!(
+                f,
+                "storage watermark hysteresis_pct must be strictly below warn_pct \
+                 (got hysteresis_pct={hysteresis_pct}, warn_pct={warn_pct})"
             ),
         }
     }
@@ -134,7 +156,8 @@ impl StorageWatermarkConfig {
         self
     }
 
-    /// Validates that `total_bytes > 0` and `0 < warn_pct < shed_pct <= 100`.
+    /// Validates that `total_bytes > 0`, `0 < warn_pct < shed_pct <= 100`, and
+    /// `hysteresis_pct < warn_pct`.
     pub const fn validate(&self) -> Result<(), WatermarkConfigError> {
         if self.total_bytes == 0 {
             return Err(WatermarkConfigError::ZeroTotalBytes);
@@ -143,6 +166,12 @@ impl StorageWatermarkConfig {
             return Err(WatermarkConfigError::InvalidThresholds {
                 warn_pct: self.warn_pct,
                 shed_pct: self.shed_pct,
+            });
+        }
+        if self.hysteresis_pct >= self.warn_pct {
+            return Err(WatermarkConfigError::InvalidHysteresis {
+                hysteresis_pct: self.hysteresis_pct,
+                warn_pct: self.warn_pct,
             });
         }
         Ok(())
@@ -363,6 +392,8 @@ pub struct StorageWatermarkStats {
     pub critical_admitted_under_shed: u64,
     /// Total writes admitted normally or with eviction advisory.
     pub writes_admitted: u64,
+    /// Total errors encountered while polling the attached [`DiskUsageSource`].
+    pub probe_errors: u64,
 }
 
 /// Observer notified whenever [`StorageWatermarkMonitor`] transitions between
@@ -483,21 +514,36 @@ impl DiskUsageSource for SimDiskUsage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathUsageMode {
+    Filesystem,
+    FixedQuota,
+    DirectoryQuota,
+}
+
 /// [`DiskUsageSource`] querying OS filesystem availability via
-/// [`zr_io::system::free_bytes`] (`statfs`/`statvfs`) against a caller-supplied
-/// capacity quota `total_bytes`.
+/// [`zr_io::system::disk_space`] (`statfs`/`statvfs`) with short-TTL sample
+/// caching.
 #[derive(Clone, Debug)]
 pub struct PathDiskUsage {
     path: PathBuf,
     total_bytes: u64,
+    mode: PathUsageMode,
+    sample_ttl: Duration,
+    cache: Arc<Mutex<Option<(Instant, DiskSpaceSample)>>>,
 }
 
 impl PathDiskUsage {
-    /// Creates an OS filesystem usage source for `path` with quota `total_bytes`.
+    /// Creates an OS filesystem usage source for `path` reporting filesystem
+    /// occupancy (`fs_total - free`) against caller-supplied capacity
+    /// `total_bytes`.
     pub fn new(path: impl Into<PathBuf>, total_bytes: u64) -> Self {
         Self {
             path: path.into(),
             total_bytes,
+            mode: PathUsageMode::FixedQuota,
+            sample_ttl: DEFAULT_PATH_SAMPLE_CACHE_TTL,
+            cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -512,7 +558,32 @@ impl PathDiskUsage {
                 "filesystem reported zero total capacity",
             ));
         }
-        Ok(Self { path, total_bytes })
+        Ok(Self {
+            path,
+            total_bytes,
+            mode: PathUsageMode::Filesystem,
+            sample_ttl: DEFAULT_PATH_SAMPLE_CACHE_TTL,
+            cache: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Creates a quota-scoped usage source for `path` that combines the sum of
+    /// regular file sizes beneath `path` with the remaining filesystem headroom:
+    /// `used = dir_used.max(quota_bytes.saturating_sub(free))`.
+    pub fn for_directory_quota(path: impl Into<PathBuf>, quota_bytes: u64) -> Self {
+        Self {
+            path: path.into(),
+            total_bytes: quota_bytes,
+            mode: PathUsageMode::DirectoryQuota,
+            sample_ttl: DEFAULT_PATH_SAMPLE_CACHE_TTL,
+            cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Overrides the OS sample cache TTL (`Duration::ZERO` disables caching).
+    pub fn with_sample_ttl(mut self, ttl: Duration) -> Self {
+        self.sample_ttl = ttl;
+        self
     }
 
     /// Returns the monitored filesystem path.
@@ -530,16 +601,75 @@ impl PathDiskUsage {
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
+
+    fn sample_uncached(&self) -> io::Result<DiskSpaceSample> {
+        let (free, fs_total) = zr_io::system::disk_space(&self.path)?;
+        let (used_bytes, total_bytes) = match self.mode {
+            PathUsageMode::Filesystem => (fs_total.saturating_sub(free), fs_total),
+            PathUsageMode::FixedQuota => (fs_total.saturating_sub(free), self.total_bytes),
+            PathUsageMode::DirectoryQuota => {
+                let dir_used = sum_directory_bytes(&self.path)?;
+                (
+                    dir_used.max(self.total_bytes.saturating_sub(free)),
+                    self.total_bytes,
+                )
+            }
+        };
+        Ok(DiskSpaceSample {
+            used_bytes,
+            total_bytes,
+        })
+    }
+}
+
+fn sum_directory_bytes(root: &Path) -> io::Result<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 impl DiskUsageSource for PathDiskUsage {
     fn sample(&self) -> io::Result<DiskSpaceSample> {
-        let free = zr_io::system::free_bytes(&self.path)?;
-        let used = self.total_bytes.saturating_sub(free);
-        Ok(DiskSpaceSample {
-            used_bytes: used,
-            total_bytes: self.total_bytes,
-        })
+        if !self.sample_ttl.is_zero() {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((sampled_at, sample)) = *cache
+                && sampled_at.elapsed() < self.sample_ttl
+            {
+                return Ok(sample);
+            }
+        }
+        let sample = self.sample_uncached()?;
+        if !self.sample_ttl.is_zero() {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            *cache = Some((Instant::now(), sample));
+        }
+        Ok(sample)
     }
 }
 
@@ -628,6 +758,9 @@ pub struct StorageWatermarkMonitor {
     config: StorageWatermarkConfig,
     level: AtomicU8,
     used_bytes: AtomicU64,
+    admitted_since_sample: AtomicU64,
+    has_sampled: AtomicBool,
+    probe_errors: AtomicU64,
     warn_transitions: AtomicU64,
     shed_transitions: AtomicU64,
     recovery_transitions: AtomicU64,
@@ -645,6 +778,9 @@ impl fmt::Debug for StorageWatermarkMonitor {
             .field("config", &self.config)
             .field("level", &self.level())
             .field("used_bytes", &self.used_bytes())
+            .field("admitted_since_sample", &self.admitted_since_sample())
+            .field("has_sampled", &self.has_sampled.load(Ordering::Acquire))
+            .field("probe_errors", &self.probe_errors())
             .field("usage_pct", &self.usage_pct())
             .finish()
     }
@@ -658,6 +794,9 @@ impl StorageWatermarkMonitor {
             config,
             level: AtomicU8::new(StorageWatermarkLevel::Normal as u8),
             used_bytes: AtomicU64::new(0),
+            admitted_since_sample: AtomicU64::new(0),
+            has_sampled: AtomicBool::new(false),
+            probe_errors: AtomicU64::new(0),
             warn_transitions: AtomicU64::new(0),
             shed_transitions: AtomicU64::new(0),
             recovery_transitions: AtomicU64::new(0),
@@ -707,54 +846,81 @@ impl StorageWatermarkMonitor {
         self.used_bytes.load(Ordering::Acquire)
     }
 
+    /// Returns bytes admitted since the most recent sample.
+    #[inline]
+    pub fn admitted_since_sample(&self) -> u64 {
+        self.admitted_since_sample.load(Ordering::Acquire)
+    }
+
+    /// Returns cumulative errors observed while polling the attached
+    /// [`DiskUsageSource`].
+    #[inline]
+    pub fn probe_errors(&self) -> u64 {
+        self.probe_errors.load(Ordering::Relaxed)
+    }
+
+    /// Returns up to `bytes` of previously admitted write reservation (for
+    /// example, when a WAL append fails after admission).
+    pub fn release_admitted(&self, bytes: u64) {
+        let mut cur = self.admitted_since_sample.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.admitted_since_sample.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Returns the last observed storage utilization percentage (`0..=100`).
     #[inline]
     pub fn usage_pct(&self) -> u8 {
         usage_percent(self.used_bytes(), self.config.total_bytes)
     }
 
-    /// Evaluates `used_bytes` against the configured thresholds and hysteresis,
-    /// emitting a [`StorageWatermarkEvent`] to all registered listeners if the
-    /// watermark level changed.
-    ///
-    /// Returns `Some(event)` when a transition occurred, or `None` when the
-    /// level remained unchanged.
-    pub fn evaluate(&self, used_bytes: u64) -> Option<StorageWatermarkEvent> {
-        let event = {
-            let _guard = self
-                .transition_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            self.used_bytes.store(used_bytes, Ordering::Release);
-            let usage_pct = usage_percent(used_bytes, self.config.total_bytes);
-            let prev = StorageWatermarkLevel::from_u8(self.level.load(Ordering::Acquire));
-            let next = prev.transition(usage_pct, &self.config);
-            if next == prev {
-                return None;
-            }
-            self.level.store(next as u8, Ordering::Release);
-            if next > prev {
-                match next {
-                    StorageWatermarkLevel::Warn => {
-                        self.warn_transitions.fetch_add(1, Ordering::Relaxed);
-                    }
-                    StorageWatermarkLevel::Shed => {
-                        self.shed_transitions.fetch_add(1, Ordering::Relaxed);
-                    }
-                    StorageWatermarkLevel::Normal => {}
+    fn record_sample(&self, used_bytes: u64) -> Option<StorageWatermarkEvent> {
+        let _guard = self
+            .transition_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.used_bytes.store(used_bytes, Ordering::Release);
+        self.admitted_since_sample.store(0, Ordering::Release);
+        self.has_sampled.store(true, Ordering::Release);
+        let usage_pct = usage_percent(used_bytes, self.config.total_bytes);
+        let prev = StorageWatermarkLevel::from_u8(self.level.load(Ordering::Acquire));
+        let next = prev.transition(usage_pct, &self.config);
+        if next == prev {
+            return None;
+        }
+        self.level.store(next as u8, Ordering::Release);
+        if next > prev {
+            match next {
+                StorageWatermarkLevel::Warn => {
+                    self.warn_transitions.fetch_add(1, Ordering::Relaxed);
                 }
-            } else {
-                self.recovery_transitions.fetch_add(1, Ordering::Relaxed);
+                StorageWatermarkLevel::Shed => {
+                    self.shed_transitions.fetch_add(1, Ordering::Relaxed);
+                }
+                StorageWatermarkLevel::Normal => {}
             }
-            StorageWatermarkEvent {
-                previous: prev,
-                current: next,
-                used_bytes,
-                total_bytes: self.config.total_bytes,
-                usage_pct,
-            }
-        };
+        } else {
+            self.recovery_transitions.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(StorageWatermarkEvent {
+            previous: prev,
+            current: next,
+            used_bytes,
+            total_bytes: self.config.total_bytes,
+            usage_pct,
+        })
+    }
 
+    fn notify_listeners(&self, event: StorageWatermarkEvent) {
         // Snapshot listeners outside the transition lock so callbacks (such as
         // cached blob evictors) may safely inspect or re-poll this monitor
         // without deadlocking.
@@ -766,6 +932,25 @@ impl StorageWatermarkMonitor {
         for listener in listeners {
             listener.on_watermark_event(event);
         }
+    }
+
+    fn has_listeners(&self) -> bool {
+        !self
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Evaluates `used_bytes` against the configured thresholds and hysteresis,
+    /// resetting `admitted_since_sample` and emitting a [`StorageWatermarkEvent`]
+    /// to all registered listeners if the watermark level changed.
+    ///
+    /// Returns `Some(event)` when a transition occurred, or `None` when the
+    /// level remained unchanged.
+    pub fn evaluate(&self, used_bytes: u64) -> Option<StorageWatermarkEvent> {
+        let event = self.record_sample(used_bytes)?;
+        self.notify_listeners(event);
         Some(event)
     }
 
@@ -773,26 +958,55 @@ impl StorageWatermarkMonitor {
     /// sampled utilization.
     ///
     /// Returns `Ok(None)` when no source is attached or no level transition
-    /// occurred.
+    /// occurred. Probe errors increment [`Self::probe_errors`] and preserve the
+    /// previous level, usage, and admitted-byte counter.
     pub fn poll_source(&self) -> io::Result<Option<StorageWatermarkEvent>> {
         let Some(source) = &self.source else {
             return Ok(None);
         };
-        let sample = source.sample()?;
+        let sample = match source.sample() {
+            Ok(sample) => sample,
+            Err(err) => {
+                self.probe_errors.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        };
         Ok(self.evaluate(sample.used_bytes))
     }
 
+    /// Polls the attached [`DiskUsageSource`] (if configured), incrementing
+    /// [`Self::probe_errors`] and preserving the last level, usage, and
+    /// admitted-byte counter on probe failure.
+    pub fn poll_source_quiet(&self) -> Option<StorageWatermarkEvent> {
+        let event = self.poll_source_quiet_no_notify()?;
+        self.notify_listeners(event);
+        Some(event)
+    }
+
+    fn poll_source_quiet_no_notify(&self) -> Option<StorageWatermarkEvent> {
+        let source = self.source.as_ref()?;
+        match source.sample() {
+            Ok(sample) => self.record_sample(sample.used_bytes),
+            Err(_) => {
+                self.probe_errors.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
     /// Pure side-effect-free admission decision for a write of `pending_bytes`
-    /// with `priority` given the monitor's last observed state.
+    /// with `priority` given the monitor's last observed state and bytes
+    /// admitted since that sample.
     #[inline]
     pub fn decide_write(&self, priority: WritePriority, pending_bytes: u64) -> WatermarkDecision {
         let level = self.level();
         let used = self.used_bytes();
-        let projected = used.saturating_add(pending_bytes);
+        let admitted = self.admitted_since_sample.load(Ordering::Acquire);
+        let projected = used.saturating_add(admitted).saturating_add(pending_bytes);
         let projected_pct = usage_percent(projected, self.config.total_bytes);
 
         let effective_shed =
-            level == StorageWatermarkLevel::Shed || projected_pct >= self.config.shed_pct;
+            level == StorageWatermarkLevel::Shed || projected >= self.config.shed_bytes();
         if effective_shed {
             return match priority {
                 WritePriority::Critical => WatermarkDecision::EvictAndAllow,
@@ -810,7 +1024,8 @@ impl StorageWatermarkMonitor {
     }
 
     /// Checks whether a write of `pending_bytes` with `priority` may proceed,
-    /// updating admission/shedding counters with zero heap allocations.
+    /// atomically accounting admitted bytes since the last sample with zero
+    /// heap allocations.
     ///
     /// * Below `warn_pct`: returns `Ok(WatermarkDecision::Allow)`.
     /// * At `warn_pct..shed_pct`: returns `Ok(WatermarkDecision::EvictAndAllow)`.
@@ -822,41 +1037,74 @@ impl StorageWatermarkMonitor {
         priority: WritePriority,
         pending_bytes: u64,
     ) -> Result<WatermarkDecision, WatermarkShedError> {
-        let level = self.level();
-        let used = self.used_bytes();
-        let projected = used.saturating_add(pending_bytes);
-        let projected_pct = usage_percent(projected, self.config.total_bytes);
-
-        let effective_shed =
-            level == StorageWatermarkLevel::Shed || projected_pct >= self.config.shed_pct;
-        if effective_shed {
-            return match priority {
-                WritePriority::Critical => {
-                    self.writes_admitted.fetch_add(1, Ordering::Relaxed);
+        match priority {
+            WritePriority::Critical => {
+                let level = self.level();
+                let used = self.used_bytes();
+                let prev_admitted = self
+                    .admitted_since_sample
+                    .fetch_add(pending_bytes, Ordering::AcqRel);
+                let projected = used
+                    .saturating_add(prev_admitted)
+                    .saturating_add(pending_bytes);
+                let projected_pct = usage_percent(projected, self.config.total_bytes);
+                let effective_shed =
+                    level == StorageWatermarkLevel::Shed || projected >= self.config.shed_bytes();
+                let effective_warn =
+                    level == StorageWatermarkLevel::Warn || projected_pct >= self.config.warn_pct;
+                self.writes_admitted.fetch_add(1, Ordering::Relaxed);
+                if effective_shed {
                     self.critical_admitted_under_shed
                         .fetch_add(1, Ordering::Relaxed);
                     Ok(WatermarkDecision::EvictAndAllow)
+                } else if effective_warn {
+                    Ok(WatermarkDecision::EvictAndAllow)
+                } else {
+                    Ok(WatermarkDecision::Allow)
                 }
-                WritePriority::NonCritical => {
-                    self.non_critical_shed.fetch_add(1, Ordering::Relaxed);
-                    Err(WatermarkShedError {
-                        used_bytes: used,
-                        total_bytes: self.config.total_bytes,
-                        usage_pct: projected_pct.max(usage_percent(used, self.config.total_bytes)),
-                        shed_pct: self.config.shed_pct,
-                        pending_bytes,
-                    })
+            }
+            WritePriority::NonCritical => {
+                let shed_bytes = self.config.shed_bytes();
+                let mut cur_admitted = self.admitted_since_sample.load(Ordering::Acquire);
+                loop {
+                    let level = self.level();
+                    let used = self.used_bytes();
+                    let projected = used
+                        .saturating_add(cur_admitted)
+                        .saturating_add(pending_bytes);
+                    let projected_pct = usage_percent(projected, self.config.total_bytes);
+                    if level == StorageWatermarkLevel::Shed || projected >= shed_bytes {
+                        self.non_critical_shed.fetch_add(1, Ordering::Relaxed);
+                        return Err(WatermarkShedError {
+                            used_bytes: used,
+                            total_bytes: self.config.total_bytes,
+                            usage_pct: projected_pct
+                                .max(usage_percent(used, self.config.total_bytes)),
+                            shed_pct: self.config.shed_pct,
+                            pending_bytes,
+                        });
+                    }
+                    let next_admitted = cur_admitted.saturating_add(pending_bytes);
+                    match self.admitted_since_sample.compare_exchange_weak(
+                        cur_admitted,
+                        next_admitted,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            let effective_warn = level == StorageWatermarkLevel::Warn
+                                || projected_pct >= self.config.warn_pct;
+                            self.writes_admitted.fetch_add(1, Ordering::Relaxed);
+                            return if effective_warn {
+                                Ok(WatermarkDecision::EvictAndAllow)
+                            } else {
+                                Ok(WatermarkDecision::Allow)
+                            };
+                        }
+                        Err(actual) => cur_admitted = actual,
+                    }
                 }
-            };
-        }
-
-        let effective_warn =
-            level == StorageWatermarkLevel::Warn || projected_pct >= self.config.warn_pct;
-        self.writes_admitted.fetch_add(1, Ordering::Relaxed);
-        if effective_warn {
-            Ok(WatermarkDecision::EvictAndAllow)
-        } else {
-            Ok(WatermarkDecision::Allow)
+            }
         }
     }
 
@@ -874,6 +1122,7 @@ impl StorageWatermarkMonitor {
             non_critical_shed: self.non_critical_shed.load(Ordering::Relaxed),
             critical_admitted_under_shed: self.critical_admitted_under_shed.load(Ordering::Relaxed),
             writes_admitted: self.writes_admitted.load(Ordering::Relaxed),
+            probe_errors: self.probe_errors.load(Ordering::Relaxed),
         }
     }
 }
@@ -923,6 +1172,20 @@ impl From<LogError> for WatermarkedWalError {
     }
 }
 
+struct EventDispatcher {
+    tx: Option<mpsc::Sender<StorageWatermarkEvent>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for EventDispatcher {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// [`Wal`] wrapper enforcing [`StorageWatermarkMonitor`] backpressure before
 /// starting each append.
 ///
@@ -930,9 +1193,14 @@ impl From<LogError> for WatermarkedWalError {
 /// [`WatermarkedWalError::Shed`] without touching or halting the underlying
 /// WAL, keeping the final `10%` headroom available for critical metadata,
 /// commits, and recovery.
+///
+/// Transition listener notifications triggered through this wrapper are
+/// dispatched asynchronously on a lazily spawned `"zr-wal-wm"` background
+/// thread that is joined when the wrapper is dropped.
 pub struct WatermarkedWal {
     wal: Wal,
     monitor: Arc<StorageWatermarkMonitor>,
+    dispatcher: Option<EventDispatcher>,
 }
 
 impl fmt::Debug for WatermarkedWal {
@@ -948,7 +1216,44 @@ impl fmt::Debug for WatermarkedWal {
 impl WatermarkedWal {
     /// Wraps `wal` with storage watermark admission checks driven by `monitor`.
     pub fn new(wal: Wal, monitor: Arc<StorageWatermarkMonitor>) -> Self {
-        Self { wal, monitor }
+        Self {
+            wal,
+            monitor,
+            dispatcher: None,
+        }
+    }
+
+    fn dispatch_event(&mut self, event: StorageWatermarkEvent) {
+        if !self.monitor.has_listeners() {
+            return;
+        }
+        if self.dispatcher.is_none() {
+            let (tx, rx) = mpsc::channel::<StorageWatermarkEvent>();
+            let monitor = Arc::clone(&self.monitor);
+            match thread::Builder::new()
+                .name("zr-wal-wm".to_string())
+                .spawn(move || {
+                    while let Ok(ev) = rx.recv() {
+                        monitor.notify_listeners(ev);
+                    }
+                }) {
+                Ok(handle) => {
+                    self.dispatcher = Some(EventDispatcher {
+                        tx: Some(tx),
+                        handle: Some(handle),
+                    });
+                }
+                Err(_) => {
+                    self.monitor.notify_listeners(event);
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = self.dispatcher.as_ref().and_then(|d| d.tx.as_ref())
+            && let Err(err) = tx.send(event)
+        {
+            self.monitor.notify_listeners(err.0);
+        }
     }
 
     /// Samples disk usage (if a source is attached), enforces the storage
@@ -963,33 +1268,37 @@ impl WatermarkedWal {
 
     /// Samples disk usage (if a source is attached), enforces the storage
     /// watermark for `priority`, and starts appending `records` in `view`.
+    ///
+    /// On a usage-probe error, the monitor's last level and counters are
+    /// preserved: [`WritePriority::Critical`] writes remain admitted while
+    /// [`WritePriority::NonCritical`] writes are checked against the last
+    /// observed state.
     pub fn begin_append_in_with_priority(
         &mut self,
         view: u64,
         priority: WritePriority,
         records: &Records,
     ) -> Result<WatermarkDecision, WatermarkedWalError> {
-        self.monitor
-            .poll_source()
-            .map_err(WatermarkedWalError::UsageProbe)?;
+        if let Some(event) = self.monitor.poll_source_quiet_no_notify() {
+            self.dispatch_event(event);
+        }
         let pending = records.framed_len() as u64;
         let decision = self.monitor.check_write(priority, pending)?;
-        if view == 0 {
-            self.wal.begin_append(records)?;
+        let res = if view == 0 {
+            self.wal.begin_append(records)
         } else {
-            self.wal.begin_append_in(view, records)?;
+            self.wal.begin_append_in(view, records)
+        };
+        if let Err(err) = res {
+            self.monitor.release_admitted(pending);
+            return Err(WatermarkedWalError::Log(err));
         }
         Ok(decision)
     }
 
-    /// Polls completion of the oldest in-flight WAL append and refreshes the
-    /// watermark monitor once an append becomes durable.
+    /// Polls completion of the oldest in-flight WAL append.
     pub fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
-        let outcome = self.wal.poll_append()?;
-        if outcome.is_ok() {
-            let _ = self.monitor.poll_source();
-        }
-        Some(outcome)
+        self.wal.poll_append()
     }
 
     /// Read-only access to the underlying [`Wal`].
@@ -1143,5 +1452,237 @@ mod tests {
         assert!(free > 0);
         let sample = path_usage.sample().unwrap();
         assert_eq!(sample.total_bytes, u64::MAX / 2);
+    }
+
+    #[test]
+    fn config_validation_rejects_hysteresis_not_below_warn() {
+        assert_eq!(
+            StorageWatermarkConfig::new(1000)
+                .with_thresholds(10, 90)
+                .with_hysteresis_pct(10)
+                .validate(),
+            Err(WatermarkConfigError::InvalidHysteresis {
+                hysteresis_pct: 10,
+                warn_pct: 10,
+            })
+        );
+        assert_eq!(
+            StorageWatermarkConfig::new(1000)
+                .with_thresholds(10, 90)
+                .with_hysteresis_pct(15)
+                .validate(),
+            Err(WatermarkConfigError::InvalidHysteresis {
+                hysteresis_pct: 15,
+                warn_pct: 10,
+            })
+        );
+    }
+
+    #[test]
+    fn probe_errors_preserve_state_avoid_redundant_poll_and_dispatch_listener_off_thread() {
+        use std::sync::atomic::AtomicBool;
+        use zr_io::Dir;
+
+        struct FlakySource {
+            fail: AtomicBool,
+            used: AtomicU64,
+            total: u64,
+            calls: AtomicU64,
+        }
+
+        impl DiskUsageSource for FlakySource {
+            fn sample(&self) -> io::Result<DiskSpaceSample> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail.load(Ordering::Acquire) {
+                    return Err(io::Error::other("injected statfs failure"));
+                }
+                Ok(DiskSpaceSample {
+                    used_bytes: self.used.load(Ordering::Acquire),
+                    total_bytes: self.total,
+                })
+            }
+        }
+
+        let source = Arc::new(FlakySource {
+            fail: AtomicBool::new(false),
+            used: AtomicU64::new(850),
+            total: 1_000,
+            calls: AtomicU64::new(0),
+        });
+        let monitor = Arc::new(
+            StorageWatermarkMonitor::with_source(
+                StorageWatermarkConfig::new(1_000),
+                source.clone(),
+            )
+            .unwrap(),
+        );
+
+        let caller_tid = thread::current().id();
+        let observed = Arc::new(Mutex::new(Vec::<(
+            thread::ThreadId,
+            Option<String>,
+            StorageWatermarkLevel,
+        )>::new()));
+        let observed_ref = Arc::clone(&observed);
+        monitor.add_listener(Arc::new(CallbackWatermarkListener::new(
+            move |ev: StorageWatermarkEvent| {
+                observed_ref.lock().unwrap().push((
+                    thread::current().id(),
+                    thread::current().name().map(str::to_owned),
+                    ev.current,
+                ));
+            },
+        )));
+
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(91, clock.clone());
+        let dir: Arc<dyn Dir> = disk.dir("wal");
+        let wal = Wal::open(
+            dir,
+            crate::WalConfig {
+                segment_size: 4096,
+                ..crate::WalConfig::default()
+            },
+        )
+        .unwrap();
+        let mut wwal = WatermarkedWal::new(wal, Arc::clone(&monitor));
+
+        let mut recs = Records::new();
+        recs.push(&[1u8; 16]);
+        let calls_before = source.calls.load(Ordering::Relaxed);
+        wwal.begin_append_with_priority(WritePriority::NonCritical, &recs)
+            .unwrap();
+        assert_eq!(source.calls.load(Ordering::Relaxed), calls_before + 1);
+        loop {
+            if let Some(res) = wwal.poll_append() {
+                res.unwrap();
+                break;
+            }
+            clock.advance(25_000);
+        }
+        // poll_append must not issue a redundant second source poll.
+        assert_eq!(source.calls.load(Ordering::Relaxed), calls_before + 1);
+
+        // Transition to Shed, then inject probe errors: state is preserved,
+        // Critical passes, NonCritical sheds, and probe_errors increments.
+        source.used.store(950, Ordering::Release);
+        assert!(monitor.poll_source().unwrap().is_some());
+        source.fail.store(true, Ordering::Release);
+        assert!(monitor.poll_source_quiet().is_none());
+        assert_eq!(monitor.probe_errors(), 1);
+        assert_eq!(monitor.stats().probe_errors, 1);
+        assert_eq!(monitor.level(), StorageWatermarkLevel::Shed);
+
+        assert!(matches!(
+            wwal.begin_append_with_priority(WritePriority::NonCritical, &recs),
+            Err(WatermarkedWalError::Shed(_))
+        ));
+        assert_eq!(monitor.probe_errors(), 2);
+        wwal.begin_append_with_priority(WritePriority::Critical, &recs)
+            .unwrap();
+        loop {
+            if let Some(res) = wwal.poll_append() {
+                res.unwrap();
+                break;
+            }
+            clock.advance(25_000);
+        }
+        assert_eq!(monitor.probe_errors(), 3);
+
+        // Dropping WatermarkedWal joins the lazy "zr-wal-wm" thread so the
+        // Warn transition event dispatched by begin_append has completed.
+        drop(wwal);
+        let events = observed.lock().unwrap();
+        assert!(events.iter().any(|(tid, name, lvl)| {
+            *tid != caller_tid
+                && name.as_deref() == Some("zr-wal-wm")
+                && *lvl == StorageWatermarkLevel::Warn
+        }));
+    }
+
+    #[test]
+    fn path_disk_usage_reports_fs_and_directory_quota_and_caches_samples() {
+        let fs_probe = PathDiskUsage::from_filesystem(std::env::temp_dir()).unwrap();
+        let fs_sample = fs_probe.sample().unwrap();
+        assert!(fs_sample.total_bytes > 0);
+        assert!(fs_sample.used_bytes <= fs_sample.total_bytes);
+
+        let dir = std::env::temp_dir().join(format!(
+            "zr-wm-quota-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let payload = vec![0x55u8; 8192];
+        fs::write(dir.join("data.bin"), &payload).unwrap();
+
+        let quota = 1 << 40;
+        let quota_probe = PathDiskUsage::for_directory_quota(&dir, quota)
+            .with_sample_ttl(Duration::from_secs(60));
+        let first = quota_probe.sample().unwrap();
+        assert_eq!(first.total_bytes, quota);
+        assert!(first.used_bytes >= payload.len() as u64);
+
+        // Within TTL, cached sample is returned even after adding more bytes.
+        fs::write(dir.join("more.bin"), &payload).unwrap();
+        let cached = quota_probe.sample().unwrap();
+        assert_eq!(cached.used_bytes, first.used_bytes);
+
+        // With TTL disabled, the fresh sample reflects the new file.
+        let uncached_probe =
+            PathDiskUsage::for_directory_quota(&dir, quota).with_sample_ttl(Duration::ZERO);
+        let fresh = uncached_probe.sample().unwrap();
+        assert!(fresh.used_bytes >= first.used_bytes + payload.len() as u64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_non_critical_admissions_respect_shed_limit_via_cas() {
+        use std::sync::Barrier;
+
+        let cfg = StorageWatermarkConfig::new(1_000);
+        let monitor = Arc::new(StorageWatermarkMonitor::new(cfg).unwrap());
+        let barrier = Arc::new(Barrier::new(16));
+        let admitted = Arc::new(AtomicU64::new(0));
+        let shed = Arc::new(AtomicU64::new(0));
+
+        thread::scope(|scope| {
+            for _ in 0..16 {
+                let monitor = Arc::clone(&monitor);
+                let barrier = Arc::clone(&barrier);
+                let admitted = Arc::clone(&admitted);
+                let shed = Arc::clone(&shed);
+                scope.spawn(move || {
+                    barrier.wait();
+                    match monitor.check_write(WritePriority::NonCritical, 100) {
+                        Ok(_) => {
+                            admitted.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            shed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(admitted.load(Ordering::Relaxed), 8);
+        assert_eq!(shed.load(Ordering::Relaxed), 8);
+        assert_eq!(monitor.admitted_since_sample(), 800);
+        assert_eq!(
+            monitor.decide_write(WritePriority::NonCritical, 100),
+            WatermarkDecision::ShedNonCritical
+        );
+        assert_eq!(
+            monitor.decide_write(WritePriority::Critical, 100),
+            WatermarkDecision::EvictAndAllow
+        );
+
+        monitor.release_admitted(200);
+        assert_eq!(monitor.admitted_since_sample(), 600);
+        assert_eq!(monitor.evaluate(100), None);
+        assert_eq!(monitor.admitted_since_sample(), 0);
     }
 }

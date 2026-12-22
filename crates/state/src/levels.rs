@@ -505,6 +505,48 @@ impl RunList {
         ids
     }
 
+    /// Visits the candidate files consulted for `key` in strict newest-to-oldest order,
+    /// respecting active merge cursors, without allocating. Stops early when `visit`
+    /// returns `false`.
+    pub(crate) fn for_each_candidate_file<'a>(
+        &'a self,
+        key: &[u8],
+        mut visit: impl FnMut(&'a FileMeta) -> bool,
+    ) {
+        for level in &self.levels {
+            for slot in level {
+                match slot {
+                    LevelSlot::Run(g) => {
+                        if let Some(f) = g.find_file(key)
+                            && !visit(f)
+                        {
+                            return;
+                        }
+                    }
+                    LevelSlot::Merging(m) => {
+                        if m.cursor.as_deref().is_some_and(|c| key < c) {
+                            let i = m.outputs.partition_point(|f| f.first_key.as_slice() <= key);
+                            if i > 0
+                                && m.outputs[i - 1].contains_key(key)
+                                && !visit(&m.outputs[i - 1])
+                            {
+                                return;
+                            }
+                        } else {
+                            for run in &m.inputs {
+                                if let Some(f) = run.find_file(key)
+                                    && !visit(f)
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Returns the candidate files consulted for `key` in strict newest-to-oldest order,
     /// respecting active merge cursors.
     pub fn candidate_files<'a>(&'a self, key: &[u8]) -> Vec<&'a FileMeta> {

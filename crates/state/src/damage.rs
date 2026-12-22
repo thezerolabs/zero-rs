@@ -578,7 +578,10 @@ fn finish_opening_footer(
     }
 
     // Read range-deletion blocks with a dedicated single-block buffer.
-    let mut ranges = Vec::with_capacity(footer.counts.ranges as usize);
+    let range_cap = usize::try_from(footer.counts.ranges)
+        .unwrap_or(usize::MAX)
+        .min(1_024);
+    let mut ranges = Vec::with_capacity(range_cap);
     let mut rbuf = vec![0u8; bs];
     for (r, &crc) in footer.range_crcs.iter().enumerate() {
         let slot = footer.data_blocks + r as u32;
@@ -608,6 +611,15 @@ fn finish_opening_footer(
             reason: e.to_string(),
         })?;
         ranges.extend(rb.iter().map(|(s, e)| (s.to_vec(), e.to_vec())));
+    }
+    if ranges.len() as u64 != footer.counts.ranges {
+        return Err(FooterReadError {
+            sealed: sf,
+            block: footer.data_blocks,
+            present: true,
+            check: DamageCheck::Rules,
+            reason: "range deletion count differs from footer".to_string(),
+        });
     }
 
     Ok(OpenedFooter {

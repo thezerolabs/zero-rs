@@ -66,10 +66,11 @@ pub use disk::{DiskStore, DiskStoreConfig, DiskVersion};
 pub use format::{FORMAT_VERSION, FileId, FormatError, Parity, Settings, TableSettings};
 pub use idem_store::{
     CountingBloomFilter, DEFAULT_BLOOM_PARTITIONS, DEFAULT_BLOOM_SLICE_COUNTERS,
-    DEFAULT_IDEM_PURGE_BATCH, DEFAULT_IDEM_RAM_CAPACITY, DEFAULT_IDEM_TTL_MS, IDEM_EXP_END,
-    IDEM_EXP_KEY_LEN, IDEM_EXP_PREFIX, IDEM_KEY_LEN, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit,
-    IdemRecord, TtlIdemConfig, TtlIdemStats, TtlIdempotencyStore, decode_idem_exp_key,
-    decode_idem_key, derive_idem_key_32, encode_idem_exp_key, encode_idem_key, idem_table_spec,
+    DEFAULT_IDEM_MAX_REPLY_BYTES, DEFAULT_IDEM_PURGE_BATCH, DEFAULT_IDEM_RAM_CAPACITY,
+    DEFAULT_IDEM_RAM_MAX_BYTES, DEFAULT_IDEM_TTL_MS, IDEM_EXP_END, IDEM_EXP_KEY_LEN,
+    IDEM_EXP_PREFIX, IDEM_KEY_LEN, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit, IdemRecord,
+    TtlIdemConfig, TtlIdemStats, TtlIdempotencyStore, decode_idem_exp_key, decode_idem_key,
+    derive_idem_key_32, encode_idem_exp_key, encode_idem_key, idem_table_spec,
 };
 pub use mem::{
     DEVICE_RATE_ASSUMED, LOG_ROOM_FACTOR, MemStore, Watch, check_log_room, checkpoint_bound,

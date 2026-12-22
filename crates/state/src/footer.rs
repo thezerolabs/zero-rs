@@ -277,9 +277,13 @@ impl Footer {
         if data_blocks == 0 && range_blocks == 0 {
             return Err(damaged("it holds nothing"));
         }
+        const MIN_RANGE_ENTRY_BYTES: usize = 10;
+        let max_ranges = u64::from(range_blocks)
+            .saturating_mul((block::body_len(block_size as usize) / MIN_RANGE_ENTRY_BYTES) as u64);
         if (data_blocks == 0) != (counts.entries == 0)
             || (range_blocks == 0) != (counts.ranges == 0)
             || u64::from(range_blocks) > counts.ranges
+            || counts.ranges > max_ranges
         {
             return Err(damaged("its counts are not its blocks'"));
         }
@@ -461,7 +465,14 @@ impl Footer {
                 why: "it is not a footer's",
             });
         }
-        Ok(header.count.into())
+        let f = u32::from(header.count);
+        if u64::from(f) > u64::from(slot) + 1 {
+            return Err(FormatError::Damaged {
+                what: "a file's last block",
+                why: "it names more footer blocks than the file has",
+            });
+        }
+        Ok(f)
     }
 
     /// Reads the footer from `blocks`, its blocks from place `first` of run `run`, checking

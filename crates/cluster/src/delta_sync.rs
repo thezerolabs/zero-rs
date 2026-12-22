@@ -74,10 +74,11 @@ use std::sync::Arc;
 use zr_base::{HlcClock, HlcTimestamp, KeyScopeId, NamespaceId, NodeId, crc32c};
 use zr_core::RefusalCode;
 use zr_wal::{
-    CausalEnvelope, DELTA_WIRE_VER_CURRENT, DELTA_WIRE_VER_MAX, DELTA_WIRE_VER_MIN, DeltaBatch,
-    DeltaCompactor, DeltaCursor, DeltaRecord, DeltaScopeFilter, DeltaWireError,
-    MAX_DELTA_BATCH_BYTES, MAX_DELTA_BATCH_CURSORS, compute_high_water_cursors,
-    decode_delta_batch_with_bounds, encode_delta_batch, merge_delta_cursor,
+    CausalEnvelope, CoalescedDelta, DELTA_WIRE_VER_CURRENT, DELTA_WIRE_VER_MAX, DELTA_WIRE_VER_MIN,
+    DeltaBatch, DeltaCompactor, DeltaCursor, DeltaRecord, DeltaScopeFilter, DeltaWireError,
+    MAX_DELTA_BATCH_BYTES, MAX_DELTA_BATCH_COALESCED, MAX_DELTA_BATCH_CURSORS,
+    compute_high_water_cursors, decode_delta_batch_with_bounds, encode_delta_batch,
+    merge_delta_cursor,
 };
 
 use crate::rolling_upgrade::{
@@ -760,10 +761,14 @@ fn canonical_key_wins(
 #[derive(Clone, Debug)]
 struct BoundedIdempotencySet {
     capacity: usize,
-    by_key: BTreeMap<[u8; 32], (NodeId, u64, HlcTimestamp)>,
+    /// Maps non-zero idempotency key to `(origin_node, origin_seq, hlc_ts, superseded)`.
+    /// Entries marked `superseded == true` arrived as coalesced compaction
+    /// metadata and always suppress retries without touching `by_origin_seq`.
+    by_key: BTreeMap<[u8; 32], (NodeId, u64, HlcTimestamp, bool)>,
     /// The records in the set, with their timestamps.
     by_origin_seq: BTreeMap<(NodeId, u64), HlcTimestamp>,
-    order: VecDeque<([u8; 32], (NodeId, u64))>,
+    /// FIFO eviction queue storing `(idempotency_key, (origin_node, origin_seq), was_record)`.
+    order: VecDeque<([u8; 32], (NodeId, u64), bool)>,
 }
 
 impl BoundedIdempotencySet {
@@ -774,6 +779,32 @@ impl BoundedIdempotencySet {
             by_origin_seq: BTreeMap::new(),
             order: VecDeque::new(),
         }
+    }
+
+    fn evict_if_full(&mut self) {
+        if self.order.len() >= self.capacity
+            && let Some((old_key, old_origin_seq, old_was_record)) = self.order.pop_front()
+        {
+            if old_was_record && old_origin_seq.1 > 0 {
+                self.by_origin_seq.remove(&old_origin_seq);
+            }
+            if old_key != [0u8; 32]
+                && self
+                    .by_key
+                    .get(&old_key)
+                    .is_some_and(|&(o, s, _, _)| (o, s) == old_origin_seq)
+            {
+                self.by_key.remove(&old_key);
+            }
+        }
+    }
+
+    fn is_superseded_key(&self, idempotency_key: [u8; 32]) -> bool {
+        idempotency_key != [0u8; 32]
+            && self
+                .by_key
+                .get(&idempotency_key)
+                .is_some_and(|&(_, _, _, superseded)| superseded)
     }
 
     fn check_outcome(
@@ -787,12 +818,15 @@ impl BoundedIdempotencySet {
             return DedupOutcome::Duplicate;
         }
         if idempotency_key != [0u8; 32]
-            && let Some(&prev) = self.by_key.get(&idempotency_key)
+            && let Some(&(p_origin, p_seq, p_hlc, superseded)) = self.by_key.get(&idempotency_key)
         {
-            if canonical_key_wins(prev, (origin_node, origin_seq, hlc_ts)) {
+            if superseded {
+                return DedupOutcome::Duplicate;
+            }
+            if canonical_key_wins((p_origin, p_seq, p_hlc), (origin_node, origin_seq, hlc_ts)) {
                 return DedupOutcome::Supersedes {
-                    prev_origin: prev.0,
-                    prev_seq: prev.1,
+                    prev_origin: p_origin,
+                    prev_seq: p_seq,
                 };
             }
             return DedupOutcome::Duplicate;
@@ -800,7 +834,7 @@ impl BoundedIdempotencySet {
         DedupOutcome::Fresh
     }
 
-    /// Inserts `(idempotency_key, (origin_node, origin_seq))` of a record
+    /// Inserts `(idempotency_key, (origin_node, origin_seq))` of a live record
     /// stamped `hlc_ts`, returning whether it is fresh, a suppressed duplicate,
     /// or supersedes an earlier lower-ranked copy of the same key.
     fn insert(
@@ -814,31 +848,50 @@ impl BoundedIdempotencySet {
         if matches!(outcome, DedupOutcome::Duplicate) {
             return DedupOutcome::Duplicate;
         }
-        if self.order.len() >= self.capacity
-            && let Some((old_key, old_origin_seq)) = self.order.pop_front()
-        {
-            if old_origin_seq.1 > 0 {
-                self.by_origin_seq.remove(&old_origin_seq);
-            }
-            if old_key != [0u8; 32]
-                && self
-                    .by_key
-                    .get(&old_key)
-                    .is_some_and(|&(o, s, _)| (o, s) == old_origin_seq)
-            {
-                self.by_key.remove(&old_key);
-            }
-        }
+        self.evict_if_full();
         if origin_seq > 0 {
             self.by_origin_seq.insert((origin_node, origin_seq), hlc_ts);
         }
         if idempotency_key != [0u8; 32] {
             self.by_key
-                .insert(idempotency_key, (origin_node, origin_seq, hlc_ts));
+                .insert(idempotency_key, (origin_node, origin_seq, hlc_ts, false));
         }
         self.order
-            .push_back((idempotency_key, (origin_node, origin_seq)));
+            .push_back((idempotency_key, (origin_node, origin_seq), true));
         outcome
+    }
+
+    /// Records a coalesced idempotency key as superseded without inserting its
+    /// `(origin_node, origin_seq)` into `by_origin_seq`, preserving contiguous
+    /// cursor-proof accounting.
+    fn insert_coalesced_key(
+        &mut self,
+        idempotency_key: [u8; 32],
+        origin_node: NodeId,
+        origin_seq: u64,
+        hlc_ts: HlcTimestamp,
+    ) {
+        if idempotency_key == [0u8; 32] || self.by_key.contains_key(&idempotency_key) {
+            return;
+        }
+        self.evict_if_full();
+        self.by_key
+            .insert(idempotency_key, (origin_node, origin_seq, hlc_ts, true));
+        self.order
+            .push_back((idempotency_key, (origin_node, origin_seq), false));
+    }
+
+    /// Records `(origin_node, origin_seq)` in `by_origin_seq` without altering
+    /// any existing `by_key` entry (used when suppressing a record whose key was
+    /// already marked superseded by compaction metadata).
+    fn mark_origin_seq_seen(&mut self, origin_node: NodeId, origin_seq: u64, hlc_ts: HlcTimestamp) {
+        if origin_seq == 0 || self.by_origin_seq.contains_key(&(origin_node, origin_seq)) {
+            return;
+        }
+        self.evict_if_full();
+        self.by_origin_seq.insert((origin_node, origin_seq), hlc_ts);
+        self.order
+            .push_back(([0u8; 32], (origin_node, origin_seq), true));
     }
 
     fn len(&self) -> usize {
@@ -857,9 +910,9 @@ impl BoundedIdempotencySet {
         self.by_origin_seq
             .retain(|&(o, s), _| !(o == origin && s >= min_seq));
         self.by_key
-            .retain(|_, &mut (o, s, _)| !(o == origin && s >= min_seq));
+            .retain(|_, &mut (o, s, _, _)| !(o == origin && s >= min_seq));
         self.order
-            .retain(|&(_, (o, s))| !(o == origin && s >= min_seq));
+            .retain(|&(_, (o, s), _)| !(o == origin && s >= min_seq));
     }
 }
 
@@ -941,6 +994,10 @@ pub struct DeltaSyncConfig {
     pub max_peer_cursors_total: usize,
     /// Optional pre-upload delta compaction hook invoked before transmitting
     /// accumulated offline WAL deltas.
+    ///
+    /// See [`DeltaCompactor`] for the full-value state-replacement correctness
+    /// contract and preservation requirements (winning tombstones, unkeyed
+    /// records, causal identities, and coalesced metadata propagation).
     pub compactor: Option<Arc<dyn DeltaCompactor>>,
 }
 
@@ -1003,6 +1060,9 @@ impl DeltaSyncConfig {
 
     /// Attaches a pre-upload [`DeltaCompactor`] hook invoked before delta
     /// batches are framed for transmission.
+    ///
+    /// See [`DeltaCompactor`] for the full-value state-replacement correctness
+    /// contract.
     pub fn with_compactor(mut self, compactor: Arc<dyn DeltaCompactor>) -> DeltaSyncConfig {
         self.compactor = Some(compactor);
         self
@@ -1128,6 +1188,9 @@ pub struct DeltaSyncStats {
     pub batches_retransmitted: u64,
     /// Total valid `DeltaBatch` frames decoded on receipt.
     pub batches_received: u64,
+    /// Total valid coalesced `DeltaBatch` frames received (carrying the
+    /// coalesced flag or one or more [`CoalescedDelta`] entries).
+    pub coalesced_batches_received: u64,
     /// Total out-of-order `DeltaBatch` frames staged in a peer reorder buffer.
     pub out_of_order_buffered: u64,
     /// Total stale-epoch messages discarded after a disconnect/reconnect.
@@ -1174,7 +1237,7 @@ pub struct DeltaSyncStats {
 
 /// Worst-case framing overhead of a [`DeltaBatch`] header, scope filter,
 /// [`MAX_DELTA_BATCH_CURSORS`] high-water cursors, record count, v3 extension
-/// slot, and trailing batch CRC-32C.
+/// slot, optional coalesced entry count, and trailing batch CRC-32C.
 const MAX_BATCH_ENVELOPE_OVERHEAD_BYTES: usize = zr_wal::DELTA_BATCH_HEADER_LEN
     + NamespaceId::ENCODED_LEN
     + KeyScopeId::ENCODED_LEN
@@ -1182,6 +1245,7 @@ const MAX_BATCH_ENVELOPE_OVERHEAD_BYTES: usize = zr_wal::DELTA_BATCH_HEADER_LEN
     + MAX_DELTA_BATCH_CURSORS * DeltaCursor::ENCODED_LEN
     + 4
     + 2
+    + 4
     + 4;
 
 fn record_encoded_bytes(rec: &DeltaRecord, wire_ver: u16) -> Option<usize> {
@@ -1381,6 +1445,7 @@ pub struct DeltaSyncPeer {
     refusal: Option<(RefusalCode, String)>,
     batches_sent: u64,
     batches_received: u64,
+    coalesced_batches_received: u64,
     retransmissions: u64,
 }
 
@@ -1416,6 +1481,7 @@ impl DeltaSyncPeer {
             refusal: None,
             batches_sent: 0,
             batches_received: 0,
+            coalesced_batches_received: 0,
             retransmissions: 0,
         }
     }
@@ -1507,6 +1573,11 @@ impl DeltaSyncPeer {
     /// Total valid batches received from this peer.
     pub const fn batches_received(&self) -> u64 {
         self.batches_received
+    }
+
+    /// Total valid coalesced batches received from this peer.
+    pub const fn coalesced_batches_received(&self) -> u64 {
+        self.coalesced_batches_received
     }
 
     /// Total batch retransmissions issued to this peer.
@@ -1616,6 +1687,9 @@ impl DeltaSyncSession {
     }
 
     /// Installs or replaces the pre-upload [`DeltaCompactor`] hook.
+    ///
+    /// See [`DeltaCompactor`] for the full-value state-replacement correctness
+    /// contract.
     pub fn set_compactor(&mut self, compactor: Option<Arc<dyn DeltaCompactor>>) {
         self.config.compactor = compactor;
     }
@@ -1648,6 +1722,15 @@ impl DeltaSyncSession {
     /// deduplication set.
     pub fn dedup_len(&self) -> usize {
         self.dedup.len()
+    }
+
+    /// Returns `true` if `idempotency_key` is currently tracked in the bounded
+    /// idempotency deduplication set. The all-zero key always returns `false`.
+    pub fn has_idempotency_key(&self, idempotency_key: [u8; 32]) -> bool {
+        if idempotency_key == [0u8; 32] {
+            return false;
+        }
+        self.dedup.by_key.contains_key(&idempotency_key)
     }
 
     /// Returns all locally retained delta records (both locally originated and
@@ -2630,13 +2713,15 @@ impl DeltaSyncSession {
         })
     }
 
-    /// The text of a refusal if a record or a cursor of `batch` is stamped
-    /// too far ahead of `now_us`.
+    /// The text of a refusal if a record, cursor, or coalesced entry of `batch`
+    /// is stamped too far ahead of `now_us`.
     fn batch_clock_refusal(&self, batch: &DeltaBatch, now_us: u64) -> Option<String> {
         let records = batch.records.iter().map(|r| r.envelope.hlc_ts);
         let cursors = batch.high_water_cursors.iter().map(|c| c.hlc_ts);
+        let coalesced = batch.coalesced_records.iter().map(|c| c.hlc_ts);
         records
             .chain(cursors)
+            .chain(coalesced)
             .find_map(|ts| self.clock_refusal(now_us, ts))
     }
 
@@ -3357,6 +3442,13 @@ impl DeltaSyncSession {
         // or used for another peer's records.
         let limits = self.peer_cursor_limits();
         let own_cursor_holds = effective_filter == self.config.scope_filter;
+        if batch.coalesced || !batch.coalesced_records.is_empty() {
+            self.stats.coalesced_batches_received =
+                self.stats.coalesced_batches_received.saturating_add(1);
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                peer.coalesced_batches_received = peer.coalesced_batches_received.saturating_add(1);
+            }
+        }
         let mut claims: Vec<DeltaCursor> = Vec::new();
         let mut peer_seen_cursors: Vec<DeltaCursor> = Vec::with_capacity(
             batch
@@ -3427,6 +3519,16 @@ impl DeltaSyncSession {
                     self.stats.duplicates_suppressed.saturating_add(1);
                 continue;
             }
+            if self.dedup.is_superseded_key(idem) {
+                self.stats.duplicates_suppressed =
+                    self.stats.duplicates_suppressed.saturating_add(1);
+                if origin != self.config.local_node && seq > 0 {
+                    self.dedup
+                        .mark_origin_seq_seen(origin, seq, record.envelope.hlc_ts);
+                    self.hold_next(DeltaCursor::new(origin, seq, record.envelope.hlc_ts));
+                }
+                continue;
+            }
             if matches!(
                 self.dedup
                     .check_outcome(idem, origin, seq, record.envelope.hlc_ts),
@@ -3457,6 +3559,35 @@ impl DeltaSyncSession {
             } else {
                 self.stats.duplicates_suppressed =
                     self.stats.duplicates_suppressed.saturating_add(1);
+            }
+        }
+
+        for entry in batch.coalesced_records {
+            if entry.origin_node == self.config.local_node {
+                let held_locally = entry.origin_seq > 0
+                    && (self
+                        .dedup
+                        .held_at(entry.origin_node, entry.origin_seq)
+                        .is_some()
+                        || self
+                            .durable_cursors
+                            .get(&entry.origin_node)
+                            .is_some_and(|c| entry.origin_seq <= c.origin_seq));
+                if !held_locally {
+                    bump(&mut self.stats.own_origin_refused);
+                }
+                continue;
+            }
+            if entry.hlc_ts != HlcTimestamp::ZERO {
+                let _ = self.hlc.observe(now_us, entry.hlc_ts);
+            }
+            if entry.idempotency_key != [0u8; 32] {
+                self.dedup.insert_coalesced_key(
+                    entry.idempotency_key,
+                    entry.origin_node,
+                    entry.origin_seq,
+                    entry.hlc_ts,
+                );
             }
         }
 
@@ -3690,6 +3821,8 @@ impl DeltaSyncSession {
                     high_water_cursors: Vec::new(),
                     records: Vec::new(),
                     has_more: false,
+                    coalesced: false,
+                    coalesced_records: Vec::new(),
                 };
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     peer.sent_caught_up_marker = true;
@@ -3709,24 +3842,50 @@ impl DeltaSyncSession {
         // optional pre-upload DeltaCompactor hook.
         let raw_count = pending_raw.len();
         let pre_compact_hw = compute_high_water_cursors(&pending_raw);
-        let mut prepared = if let Some(compactor) = &self.config.compactor {
-            let compacted = compactor.compact(pending_raw);
-            self.stats.records_before_compaction = self
-                .stats
-                .records_before_compaction
-                .saturating_add(raw_count as u64);
-            self.stats.records_after_compaction = self
-                .stats
-                .records_after_compaction
-                .saturating_add(compacted.len() as u64);
-            self.stats.records_compacted_away = self
-                .stats
-                .records_compacted_away
-                .saturating_add(raw_count.saturating_sub(compacted.len()) as u64);
-            compacted
-        } else {
-            pending_raw
-        };
+        let (mut prepared, wave_coalesced, mut pending_coalesced) =
+            if let Some(compactor) = &self.config.compactor {
+                let mut pre_counts: BTreeMap<CoalescedDelta, usize> = BTreeMap::new();
+                for rec in &pending_raw {
+                    *pre_counts
+                        .entry(CoalescedDelta::from_record(rec))
+                        .or_insert(0) += 1;
+                }
+                let compacted = compactor.compact(pending_raw);
+                for rec in &compacted {
+                    let token = CoalescedDelta::from_record(rec);
+                    if let Some(count) = pre_counts.get_mut(&token) {
+                        if *count > 1 {
+                            *count -= 1;
+                        } else {
+                            pre_counts.remove(&token);
+                        }
+                    }
+                }
+                let mut dropped: VecDeque<CoalescedDelta> = VecDeque::new();
+                for (token, count) in pre_counts {
+                    if token.idempotency_key != [0u8; 32] {
+                        for _ in 0..count {
+                            dropped.push_back(token);
+                        }
+                    }
+                }
+                let wave_coalesced = compacted.len() < raw_count || !dropped.is_empty();
+                self.stats.records_before_compaction = self
+                    .stats
+                    .records_before_compaction
+                    .saturating_add(raw_count as u64);
+                self.stats.records_after_compaction = self
+                    .stats
+                    .records_after_compaction
+                    .saturating_add(compacted.len() as u64);
+                self.stats.records_compacted_away = self
+                    .stats
+                    .records_compacted_away
+                    .saturating_add(raw_count.saturating_sub(compacted.len()) as u64);
+                (compacted, wave_coalesced, dropped)
+            } else {
+                (pending_raw, false, VecDeque::new())
+            };
 
         for rec in &mut prepared {
             rec.wire_ver = wire_ver;
@@ -3744,15 +3903,34 @@ impl DeltaSyncSession {
             let peer = self.peers.get_mut(&peer_id).expect("peer checked above");
             peer.sent_caught_up_marker = true;
             let parts = cursor_parts(pre_compact_hw.into_values().collect());
-            let last = parts.len() - 1;
+            let parts_len = parts.len();
             for (i, high_water_cursors) in parts.into_iter().enumerate() {
+                let coalesced_records = take_coalesced_for_budget(&mut pending_coalesced, 0);
+                let has_more = i + 1 < parts_len || !pending_coalesced.is_empty();
                 let batch = DeltaBatch {
                     wire_ver,
                     batch_seq: 0,
                     filter,
                     high_water_cursors,
                     records: Vec::new(),
-                    has_more: i != last,
+                    has_more,
+                    coalesced: wave_coalesced,
+                    coalesced_records,
+                };
+                peer.pending_queue.push_back(QueuedBatch { batch });
+            }
+            while !pending_coalesced.is_empty() {
+                let coalesced_records = take_coalesced_for_budget(&mut pending_coalesced, 0);
+                let has_more = !pending_coalesced.is_empty();
+                let batch = DeltaBatch {
+                    wire_ver,
+                    batch_seq: 0,
+                    filter,
+                    high_water_cursors: Vec::new(),
+                    records: Vec::new(),
+                    has_more,
+                    coalesced: wave_coalesced,
+                    coalesced_records,
                 };
                 peer.pending_queue.push_back(QueuedBatch { batch });
             }
@@ -3817,25 +3995,51 @@ impl DeltaSyncSession {
                     .take(MAX_DELTA_BATCH_CURSORS)
                     .collect()
             };
+            let chunk_bytes = chunk.iter().fold(0usize, |acc, rec| {
+                acc.saturating_add(record_encoded_bytes(rec, wire_ver).unwrap_or(0))
+            });
+            let coalesced_records = take_coalesced_for_budget(&mut pending_coalesced, chunk_bytes);
+            let has_more = !is_last || !closing_rest.is_empty() || !pending_coalesced.is_empty();
             let batch = DeltaBatch {
                 wire_ver,
                 batch_seq: 0,
                 filter,
                 high_water_cursors,
                 records: chunk,
-                has_more: !is_last || !closing_rest.is_empty(),
+                has_more,
+                coalesced: wave_coalesced,
+                coalesced_records,
             };
             peer.pending_queue.push_back(QueuedBatch { batch });
         }
-        let last = closing_rest.len().saturating_sub(1);
+        let closing_rest_len = closing_rest.len();
         for (i, high_water_cursors) in closing_rest.into_iter().enumerate() {
+            let coalesced_records = take_coalesced_for_budget(&mut pending_coalesced, 0);
+            let has_more = i + 1 < closing_rest_len || !pending_coalesced.is_empty();
             let batch = DeltaBatch {
                 wire_ver,
                 batch_seq: 0,
                 filter,
                 high_water_cursors,
                 records: Vec::new(),
-                has_more: i != last,
+                has_more,
+                coalesced: wave_coalesced,
+                coalesced_records,
+            };
+            peer.pending_queue.push_back(QueuedBatch { batch });
+        }
+        while !pending_coalesced.is_empty() {
+            let coalesced_records = take_coalesced_for_budget(&mut pending_coalesced, 0);
+            let has_more = !pending_coalesced.is_empty();
+            let batch = DeltaBatch {
+                wire_ver,
+                batch_seq: 0,
+                filter,
+                high_water_cursors: Vec::new(),
+                records: Vec::new(),
+                has_more,
+                coalesced: wave_coalesced,
+                coalesced_records,
             };
             peer.pending_queue.push_back(QueuedBatch { batch });
         }
@@ -3997,11 +4201,29 @@ fn merge_peer_cursor(
 
 /// Adds to `into` the origins `batch` names, in its records and its cursors,
 /// that are not there yet.
+fn take_coalesced_for_budget(
+    pending: &mut VecDeque<CoalescedDelta>,
+    used_record_bytes: usize,
+) -> Vec<CoalescedDelta> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let max_budget = MAX_DELTA_BATCH_BYTES.saturating_sub(MAX_BATCH_ENVELOPE_OVERHEAD_BYTES);
+    let avail_bytes = max_budget.saturating_sub(used_record_bytes);
+    let max_by_bytes = avail_bytes / CoalescedDelta::ENCODED_LEN;
+    let take_n = pending
+        .len()
+        .min(MAX_DELTA_BATCH_COALESCED)
+        .min(max_by_bytes);
+    pending.drain(..take_n).collect()
+}
+
 fn batch_origins(batch: &DeltaBatch, into: &mut Vec<NodeId>) {
     let mut seen: BTreeSet<NodeId> = into.iter().copied().collect();
     let records = batch.records.iter().map(|r| r.envelope.origin_node);
     let cursors = batch.high_water_cursors.iter().map(|c| c.origin_node);
-    for origin in records.chain(cursors) {
+    let coalesced = batch.coalesced_records.iter().map(|c| c.origin_node);
+    for origin in records.chain(cursors).chain(coalesced) {
         if seen.insert(origin) {
             into.push(origin);
         }
@@ -4336,6 +4558,8 @@ mod tests {
             high_water_cursors: Vec::new(),
             records: hub_committed,
             has_more: false,
+            coalesced: false,
+            coalesced_records: Vec::new(),
         };
         let framed = sample_batch.to_bytes(1).unwrap();
         assert!(matches!(
@@ -4602,6 +4826,8 @@ mod tests {
             )],
             records: Vec::new(),
             has_more: false,
+            coalesced: false,
+            coalesced_records: Vec::new(),
         };
         let bad_msg = DeltaSyncMsg::DeltaBatch {
             from_node: a_id,
@@ -4852,6 +5078,8 @@ mod tests {
             high_water_cursors,
             records,
             has_more,
+            coalesced: false,
+            coalesced_records: Vec::new(),
         };
         DeltaSyncMsg::DeltaBatch {
             from_node: peer,
@@ -6708,6 +6936,161 @@ mod tests {
                 }
                 other => panic!("expected Refusal, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn coalesced_wave_propagates_idempotency_keys_and_suppresses_relay_and_retry() {
+        let ns = NamespaceId::new(11);
+        let ks = KeyScopeId::new(22);
+        let filter = DeltaScopeFilter::scoped(ns, ks);
+        let sender_id = NodeId::new(1);
+        let receiver_id = NodeId::new(2);
+        let relay_id = NodeId::new(3);
+        let retry_origin = NodeId::new(4);
+        let source_origin = NodeId::new(5);
+
+        for wire_ver in DELTA_WIRE_VER_MIN..=DELTA_WIRE_VER_CURRENT {
+            let caps = make_caps(wire_ver, wire_ver, wire_ver);
+            let mut sender = DeltaSyncSession::new(
+                DeltaSyncConfig::new(sender_id, caps, filter)
+                    .with_compactor(Arc::new(LastWriteWinsCompactor::new())),
+            );
+            let mut receiver =
+                DeltaSyncSession::new(DeltaSyncConfig::new(receiver_id, caps, filter));
+
+            let mut dropped_key = [0u8; 32];
+            dropped_key[0] = 0x5a;
+            dropped_key[1] = wire_ver as u8;
+            let mut winner_key = [0u8; 32];
+            winner_key[0] = 0x7b;
+            winner_key[1] = wire_ver as u8;
+
+            let dropped = DeltaRecord::new(
+                CausalEnvelope::new(
+                    ns,
+                    HlcTimestamp::new(T0 + 10, 0, source_origin.get() as u64),
+                    source_origin,
+                    1,
+                    dropped_key,
+                    None,
+                ),
+                ks,
+                b"hot".to_vec(),
+                b"old-value".to_vec(),
+            );
+            let winner = DeltaRecord::new(
+                CausalEnvelope::new(
+                    ns,
+                    HlcTimestamp::new(T0 + 20, 0, source_origin.get() as u64),
+                    source_origin,
+                    2,
+                    winner_key,
+                    Some(1),
+                ),
+                ks,
+                b"hot".to_vec(),
+                b"new-value".to_vec(),
+            );
+            assert!(sender.append_local_record(dropped.clone(), T0 + 10));
+            assert!(sender.append_local_record(winner.clone(), T0 + 20));
+
+            let committed = carry(&mut [&mut sender, &mut receiver], &[(0, 1)], T0 + 30, 50);
+            assert_eq!(committed[1].len(), 1);
+            assert_eq!(committed[1][0].idempotency_key(), winner_key);
+            assert_eq!(receiver.stats().coalesced_batches_received, 1);
+            assert_eq!(
+                receiver
+                    .peer(sender_id)
+                    .unwrap()
+                    .coalesced_batches_received(),
+                1
+            );
+            assert!(receiver.has_idempotency_key(dropped_key));
+            assert!(receiver.has_idempotency_key(winner_key));
+            assert!(!receiver.has_idempotency_key([0u8; 32]));
+            // Coalesced entry did not enter by_origin_seq, so durable cursor waits for sequence 1.
+            assert!(
+                receiver
+                    .dedup
+                    .held_at(source_origin, dropped.origin_seq())
+                    .is_none()
+            );
+            assert!(
+                receiver
+                    .dedup
+                    .held_at(source_origin, winner.origin_seq())
+                    .is_some()
+            );
+            assert!(receiver.durable_cursors().get(&source_origin).is_none());
+
+            // Connect a separate relay link to deliver both a relay re-delivery of
+            // the dropped record and a brand-new client retry reusing the dropped key
+            // with a strictly higher HLC timestamp.
+            let relay_link = open_link(&mut receiver, relay_id, filter, T0 + 40);
+            let sup_before = receiver.stats().duplicates_suppressed;
+
+            let relay_outs = receiver.on_message(
+                batch_of(
+                    relay_id,
+                    relay_link,
+                    1,
+                    vec![dropped.clone()],
+                    Vec::new(),
+                    false,
+                ),
+                T0 + 50,
+            );
+            assert!(
+                !relay_outs
+                    .iter()
+                    .any(|o| matches!(o, DeltaSyncOutput::CommitDelta(_)))
+            );
+            assert_eq!(receiver.stats().duplicates_suppressed, sup_before + 1);
+            assert_eq!(
+                receiver.dedup.held_at(source_origin, dropped.origin_seq()),
+                Some(dropped.hlc_ts())
+            );
+            assert_eq!(
+                receiver
+                    .durable_cursors()
+                    .get(&source_origin)
+                    .map(|c| c.origin_seq),
+                Some(winner.origin_seq())
+            );
+
+            let mut retry_rec = dropped.clone();
+            retry_rec.envelope.origin_node = retry_origin;
+            retry_rec.envelope.origin_seq = 1;
+            retry_rec.envelope.hlc_ts = HlcTimestamp::new(T0 + 9_000, 1, 99);
+            let retry_outs = receiver.on_message(
+                batch_of(
+                    relay_id,
+                    relay_link,
+                    2,
+                    vec![retry_rec.clone()],
+                    Vec::new(),
+                    false,
+                ),
+                T0 + 60,
+            );
+            assert!(
+                !retry_outs
+                    .iter()
+                    .any(|o| matches!(o, DeltaSyncOutput::CommitDelta(_)))
+            );
+            assert_eq!(receiver.stats().duplicates_suppressed, sup_before + 2);
+            assert_eq!(
+                receiver.dedup.held_at(retry_origin, 1),
+                Some(retry_rec.hlc_ts())
+            );
+            assert_eq!(
+                receiver
+                    .durable_cursors()
+                    .get(&retry_origin)
+                    .map(|c| c.origin_seq),
+                Some(1)
+            );
         }
     }
 }

@@ -83,10 +83,18 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   Whoever has had an answer from a partition reads counters that count its
   request. An edge publishes at the end of each turn, so a refusal it writes
   can reach its client a moment before its counters show it.
-- **A refusal is not held back, nor is the repeat of a durable command.** A
-  refusal says nothing about the state, and the stored reply to a repeat
-  whose first command is durable reveals nothing that is not. Both come out
-  at once, ahead of the answers that wait for a sync (D158, D161).
+- **A refusal decided without undurable state is not held back, nor is the
+  repeat of a durable command; a refusal that rests on undurable state waits
+  for the sync.** Refusals decided at admission, by `App::decide` without
+  writing a record, or before reading undurable positions, and the stored reply
+  to a repeat whose first command is durable, come out at once, ahead of the
+  answers that wait for a sync (D158, D161). Refusals whose verdict or detail
+  depends on in-memory state or `assigned` LSN (`no_such_position` on `query`,
+  `subscribe`, or `wait_durable`, post-`decide` record or timer limit breaches,
+  `App::admit` refusals, and panics in `App::query` or `App::admit`) wait for
+  the records decided before them to settle, and become `Stopped` (or
+  `NotLeader` on step-down) if that write or sync fails (D848, superseding D68
+  and D158 for state-dependent refusals).
 
 ## Order and consistency
 

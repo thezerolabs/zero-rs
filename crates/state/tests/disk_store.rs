@@ -3119,3 +3119,95 @@ fn direct_read_get_in_memory_acquires_zero_mutexes_under_concurrent_merge_and_ca
         "direct-read p99 under 4-thread shard contention should stay sub-250us even in debug builds, got {p99_ns} ns"
     );
 }
+
+#[test]
+fn forget_runs_reclaims_data_blocks_of_unlinked_runs() {
+    use zero_rs_state::cache::Class;
+
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(503_001, (*clock).clone());
+    disk.set_faults(zr_io::Faults {
+        latency: (0, 0),
+        ..zr_io::Faults::default()
+    });
+    let tables = sample_tables();
+    let mut cfg = base_config(&tables, 16 * 1024, 100_000);
+    cfg.run_merges_in_step = true;
+
+    let mut store = DiskStore::open(disk.dir("part"), disk.dir("device"), &tables, cfg, clock, 1)
+        .expect("open DiskStore");
+
+    // Flush several overlapping L0 runs with a checkpoint at boundary 1 so merging and
+    // advancing seals unlink superseded runs.
+    let mut lsn = 0u64;
+    for round in 0..8u64 {
+        for i in 0..100u64 {
+            lsn += 1;
+            let key = format!("k-{i:04}");
+            let val = vec![round as u8; 80];
+            store
+                .record(Lsn(lsn))
+                .unwrap()
+                .put(TableId(1), key.as_bytes(), &val);
+            let _ = store.end_record(Vec::new());
+        }
+        store.freeze_boundary(round == 0, Vec::new());
+        while store.frozen_count() > 0 {
+            store.flush_next().unwrap();
+        }
+    }
+
+    let initial_ids: Vec<FileId> = store
+        .disk_version()
+        .file_sizes()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(!initial_ids.is_empty());
+
+    // Populate Class::Data entries for every initial run file so we can verify data-block reclamation.
+    let cache = store.cache().clone();
+    let bs = store.settings().block_size as usize;
+    for &fid in &initial_ids {
+        assert!(cache.insert(Class::Data, fid, 0, Arc::from(vec![0x7Au8; bs])));
+        assert!(cache.holds(fid, 0));
+    }
+
+    // Drive merges and checkpoints until at least one initial run is unlinked.
+    for round in 8..16u64 {
+        for i in 0..100u64 {
+            lsn += 1;
+            let key = format!("k-{i:04}");
+            let val = vec![round as u8; 80];
+            store
+                .record(Lsn(lsn))
+                .unwrap()
+                .put(TableId(1), key.as_bytes(), &val);
+            let _ = store.end_record(Vec::new());
+        }
+        store.freeze_boundary(round % 2 == 0, Vec::new());
+        while store.step().unwrap() {}
+    }
+    let _ = store.reclaim_unpinned().unwrap();
+
+    let live_ids: std::collections::BTreeSet<FileId> = store
+        .disk_version()
+        .file_sizes()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let mut reclaimed = 0usize;
+    for &fid in &initial_ids {
+        if !live_ids.contains(&fid) && !disk.dir("part").exists(&fid.file_name()).unwrap() {
+            assert!(
+                !cache.holds(fid, 0),
+                "unlinked run {fid:?} still had data block slot 0 cached"
+            );
+            reclaimed += 1;
+        }
+    }
+    assert!(
+        reclaimed > 0,
+        "expected at least one merged initial run to be unlinked and forgotten from BlockCache"
+    );
+}

@@ -129,6 +129,13 @@ pub trait Dir: Send + Sync + 'static {
         ))
     }
 
+    /// Lists the names of immediate subdirectories in this directory in sorted
+    /// order.
+    #[doc(hidden)]
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Starts creating a file of `len` zero bytes that is durable, name and
     /// content, by the time the returned handle reports success. The work
     /// happens away from the caller's thread where the backend can manage it.

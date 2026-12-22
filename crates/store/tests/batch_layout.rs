@@ -1076,3 +1076,292 @@ fn empty_park_removes_its_doubt_mark_at_boot_and_after_last_removal() {
     assert_eq!(store.run(DiskOp::Release { upto: 4 }), DiskDone::Done);
     assert!(!disk.dir(PARK).exists(MARK).unwrap());
 }
+
+struct SparseSpyState {
+    target_name: String,
+    target_subdir: Option<String>,
+    fake_len: u64,
+    replaced: std::sync::atomic::AtomicBool,
+    max_read_end: AtomicU64,
+}
+
+struct SparseSpyDir {
+    inner: Arc<dyn Dir>,
+    subdir_name: Option<String>,
+    state: Arc<SparseSpyState>,
+}
+
+impl SparseSpyDir {
+    fn targets(&self, name: &str) -> bool {
+        self.subdir_name == self.state.target_subdir
+            && name == self.state.target_name
+            && !self.state.replaced.load(Ordering::Relaxed)
+    }
+}
+
+impl Dir for SparseSpyDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        self.inner.list_subdirs()
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        let file = self.inner.open(name)?;
+        if self.targets(name) {
+            Ok(Box::new(SparseSpyFile {
+                inner: file,
+                state: Arc::clone(&self.state),
+            }))
+        } else {
+            Ok(file)
+        }
+    }
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.create(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let res = self.inner.rename(from, to);
+        if res.is_ok() && self.targets(to) {
+            self.state.replaced.store(true, Ordering::Relaxed);
+        }
+        res
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        Ok(Arc::new(SparseSpyDir {
+            inner: self.inner.subdir(name)?,
+            subdir_name: Some(name.to_string()),
+            state: Arc::clone(&self.state),
+        }))
+    }
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        Ok(self.inner.open_subdir(name)?.map(|d| {
+            Arc::new(SparseSpyDir {
+                inner: d,
+                subdir_name: Some(name.to_string()),
+                state: Arc::clone(&self.state),
+            }) as Arc<dyn Dir>
+        }))
+    }
+    fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_empty_subdir(name)
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+}
+
+struct SparseSpyFile {
+    inner: Box<dyn File>,
+    state: Arc<SparseSpyState>,
+}
+
+impl File for SparseSpyFile {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.state.fake_len)
+    }
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let end = offset.saturating_add(buf.len() as u64);
+        self.state.max_read_end.fetch_max(end, Ordering::Relaxed);
+        assert!(
+            end <= SECTOR as u64,
+            "attempted to read past persist record sector: offset={offset} len={}",
+            buf.len()
+        );
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.inner.begin_write_sync(offset, buf)
+    }
+    fn begin_write_sync_from(
+        &mut self,
+        offset: u64,
+        buf: IoBuf,
+        from: usize,
+        pad: usize,
+    ) -> io::Result<()> {
+        self.inner.begin_write_sync_from(offset, buf, from, pad)
+    }
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.inner.poll_write_sync()
+    }
+}
+
+#[test]
+fn oversized_one_tib_batch_frame_never_reads_past_sector_and_clamps_spare() {
+    use zero_rs_store::batches::BatchReader;
+    use zr_core::{LogError, LogReader};
+
+    let max_batch_bytes = 64 * 1024;
+    let max_file_bytes = BATCH_AT + max_batch_bytes as u64;
+    let disk = formatted(47901);
+    let sample = frames(1, 32).pop().unwrap();
+    let mut sector = [0u8; SECTOR];
+    sector[..BATCH_HEADER].copy_from_slice(&sample[..BATCH_HEADER]);
+
+    let target = batch_file(1);
+    {
+        let mut f = disk.dir(LOG).create(&target).unwrap();
+        f.write_at(0, &sector).unwrap();
+        f.sync().unwrap();
+    }
+    // Pre-existing oversized spare.part must be shrunk down to <= max_file_bytes.
+    {
+        let mut sp = disk.dir(LOG).create("spare.part").unwrap();
+        sp.set_len(2 * 1024 * 1024).unwrap();
+        sp.sync().unwrap();
+    }
+    disk.dir(LOG).sync().unwrap();
+
+    let spy_state = Arc::new(SparseSpyState {
+        target_name: target.clone(),
+        target_subdir: None,
+        fake_len: 1u64 << 40,
+        replaced: std::sync::atomic::AtomicBool::new(false),
+        max_read_end: AtomicU64::new(0),
+    });
+    let spy_log: Arc<dyn Dir> = Arc::new(SparseSpyDir {
+        inner: disk.dir(LOG),
+        subdir_name: None,
+        state: Arc::clone(&spy_state),
+    });
+    let (_store, boot, _) =
+        BatchStore::boot_with_max_batch_bytes(spy_log, disk.dir(META), max_batch_bytes).unwrap();
+    assert_eq!(boot.batches.len(), 1);
+    assert_eq!(boot.batches[0].first, 1);
+    assert!(!boot.batches[0].intact);
+    assert!(boot.batches[0].header.is_some());
+    assert!(spy_state.max_read_end.load(Ordering::Relaxed) <= SECTOR as u64);
+    let spare_len = disk.dir(LOG).open("spare.part").unwrap().len().unwrap();
+    assert!(
+        spare_len <= max_file_bytes,
+        "spare.part not clamped: {spare_len} > {max_file_bytes}"
+    );
+
+    // Standalone reader rejects a 1 TiB file before allocating or reading past SECTOR.
+    let reader_state = Arc::new(SparseSpyState {
+        target_name: target,
+        target_subdir: None,
+        fake_len: 1u64 << 40,
+        replaced: std::sync::atomic::AtomicBool::new(false),
+        max_read_end: AtomicU64::new(0),
+    });
+    let reader_dir: Arc<dyn Dir> = Arc::new(SparseSpyDir {
+        inner: disk.dir(LOG),
+        subdir_name: None,
+        state: Arc::clone(&reader_state),
+    });
+    let mut reader = BatchReader::new_with_max_batch_bytes(reader_dir, max_batch_bytes);
+    let err = reader
+        .read(Lsn(1), 1, &mut |_, _| Ok(()))
+        .expect_err("reader must reject oversized batch file");
+    assert!(matches!(err, LogError::Corrupt { .. }), "{err:?}");
+    assert_eq!(reader_state.max_read_end.load(Ordering::Relaxed), 0);
+
+    // Empty log with an oversized spare.part removes it.
+    let empty_disk = formatted(47902);
+    {
+        let mut sp = empty_disk.dir(LOG).create("spare.part").unwrap();
+        sp.set_len(2 * 1024 * 1024).unwrap();
+        sp.sync().unwrap();
+    }
+    empty_disk.dir(LOG).sync().unwrap();
+    let _ = BatchStore::boot_with_max_batch_bytes(
+        empty_disk.dir(LOG),
+        empty_disk.dir(META),
+        max_batch_bytes,
+    )
+    .unwrap();
+    assert!(!empty_disk.dir(LOG).exists("spare.part").unwrap());
+}
+
+#[test]
+fn oversized_one_tib_parked_frame_never_reads_past_sector() {
+    use zero_rs_store::segments::SegmentConfig;
+    use zr_core::{LogError, LogReader};
+
+    let max_batch_bytes = 64 * 1024;
+    let disk = SimDisk::new(47903, SimClock::new(0));
+    let shape = Shape::new(4096, 16, SECRET, 9).unwrap();
+    SegmentStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap();
+
+    let sample = frames(1, 32).pop().unwrap();
+    let mut sector = [0u8; SECTOR];
+    sector[..BATCH_HEADER].copy_from_slice(&sample[..BATCH_HEADER]);
+    let target = batch_file(1);
+    let park_dir = disk.dir(LOG).subdir("park").unwrap();
+    {
+        let mut f = park_dir.create(&target).unwrap();
+        f.write_at(0, &sector).unwrap();
+        f.sync().unwrap();
+    }
+    park_dir.sync().unwrap();
+    disk.dir(LOG).sync().unwrap();
+
+    let spy_state = Arc::new(SparseSpyState {
+        target_name: target,
+        target_subdir: Some("park".to_string()),
+        fake_len: 1u64 << 40,
+        replaced: std::sync::atomic::AtomicBool::new(false),
+        max_read_end: AtomicU64::new(0),
+    });
+    let spy_log: Arc<dyn Dir> = Arc::new(SparseSpyDir {
+        inner: disk.dir(LOG),
+        subdir_name: None,
+        state: Arc::clone(&spy_state),
+    });
+    let (mut store, boot, _) = SegmentStore::boot_with_max_batch_bytes(
+        spy_log,
+        disk.dir(META),
+        shape,
+        SegmentConfig::default(),
+        max_batch_bytes,
+    )
+    .unwrap();
+    assert_eq!(boot.batches.len(), 1);
+    assert_eq!(boot.batches[0].first, 1);
+    assert!(!boot.batches[0].intact);
+    assert!(boot.batches[0].header.is_some());
+    assert!(spy_state.max_read_end.load(Ordering::Relaxed) <= SECTOR as u64);
+
+    assert_eq!(
+        store.run(DiskOp::Read { first: 1 }),
+        DiskDone::Read(Some(Bytes::new()))
+    );
+    let mut reader = store.reader();
+    let err = reader
+        .read(Lsn(1), 1, &mut |_, _| Ok(()))
+        .expect_err("segment reader must reject oversized parked file");
+    assert!(matches!(err, LogError::Corrupt { .. }), "{err:?}");
+    assert!(spy_state.max_read_end.load(Ordering::Relaxed) <= SECTOR as u64);
+}

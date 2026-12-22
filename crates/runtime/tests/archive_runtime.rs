@@ -2614,3 +2614,148 @@ fn alternating_two_requesters_read_each_served_segment_once() {
         "expected exactly 1 .zra open per segment across {total_chunks} alternating requests"
     );
 }
+
+#[test]
+fn oversized_second_copy_is_rejected_by_peer_serve_and_repair() {
+    use std::sync::atomic::AtomicU64;
+
+    struct OversizedSecondCopy {
+        inner: MemSecondCopy,
+        max_seen: AtomicU64,
+        reject_with_oversized: bool,
+    }
+
+    impl SecondCopy for OversizedSecondCopy {
+        fn put(&self, key: &SecondCopyKey, bytes: &[u8]) -> Result<(), ArchiveError> {
+            self.inner.put(key, bytes)
+        }
+        fn get(&self, _key: &SecondCopyKey) -> Result<Vec<u8>, ArchiveError> {
+            panic!("runtime must call get_bounded, not unbounded get");
+        }
+        fn get_bounded(
+            &self,
+            key: &SecondCopyKey,
+            max_bytes: u64,
+        ) -> Result<Vec<u8>, ArchiveError> {
+            self.max_seen.store(max_bytes, Ordering::SeqCst);
+            if self.reject_with_oversized {
+                return Err(ArchiveError::Corrupt(format!(
+                    "simulated oversized object {} > {max_bytes}",
+                    key.object_name()
+                )));
+            }
+            self.inner.get_bounded(key, max_bytes)
+        }
+        fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {
+            self.inner.exists(key)
+        }
+        fn list(&self, partition: PartitionId) -> Result<Vec<SecondCopyKey>, ArchiveError> {
+            self.inner.list(partition)
+        }
+    }
+
+    let mut log = MemLog::new();
+    for seq in 1..=6u64 {
+        append_to_mem_log(&mut log, &encode_record(Timestamp(seq * 10), seq, 32));
+    }
+    let disk = sim_disk(4721);
+    let arch_cfg = ArchiveConfig::new(
+        PARTITION,
+        INCARNATION,
+        CutPolicy {
+            max_segment_bytes: 200,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut fcfg = ArchiveFollowerConfig::new(arch_cfg, ArchiveRole::Backup);
+    fcfg.max_repair_segment_bytes = 512;
+    let mut pa = PartitionArchive::open(disk.dir("p0"), fcfg.clone()).unwrap();
+    let mut reader = log.reader().unwrap();
+    pa.poll_from_log(&mut *reader, Lsn(6), 1_024).unwrap();
+    pa.flush_segment().unwrap();
+    let meta = pa.archive().manifest().segments[0];
+
+    let inner = MemSecondCopy::new();
+    let key = SecondCopyKey {
+        partition: PARTITION,
+        first_lsn: meta.first_lsn,
+        digest: meta.digest,
+    };
+    pa.sync_second_copy(&inner).unwrap();
+    assert!(pa.evict_oldest_verified().unwrap().is_some());
+
+    let oversize = OversizedSecondCopy {
+        inner,
+        max_seen: AtomicU64::new(0),
+        reject_with_oversized: true,
+    };
+
+    // 1. Peer fetch fallback must use exact meta.byte_len and return absent on oversized object.
+    let req = Message::in_epoch(
+        CLUSTER_ID,
+        PARTITION,
+        2,
+        1,
+        12,
+        5,
+        zr_cluster::Body::ArchiveSegRequest {
+            first_lsn: meta.first_lsn.0,
+            incarnation: INCARNATION,
+            offset: 0,
+            max_bytes: 64,
+            digest: meta.digest,
+        },
+    );
+    let reply = pa
+        .handle_peer_request_with_remote(&req, peer_ctx(1), Some(&oversize))
+        .expect("peer reply");
+    assert_eq!(oversize.max_seen.load(Ordering::SeqCst), meta.byte_len);
+    assert!(matches!(
+        reply.body,
+        zr_cluster::Body::ArchiveSegReply { found: false, .. }
+    ));
+
+    // 2. Repair for a known non-gap segment passes exact meta.byte_len.
+    let ng_disk = sim_disk(4722);
+    let ng_dir = ng_disk.dir("ng0");
+    let mut non_gap_pa = PartitionArchive::open(ng_dir.clone(), fcfg.clone()).unwrap();
+    let mut reader2 = log.reader().unwrap();
+    non_gap_pa
+        .poll_from_log(&mut *reader2, Lsn(6), 1_024)
+        .unwrap();
+    non_gap_pa.flush_segment().unwrap();
+    flip_file_bit(
+        ng_dir.as_ref(),
+        &segment_file_name(Lsn(1)),
+        SEGMENT_HEADER_LEN + 12,
+        0x04,
+    );
+    let _ = non_gap_pa.run_scrub_now::<OversizedSecondCopy>(100, None);
+    oversize.max_seen.store(0, Ordering::SeqCst);
+    let repaired_ng = non_gap_pa
+        .repair_pending_from_second_copy(&oversize)
+        .unwrap();
+    assert_eq!(repaired_ng, 0);
+    assert_eq!(oversize.max_seen.load(Ordering::SeqCst), meta.byte_len);
+
+    // 3. Repair for a gap target passes config.max_repair_segment_bytes.
+    let r_disk = sim_disk(4723);
+    let repair_dir = r_disk.dir("r0");
+    let mut repair_pa = PartitionArchive::open(repair_dir.clone(), fcfg.clone()).unwrap();
+    repair_pa
+        .record_installed_gap(Lsn(1), meta.last_lsn, Some(meta.digest))
+        .unwrap();
+    drop(repair_pa);
+    let mut repair_pa = PartitionArchive::open(repair_dir, fcfg.clone()).unwrap();
+    oversize.max_seen.store(0, Ordering::SeqCst);
+    let repaired = repair_pa
+        .repair_pending_from_second_copy(&oversize)
+        .unwrap();
+    assert_eq!(repaired, 0);
+    assert_eq!(
+        oversize.max_seen.load(Ordering::SeqCst),
+        fcfg.max_repair_segment_bytes
+    );
+    assert!(oversize.exists(&key).unwrap());
+}

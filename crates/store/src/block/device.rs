@@ -2,6 +2,7 @@
 //! fault-injecting in-memory device for crash testing.
 
 use std::io;
+#[cfg(any(test, feature = "simulator"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zr_io::{Dir, File};
@@ -14,6 +15,7 @@ use crate::util::read_full;
 pub const SECTOR_BYTES: usize = 512;
 
 /// Sentinel indicating no read fault countdown is armed.
+#[cfg(any(test, feature = "simulator"))]
 const NO_READ_FAULT: u64 = u64::MAX;
 
 /// Candidate logical write unit sizes checked when probing an unknown image.
@@ -397,7 +399,9 @@ impl BlockDevice for FileBlockDevice {
     }
 }
 
-/// One completed [`BlockDevice::write_units_fua`] entry recorded by [`SimBlockDevice`].
+/// One completed [`BlockDevice::write_units_fua`] entry recorded by `SimBlockDevice`.
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedWrite {
     /// Zero-based index of this write in the recording.
@@ -410,7 +414,8 @@ pub struct RecordedWrite {
     pub after: Vec<u8>,
 }
 
-/// Configured write fault for [`SimBlockDevice`].
+/// Configured write fault for `SimBlockDevice`.
+#[cfg(any(test, feature = "simulator"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct WriteFault {
     remaining_successes: usize,
@@ -423,6 +428,8 @@ struct WriteFault {
 /// so tests can reconstruct exact crash cuts at every write boundary, prefix
 /// tears, suffix tears, and arbitrary sector-subset tears within any single
 /// `write_units_fua` call.
+#[cfg(any(test, feature = "simulator"))]
+#[doc(hidden)]
 pub struct SimBlockDevice {
     unit_bytes: u32,
     total_units: u64,
@@ -438,6 +445,7 @@ pub struct SimBlockDevice {
     read_fault: AtomicU64,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl SimBlockDevice {
     /// Creates a zero-filled in-memory block device with write recording disabled.
     pub fn new(unit_bytes: u32, total_units: u64) -> io::Result<Self> {
@@ -810,6 +818,7 @@ impl SimBlockDevice {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl BlockDevice for SimBlockDevice {
     fn unit_bytes(&self) -> u32 {
         self.unit_bytes

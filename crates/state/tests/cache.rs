@@ -612,3 +612,64 @@ fn the_halves_keep_their_limits_under_threads() {
     assert_eq!(held * BLOCK, s.part_bytes + s.data_bytes + s.borrowed_bytes);
     assert!(s.part_hits > 0 && s.data_hits > 0);
 }
+
+#[test]
+fn forget_files_reclaims_all_homes_and_locks_each_shard_once() {
+    let cache = BlockCache::new(2 * 80 * BLOCK, SHARDS);
+    let other = cache.for_store();
+    let f1 = File::build(1);
+    let f2 = File::build(2);
+    let f_keep = File::build(3);
+    f1.install(&cache);
+    f2.install(&cache);
+    f_keep.install(&other);
+
+    // Fill data half and borrow into pinned half across f1, f2, and f_keep
+    // using slots disjoint from the pinned parts/index range.
+    for slot in 100..140u32 {
+        assert!(cache.insert(Class::Data, f1.id, slot, Arc::from(vec![1u8; BS])));
+        assert!(cache.insert(Class::Data, f2.id, slot, Arc::from(vec![2u8; BS])));
+        assert!(other.insert(Class::Data, f_keep.id, slot, Arc::from(vec![3u8; BS])));
+    }
+    let before_stats = cache.stats();
+    assert!(before_stats.part_bytes > 0);
+    assert!(before_stats.data_bytes > 0);
+    assert!(before_stats.borrowed_bytes > 0);
+
+    let locks_before = cache::store_lock_acquisitions();
+    cache.forget_files(&[f1.id, f2.id]);
+    let locks_after = cache::store_lock_acquisitions();
+    assert_eq!(
+        locks_after - locks_before,
+        SHARDS as u64,
+        "forget_files must acquire each shard lock exactly once across the batch"
+    );
+
+    assert!(f1.holds_none(&cache));
+    assert!(f2.holds_none(&cache));
+    for slot in 100..140u32 {
+        assert!(!cache.holds(f1.id, slot));
+        assert!(!cache.holds(f2.id, slot));
+        assert!(other.holds(f_keep.id, slot));
+    }
+    assert!(f_keep.holds_all(&other));
+
+    let after_stats = cache.stats();
+    assert_eq!(after_stats.part_bytes, PINNED * BLOCK);
+    assert_eq!(
+        after_stats.data_bytes + after_stats.borrowed_bytes,
+        40 * BLOCK
+    );
+
+    // Single-file helper removes all remaining blocks for `f_keep` on `other`.
+    other.forget_file(f_keep.id);
+    let final_stats = cache.stats();
+    assert_eq!(
+        (
+            final_stats.part_bytes,
+            final_stats.data_bytes,
+            final_stats.borrowed_bytes
+        ),
+        (0, 0, 0)
+    );
+}

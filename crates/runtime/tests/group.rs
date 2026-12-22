@@ -1766,18 +1766,9 @@ fn rounds_counted(rounds: u64) -> Vec<PartitionStats> {
     for i in 1..=4u64 {
         assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
     }
-    // Each replica's standby reads what its group committed on the follower
-    // thread, which looks for it on the wall clock and which a busy machine
-    // may not run for a while; its first read lists the log's directory,
-    // once. Wait until every replica has made that read, so that its
-    // listing falls before the rounds that are counted, not among them.
-    wait_until("every replica to have read its log", || {
-        nodes.iter().flatten().all(|node| {
-            let counted = node.handle().stats_snapshot(0).expect("the partition");
-            let group = counted.group.as_deref().expect("a replica of a group");
-            group.disk.reader_lists >= 1
-        })
-    });
+    // Wait until the rounds have committed; BatchReader now resolves batches
+    // through the store's shared in-memory index, so no directory listings
+    // occur on readers.
     let before = at_rest(&nodes);
     for i in 5..5 + rounds {
         assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
@@ -1788,13 +1779,11 @@ fn rounds_counted(rounds: u64) -> Vec<PartitionStats> {
         assert_eq!(figures(after), figures(later));
     }
     assert_eq!(clock.now(), 0, "the clock never moved");
-    // Whatever reads a replica's log is counted when it lists the log's
-    // directory: since its start each replica has, for the first read of
-    // what it reads the committed batches with. A store that finds its
-    // batches without listing would show none here.
+    // Readers resolve batches through the shared index and never list the
+    // log directory.
     for counted in &after {
         let disk = &counted.group.as_deref().expect("a replica of a group").disk;
-        assert!(disk.reader_lists >= 1, "{disk:?}");
+        assert_eq!(disk.reader_lists, 0, "{disk:?}");
     }
     for node in nodes.into_iter().flatten() {
         node.shutdown();

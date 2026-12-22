@@ -10,9 +10,10 @@ use zr_base::NamespaceId;
 use zr_core::{IdemKey, Lsn, StateStore, StoreError, Timestamp};
 pub use zr_state::idem_store::{
     CountingBloomFilter, DEFAULT_BLOOM_PARTITIONS, DEFAULT_BLOOM_SLICE_COUNTERS,
-    DEFAULT_IDEM_RAM_CAPACITY, DEFAULT_IDEM_TTL_MS, IDEM_EXP_END, IDEM_EXP_KEY_LEN,
-    IDEM_EXP_PREFIX, IDEM_KEY_LEN, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit, TtlIdemConfig,
-    TtlIdemStats, TtlIdempotencyStore, derive_idem_key_32, idem_table_spec,
+    DEFAULT_IDEM_MAX_REPLY_BYTES, DEFAULT_IDEM_RAM_CAPACITY, DEFAULT_IDEM_RAM_MAX_BYTES,
+    DEFAULT_IDEM_TTL_MS, IDEM_EXP_END, IDEM_EXP_KEY_LEN, IDEM_EXP_PREFIX, IDEM_KEY_LEN,
+    IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit, TtlIdemConfig, TtlIdemStats, TtlIdempotencyStore,
+    derive_idem_key_32, idem_table_spec,
 };
 
 /// Converts a nanosecond [`Timestamp`] to whole milliseconds.
@@ -223,6 +224,12 @@ impl<S: StateStore> EngineTtlIdem<S> {
         self.inner.spilled_count()
     }
 
+    /// Total cached reply bytes currently held inside the hot RAM ring.
+    #[inline]
+    pub const fn ram_reply_bytes(&self) -> usize {
+        self.inner.ram_reply_bytes()
+    }
+
     /// Estimated bounded RAM footprint in bytes.
     pub fn estimated_ram_bytes(&self) -> usize {
         self.inner.estimated_ram_bytes()
@@ -268,6 +275,7 @@ mod tests {
             ttl_ms: 500,
             bloom_partitions: 4,
             bloom_slice_counters: 128,
+            ..TtlIdemConfig::default()
         };
         let mut idem = EngineTtlIdem::new(store, cfg);
         let ns1 = NamespaceId::new(1);

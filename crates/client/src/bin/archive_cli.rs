@@ -24,6 +24,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zr_archive::{
@@ -33,8 +34,8 @@ use zr_archive::{
     SEGMENT_PREFIX, STREAM_READ_BUF_LEN, SecondCopy, SecondCopyKey, SegmentMeta, VerifiedSegment,
     compare_heads, decode_manifest, encode_record_header, hex_digest,
     parse_manifest_page_file_name, read_dir_manifest_page, read_segment_records_from_bytes,
-    read_segment_records_from_file, segment_file_name, verify_dir_manifest_pages,
-    verify_segment_bytes, verify_segment_file,
+    segment_file_name, stream_verified_file_records, verify_dir_manifest_pages,
+    verify_segment_bytes, verify_segment_file, verify_segment_file_with_buf,
 };
 use zr_core::{Lsn, PartitionId};
 use zr_io::{Dir, File, ReadOnlyDir, StdDir, StdOptions};
@@ -607,12 +608,18 @@ fn open_and_load_manifest(path: &Path) -> Result<(ReadOnlyDirHandle, Manifest), 
             path.display()
         ))
     })?;
-    let mut entries = dir.list().map_err(|e| {
-        LoadError::Io(format!(
-            "cannot list archive directory {}: {e}",
-            path.display()
-        ))
-    })?;
+    let label = path.display().to_string();
+    let (entries, manifest) = open_manifest_from_dir(dir.as_ref(), &label)?;
+    Ok((ReadOnlyDirHandle { dir, entries }, manifest))
+}
+
+fn open_manifest_from_dir(
+    dir: &dyn Dir,
+    label: &str,
+) -> Result<(Vec<String>, Manifest), LoadError> {
+    let mut entries = dir
+        .list()
+        .map_err(|e| LoadError::Io(format!("cannot list archive directory {label}: {e}")))?;
     entries.sort();
 
     let has_manifest = dir
@@ -624,13 +631,11 @@ fn open_and_load_manifest(path: &Path) -> Result<(ReadOnlyDirHandle, Manifest), 
             .any(|name| parse_segment_file_name(name).is_some());
         if has_segments {
             return Err(LoadError::Corrupt(format!(
-                "{MANIFEST_FILE} is missing while closed segment files exist in {}",
-                path.display()
+                "{MANIFEST_FILE} is missing while closed segment files exist in {label}"
             )));
         }
         return Err(LoadError::Corrupt(format!(
-            "{MANIFEST_FILE} not found in {}",
-            path.display()
+            "{MANIFEST_FILE} not found in {label}"
         )));
     }
 
@@ -652,7 +657,7 @@ fn open_and_load_manifest(path: &Path) -> Result<(ReadOnlyDirHandle, Manifest), 
     let manifest =
         decode_manifest(&bytes).map_err(|e| LoadError::Corrupt(format!("{MANIFEST_FILE}: {e}")))?;
 
-    Ok((ReadOnlyDirHandle { dir, entries }, manifest))
+    Ok((entries, manifest))
 }
 
 struct ReadOnlyDirHandle {
@@ -997,7 +1002,7 @@ fn verify_cli_segment_meta(
                 first_lsn: meta.first_lsn,
                 digest: meta.digest,
             };
-            match sc.get(&key) {
+            match sc.get_bounded(&key, meta.byte_len) {
                 Ok(bytes) => {
                     match verify_segment_bytes(
                         &bytes,
@@ -1029,6 +1034,17 @@ fn verify_cli_segment_meta(
                             });
                         }
                     }
+                }
+                Err(get_err @ ArchiveError::Corrupt(_)) => {
+                    damage.push(DamageSpan {
+                        first_lsn: meta.first_lsn,
+                        last_lsn: meta.last_lsn,
+                        kind: DamageKind::RemoteMismatch,
+                        detail: format!(
+                            "remote segment {} failed size bound: {get_err}",
+                            key.object_name()
+                        ),
+                    });
                 }
                 Err(get_err) => {
                     damage.push(DamageSpan {
@@ -1366,6 +1382,44 @@ fn run_compare(
 }
 
 fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let second_copy = match &cfg.second_copy {
+        Some(sc_path) => match DirSecondCopy::open_read_only(sc_path) {
+            Ok(sc) => Some(sc),
+            Err(sc_err) => {
+                let _ = writeln!(
+                    err,
+                    "error: cannot open second copy directory {}: {sc_err}",
+                    sc_path.display()
+                );
+                return EXIT_IO;
+            }
+        },
+        None => None,
+    };
+
+    let dir: Arc<dyn Dir> = match ReadOnlyDir::open(&cfg.dir) {
+        Ok(dir) => dir,
+        Err(open_err) => {
+            let _ = writeln!(
+                err,
+                "error: cannot open archive directory {}: {open_err}",
+                cfg.dir.display()
+            );
+            return EXIT_IO;
+        }
+    };
+
+    let sc_ref = second_copy.as_ref().map(|sc| sc as &dyn SecondCopy);
+    run_restore_with_dirs(cfg, dir, sc_ref, out, err)
+}
+
+fn run_restore_with_dirs(
+    cfg: &RestoreArgs,
+    dir: Arc<dyn Dir>,
+    second_copy: Option<&dyn SecondCopy>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     match fs::symlink_metadata(&cfg.out) {
         Ok(meta) => {
             if meta.file_type().is_dir() {
@@ -1396,22 +1450,8 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
         }
     }
 
-    let second_copy = match &cfg.second_copy {
-        Some(sc_path) => match DirSecondCopy::open_read_only(sc_path) {
-            Ok(sc) => Some(sc),
-            Err(sc_err) => {
-                let _ = writeln!(
-                    err,
-                    "error: cannot open second copy directory {}: {sc_err}",
-                    sc_path.display()
-                );
-                return EXIT_IO;
-            }
-        },
-        None => None,
-    };
-
-    let (handle, manifest) = match open_and_load_manifest(&cfg.dir) {
+    let dir_label = cfg.dir.display().to_string();
+    let (entries, manifest) = match open_manifest_from_dir(dir.as_ref(), &dir_label) {
         Ok(loaded) => loaded,
         Err(load_err) => {
             let _ = writeln!(err, "error: {}", load_err.message());
@@ -1419,8 +1459,7 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
         }
     };
 
-    let page_refs = match verify_dir_manifest_pages(handle.dir.as_ref(), &handle.entries, &manifest)
-    {
+    let page_refs = match verify_dir_manifest_pages(dir.as_ref(), &entries, &manifest) {
         Ok(refs) => refs,
         Err(page_err) => {
             let load_err = classify_load_archive_err(page_err);
@@ -1490,7 +1529,7 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
             {
                 break;
             }
-            let page = match read_dir_manifest_page(handle.dir.as_ref(), page_ref, &manifest) {
+            let page = match read_dir_manifest_page(dir.as_ref(), page_ref, &manifest) {
                 Ok(p) => p,
                 Err(page_err) => {
                     let load_err = classify_load_archive_err(page_err);
@@ -1537,6 +1576,7 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
     };
 
     let mut writer = BufWriter::with_capacity(STREAM_READ_BUF_LEN, tmp_file);
+    let mut seg_buf = vec![0u8; STREAM_READ_BUF_LEN];
     let mut records_written = 0u64;
     let mut bytes_written = 0u64;
     let mut first_written: Option<Lsn> = None;
@@ -1569,7 +1609,7 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
 
         if meta.local {
             let name = segment_file_name(meta.first_lsn);
-            let file = match handle.dir.open(&name) {
+            let file = match dir.open(&name) {
                 Ok(file) => file,
                 Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
                     let _ = writeln!(err, "error: local segment file {name} is missing");
@@ -1581,12 +1621,13 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
                 }
             };
 
-            // Pre-verify full segment SHA-256 and match against the manifest entry
+            // Pass 1: verify full segment SHA-256 and match against manifest entry
             // so a self-consistent substitute file cannot slip through.
-            let verified = match verify_segment_file(
+            let verified = match verify_segment_file_with_buf(
                 file.as_ref(),
                 Some(manifest.partition),
                 Some(manifest.incarnation),
+                &mut seg_buf,
             ) {
                 Ok(verified) => verified,
                 Err(verify_err) => {
@@ -1606,11 +1647,13 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
                 return EXIT_UNWELL;
             }
 
-            if let Err(stream_err) = read_segment_records_from_file(
+            // Pass 2: stream records while re-hashing the whole segment so any
+            // mid-pass mutation fails closed before `publish_output` / `guard.defuse()`.
+            if let Err(stream_err) = stream_verified_file_records(
                 file.as_ref(),
+                &verified,
                 cfg.from,
-                Some(manifest.partition),
-                Some(manifest.incarnation),
+                &mut seg_buf,
                 &mut emit_record,
             ) {
                 let code = match stream_err {
@@ -1621,7 +1664,7 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
                 return code;
             }
         } else {
-            let Some(sc) = second_copy.as_ref() else {
+            let Some(sc) = second_copy else {
                 let _ = writeln!(
                     err,
                     "error: segment {}..={} is evicted to second copy (pass --second-copy)",
@@ -1634,7 +1677,7 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
                 first_lsn: meta.first_lsn,
                 digest: meta.digest,
             };
-            let bytes = match sc.get(&key) {
+            let bytes = match sc.get_bounded(&key, meta.byte_len) {
                 Ok(bytes) => bytes,
                 Err(get_err) => {
                     let code = match get_err {
@@ -2248,5 +2291,215 @@ mod tests {
         err.clear();
         assert_eq!(run(&os(&["bogus"]), false, &mut out, &mut err), EXIT_USAGE);
         assert!(String::from_utf8_lossy(&err).contains("unknown archive subcommand"));
+    }
+
+    #[test]
+    fn restore_fails_closed_and_cleans_temp_on_mid_pass_segment_mutation() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+        use zr_archive::{ArchiveConfig, CutPolicy};
+        use zr_core::Timestamp;
+        use zr_io::{DirLock, Pending, SimClock, SimDisk};
+
+        struct MutatingFile {
+            data: Arc<Mutex<Vec<u8>>>,
+            opens: usize,
+            reads: Arc<AtomicUsize>,
+            mutate_at: usize,
+            swap_to: Option<Vec<u8>>,
+        }
+
+        impl File for MutatingFile {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                let mut bytes = self.data.lock().unwrap();
+                if n == self.mutate_at {
+                    if let Some(alt) = &self.swap_to {
+                        assert_eq!(alt.len(), bytes.len());
+                        bytes.copy_from_slice(alt);
+                    } else {
+                        let off = zr_archive::SEGMENT_HEADER_LEN + zr_archive::RECORD_HEADER_LEN;
+                        bytes[off] ^= 0x01;
+                    }
+                }
+                let start = offset as usize;
+                if start >= bytes.len() {
+                    return Ok(0);
+                }
+                let take = (bytes.len() - start).min(buf.len());
+                buf[..take].copy_from_slice(&bytes[start..start + take]);
+                Ok(take)
+            }
+            fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn len(&self) -> io::Result<u64> {
+                Ok(self.data.lock().unwrap().len() as u64)
+            }
+            fn set_len(&mut self, _len: u64) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn sync(&mut self) -> io::Result<()> {
+                let _ = self.opens;
+                Ok(())
+            }
+            fn begin_write_sync(&mut self, _offset: u64, _buf: zr_io::IoBuf) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, io::Result<()>)> {
+                None
+            }
+            fn write_unit(&self) -> usize {
+                1
+            }
+        }
+
+        struct MutatingDir {
+            inner: Arc<dyn Dir>,
+            target_seg: String,
+            seg_data: Arc<Mutex<Vec<u8>>>,
+            reads: Arc<AtomicUsize>,
+            mutate_at: usize,
+            swap_to: Option<Vec<u8>>,
+        }
+
+        impl Dir for MutatingDir {
+            fn list(&self) -> io::Result<Vec<String>> {
+                self.inner.list()
+            }
+            fn exists(&self, name: &str) -> io::Result<bool> {
+                self.inner.exists(name)
+            }
+            fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+                if name == self.target_seg {
+                    Ok(Box::new(MutatingFile {
+                        data: Arc::clone(&self.seg_data),
+                        opens: 1,
+                        reads: Arc::clone(&self.reads),
+                        mutate_at: self.mutate_at,
+                        swap_to: self.swap_to.clone(),
+                    }))
+                } else {
+                    self.inner.open(name)
+                }
+            }
+            fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+                self.inner.create(name)
+            }
+            fn remove(&self, name: &str) -> io::Result<()> {
+                self.inner.remove(name)
+            }
+            fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn sync(&self) -> io::Result<()> {
+                self.inner.sync()
+            }
+            fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+                self.inner.subdir(name)
+            }
+            fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+                self.inner.begin_prepare(name, len)
+            }
+            fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+                self.inner.lock(name)
+            }
+            fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+                self.inner.lock_anywhere(name)
+            }
+            fn write_unit(&self) -> usize {
+                self.inner.write_unit()
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zr-archive-cli-midpass-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let disk = SimDisk::new(473, SimClock::new(0));
+        let arch_dir = disk.dir("arch");
+        let cfg = ArchiveConfig::new(
+            0,
+            1,
+            CutPolicy {
+                max_segment_bytes: 512,
+                max_segment_age_ns: 0,
+            },
+            1024 * 1024,
+        );
+        let mut archive = Archive::open(Arc::clone(&arch_dir), cfg).unwrap();
+        archive.append(Lsn(1), Timestamp(10), b"rec-00001").unwrap();
+        archive.append(Lsn(2), Timestamp(20), b"rec-00002").unwrap();
+        archive.flush_segment().unwrap();
+        let seg_name = segment_file_name(Lsn(1));
+        let seg_bytes = {
+            let f = arch_dir.open(&seg_name).unwrap();
+            let mut b = vec![0u8; f.len().unwrap() as usize];
+            let n = f.read_at(0, &mut b).unwrap();
+            assert_eq!(n, b.len());
+            b
+        };
+
+        // Build an equal-length valid substitute segment for the swap case.
+        let disk_alt = SimDisk::new(474, SimClock::new(0));
+        let mut alt_archive = Archive::open(disk_alt.dir("alt"), cfg).unwrap();
+        alt_archive
+            .append(Lsn(1), Timestamp(10), b"ALT-00001")
+            .unwrap();
+        alt_archive
+            .append(Lsn(2), Timestamp(20), b"ALT-00002")
+            .unwrap();
+        alt_archive.flush_segment().unwrap();
+        let alt_bytes = {
+            let f = disk_alt.dir("alt").open(&seg_name).unwrap();
+            let mut b = vec![0u8; f.len().unwrap() as usize];
+            let n = f.read_at(0, &mut b).unwrap();
+            assert_eq!(n, b.len());
+            b
+        };
+        assert_eq!(alt_bytes.len(), seg_bytes.len());
+
+        for swap_to in [None, Some(alt_bytes)] {
+            let out_path = tmp_dir.join(if swap_to.is_some() {
+                "swapped.bin"
+            } else {
+                "flipped.bin"
+            });
+            // Pass 1 takes 1 read_at (file fits in 64 KiB buffer); Pass 2 starts at read index 1.
+            let dir: Arc<dyn Dir> = Arc::new(MutatingDir {
+                inner: Arc::clone(&arch_dir),
+                target_seg: seg_name.clone(),
+                seg_data: Arc::new(Mutex::new(seg_bytes.clone())),
+                reads: Arc::new(AtomicUsize::new(0)),
+                mutate_at: 1,
+                swap_to,
+            });
+            let rcfg = RestoreArgs {
+                dir: PathBuf::from("arch"),
+                second_copy: None,
+                from: Lsn(1),
+                to: None,
+                out: out_path.clone(),
+                force: false,
+                json: false,
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_restore_with_dirs(&rcfg, dir, None, &mut out, &mut err);
+            assert_eq!(code, EXIT_UNWELL, "err={}", String::from_utf8_lossy(&err));
+            assert!(!out_path.exists());
+            let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".zr-restore-"))
+                .collect();
+            assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

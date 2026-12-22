@@ -195,6 +195,25 @@ impl Dir for ReadOnlyDir {
         Err(read_only_error())
     }
 
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        match &self.backing {
+            Backing::Path { path, .. } => {
+                let mut names = Vec::new();
+                for entry in fs::read_dir(path)? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir()
+                        && let Ok(name) = entry.file_name().into_string()
+                    {
+                        names.push(name);
+                    }
+                }
+                names.sort();
+                Ok(names)
+            }
+            Backing::Wrapped(inner) => inner.list_subdirs(),
+        }
+    }
+
     fn begin_prepare(&self, _name: &str, _len: u64) -> Box<dyn Pending> {
         Box::new(Ready(Some(Err(read_only_error()))))
     }

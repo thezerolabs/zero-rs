@@ -14,8 +14,9 @@
 //!   [`CausalEnvelope`], `key_scope`, `key`, `payload`, `tombstone`, and
 //!   `wire_ver`.
 //! * [`DeltaCompactor`] and [`LastWriteWinsCompactor`] — pre-upload compaction
-//!   hook coalescing redundant intermediate updates to hot keys while
-//!   preserving tombstones and causal high-water cursors.
+//!   hook for full-value state-replacement mutations coalescing redundant
+//!   intermediate updates to hot keys while preserving winning tombstones,
+//!   unkeyed records, causal identities, and causal high-water cursors.
 //! * [`encode_delta_batch`] / [`decode_delta_batch`] — CRC-32C-protected batch
 //!   framing supporting `N-2` ([`DELTA_WIRE_VER_MIN`] = `1`), `N-1`
 //!   ([`DELTA_WIRE_VER_PREV`] = `2`), and `N` ([`DELTA_WIRE_VER_CURRENT`] =
@@ -30,10 +31,10 @@
 //! |---|---|
 //! | `0..4` | magic `ZRDB` ([`DELTA_BATCH_MAGIC`]) |
 //! | `4..6` | `wire_ver` (`u16` LE: `1` = `N-2`, `2` = `N-1`, `3` = `N`) |
-//! | `6..8` | `flags` (`u16` LE: bit 0 = `has_more`, bit 1 = `filter.key_scope` present) |
+//! | `6..8` | `flags` (`u16` LE: bit 0 = `has_more`, bit 1 = `filter.key_scope` present, bit 2 = `coalesced`) |
 //! | `8..12` | `total_len` (`u32` LE, full frame length including header and CRC) |
 //! | `12..20` | `batch_seq` (`u64` LE) |
-//! | body | scope filter, `cursor_count` (`u16` LE) + 44B cursors, `record_count` (`u32` LE), version-specific record stream |
+//! | body | scope filter, `cursor_count` (`u16` LE) + 44B cursors, `record_count` (`u32` LE), version-specific record stream, optional `coalesced_count` (`u32` LE) + 76B [`CoalescedDelta`] entries when bit 2 is set |
 //! | `last 4` | CRC-32C (`u32` LE) over all preceding frame bytes |
 //!
 //! Per-record framing evolves across the `N-2..=N` compatibility window while
@@ -86,6 +87,10 @@ pub const MAX_DELTA_BATCH_RECORDS: usize = 65_536;
 /// [`DeltaBatch`].
 pub const MAX_DELTA_BATCH_CURSORS: usize = 4_096;
 
+/// Maximum number of [`CoalescedDelta`] metadata entries allowed in a single
+/// decoded [`DeltaBatch`].
+pub const MAX_DELTA_BATCH_COALESCED: usize = 65_536;
+
 /// Maximum encoded byte length of a single [`DeltaBatch`] frame (64 MiB).
 pub const MAX_DELTA_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
@@ -97,8 +102,14 @@ const BATCH_FLAG_HAS_MORE: u16 = 1 << 0;
 /// immediately after `filter.namespace_id`.
 const BATCH_FLAG_HAS_KEY_SCOPE: u16 = 1 << 1;
 
+/// Batch header flag bit 2: batch belongs to a coalesced compaction wave and
+/// carries `coalesced_count` (`u32` LE) followed by `CoalescedDelta` entries
+/// between the record stream and the trailing batch CRC-32C.
+const BATCH_FLAG_COALESCED: u16 = 1 << 2;
+
 /// All recognized batch header flag bits.
-const BATCH_FLAGS_KNOWN: u16 = BATCH_FLAG_HAS_MORE | BATCH_FLAG_HAS_KEY_SCOPE;
+const BATCH_FLAGS_KNOWN: u16 =
+    BATCH_FLAG_HAS_MORE | BATCH_FLAG_HAS_KEY_SCOPE | BATCH_FLAG_COALESCED;
 
 /// Per-record flag bit 0 (versions `2` and `3`): record is a deletion
 /// tombstone.
@@ -335,6 +346,129 @@ impl fmt::Display for DeltaCursor {
         )
     }
 }
+
+/// Causal identity and idempotency key of a mutation dropped during pre-upload
+/// delta compaction.
+///
+/// Encodes canonically as 76 bytes: the 44-byte [`DeltaCursor`] followed by the
+/// 32-byte `idempotency_key`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CoalescedDelta {
+    /// Globally unique origin node that produced the coalesced record.
+    pub origin_node: NodeId,
+    /// Monotonic per-origin sequence number of the coalesced record.
+    pub origin_seq: u64,
+    /// Causal Hybrid Logical Clock timestamp of the coalesced record.
+    pub hlc_ts: HlcTimestamp,
+    /// 256-bit caller idempotency key of the coalesced record.
+    pub idempotency_key: [u8; 32],
+}
+
+impl CoalescedDelta {
+    /// Exact canonical binary encoding length in bytes (`44 + 32 = 76`).
+    pub const ENCODED_LEN: usize = DeltaCursor::ENCODED_LEN + 32;
+
+    /// Constructs a [`CoalescedDelta`] from explicit components.
+    pub const fn new(
+        origin_node: NodeId,
+        origin_seq: u64,
+        hlc_ts: HlcTimestamp,
+        idempotency_key: [u8; 32],
+    ) -> CoalescedDelta {
+        CoalescedDelta {
+            origin_node,
+            origin_seq,
+            hlc_ts,
+            idempotency_key,
+        }
+    }
+
+    /// Extracts the [`CoalescedDelta`] token represented by `envelope`.
+    pub const fn from_envelope(envelope: &CausalEnvelope) -> CoalescedDelta {
+        CoalescedDelta {
+            origin_node: envelope.origin_node,
+            origin_seq: envelope.origin_seq,
+            hlc_ts: envelope.hlc_ts,
+            idempotency_key: envelope.idempotency_key,
+        }
+    }
+
+    /// Extracts the [`CoalescedDelta`] token represented by `record`.
+    pub const fn from_record(record: &DeltaRecord) -> CoalescedDelta {
+        Self::from_envelope(&record.envelope)
+    }
+
+    /// Returns the underlying [`DeltaCursor`] of this coalesced entry.
+    pub const fn cursor(self) -> DeltaCursor {
+        DeltaCursor {
+            origin_node: self.origin_node,
+            origin_seq: self.origin_seq,
+            hlc_ts: self.hlc_ts,
+        }
+    }
+
+    /// Encodes this coalesced entry into its canonical 76-byte representation.
+    pub const fn to_bytes(self) -> [u8; Self::ENCODED_LEN] {
+        let cursor = self.cursor().to_bytes();
+        let mut out = [0u8; Self::ENCODED_LEN];
+        let mut i = 0;
+        while i < DeltaCursor::ENCODED_LEN {
+            out[i] = cursor[i];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < 32 {
+            out[DeltaCursor::ENCODED_LEN + j] = self.idempotency_key[j];
+            j += 1;
+        }
+        out
+    }
+
+    /// Decodes a coalesced entry from its canonical 76-byte array.
+    pub const fn from_bytes(bytes: [u8; Self::ENCODED_LEN]) -> CoalescedDelta {
+        let mut cursor_bytes = [0u8; DeltaCursor::ENCODED_LEN];
+        let mut i = 0;
+        while i < DeltaCursor::ENCODED_LEN {
+            cursor_bytes[i] = bytes[i];
+            i += 1;
+        }
+        let mut idempotency_key = [0u8; 32];
+        let mut j = 0;
+        while j < 32 {
+            idempotency_key[j] = bytes[DeltaCursor::ENCODED_LEN + j];
+            j += 1;
+        }
+        let cursor = DeltaCursor::from_bytes(cursor_bytes);
+        CoalescedDelta {
+            origin_node: cursor.origin_node,
+            origin_seq: cursor.origin_seq,
+            hlc_ts: cursor.hlc_ts,
+            idempotency_key,
+        }
+    }
+
+    /// Appends the canonical 76-byte encoding of this coalesced entry to `out`.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bytes());
+    }
+
+    /// Decodes a [`CoalescedDelta`] from the front of `bytes`, returning
+    /// `(entry, 76)`.
+    pub fn decode_prefix(bytes: &[u8]) -> Result<(CoalescedDelta, usize), DeltaWireError> {
+        if bytes.len() < Self::ENCODED_LEN {
+            return Err(DeltaWireError::Truncated {
+                expected: Self::ENCODED_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let arr: [u8; Self::ENCODED_LEN] = bytes[..Self::ENCODED_LEN]
+            .try_into()
+            .map_err(|_| DeltaWireError::Malformed("invalid coalesced delta slice"))?;
+        Ok((Self::from_bytes(arr), Self::ENCODED_LEN))
+    }
+}
+
+const _: () = assert!(CoalescedDelta::ENCODED_LEN == 76);
 
 /// Scope filter selecting which causal WAL deltas traverse a replication link.
 ///
@@ -588,6 +722,14 @@ pub struct DeltaBatch {
     pub records: Vec<DeltaRecord>,
     /// `true` when additional records remain queued beyond this batch.
     pub has_more: bool,
+    /// `true` when this batch belongs to a wave where a [`DeltaCompactor`]
+    /// coalesced away one or more records (sets `BATCH_FLAG_COALESCED` on the
+    /// wire).
+    pub coalesced: bool,
+    /// Causal identity and idempotency-key tokens for records dropped by
+    /// pre-upload compaction so receiving peers can suppress duplicates and
+    /// retries without replaying superseded payloads.
+    pub coalesced_records: Vec<CoalescedDelta>,
 }
 
 impl DeltaBatch {
@@ -633,6 +775,34 @@ pub fn compute_high_water_cursors(records: &[DeltaRecord]) -> BTreeMap<NodeId, D
 
 /// Pre-upload delta compaction hook invoked before transmitting accumulated
 /// offline WAL deltas over a replication link.
+///
+/// # Correctness Contract
+///
+/// Implementations are **only sound for full-value state-replacement
+/// payloads**, where a newer mutation completely supersedes older mutations for
+/// the same `(namespace_id, key_scope, key)`. Compaction is **unsound** for
+/// operational/incremental deltas (such as counters, appends, or CRDT merge
+/// ops) and for per-transition audit or event streams where intermediate
+/// records carry observable meaning.
+///
+/// Every implementation must uphold the following invariants:
+///
+/// * **Preserve winning tombstones:** records with `record.tombstone == true`
+///   that win their key's ordering must be retained so deletions propagate to
+///   remote peers.
+/// * **Preserve unkeyed records:** records with `record.key.is_empty()` must
+///   be passed through untouched.
+/// * **Preserve surviving causal identities:** a surviving record's
+///   `origin_node`, `origin_seq`, `hlc_ts`, and `idempotency_key` must not be
+///   mutated.
+///
+/// On the wire, batches belonging to a wave in which a compactor dropped
+/// records carry `BATCH_FLAG_COALESCED` together with the dropped non-zero-key
+/// [`CoalescedDelta`] entries so receivers retain duplicate and retry
+/// suppression for coalesced idempotency keys without marking their sequence
+/// numbers locally applied.
+///
+/// See also [`LastWriteWinsCompactor`].
 pub trait DeltaCompactor: Send + Sync {
     /// Compacts `records` before transmission, returning the surviving ordered
     /// causal delta records.
@@ -668,6 +838,9 @@ pub struct CompactedDeltas {
     pub high_water_cursors: BTreeMap<NodeId, DeltaCursor>,
     /// Number of redundant intermediate mutations eliminated by compaction.
     pub dropped_count: usize,
+    /// Causal identities and idempotency keys of mutations eliminated by
+    /// compaction, in deterministic sorted order.
+    pub coalesced_records: Vec<CoalescedDelta>,
 }
 
 /// Built-in Last-Write-Wins pre-upload [`DeltaCompactor`].
@@ -678,6 +851,9 @@ pub struct CompactedDeltas {
 /// are retained as first-class winning records (never silently dropped) so
 /// deletions propagate cleanly to remote peers, and unkeyed records
 /// (`key.is_empty()`) are preserved untouched.
+///
+/// Only sound under the full-value state-replacement contract documented on
+/// [`DeltaCompactor`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LastWriteWinsCompactor;
 
@@ -688,7 +864,8 @@ impl LastWriteWinsCompactor {
     }
 
     /// Compacts `records` while also returning the pre-compaction per-origin
-    /// high-water cursors and count of coalesced intermediate mutations.
+    /// high-water cursors, count of coalesced intermediate mutations, and the
+    /// dropped [`CoalescedDelta`] tokens.
     pub fn compact_with_cursors(&self, records: Vec<DeltaRecord>) -> CompactedDeltas {
         let input_count = records.len();
         let high_water_cursors = compute_high_water_cursors(&records);
@@ -696,6 +873,7 @@ impl LastWriteWinsCompactor {
         let mut winners: BTreeMap<(NamespaceId, KeyScopeId, Vec<u8>), DeltaRecord> =
             BTreeMap::new();
         let mut unkeyed: Vec<DeltaRecord> = Vec::new();
+        let mut coalesced_records: Vec<CoalescedDelta> = Vec::new();
 
         for rec in records {
             if rec.key.is_empty() {
@@ -706,7 +884,10 @@ impl LastWriteWinsCompactor {
             match winners.get_mut(&composite_key) {
                 Some(existing) => {
                     if record_lww_rank(&rec) > record_lww_rank(existing) {
-                        *existing = rec;
+                        let dropped = std::mem::replace(existing, rec);
+                        coalesced_records.push(CoalescedDelta::from_record(&dropped));
+                    } else {
+                        coalesced_records.push(CoalescedDelta::from_record(&rec));
                     }
                 }
                 None => {
@@ -714,6 +895,7 @@ impl LastWriteWinsCompactor {
                 }
             }
         }
+        coalesced_records.sort();
 
         let mut surviving: Vec<DeltaRecord> =
             Vec::with_capacity(winners.len().saturating_add(unkeyed.len()));
@@ -744,6 +926,7 @@ impl LastWriteWinsCompactor {
             records: surviving,
             high_water_cursors,
             dropped_count,
+            coalesced_records,
         }
     }
 }
@@ -791,10 +974,16 @@ pub fn encode_delta_batch(
             "delta batch exceeds maximum record count",
         ));
     }
+    if batch.coalesced_records.len() > MAX_DELTA_BATCH_COALESCED {
+        return Err(DeltaWireError::Malformed(
+            "delta batch exceeds maximum coalesced record count",
+        ));
+    }
     let cursor_count = u16::try_from(batch.high_water_cursors.len())
         .map_err(|_| DeltaWireError::Malformed("delta batch cursor count exceeds u16"))?;
     let record_count = u32::try_from(batch.records.len())
         .map_err(|_| DeltaWireError::Malformed("delta batch record count exceeds u32"))?;
+    let is_coalesced = batch.coalesced || !batch.coalesced_records.is_empty();
 
     let start = out.len();
     let mut flags: u16 = 0;
@@ -803,6 +992,9 @@ pub fn encode_delta_batch(
     }
     if batch.filter.key_scope.is_some() {
         flags |= BATCH_FLAG_HAS_KEY_SCOPE;
+    }
+    if is_coalesced {
+        flags |= BATCH_FLAG_COALESCED;
     }
 
     // Reserve header with placeholder total_len patched after encoding body.
@@ -908,6 +1100,15 @@ pub fn encode_delta_batch(
         }
     }
 
+    if is_coalesced {
+        let coalesced_count = u32::try_from(batch.coalesced_records.len())
+            .map_err(|_| DeltaWireError::Malformed("delta batch coalesced count exceeds u32"))?;
+        out.extend_from_slice(&coalesced_count.to_le_bytes());
+        for entry in &batch.coalesced_records {
+            entry.encode(out);
+        }
+    }
+
     let total_len = out
         .len()
         .checked_sub(start)
@@ -982,6 +1183,7 @@ pub fn decode_delta_batch_with_bounds(
     }
     let has_more = flags & BATCH_FLAG_HAS_MORE != 0;
     let has_key_scope = flags & BATCH_FLAG_HAS_KEY_SCOPE != 0;
+    let coalesced = flags & BATCH_FLAG_COALESCED != 0;
 
     let total_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     if !(DELTA_BATCH_HEADER_LEN + 4..=MAX_DELTA_BATCH_BYTES).contains(&total_len) {
@@ -1100,6 +1302,35 @@ pub fn decode_delta_batch_with_bounds(
         records.push(rec);
     }
 
+    let coalesced_records = if coalesced {
+        let coalesced_count = take_u32_le(body, &mut pos)? as usize;
+        if coalesced_count > MAX_DELTA_BATCH_COALESCED {
+            return Err(DeltaWireError::Malformed(
+                "delta batch coalesced count exceeds limit",
+            ));
+        }
+        let coalesced_bytes_needed = coalesced_count
+            .checked_mul(CoalescedDelta::ENCODED_LEN)
+            .ok_or(DeltaWireError::Malformed(
+                "coalesced record byte length overflow",
+            ))?;
+        if body.len().saturating_sub(pos) < coalesced_bytes_needed {
+            return Err(DeltaWireError::Truncated {
+                expected: DELTA_BATCH_HEADER_LEN + pos + coalesced_bytes_needed + 4,
+                actual: bytes.len(),
+            });
+        }
+        let mut entries = Vec::with_capacity(coalesced_count);
+        for _ in 0..coalesced_count {
+            let slice = take_slice(body, &mut pos, CoalescedDelta::ENCODED_LEN)?;
+            let (entry, _) = CoalescedDelta::decode_prefix(slice)?;
+            entries.push(entry);
+        }
+        entries
+    } else {
+        Vec::new()
+    };
+
     if pos != body.len() {
         return Err(DeltaWireError::Malformed(
             "unread bytes inside delta batch body",
@@ -1113,6 +1344,8 @@ pub fn decode_delta_batch_with_bounds(
         high_water_cursors,
         records,
         has_more,
+        coalesced,
+        coalesced_records,
     })
 }
 
@@ -1428,6 +1661,15 @@ mod tests {
         let res = compactor.compact_with_cursors(records.clone());
         assert_eq!(res.dropped_count, 3);
         assert_eq!(res.records.len(), 5);
+        assert_eq!(res.coalesced_records.len(), 3);
+        assert_eq!(
+            res.coalesced_records,
+            vec![
+                CoalescedDelta::from_record(&records[0]),
+                CoalescedDelta::from_record(&records[1]),
+                CoalescedDelta::from_record(&records[2]),
+            ]
+        );
         assert_eq!(
             res.high_water_cursors.get(&NodeId::new(7)),
             Some(&records[7].cursor())
@@ -1473,6 +1715,8 @@ mod tests {
             high_water_cursors: vec![rec2.cursor()],
             records: vec![rec1.clone(), rec2.clone()],
             has_more: true,
+            coalesced: false,
+            coalesced_records: Vec::new(),
         };
 
         let mut encoded_by_ver = Vec::new();
@@ -1555,5 +1799,162 @@ mod tests {
         buf.clear();
         encode_wal_delta_record(&tomb, &mut buf).unwrap();
         assert_eq!(decode_wal_delta_record(&buf).unwrap(), tomb);
+    }
+
+    #[test]
+    fn coalesced_batch_round_trips_v1_through_v3_and_rejects_truncation_overflow_and_crc() {
+        let rec1 = sample_record(9, 42, 3, 1, 10_000, b"k", b"v1", false);
+        let rec2 = sample_record(9, 42, 3, 2, 20_000, b"k", b"v2", false);
+        let dropped = CoalescedDelta::from_record(&rec1);
+
+        let batch = DeltaBatch {
+            wire_ver: DELTA_WIRE_VER_CURRENT,
+            batch_seq: 5,
+            filter: DeltaScopeFilter::scoped(NamespaceId::new(9), KeyScopeId::new(42)),
+            high_water_cursors: vec![rec2.cursor()],
+            records: vec![rec2],
+            has_more: false,
+            coalesced: true,
+            coalesced_records: vec![dropped],
+        };
+
+        // Empty-records coalesced wave round-trips cleanly across v1..=v3.
+        let empty_wave = DeltaBatch {
+            wire_ver: DELTA_WIRE_VER_CURRENT,
+            batch_seq: 6,
+            filter: DeltaScopeFilter::scoped(NamespaceId::new(9), KeyScopeId::new(42)),
+            high_water_cursors: vec![dropped.cursor()],
+            records: Vec::new(),
+            has_more: false,
+            coalesced: true,
+            coalesced_records: vec![dropped],
+        };
+
+        for ver in DELTA_WIRE_VER_MIN..=DELTA_WIRE_VER_CURRENT {
+            let uncoalesced = DeltaBatch {
+                coalesced: false,
+                coalesced_records: Vec::new(),
+                ..batch.clone()
+            }
+            .to_bytes(ver)
+            .unwrap();
+            let raw = batch.to_bytes(ver).unwrap();
+            assert_ne!(raw[6..8], uncoalesced[6..8]);
+            assert_eq!(
+                raw[6..8],
+                (u16::from_le_bytes([uncoalesced[6], uncoalesced[7]]) | BATCH_FLAG_COALESCED)
+                    .to_le_bytes()
+            );
+
+            let decoded = decode_delta_batch(&raw, DELTA_WIRE_VER_MIN).unwrap();
+            assert!(decoded.coalesced);
+            assert_eq!(decoded.coalesced_records, vec![dropped]);
+
+            // Truncation at any prefix fails cleanly.
+            for cut in 0..raw.len() {
+                assert!(decode_delta_batch(&raw[..cut], DELTA_WIRE_VER_MIN).is_err());
+            }
+
+            // Single-bit flip inside coalesced metadata is rejected by CRC.
+            let mut flipped = raw.clone();
+            let idx = flipped.len() - 10;
+            flipped[idx] ^= 0x04;
+            assert!(matches!(
+                decode_delta_batch(&flipped, DELTA_WIRE_VER_MIN),
+                Err(DeltaWireError::BadChecksum { .. })
+            ));
+
+            // Empty-records coalesced wave round-trip.
+            let empty_bytes = empty_wave.to_bytes(ver).unwrap();
+            let empty_decoded = decode_delta_batch(&empty_bytes, DELTA_WIRE_VER_MIN).unwrap();
+            assert!(empty_decoded.coalesced);
+            assert!(empty_decoded.records.is_empty());
+            assert_eq!(empty_decoded.coalesced_records, vec![dropped]);
+
+            // Malformed coalesced_count exceeding remaining bytes (with valid CRC) is rejected.
+            let mut overflow_frame = empty_bytes.clone();
+            let count_pos = overflow_frame.len() - 4 - CoalescedDelta::ENCODED_LEN - 4;
+            overflow_frame[count_pos..count_pos + 4]
+                .copy_from_slice(&((MAX_DELTA_BATCH_COALESCED as u32) + 1).to_le_bytes());
+            let body_end = overflow_frame.len() - 4;
+            let new_crc = crc32c(&overflow_frame[..body_end]);
+            overflow_frame[body_end..].copy_from_slice(&new_crc.to_le_bytes());
+            assert!(matches!(
+                decode_delta_batch(&overflow_frame, DELTA_WIRE_VER_MIN),
+                Err(DeltaWireError::Malformed(_))
+            ));
+
+            // Valid count within limit that still exceeds remaining bytes is rejected as Truncated.
+            let mut short_frame = empty_bytes.clone();
+            short_frame[count_pos..count_pos + 4].copy_from_slice(&2u32.to_le_bytes());
+            let new_crc = crc32c(&short_frame[..body_end]);
+            short_frame[body_end..].copy_from_slice(&new_crc.to_le_bytes());
+            assert!(matches!(
+                decode_delta_batch(&short_frame, DELTA_WIRE_VER_MIN),
+                Err(DeltaWireError::Truncated { .. })
+            ));
+        }
+
+        // Encoding beyond MAX_DELTA_BATCH_COALESCED is rejected.
+        let too_many = DeltaBatch {
+            coalesced_records: vec![dropped; MAX_DELTA_BATCH_COALESCED + 1],
+            ..empty_wave
+        };
+        assert!(matches!(
+            too_many.to_bytes(DELTA_WIRE_VER_CURRENT),
+            Err(DeltaWireError::Malformed(_))
+        ));
+
+        // CoalescedDelta direct encoding round-trip and truncation check.
+        let bytes = dropped.to_bytes();
+        assert_eq!(bytes.len(), CoalescedDelta::ENCODED_LEN);
+        assert_eq!(CoalescedDelta::decode_prefix(&bytes), Ok((dropped, 76)));
+        assert!(matches!(
+            CoalescedDelta::decode_prefix(&bytes[..75]),
+            Err(DeltaWireError::Truncated {
+                expected: 76,
+                actual: 75,
+            })
+        ));
+    }
+
+    #[test]
+    fn lww_compactor_preserves_winning_tombstone_and_unkeyed_while_recording_losers() {
+        let mut recs = vec![
+            sample_record(1, 1, 5, 1, 100, b"k", b"alive", false),
+            sample_record(1, 1, 5, 2, 200, b"k", b"", true),
+            sample_record(1, 1, 5, 3, 200, b"k", b"same-ts-newer-seq", false),
+            sample_record(1, 1, 5, 4, 300, b"", b"u1", false),
+            sample_record(1, 1, 5, 5, 400, b"", b"u2", true),
+            sample_record(1, 1, 5, 6, 500, b"del", b"v1", false),
+            sample_record(1, 1, 5, 7, 500, b"del", b"", true),
+        ];
+        // Put winner first for key "del" at equal (hlc, seq, node) would differ by seq;
+        // adjust seq on recs[6] to match recs[5] so tombstone tie-break wins.
+        recs[6].envelope.origin_seq = recs[5].envelope.origin_seq;
+        recs[6].envelope.hlc_ts = recs[5].envelope.hlc_ts;
+
+        let res = LastWriteWinsCompactor::new().compact_with_cursors(recs.clone());
+        assert_eq!(res.dropped_count, 3);
+        assert_eq!(res.coalesced_records.len(), 3);
+        assert!(res.records.iter().any(|r| r.key == b"del" && r.tombstone));
+        assert!(
+            res.records
+                .iter()
+                .any(|r| r.key.is_empty() && r.payload == b"u1")
+        );
+        assert!(res.records.iter().any(|r| r.key.is_empty() && r.tombstone));
+        assert!(
+            res.coalesced_records
+                .contains(&CoalescedDelta::from_record(&recs[0]))
+        );
+        assert!(
+            res.coalesced_records
+                .contains(&CoalescedDelta::from_record(&recs[1]))
+        );
+        assert!(
+            res.coalesced_records
+                .contains(&CoalescedDelta::from_record(&recs[5]))
+        );
     }
 }

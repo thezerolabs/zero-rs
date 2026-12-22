@@ -257,10 +257,46 @@ impl BuildHasher for BuildKeyHasher {
     }
 }
 
+/// A file's key: the identity of the store's handle and its file id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileKey {
+    store: u64,
+    file: u64,
+}
+
+impl FileKey {
+    fn mix(&self) -> u64 {
+        let mut z = self.file ^ self.store.wrapping_mul(0xd6e8_feb8_6659_fd93);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+/// A file key with its hash, which the shard's `by_file` map takes as it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HashedFile(FileKey, u64);
+
+impl HashedFile {
+    fn new(store: u64, file: u64) -> HashedFile {
+        let key = FileKey { store, file };
+        HashedFile(key, key.mix())
+    }
+}
+
+impl std::hash::Hash for HashedFile {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.1);
+    }
+}
+
 struct Entry {
     key: Key,
     bytes: Arc<[u8]>,
     home: Home,
+    /// Index of this entry's slot inside `Shard::by_file[&(store, file)]`.
+    /// Fits in existing alignment padding after `home` before `asked`.
+    file_pos: u32,
     asked: Arc<AtomicBool>,
 }
 
@@ -301,6 +337,7 @@ struct ShardStats {
 #[derive(Default)]
 struct Shard {
     map: HashMap<Hashed, u32, BuildKeyHasher>,
+    by_file: HashMap<HashedFile, Vec<u32>, BuildKeyHasher>,
     slots: Vec<Slot>,
     free: Vec<u32>,
     rings: [Ring; 3],
@@ -347,11 +384,16 @@ impl Shard {
                 (self.slots.len() - 1) as u32
             }
         };
+        let file_key = HashedFile::new(key.0.store, key.0.file);
+        let list = self.by_file.entry(file_key).or_default();
+        let file_pos = u32::try_from(list.len()).expect("shard holds fewer than 2^32 entries");
+        list.push(index);
         let slot = &mut self.slots[index as usize];
         slot.entry = Some(Entry {
             key: key.0,
             bytes,
             home,
+            file_pos,
             asked: Arc::new(AtomicBool::new(true)),
         });
         let generation = slot.generation;
@@ -374,12 +416,46 @@ impl Shard {
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(index);
         self.map.remove(&Hashed(entry.key, entry.key.mix()));
+        let file_key = HashedFile::new(entry.key.store, entry.key.file);
+        if let Some(list) = self.by_file.get_mut(&file_key) {
+            let pos = entry.file_pos as usize;
+            list.swap_remove(pos);
+            if let Some(&moved) = list.get(pos) {
+                if let Some(moved_entry) = self.slots[moved as usize].entry.as_mut() {
+                    moved_entry.file_pos = entry.file_pos;
+                }
+            } else if list.is_empty() {
+                self.by_file.remove(&file_key);
+            }
+        }
         for &clock in entry.home.clocks() {
             if Some(clock) != from {
                 self.note_stale(clock);
             }
         }
         entry
+    }
+
+    /// Detaches every entry belonging to `file_key` in this shard across all homes,
+    /// appending removed entries to `out` so their `Arc<[u8]>` buffers can be dropped
+    /// after releasing the shard lock.
+    fn forget_file(&mut self, file_key: HashedFile, out: &mut Vec<Entry>) {
+        let Some(indices) = self.by_file.remove(&file_key) else {
+            return;
+        };
+        for index in indices {
+            let slot = &mut self.slots[index as usize];
+            let Some(entry) = slot.entry.take() else {
+                continue;
+            };
+            slot.generation = slot.generation.wrapping_add(1);
+            self.free.push(index);
+            self.map.remove(&Hashed(entry.key, entry.key.mix()));
+            for &clock in entry.home.clocks() {
+                self.note_stale(clock);
+            }
+            out.push(entry);
+        }
     }
 
     fn note_stale(&mut self, clock: Clock) {
@@ -527,6 +603,12 @@ impl BlockCache {
         self.shards.get(class, self.key(file, slot))
     }
 
+    /// Copies the cached block bytes for `(class, file, slot)` into `out` if present
+    /// and `out.len()` matches the cached block length, marking it as asked.
+    pub(crate) fn copy_into(&self, class: Class, file: FileId, slot: u32, out: &mut [u8]) -> bool {
+        self.shards.copy_into(class, self.key(file, slot), out)
+    }
+
     /// Whether the block at `slot` of `file` is held for this handle's store, without marking it
     /// or counting an ask.
     pub fn holds(&self, file: FileId, slot: u32) -> bool {
@@ -581,6 +663,21 @@ impl BlockCache {
         for slot in slots {
             self.shards.remove(self.key(file, slot));
         }
+    }
+
+    /// Removes all blocks (filter parts, index blocks, and data blocks) belonging to
+    /// `file` for this handle's store across all cache shards.
+    pub fn forget_file(&self, file: FileId) {
+        self.forget_files(std::slice::from_ref(&file));
+    }
+
+    /// Removes all blocks (filter parts, index blocks, and data blocks) belonging to
+    /// every file in `files` for this handle's store, acquiring each shard lock once.
+    pub fn forget_files(&self, files: &[FileId]) {
+        if files.is_empty() {
+            return;
+        }
+        self.shards.forget_files(self.store, files);
     }
 
     /// The cache's counts, summed over its shards and every handle's blocks.
@@ -694,6 +791,27 @@ impl Shards {
         found
     }
 
+    fn copy_into(&self, class: Class, key: Hashed, out: &mut [u8]) -> bool {
+        let mut shard = self.lock(self.at(key));
+        let hit = shard.lookup(key).is_some_and(|e| {
+            if e.bytes.len() == out.len() {
+                e.asked.store(true, Ordering::Relaxed);
+                out.copy_from_slice(&e.bytes);
+                true
+            } else {
+                false
+            }
+        });
+        let s = &mut shard.stats;
+        match (class, hit) {
+            (Class::Part, true) => s.part_hits += 1,
+            (Class::Part, false) => s.part_reads += 1,
+            (Class::Data, true) => s.data_hits += 1,
+            (Class::Data, false) => s.data_reads += 1,
+        }
+        hit
+    }
+
     fn insert(&self, class: Class, key: Hashed, bytes: Arc<[u8]>) -> bool {
         let at = self.at(key);
         if let Some(e) = self.lock(at).lookup(key) {
@@ -734,6 +852,60 @@ impl Shards {
         let entry = shard.remove_at(index, None);
         self.publish(at, &shard);
         self.forget(entry.home, entry.bytes.len() as u64);
+    }
+
+    fn forget_files(&self, store: u64, files: &[FileId]) {
+        let mut dropped = Vec::new();
+        for at in 0..self.parts.len() {
+            let mut shard = self.lock(at);
+            let mut delta_pinned = 0u64;
+            let mut delta_borrowed = 0u64;
+            let mut delta_data = 0u64;
+            let mut delta_live = [0u64; 3];
+            let mut any = false;
+            for &file in files {
+                let fk = HashedFile::new(store, file.get());
+                let start = dropped.len();
+                shard.forget_file(fk, &mut dropped);
+                if dropped.len() > start {
+                    any = true;
+                    for entry in &dropped[start..] {
+                        let size = entry.bytes.len() as u64;
+                        match entry.home {
+                            Home::Part => delta_pinned += size,
+                            Home::Data => delta_data += size,
+                            Home::Borrowed => {
+                                delta_borrowed += size;
+                                delta_pinned += size;
+                            }
+                        }
+                        for &clock in entry.home.clocks() {
+                            delta_live[clock as usize] += 1;
+                        }
+                    }
+                }
+            }
+            if any {
+                if delta_pinned > 0 {
+                    self.pinned.fetch_sub(delta_pinned, Ordering::Relaxed);
+                }
+                if delta_borrowed > 0 {
+                    self.borrowed.fetch_sub(delta_borrowed, Ordering::Relaxed);
+                }
+                if delta_data > 0 {
+                    self.data.fetch_sub(delta_data, Ordering::Relaxed);
+                }
+                for clock in CLOCKS {
+                    let d = delta_live[clock as usize];
+                    if d > 0 {
+                        self.live[clock as usize].fetch_sub(d, Ordering::Relaxed);
+                    }
+                }
+                self.publish(at, &shard);
+            }
+            drop(shard);
+            dropped.clear();
+        }
     }
 
     /// Reserves room in the pinned half, making it from borrowed data blocks first, then from

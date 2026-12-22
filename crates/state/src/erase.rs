@@ -384,10 +384,17 @@ pub(crate) fn fold_counter(acc: &mut [i128; 4], lanes: usize, bytes: &[u8]) {
 /// Encodes `lanes` little-endian `i128` counter values to `lanes * 16` bytes.
 pub(crate) fn encode_counter(acc: &[i128; 4], lanes: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(lanes * 16);
+    encode_counter_into(acc, lanes, &mut out);
+    out
+}
+
+/// Encodes `lanes` little-endian `i128` counter values into `out`, clearing `out`
+/// first without allocating when `out` already has capacity for `lanes * 16` bytes.
+pub(crate) fn encode_counter_into(acc: &[i128; 4], lanes: usize, out: &mut Vec<u8>) {
+    out.clear();
     for &v in &acc[..lanes] {
         out.extend_from_slice(&v.to_le_bytes());
     }
-    out
 }
 
 /// Resolves a single key across input runs ordered from newest (`0`) to oldest (`len - 1`).

@@ -1590,7 +1590,7 @@ impl PartitionArchive {
                     first_lsn: meta.first_lsn,
                     digest: meta.digest,
                 };
-                let Ok(raw) = store.get(&key) else {
+                let Ok(raw) = store.get_bounded(&key, meta.byte_len) else {
                     self.invalidate_cached_segment(meta.first_lsn);
                     return Some(absent(&mut self.stats));
                 };
@@ -2010,7 +2010,15 @@ impl PartitionArchive {
                     first_lsn: target.first_lsn,
                     digest,
                 };
-                if let Ok(bytes) = remote.get(&key) {
+                let max_bytes = if !target.is_gap
+                    && let Ok(meta) = self.archive.find_segment_meta(target.first_lsn)
+                    && meta.digest == digest
+                {
+                    meta.byte_len
+                } else {
+                    self.config.max_repair_segment_bytes
+                };
+                if let Ok(bytes) = remote.get_bounded(&key, max_bytes) {
                     match self.archive.install_repaired_segment(&bytes, Some(digest)) {
                         Ok(meta) => {
                             installed = true;
@@ -2043,7 +2051,15 @@ impl PartitionArchive {
                     first_lsn: target.first_lsn,
                     digest,
                 };
-                if let Ok(bytes) = remote.get(&key) {
+                let max_bytes = if !target.is_gap
+                    && let Ok(meta) = self.archive.find_segment_meta(target.first_lsn)
+                    && meta.digest == digest
+                {
+                    meta.byte_len
+                } else {
+                    self.config.max_repair_segment_bytes
+                };
+                if let Ok(bytes) = remote.get_bounded(&key, max_bytes) {
                     match self.archive.install_repaired_segment(&bytes, Some(digest)) {
                         Ok(meta) => {
                             installed = true;

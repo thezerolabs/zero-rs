@@ -105,7 +105,7 @@ use zr_state::reader::{cleanup_export_dir, default_export_bytes};
 use zr_state::transfer::{DiskRoomLedger, load_progress};
 use zr_state::{DiskStore, DiskStoreConfig, DiskStoreSealing, DiskVersion, ViewPool};
 use zr_store::FileSnapshotStore;
-use zr_store::batches::{BatchReader, BatchStore, batch_of};
+use zr_store::batches::{BatchStore, batch_of};
 use zr_store::segments::{
     DEFAULT_MAX_GROUP_BATCHES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_IN_FLIGHT_BYTES,
     MAX_SEGMENT_UNITS, SegmentConfig, SegmentStore, Shape, pool_of, segment_of,
@@ -6018,7 +6018,7 @@ impl ReplicaLogStore {
     /// Opens readers against this store without runtime counting wrappers.
     pub fn raw_opener(&self, log: Arc<dyn Dir>) -> OpenReader {
         match self {
-            ReplicaLogStore::Batches { .. } => BatchReader::opener(log),
+            ReplicaLogStore::Batches { store, .. } => store.opener_with_dir(log),
             ReplicaLogStore::Segments { store, .. } => store.opener(),
         }
     }
@@ -6126,14 +6126,14 @@ impl ReplicaLogStore {
 
     fn opener(&self, log: Arc<dyn Dir>, tally: &Arc<AtomicDiskStats>) -> OpenReader {
         match self {
-            ReplicaLogStore::Batches { .. } => counted_readers(log, tally),
+            ReplicaLogStore::Batches { store, .. } => counted_readers(store, log, tally),
             ReplicaLogStore::Segments { store, .. } => store.opener(),
         }
     }
 
     fn raw_reader(&self, log: Arc<dyn Dir>) -> Box<dyn LogReader> {
         match self {
-            ReplicaLogStore::Batches { .. } => Box::new(BatchReader::new(log)),
+            ReplicaLogStore::Batches { store, .. } => Box::new(store.reader_with_dir(log)),
             ReplicaLogStore::Segments { store, .. } => Box::new(store.reader()),
         }
     }
@@ -6744,6 +6744,10 @@ impl Dir for CountedDir {
         self.inner.remove_empty_subdir(name)
     }
 
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        self.inner.list_subdirs()
+    }
+
     fn begin_sync(&self) -> Box<dyn Pending> {
         Box::new(CountedPending {
             inner: self.inner.begin_sync(),
@@ -6895,6 +6899,10 @@ impl Dir for ListedDir {
         self.inner.remove_empty_subdir(name)
     }
 
+    fn list_subdirs(&self) -> io::Result<Vec<String>> {
+        self.inner.list_subdirs()
+    }
+
     fn begin_sync(&self) -> Box<dyn Pending> {
         self.inner.begin_sync()
     }
@@ -6952,8 +6960,12 @@ impl Dir for ListedDir {
 /// listings of it into `tally` (DX22021). Only what is opened here is
 /// counted: a reader given the directory itself would list unseen, and
 /// the count would say that nothing was listed.
-fn counted_readers(log: Arc<dyn Dir>, tally: &Arc<AtomicDiskStats>) -> OpenReader {
-    BatchReader::opener(ListedDir::over(log, tally))
+fn counted_readers(
+    store: &BatchStore,
+    log: Arc<dyn Dir>,
+    tally: &Arc<AtomicDiskStats>,
+) -> OpenReader {
+    store.opener_with_dir(ListedDir::over(log, tally))
 }
 
 /// A file of a [`CountedDir`].
@@ -15189,6 +15201,9 @@ fn boot_partition_store_counted(
                 .map_err(io)?;
         }
     }
+    let mut probe = ReplicaConfig::new(group.cluster_id, partition, 0, 1, 0);
+    (group.tune)(&mut probe);
+    let max_batch_bytes = probe.max_batch_bytes;
     let use_segments = detect_store_kind(dirs, group.uses_segments()).map_err(io)?;
     let (mut store, boot, found) = if use_segments {
         let log_dir = if group.segment.direct_io {
@@ -15225,11 +15240,12 @@ fn boot_partition_store_counted(
         seg_cfg
             .validate(shape)
             .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
-        let (store, boot, found) = SegmentStore::boot_with_config(
+        let (store, boot, found) = SegmentStore::boot_with_max_batch_bytes(
             CountedDir::over(log_dir, tally),
             CountedDir::over(dirs.meta.clone(), tally),
             shape,
             seg_cfg,
+            max_batch_bytes,
         )
         .map_err(io)?;
         (
@@ -15241,9 +15257,10 @@ fn boot_partition_store_counted(
             found,
         )
     } else {
-        let (store, boot, found) = BatchStore::boot(
+        let (store, boot, found) = BatchStore::boot_with_max_batch_bytes(
             CountedDir::over(dirs.log.clone(), tally),
             CountedDir::over(dirs.meta.clone(), tally),
+            max_batch_bytes,
         )
         .map_err(io)?;
         (ReplicaLogStore::batches(store), boot, found)
@@ -21863,6 +21880,112 @@ mod tests {
 
     #[test]
     fn a_reader_that_seeks_lists_the_log_once_and_one_that_reads_on_lists_nothing() {
+        struct OpenCountingDir {
+            inner: Arc<dyn Dir>,
+            opens: Arc<AtomicU64>,
+        }
+        impl Dir for OpenCountingDir {
+            fn list(&self) -> io::Result<Vec<String>> {
+                self.inner.list()
+            }
+            fn list_subdirs(&self) -> io::Result<Vec<String>> {
+                self.inner.list_subdirs()
+            }
+            fn write_unit(&self) -> usize {
+                self.inner.write_unit()
+            }
+            fn exists(&self, name: &str) -> io::Result<bool> {
+                self.inner.exists(name)
+            }
+            fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                self.inner.open(name)
+            }
+            fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+                self.inner.create(name)
+            }
+            fn remove(&self, name: &str) -> io::Result<()> {
+                self.inner.remove(name)
+            }
+            fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+                self.inner.link_into(name, subdir, to)
+            }
+            fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+                self.inner.rename_from_subdir(subdir, from, to)
+            }
+            fn free_bytes(&self) -> Option<u64> {
+                self.inner.free_bytes()
+            }
+            fn sync(&self) -> io::Result<()> {
+                self.inner.sync()
+            }
+            fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+                Ok(Arc::new(OpenCountingDir {
+                    inner: self.inner.subdir(name)?,
+                    opens: self.opens.clone(),
+                }))
+            }
+            fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+                Ok(self.inner.open_subdir(name)?.map(|inner| {
+                    Arc::new(OpenCountingDir {
+                        inner,
+                        opens: self.opens.clone(),
+                    }) as Arc<dyn Dir>
+                }))
+            }
+            fn remove_empty_subdir(&self, name: &str) -> io::Result<()> {
+                self.inner.remove_empty_subdir(name)
+            }
+            fn begin_sync(&self) -> Box<dyn Pending> {
+                self.inner.begin_sync()
+            }
+            fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+                self.inner.begin_prepare(name, len)
+            }
+            fn begin_rename(&self, from: &str, to: &str) -> Box<dyn Pending> {
+                self.inner.begin_rename(from, to)
+            }
+            fn shares_full_flushes(&self) -> bool {
+                self.inner.shares_full_flushes()
+            }
+            fn direct(&self) -> io::Result<Arc<dyn Dir>> {
+                Ok(Arc::new(OpenCountingDir {
+                    inner: self.inner.direct()?,
+                    opens: self.opens.clone(),
+                }))
+            }
+            fn writes_in_flight(&self, k: usize) -> io::Result<Arc<dyn Dir>> {
+                Ok(Arc::new(OpenCountingDir {
+                    inner: self.inner.writes_in_flight(k)?,
+                    opens: self.opens.clone(),
+                }))
+            }
+            fn lock(&self, name: &str) -> io::Result<Option<zr_io::DirLock>> {
+                self.inner.lock(name)
+            }
+            fn lock_anywhere(
+                &self,
+                name: &str,
+            ) -> io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+                self.inner.lock_anywhere(name)
+            }
+            fn read_ranges(
+                &self,
+                ranges: &mut [(&str, u64, &mut [u8])],
+            ) -> io::Result<Vec<io::Result<usize>>> {
+                self.inner.read_ranges(ranges)
+            }
+            fn read_direct_ranges(
+                &self,
+                ranges: &mut [(&str, u64, &mut [u8])],
+            ) -> io::Result<Vec<io::Result<usize>>> {
+                self.inner.read_direct_ranges(ranges)
+            }
+        }
+
         let disk = SimDisk::new(23, SimClock::new(0));
         BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).unwrap();
         let tally = Arc::new(AtomicDiskStats::default());
@@ -21877,10 +22000,12 @@ mod tests {
         assert_eq!(opened.other_calls.lists, 1);
         assert_eq!((opened.append_calls.lists, opened.reader_lists), (0, 0));
 
-        // Six batches of one record each. An append lists nothing.
+        // Six batches of one record each. Appends list nothing.
         let mut parent = 0;
+        let mut hashes = Vec::new();
         for first in 1..=6 {
             let (bytes, hash) = frame(first, parent);
+            hashes.push((bytes.clone(), hash, parent));
             parent = hash;
             let op = DiskOp::Append {
                 first,
@@ -21892,45 +22017,78 @@ mod tests {
         assert_eq!(appended.appends, 6);
         assert_eq!(appended.lists(), 1);
 
-        let open = counted_readers(disk.dir("log"), &tally);
+        let opens = Arc::new(AtomicU64::new(0));
+        let log_dir: Arc<dyn Dir> = Arc::new(OpenCountingDir {
+            inner: disk.dir("log"),
+            opens: opens.clone(),
+        });
+        let open = store.opener(log_dir, &tally);
         let mut reader = open().unwrap();
         let mut read = Vec::new();
         let mut visit = |lsn: Lsn, _: &[u8]| -> Result<(), LogError> {
             read.push(lsn.0);
             Ok(())
         };
-        // A reader that starts at a position lists the log, once, to find
-        // the batch that holds it.
+        // Forward reads, repeated reads, past-end reads, backward seeks, a
+        // second reader, and anchor lookups never list the directory.
         assert_eq!(reader.read(Lsn(3), 1, &mut visit).unwrap(), Lsn(4));
-        assert_eq!(tally.load().reader_lists, 1);
-        // Reading on from where it was, into the batches that follow,
-        // lists nothing; nor does reading again the batch it read last.
         assert_eq!(reader.read(Lsn(4), 2, &mut visit).unwrap(), Lsn(6));
         assert_eq!(reader.read(Lsn(5), 1, &mut visit).unwrap(), Lsn(6));
         assert_eq!(reader.read(Lsn(6), 9, &mut visit).unwrap(), Lsn(7));
-        // Nor does asking for more at the end of the log.
         assert_eq!(reader.read(Lsn(7), 9, &mut visit).unwrap(), Lsn(7));
-        assert_eq!(tally.load().reader_lists, 1);
-        // A position that is neither in the batch it read last nor right
-        // after it is found by listing again.
         assert_eq!(reader.read(Lsn(1), 1, &mut visit).unwrap(), Lsn(2));
-        assert_eq!(tally.load().reader_lists, 2);
-        // Every reader lists for its first read.
         let mut other = open().unwrap();
         assert_eq!(other.read(Lsn(1), 9, &mut visit).unwrap(), Lsn(7));
-        assert_eq!(tally.load().reader_lists, 3);
+        drop(visit);
         assert_eq!(read, [3, 4, 5, 5, 6, 1, 1, 2, 3, 4, 5, 6]);
+        assert!(reader.anchor(Lsn(3)).unwrap().is_some());
+        assert!(reader.anchor(Lsn(9)).unwrap().is_none());
 
-        // The readers' listings are counted apart from the store's own,
-        // which lists again when it releases what a snapshot covers.
-        let read_by_now = tally.load();
-        assert_eq!(read_by_now.other_calls, appended.other_calls);
-        let op = DiskOp::Release { upto: 2 };
-        assert_eq!(run_op(&mut store, &tally, op), DiskDone::Done);
-        let released = tally.load();
-        assert_eq!(released.other_calls.lists, 2);
-        assert_eq!((released.append_calls.lists, released.reader_lists), (0, 3));
-        assert_eq!(released.lists(), 5);
+        // held_bytes reads purely from the shared index with zero file opens.
+        let opens_before = opens.load(Ordering::Relaxed);
+        let total_held = reader.held_bytes(Lsn(1)).unwrap();
+        assert!(total_held > 0);
+        assert!(reader.held_bytes(Lsn(4)).unwrap() < total_held);
+        assert_eq!(reader.held_bytes(Lsn(7)), Some(0));
+        assert_eq!(opens.load(Ordering::Relaxed), opens_before);
+
+        // Overwrite, Remove, Truncate, and Release all keep lists at 1.
+        let (ow_bytes, _) = frame(2, hashes[0].1);
+        assert_eq!(
+            run_op(
+                &mut store,
+                &tally,
+                DiskOp::Overwrite {
+                    first: 2,
+                    frame: ow_bytes,
+                },
+            ),
+            DiskDone::Done
+        );
+        assert_eq!(
+            run_op(&mut store, &tally, DiskOp::Remove { first: 5, last: 5 }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            run_op(&mut store, &tally, DiskOp::Truncate { after: 4 }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            run_op(&mut store, &tally, DiskOp::Release { upto: 2 }),
+            DiskDone::Done
+        );
+        let opens_after_ops = opens.load(Ordering::Relaxed);
+        assert!(reader.held_bytes(Lsn(3)).unwrap() > 0);
+        assert_eq!(reader.held_bytes(Lsn(5)), Some(0));
+        assert_eq!(opens.load(Ordering::Relaxed), opens_after_ops);
+        assert_eq!(reader.read(Lsn(1), 1, &mut |_, _| Ok(())).unwrap(), Lsn(1));
+        assert_eq!(reader.read(Lsn(5), 1, &mut |_, _| Ok(())).unwrap(), Lsn(5));
+
+        let final_stats = tally.load();
+        assert_eq!(final_stats.other_calls.lists, 1);
+        assert_eq!(final_stats.append_calls.lists, 0);
+        assert_eq!(final_stats.reader_lists, 0);
+        assert_eq!(final_stats.lists(), 1);
     }
 
     /// How long each write, sync and read of a [`SlowDir`] takes.

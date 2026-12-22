@@ -787,7 +787,7 @@ pub fn verify_segment_file(
 }
 
 /// Single-pass streaming verification using a caller-supplied sequential read buffer.
-pub(crate) fn verify_segment_file_with_buf(
+pub fn verify_segment_file_with_buf(
     file: &dyn File,
     expected_partition: Option<PartitionId>,
     expected_incarnation: Option<u64>,
@@ -939,7 +939,10 @@ pub(crate) fn stream_verified_slice_records(
 /// Verifies `file` with a single streaming 64 KiB pass and then streams every
 /// record with `lsn >= from_lsn` to `visit` without buffering the whole file.
 ///
-/// No record is delivered if full segment verification fails.
+/// No record is delivered if Pass-1 segment verification fails. During Pass 2
+/// every byte from offset `0` through the verified trailer is re-hashed and
+/// checked against `verified` (plus file length at start and end) so a
+/// concurrent file mutation fails closed with an error at segment completion.
 pub fn read_segment_records_from_file(
     file: &dyn File,
     from_lsn: Lsn,
@@ -955,9 +958,14 @@ pub fn read_segment_records_from_file(
 
 /// Streams records with `lsn >= from_lsn` from a file whose digest was just
 /// verified against `verified`, using `buf` for buffered sequential reads.
-/// Re-checks framing lengths and record counts on the read pass so concurrent
-/// external file mutation fails closed.
-pub(crate) fn stream_verified_file_records(
+///
+/// Re-verifies `file.len() == verified.byte_len`, header equality, framing
+/// lengths, record counts, trailer equality, full SHA-256 digest (including
+/// skipped records with `lsn < from_lsn`), and trailing
+/// `file.len() == verified.byte_len` so concurrent external file mutation
+/// fails closed. Callers that must be atomic across errors should write
+/// delivered records to a temporary staging target and discard it on `Err`.
+pub fn stream_verified_file_records(
     file: &dyn File,
     verified: &VerifiedSegment,
     from_lsn: Lsn,
@@ -969,12 +977,34 @@ pub(crate) fn stream_verified_file_records(
             "streaming restore buffer must be non-empty".into(),
         ));
     }
+    let start_len = file.len().map_err(ArchiveError::from_io)?;
+    if start_len != verified.byte_len {
+        return Err(ArchiveError::Corrupt(format!(
+            "segment file length {start_len} changed from verified {} during restore",
+            verified.byte_len
+        )));
+    }
     let records_end = verified.byte_len - SEGMENT_TRAILER_LEN as u64;
+    let mut reader = SeqReader::new(file, buf, 0, verified.byte_len);
+
+    let mut hdr_buf = [0u8; SEGMENT_HEADER_LEN];
+    reader.read_exact(&mut hdr_buf)?;
+    let header = decode_segment_header(&hdr_buf)?;
+    if header != verified.header {
+        return Err(ArchiveError::Corrupt(
+            "segment header changed during restore".into(),
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(hdr_buf);
+
     let mut pos = SEGMENT_HEADER_LEN as u64;
-    let mut reader = SeqReader::new(file, buf, pos, records_end);
     let mut expected_lsn = Some(verified.header.first_lsn);
     let mut count = 0u64;
     let mut delivered = 0u64;
+    let mut first_ts = Timestamp(0);
+    let mut last_ts = Timestamp(0);
     let mut rec_hdr = [0u8; RECORD_HEADER_LEN];
 
     while pos < records_end {
@@ -984,6 +1014,8 @@ pub(crate) fn stream_verified_file_records(
             ));
         }
         reader.read_exact(&mut rec_hdr)?;
+        hasher.update(rec_hdr);
+
         let lsn = Lsn(read_u64_le(&rec_hdr, 0)?);
         let timestamp = Timestamp(read_u64_le(&rec_hdr, 8)?);
         let payload_len = read_u32_le(&rec_hdr, 16)?;
@@ -1012,6 +1044,7 @@ pub(crate) fn stream_verified_file_records(
             if !payload.is_empty() {
                 reader.read_exact(&mut payload)?;
             }
+            hasher.update(&payload);
             visit(ArchivedRecord {
                 position: Position {
                     partition: verified.header.partition,
@@ -1022,16 +1055,41 @@ pub(crate) fn stream_verified_file_records(
             })?;
             delivered += 1;
         } else if payload_len_u64 > 0 {
-            reader.skip_exact(payload_len_u64)?;
+            reader.hash_exact(payload_len_u64, &mut hasher)?;
         }
         pos += payload_len_u64;
+        if count == 0 {
+            first_ts = timestamp;
+        }
+        last_ts = timestamp;
         count += 1;
     }
 
-    if count != verified.trailer.record_count {
+    let mut trl_buf = [0u8; SEGMENT_TRAILER_LEN];
+    reader.read_exact(&mut trl_buf)?;
+    let trailer = decode_segment_trailer(&trl_buf, header.first_lsn)?;
+    hasher.update(&trl_buf[..SEGMENT_TRAILER_LEN - 32]);
+    let computed: Digest = hasher.finalize().into();
+    if computed != verified.trailer.digest {
+        return Err(ArchiveError::DigestMismatch {
+            first_lsn: header.first_lsn,
+            expected: verified.trailer.digest,
+            actual: computed,
+        });
+    }
+    if trailer != verified.trailer {
         return Err(ArchiveError::Corrupt(
-            "segment record count changed during restore".into(),
+            "segment trailer changed during restore".into(),
         ));
+    }
+    check_trailer_counts(&header, &trailer, count, first_ts, last_ts)?;
+
+    let end_len = file.len().map_err(ArchiveError::from_io)?;
+    if end_len != verified.byte_len {
+        return Err(ArchiveError::Corrupt(format!(
+            "segment file length {end_len} changed from verified {} during restore",
+            verified.byte_len
+        )));
     }
     Ok(delivered)
 }
@@ -2036,29 +2094,6 @@ impl<'a> SeqReader<'a> {
             self.head += take;
             len -= take as u64;
         }
-        Ok(())
-    }
-
-    fn skip_exact(&mut self, mut len: u64) -> Result<(), ArchiveError> {
-        let avail = (self.tail - self.head) as u64;
-        if len <= avail {
-            self.head += len as usize;
-            return Ok(());
-        }
-        len -= avail;
-        self.head = 0;
-        self.tail = 0;
-        let next = self
-            .file_pos
-            .checked_add(len)
-            .filter(|&p| p <= self.file_end)
-            .ok_or_else(|| {
-                ArchiveError::Corrupt(format!(
-                    "unexpected end of file skipping past offset {}",
-                    self.file_pos
-                ))
-            })?;
-        self.file_pos = next;
         Ok(())
     }
 }

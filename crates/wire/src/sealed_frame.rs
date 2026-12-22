@@ -283,6 +283,49 @@ impl SealedFrameHeader {
         Ok(())
     }
 
+    /// Writes canonical, length-delimited AAD binding the magic tag, format version,
+    /// all four header fields, `domain`, and `context` into `out` without allocating.
+    ///
+    /// Returns the number of bytes written (`FRAMED_LEN + 8 + domain.len() + context.len()`).
+    #[doc(hidden)]
+    pub fn encode_aad_into(
+        &self,
+        domain: &[u8],
+        context: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, SealedFrameError> {
+        self.validate()?;
+        let domain_len =
+            u32::try_from(domain.len()).map_err(|_| SealedFrameError::ContextTooLong)?;
+        let context_len =
+            u32::try_from(context.len()).map_err(|_| SealedFrameError::ContextTooLong)?;
+        let total = Self::FRAMED_LEN
+            .checked_add(4)
+            .and_then(|n| n.checked_add(domain.len()))
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(context.len()))
+            .ok_or(SealedFrameError::ContextTooLong)?;
+        if out.len() < total {
+            return Err(SealedFrameError::TooShort {
+                expected: total,
+                actual: out.len(),
+            });
+        }
+        let mut pos = 0usize;
+        let framed = self.encode_framed();
+        out[pos..pos + Self::FRAMED_LEN].copy_from_slice(&framed);
+        pos += Self::FRAMED_LEN;
+        out[pos..pos + 4].copy_from_slice(&domain_len.to_be_bytes());
+        pos += 4;
+        out[pos..pos + domain.len()].copy_from_slice(domain);
+        pos += domain.len();
+        out[pos..pos + 4].copy_from_slice(&context_len.to_be_bytes());
+        pos += 4;
+        out[pos..pos + context.len()].copy_from_slice(context);
+        pos += context.len();
+        Ok(pos)
+    }
+
     /// Allocates and returns canonical AAD binding all four header fields together with
     /// `domain` and `context`.
     pub fn aad(&self, domain: &[u8], context: &[u8]) -> Result<Vec<u8>, SealedFrameError> {

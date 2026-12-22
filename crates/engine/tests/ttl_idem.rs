@@ -264,6 +264,7 @@ fn run_engine_ttl_idem_case(
         ttl_ms: TTL_MS,
         bloom_partitions: 4,
         bloom_slice_counters,
+        ..TtlIdemConfig::default()
     };
 
     let cfg = EngineConfig {

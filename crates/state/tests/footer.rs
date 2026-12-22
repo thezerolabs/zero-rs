@@ -306,3 +306,50 @@ fn footer_allows_earlier_job_at_same_boundary_and_rejects_same_or_later_job() {
     later_boundary.inputs.push(FileId::new(1235, 0, 0).unwrap());
     assert!(reread(&later_boundary).is_err());
 }
+
+fn reseal_crc(bytes: &mut [u8]) {
+    let n = bytes.len();
+    let crc = zr_base::crc32c(&bytes[..n - 4]);
+    bytes[n - 4..].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn footer_rejects_excess_range_counts_and_oversized_footer_block_count() {
+    // 1. `range_blocks = 1, counts.ranges = u64::MAX` (re-checksummed).
+    let mut base = sample(0, 1);
+    base.range_crcs = vec![0x1111];
+    base.parts.clear();
+    base.index[0].slot = base.data_blocks + 1;
+    let mut raw = base.encode();
+    // counts.ranges sits at byte offset 44 + 4*8 = 76.
+    raw[76..84].copy_from_slice(&u64::MAX.to_le_bytes());
+    reseal_crc(&mut raw);
+    assert!(matches!(
+        Footer::decode(&raw),
+        Err(FormatError::Damaged { .. })
+    ));
+
+    // 2. `range_blocks = 1, counts.ranges = max_ranges + 1` (re-checksummed).
+    let max_ranges = (block::body_len(BS) / 10) as u64;
+    let mut raw_plus_one = base.encode();
+    raw_plus_one[76..84].copy_from_slice(&(max_ranges + 1).to_le_bytes());
+    reseal_crc(&mut raw_plus_one);
+    assert!(matches!(
+        Footer::decode(&raw_plus_one),
+        Err(FormatError::Damaged { .. })
+    ));
+
+    // 3. `Footer::blocks_named` rejects `count = u16::MAX` when slot + 1 < count,
+    //    and omits `"checksum"` so damage classification remains `DamageCheck::Rules`.
+    let id = FileId::new(9, 0, 0).unwrap();
+    let mut last = vec![0u8; BS];
+    block::seal(&mut last, id, 1, BlockKind::Footer, u16::MAX);
+    match Footer::blocks_named(&last, id, 1) {
+        Err(FormatError::Damaged { what, why }) => {
+            assert_eq!(what, "a file's last block");
+            assert_eq!(why, "it names more footer blocks than the file has");
+            assert!(!why.contains("checksum"));
+        }
+        other => panic!("expected Damaged footer count error, got {other:?}"),
+    }
+}

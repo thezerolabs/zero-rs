@@ -423,6 +423,118 @@ fn poll_fd(stream: &TcpStream, events: libc::c_short, timeout: Duration) -> bool
     rc > 0
 }
 
+/// Installs an irreversible thread-local Linux `seccomp-bpf` filter that kills
+/// the process with `SIGSYS` on any system call other than `exit_group` or
+/// `exit`.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+#[doc(hidden)]
+pub fn enter_zero_syscall_mode() -> io::Result<()> {
+    #[repr(C)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const ARCH_AND_EXIT: (u32, u32, u32) = (0xc000_003e, 60, 231);
+    #[cfg(target_arch = "aarch64")]
+    const ARCH_AND_EXIT: (u32, u32, u32) = (0xc000_00b7, 93, 94);
+    #[cfg(target_arch = "riscv64")]
+    const ARCH_AND_EXIT: (u32, u32, u32) = (0xc000_00f3, 93, 94);
+
+    let (audit_arch, nr_exit, nr_exit_group) = ARCH_AND_EXIT;
+    let filter = [
+        SockFilter {
+            code: 0x20,
+            jt: 0,
+            jf: 0,
+            k: 4,
+        }, // ld seccomp_data.arch
+        SockFilter {
+            code: 0x15,
+            jt: 0,
+            jf: 3,
+            k: audit_arch,
+        },
+        SockFilter {
+            code: 0x20,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        }, // ld seccomp_data.nr
+        SockFilter {
+            code: 0x15,
+            jt: 2,
+            jf: 0,
+            k: nr_exit_group,
+        },
+        SockFilter {
+            code: 0x15,
+            jt: 1,
+            jf: 0,
+            k: nr_exit,
+        },
+        SockFilter {
+            code: 0x06,
+            jt: 0,
+            jf: 0,
+            k: 0x8000_0000,
+        }, // SECCOMP_RET_KILL_PROCESS
+        SockFilter {
+            code: 0x06,
+            jt: 0,
+            jf: 0,
+            k: 0x7fff_0000,
+        }, // SECCOMP_RET_ALLOW
+    ];
+    let prog = SockFprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr(),
+    };
+    // SAFETY: `PR_SET_NO_NEW_PRIVS` takes scalar arguments only.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `prog` and `filter` live on the stack for the duration of `prctl`.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+            (&raw const prog) as libc::c_ulong,
+            0,
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Terminates the process immediately via `_exit` (`SYS_exit_group`) without
+/// flushing stdio buffers or running `atexit` handlers (safe inside
+/// `enter_zero_syscall_mode`).
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn exit_group_now(code: i32) -> ! {
+    // SAFETY: `_exit` terminates the process immediately via exit_group.
+    unsafe { libc::_exit(code) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

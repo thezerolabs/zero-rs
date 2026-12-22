@@ -17,7 +17,9 @@ use std::fmt;
 use std::io;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering as AtomOrd};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, Weak};
+#[cfg(any(test, feature = "simulator"))]
+use std::sync::{Condvar, MutexGuard};
 
 use zr_base::crc32c;
 use zr_core::{Lsn, StoreError};
@@ -46,6 +48,9 @@ use zr_state::run::{
 };
 use zr_state::scrub::{self, DEFAULT_SCRUB_RATE, RunScrubOutcome, ScrubMode};
 
+use super::DiskViewConfig;
+#[cfg(any(test, feature = "simulator"))]
+use super::DiskViewStore;
 use super::back::{
     Back, BackError, BackStats, BackVersion, BackupInfo, ChangeIter, Damage, Entry, FoundBy,
     Identity, JOURNAL_MARK_BYTES, JournalMark, LogAnchor, Owed,
@@ -57,8 +62,8 @@ use super::manifest::MAX_LEVELS;
 use super::run::{RunCheckCounts, unit_for_dir};
 use super::runs::is_map_view_file;
 use super::table::{Change, Table};
+#[cfg(any(test, feature = "simulator"))]
 use super::under_test::BackUnderTest;
-use super::{DiskViewConfig, DiskViewStore};
 use crate::util::{le_u32, le_u64, no_room as io_no_room, remove_if_present};
 
 /// Magic identifying encoded view metadata stored inside `Intent::small`.
@@ -78,7 +83,7 @@ const SCAN_PIECE_FIRST: usize = 32;
 const SCAN_PIECE_MAX: usize = 4096;
 const SCAN_PIECE_BYTES: usize = 256 << 10;
 
-/// Node-wide resources shared across multiple [`DiskViewStore`] instances
+/// Node-wide resources shared across multiple [`super::DiskViewStore`] instances
 /// backed by `zero-rs-state` sorted runs.
 ///
 /// Each opened view calls [`BlockCache::for_store`] on the shared cache so all
@@ -1761,6 +1766,7 @@ impl StateBack {
         flush.saturating_add(pieces)
     }
 
+    #[cfg(any(test, feature = "simulator"))]
     fn finish_flush_only(&mut self) -> Result<(), BackError> {
         if self.pending_flush.is_some() {
             self.flush_pending()?;
@@ -2170,6 +2176,53 @@ impl Back for StateBack {
             self.dir.link_into(&seal_name, &bk_name, &seal_name)?;
         }
         bk_dir.sync()?;
+        let subdirs = match self.dir.list_subdirs() {
+            Ok(subs) => subs,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Vec::new(),
+            Err(e) => return Err(BackError::Store(StoreError::Io(e))),
+        };
+        let mut removed_any = false;
+        for sub in subdirs {
+            let Some(rest) = sub.strip_prefix(BACKUP_DIR_PREFIX) else {
+                continue;
+            };
+            let Ok(old_boundary) = rest.parse::<u64>() else {
+                continue;
+            };
+            if old_boundary == seal.boundary || sub == bk_name {
+                continue;
+            }
+            if let Some(old_dir) = self.dir.open_subdir(&sub)? {
+                let mut seals = Vec::new();
+                let mut others = Vec::new();
+                for name in old_dir.list()? {
+                    if parse_seal_file_name(&name).is_some() {
+                        seals.push(name);
+                    } else {
+                        others.push(name);
+                    }
+                }
+                if !seals.is_empty() {
+                    for name in seals {
+                        remove_if_present(&*old_dir, &name)?;
+                    }
+                    old_dir.sync()?;
+                }
+                if !others.is_empty() {
+                    for name in others {
+                        remove_if_present(&*old_dir, &name)?;
+                    }
+                    old_dir.sync()?;
+                }
+                drop(old_dir);
+            }
+            if super::backup::remove_empty_subdir_best_effort(&*self.dir, &sub)? {
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            self.dir.sync()?;
+        }
         Ok(BackupInfo {
             position: self.position.0,
             mark: self.position.1,
@@ -2283,10 +2336,8 @@ impl Back for StateBack {
             self.dir.sync()?;
         }
         for id in obsolete {
-            let slots = self.file_blocks.remove(&id).unwrap_or(0);
-            if slots > 0 {
-                self.ctx.cache.remove(id, 0..slots);
-            }
+            self.file_blocks.remove(&id);
+            self.ctx.cache.forget_file(id);
             self.ctx
                 .runs
                 .lock()
@@ -2403,13 +2454,15 @@ impl Back for StateBack {
 }
 
 /// Fault-injecting wrapper over `StateBack` implementing
-/// [`super::BackUnderTest`] so the generic front test suites execute unchanged
+/// `super::BackUnderTest` so the generic front test suites execute unchanged
 /// against `zero-rs-state` sorted runs.
+#[cfg(any(test, feature = "simulator"))]
 #[derive(Clone)]
 pub struct StateRunsUnderTest {
     inner: Arc<(Mutex<TestHooks>, Condvar)>,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 #[derive(Debug)]
 struct TestHooks {
     steps: u32,
@@ -2424,18 +2477,21 @@ struct TestHooks {
     misplaced_backup: bool,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl fmt::Debug for StateRunsUnderTest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StateRunsUnderTest").finish_non_exhaustive()
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl Default for StateRunsUnderTest {
     fn default() -> Self {
         Self::taking(1)
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl StateRunsUnderTest {
     fn lock(&self) -> MutexGuard<'_, TestHooks> {
         self.inner
@@ -2492,6 +2548,7 @@ impl StateRunsUnderTest {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl super::BackUnderTest for StateRunsUnderTest {
     fn taking(steps: u32) -> Self {
         Self {
@@ -2577,11 +2634,13 @@ impl super::BackUnderTest for StateRunsUnderTest {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 pub(crate) struct TestStateSettings {
     pub inner: StateBackSettings,
     pub hooks: StateRunsUnderTest,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 pub(crate) struct TestStateBack {
     inner: StateBack,
     hooks: StateRunsUnderTest,
@@ -2592,6 +2651,7 @@ pub(crate) struct TestStateBack {
     stopped: bool,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl TestStateBack {
     fn wrap_version(
         inner: Arc<dyn BackVersion>,
@@ -2614,6 +2674,7 @@ impl TestStateBack {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl Back for TestStateBack {
     type Settings = TestStateSettings;
 
@@ -2864,11 +2925,13 @@ impl Back for TestStateBack {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 struct TestStateVersion {
     inner: Arc<dyn BackVersion>,
     hooks: StateRunsUnderTest,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl BackVersion for TestStateVersion {
     fn position(&self) -> Lsn {
         self.inner.position()
@@ -2939,6 +3002,7 @@ impl BackVersion for TestStateVersion {
     }
 }
 
+#[cfg(any(test, feature = "simulator"))]
 struct TestStateIter<'a> {
     inner: Box<dyn ChangeIter + 'a>,
     version: &'a dyn BackVersion,
@@ -2947,6 +3011,7 @@ struct TestStateIter<'a> {
     cur_val: Option<Vec<u8>>,
 }
 
+#[cfg(any(test, feature = "simulator"))]
 impl ChangeIter for TestStateIter<'_> {
     fn next(&mut self) -> Result<Option<Entry<'_>>, BackError> {
         let Some((key, val)) = self.inner.next()? else {

@@ -13,10 +13,12 @@ use zr_wal::batch::{BatchHeader, BatchMark};
 use super::{Io, unsound};
 #[cfg(test)]
 use crate::batches::files::record_for;
-use crate::batches::files::{classify_frame, copy_into_part, probe_unreadable_frame, sector_of};
+use crate::batches::files::{
+    classify_frame, copy_into_part, probe_persist_record, probe_unreadable_frame, sector_of,
+};
 use crate::batches::mark::{BULK_MARK, DoubtMark, MARK, MARK_CAP, MarkPolicy, MarkRead, read_mark};
 use crate::batches::{
-    BATCH_AT, SECTOR, SPARE_MARK, batch_file, batch_of, part_file, part_of, read_all,
+    BATCH_AT, ReadFile, SECTOR, SPARE_MARK, batch_file, batch_of, part_file, part_of, read_bounded,
 };
 use crate::util::{no_room, remove_if_present};
 
@@ -160,15 +162,23 @@ pub(super) fn has_files(dir: &dyn Dir) -> io::Result<bool> {
 
 /// If `dir` holds a batch file named `first` with an intact header (from a
 /// whole frame or persist record), returns the last position that header names.
-pub(super) fn headed_end(dir: &dyn Dir, first: u64) -> io::Result<Option<u64>> {
+pub(super) fn headed_end(
+    dir: &dyn Dir,
+    first: u64,
+    max_file_bytes: u64,
+) -> io::Result<Option<u64>> {
     let name = batch_file(first);
     let file = match dir.open(&name) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Ok(None),
     };
-    let bytes = match read_all(&*file) {
-        Ok(bytes) => bytes,
+    let bytes = match read_bounded(&*file, max_file_bytes) {
+        Ok(ReadFile::Bytes(bytes)) => bytes,
+        Ok(ReadFile::TooLong(_)) => {
+            let (header, _) = probe_persist_record(&*file, first);
+            return Ok(header.map(|h| h.last().0));
+        }
         Err(_) => {
             drop(file);
             let (header, _) = probe_unreadable_frame(dir, first, &name);
@@ -237,6 +247,7 @@ pub(super) fn walk(
     ends: &Ends,
     copy_last: bool,
     policy: MarkPolicy,
+    max_file_bytes: u64,
     holds: impl Fn(u64) -> bool,
 ) -> io::Result<Walked> {
     let mut walked = Walked::default();
@@ -287,22 +298,51 @@ pub(super) fn walk(
     let mut unreadable: BTreeSet<u64> = BTreeSet::new();
     for first in non_empty {
         let name = batch_file(first);
-        match dir.open(&name).and_then(|f| read_all(&*f)) {
-            Ok(bytes) if bytes.is_empty() => {
-                dir.remove(&name)?;
-                walked.empty += 1;
-            }
-            Ok(bytes) => {
-                let (header, intact, mark) = classify_frame(first, &bytes);
-                entries.push(Entry {
-                    first,
-                    header,
-                    mark,
-                    intact,
-                    bytes: bytes.len() as u64,
-                    relabelled: false,
-                });
-            }
+        match dir.open(&name) {
+            Ok(file) => match read_bounded(&*file, max_file_bytes) {
+                Ok(ReadFile::Bytes(bytes)) if bytes.is_empty() => {
+                    drop(file);
+                    dir.remove(&name)?;
+                    walked.empty += 1;
+                }
+                Ok(ReadFile::Bytes(bytes)) => {
+                    let (header, intact, mark) = classify_frame(first, &bytes);
+                    entries.push(Entry {
+                        first,
+                        header,
+                        mark,
+                        intact,
+                        bytes: bytes.len() as u64,
+                        relabelled: false,
+                    });
+                }
+                Ok(ReadFile::TooLong(len)) => {
+                    let (header, mark) = probe_persist_record(&*file, first);
+                    unreadable.insert(first);
+                    entries.push(Entry {
+                        first,
+                        header,
+                        mark,
+                        intact: false,
+                        bytes: len,
+                        relabelled: false,
+                    });
+                }
+                Err(_) => {
+                    let bytes = file.len().unwrap_or(0);
+                    drop(file);
+                    let (header, mark) = probe_unreadable_frame(dir, first, &name);
+                    unreadable.insert(first);
+                    entries.push(Entry {
+                        first,
+                        header,
+                        mark,
+                        intact: false,
+                        bytes,
+                        relabelled: false,
+                    });
+                }
+            },
             Err(_) => {
                 let (header, mark) = probe_unreadable_frame(dir, first, &name);
                 let bytes = dir.open(&name).and_then(|f| f.len()).unwrap_or(0);
@@ -388,9 +428,12 @@ pub(super) fn walk(
             let bytes = if unreadable.contains(&from) {
                 Vec::new()
             } else {
-                match dir.open(&batch_file(from)).and_then(|f| read_all(&*f)) {
-                    Ok(bytes) => bytes,
-                    Err(_) => {
+                match dir
+                    .open(&batch_file(from))
+                    .and_then(|f| read_bounded(&*f, max_file_bytes))
+                {
+                    Ok(ReadFile::Bytes(bytes)) => bytes,
+                    Ok(ReadFile::TooLong(_)) | Err(_) => {
                         entry.intact = false;
                         Vec::new()
                     }
@@ -483,14 +526,31 @@ pub(super) fn walk(
         let bytes_opt = if unreadable.contains(&entry.first) {
             None
         } else {
-            match dir.open(&name).and_then(|f| read_all(&*f)) {
-                Ok(bytes) => {
-                    let (header, intact, mark) = classify_frame(entry.first, &bytes);
-                    entry.header = header;
-                    entry.mark = mark;
-                    entry.intact = intact;
-                    Some(bytes)
-                }
+            match dir.open(&name) {
+                Ok(file) => match read_bounded(&*file, max_file_bytes) {
+                    Ok(ReadFile::Bytes(bytes)) => {
+                        let (header, intact, mark) = classify_frame(entry.first, &bytes);
+                        entry.header = header;
+                        entry.mark = mark;
+                        entry.intact = intact;
+                        Some(bytes)
+                    }
+                    Ok(ReadFile::TooLong(_)) => {
+                        let (header, mark) = probe_persist_record(&*file, entry.first);
+                        entry.header = header;
+                        entry.mark = mark;
+                        entry.intact = false;
+                        None
+                    }
+                    Err(_) => {
+                        drop(file);
+                        let (header, mark) = probe_unreadable_frame(dir, entry.first, &name);
+                        entry.header = header;
+                        entry.mark = mark;
+                        entry.intact = false;
+                        None
+                    }
+                },
                 Err(_) => {
                     let (header, mark) = probe_unreadable_frame(dir, entry.first, &name);
                     entry.header = header;

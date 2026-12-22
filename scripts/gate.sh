@@ -142,7 +142,7 @@ step_clippy() {
   cargo clippy --workspace --all-targets --all-features -- -D warnings &&
     # The crates with code under cfg(not(feature = ...)) are linted as built by default too, so
     # the request path an application gets without features is linted (issue #191).
-    cargo clippy -p zero-rs-runtime -p zero-rs-server --all-targets -- -D warnings
+    cargo clippy -p zero-rs-store -p zero-rs-runtime -p zero-rs-server --all-targets -- -D warnings
 }
 
 # run_tests [env-args...]: runs the workspace test suite using cargo-nextest when installed
@@ -165,10 +165,11 @@ step_test() {
   # The default build of the crates with code under cfg(not(feature = ...)) is tested too: it is
   # the request path an application gets without features (issue #191).
   if [ "${GATE_USE_CARGO_TEST:-0}" != 1 ] && command -v cargo-nextest > /dev/null 2>&1; then
-    limited cargo nextest run -p zero-rs-runtime -p zero-rs-server --no-fail-fast --color=never \
+    limited cargo nextest run -p zero-rs-store -p zero-rs-runtime -p zero-rs-server --no-fail-fast --color=never \
       --status-level=fail --final-status-level=slow --success-output=final || _st_rc=$?
+    limited cargo test -p zero-rs-store --doc --no-fail-fast || _st_rc=$?
   else
-    limited cargo test -p zero-rs-runtime -p zero-rs-server --no-fail-fast || _st_rc=$?
+    limited cargo test -p zero-rs-store -p zero-rs-runtime -p zero-rs-server --no-fail-fast || _st_rc=$?
   fi
   return "$_st_rc"
 }

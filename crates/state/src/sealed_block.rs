@@ -1843,6 +1843,7 @@ impl SealedStateDir {
                 run_id,
                 plain_bs: self.plain_bs,
                 sealing: self.sealing.clone(),
+                read_scratch: Mutex::new(vec![0u8; self.plain_bs + SEALED_BLOCK_OVERHEAD]),
                 pending_sync: None,
             }),
             Some(SealedStateFileKind::Intent(intent_id)) => Box::new(SealedAtomicFile {
@@ -1960,6 +1961,7 @@ struct SealedRunFile {
     run_id: FileId,
     plain_bs: usize,
     sealing: DiskStoreSealing,
+    read_scratch: Mutex<Vec<u8>>,
     pending_sync: Option<(IoBuf, io::Result<()>)>,
 }
 
@@ -2006,6 +2008,34 @@ impl SealedRunFile {
                 io::Error::new(io::ErrorKind::InvalidInput, "sealed run slot overflow")
             })?;
             let phys_off = first_slot_u64 * sbs_u64;
+            if want_slots == 1 {
+                let mut scratch = self.read_scratch.lock().unwrap_or_else(|e| e.into_inner());
+                if scratch.len() != sbs {
+                    scratch.resize(sbs, 0);
+                }
+                let mut done = 0usize;
+                while done < sbs {
+                    let n = if direct {
+                        self.inner
+                            .read_direct(phys_off + done as u64, &mut scratch[done..sbs])?
+                    } else {
+                        self.inner
+                            .read_at(phys_off + done as u64, &mut scratch[done..sbs])?
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    done += n;
+                }
+                if done < sbs {
+                    return Ok(0);
+                }
+                let ctx = BlockContext::for_run_slot(self.run_id, first_slot);
+                self.sealing
+                    .open_blob(ctx, &scratch[..sbs], &mut buf[..bs])
+                    .map_err(seal_err_to_io)?;
+                return Ok(bs);
+            }
             let mut sbuf = vec![0u8; want_slots * sbs];
             let mut done = 0usize;
             while done < sbuf.len() {

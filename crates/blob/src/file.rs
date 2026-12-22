@@ -735,11 +735,22 @@ fn sync_tmp(partition: PartitionId) -> String {
 enum Mark {
     Missing,
     Holds(u64),
+    Version(u32),
     Damaged,
+}
+
+fn unsupported_mark_version(name: &str, found: u32) -> StoreError {
+    StoreError::Corrupt(format!(
+        "{name} has format version {found}; this code reads version {MARK_VERSION}"
+    ))
 }
 
 /// Reads the number in the file `name` of `dir`, which [`write_mark`]
 /// wrote with `magic`.
+///
+/// Validates length, magic, and CRC-32C before checking format version so a
+/// corrupted file always reports [`Mark::Damaged`] rather than
+/// [`Mark::Version`].
 fn read_mark(dir: &dyn Dir, name: &str, magic: [u8; 4]) -> Result<Mark, StoreError> {
     let file = match dir.open(name) {
         Ok(file) => file,
@@ -750,11 +761,12 @@ fn read_mark(dir: &dyn Dir, name: &str, magic: [u8; 4]) -> Result<Mark, StoreErr
     if file.len()? != MARK_LEN as u64 || !read_full(&*file, 0, &mut bytes)? {
         return Ok(Mark::Damaged);
     }
-    if bytes[0..4] != magic
-        || le_u32(&bytes, 4) != MARK_VERSION
-        || le_u32(&bytes, 16) != crc32c(&bytes[..16])
-    {
+    if bytes[0..4] != magic || le_u32(&bytes, 16) != crc32c(&bytes[..16]) {
         return Ok(Mark::Damaged);
+    }
+    let version = le_u32(&bytes, 4);
+    if version != MARK_VERSION {
+        return Ok(Mark::Version(version));
     }
     let mut value = [0u8; 8];
     value.copy_from_slice(&bytes[8..16]);
@@ -2003,6 +2015,16 @@ impl FileBlobStore {
     pub fn open(dir: Arc<dyn Dir>, config: BlobConfig) -> Result<FileBlobStore, StoreError> {
         config.check()?;
         let listed = dir.list()?;
+        // Check mark format versions before creating subdirectories, removing
+        // temporary or staged files, replaying pin logs, or rewriting marks.
+        let swept_mark = read_mark(&*dir, SWEPT, SWEPT_MAGIC)?;
+        if let Mark::Version(found) = swept_mark {
+            return Err(unsupported_mark_version(SWEPT, found));
+        }
+        let expiry_mark = read_mark(&*dir, EXPIRY, EXPIRY_MAGIC)?;
+        if let Mark::Version(found) = expiry_mark {
+            return Err(unsupported_mark_version(EXPIRY, found));
+        }
         let left_over: Vec<&String> = listed
             .iter()
             .filter(|name| {
@@ -2144,9 +2166,10 @@ impl FileBlobStore {
                 );
             }
         }
-        let swept = match read_mark(&*dir, SWEPT, SWEPT_MAGIC)? {
+        let swept = match swept_mark {
             Mark::Missing => 0,
             Mark::Holds(at) => at,
+            Mark::Version(found) => return Err(unsupported_mark_version(SWEPT, found)),
             Mark::Damaged => {
                 return Err(StoreError::Corrupt(format!(
                     "{SWEPT} is damaged, so the latest time blobs were swept before is not known"
@@ -2156,8 +2179,9 @@ impl FileBlobStore {
         // A store without `expiry.time` finds out what it holds the first
         // time it needs to. A damaged time is not known, so no release
         // removes a blob from then on.
-        let expiry = match read_mark(&*dir, EXPIRY, EXPIRY_MAGIC)? {
+        let expiry = match expiry_mark {
             Mark::Holds(at) => Expiry::Known(at),
+            Mark::Version(found) => return Err(unsupported_mark_version(EXPIRY, found)),
             Mark::Missing => Expiry::Unknown {
                 root_empty: !listed.iter().any(|name| {
                     parse_staged(name).is_some()
@@ -3853,10 +3877,13 @@ impl BlobStore for FileBlobStore {
 
     /// Reads the position from `pinned-<partition>.lsn`. A file that is
     /// missing, or damaged, reads as zero: pinning again from the start of
-    /// the log changes nothing that is pinned.
+    /// the log changes nothing that is pinned. An unsupported format version
+    /// fails with [`StoreError::Corrupt`] naming the file and version.
     fn pinned(&self, partition: PartitionId) -> Result<Lsn, StoreError> {
-        match read_mark(&*self.shared.root, &pinned_name(partition), PINNED_MAGIC)? {
+        let name = pinned_name(partition);
+        match read_mark(&*self.shared.root, &name, PINNED_MAGIC)? {
             Mark::Holds(lsn) => Ok(Lsn(lsn)),
+            Mark::Version(found) => Err(unsupported_mark_version(&name, found)),
             Mark::Missing | Mark::Damaged => Ok(Lsn::ZERO),
         }
     }
@@ -4339,10 +4366,13 @@ impl BlobStore for FileBlobStore {
     }
 
     /// Reads `joined.mark`. A missing or damaged mark reads as `false` so the
-    /// caller conservatively performs wholeness sync against peers.
+    /// caller conservatively performs wholeness sync against peers. An
+    /// unsupported format version fails with [`StoreError::Corrupt`] naming
+    /// the file and version.
     fn joined(&self) -> Result<bool, StoreError> {
         match read_mark(&*self.shared.root, JOINED, JOINED_MAGIC)? {
             Mark::Holds(_) => Ok(true),
+            Mark::Version(found) => Err(unsupported_mark_version(JOINED, found)),
             Mark::Missing | Mark::Damaged => Ok(false),
         }
     }
@@ -4364,13 +4394,15 @@ impl BlobStore for FileBlobStore {
         Ok(())
     }
 
-    /// Reads `sync-<partition>.lsn`. A damaged mark fails with
-    /// [`StoreError::Corrupt`] so an unfinished sync is never skipped.
+    /// Reads `sync-<partition>.lsn`. A damaged mark or unsupported format
+    /// version fails with [`StoreError::Corrupt`] so an unfinished sync is
+    /// never skipped.
     fn sync_mark(&self, partition: PartitionId) -> Result<Option<Lsn>, StoreError> {
         let name = sync_name(partition);
         match read_mark(&*self.shared.root, &name, SYNC_MAGIC)? {
             Mark::Missing => Ok(None),
             Mark::Holds(lsn) => Ok(Some(Lsn(lsn))),
+            Mark::Version(found) => Err(unsupported_mark_version(&name, found)),
             Mark::Damaged => Err(StoreError::Corrupt(format!(
                 "{name} is damaged, so the pending sync position is not known"
             ))),
@@ -5210,6 +5242,10 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
                         "swept.time mark is damaged or truncated",
                     ));
                 }
+                Ok(Mark::Version(found)) => {
+                    let msg = unsupported_mark_version(&name, found).to_string();
+                    report.findings.push(BlobFinding::new(name, 0, msg));
+                }
                 Ok(Mark::Missing) => {}
                 Err(StoreError::Io(e)) => return Err(e),
                 Err(other) => report
@@ -5228,6 +5264,10 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
                         "joined.mark is damaged or truncated",
                     ));
                 }
+                Ok(Mark::Version(found)) => {
+                    let msg = unsupported_mark_version(&name, found).to_string();
+                    report.findings.push(BlobFinding::new(name, 0, msg));
+                }
                 Ok(Mark::Missing) => {}
                 Err(StoreError::Io(e)) => return Err(e),
                 Err(other) => report
@@ -5242,6 +5282,10 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
                 Ok(Mark::Damaged) => {
                     let what = format!("{name} is damaged or truncated");
                     report.findings.push(BlobFinding::new(name, 0, what));
+                }
+                Ok(Mark::Version(found)) => {
+                    let msg = unsupported_mark_version(&name, found).to_string();
+                    report.findings.push(BlobFinding::new(name, 0, msg));
                 }
                 Ok(Mark::Missing) => {}
                 Err(StoreError::Io(e)) => return Err(e),
@@ -5327,6 +5371,10 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
                         "sync mark is damaged or truncated",
                     ));
                 }
+                Ok(Mark::Version(found)) => {
+                    let msg = unsupported_mark_version(&name, found).to_string();
+                    report.findings.push(BlobFinding::new(name, 0, msg));
+                }
                 Ok(Mark::Missing) => {}
                 Err(StoreError::Io(e)) => return Err(e),
                 Err(other) => report
@@ -5345,6 +5393,10 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
                         0,
                         "pinned mark is damaged or truncated",
                     ));
+                }
+                Ok(Mark::Version(found)) => {
+                    let msg = unsupported_mark_version(&name, found).to_string();
+                    report.findings.push(BlobFinding::new(name, 0, msg));
                 }
                 Ok(Mark::Missing) => {}
                 Err(StoreError::Io(e)) => return Err(e),
@@ -8818,5 +8870,132 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(get(&store, &st), staged_body);
+    }
+
+    #[test]
+    fn later_version_marks_are_refused_naming_version_and_left_untouched() {
+        fn encode_mark_with_version(magic: [u8; 4], version: u32, value: u64) -> [u8; MARK_LEN] {
+            let mut bytes = [0u8; MARK_LEN];
+            bytes[0..4].copy_from_slice(&magic);
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            bytes[8..16].copy_from_slice(&value.to_le_bytes());
+            let crc = crc32c(&bytes[..16]);
+            bytes[16..20].copy_from_slice(&crc.to_le_bytes());
+            bytes
+        }
+
+        fn write_raw(dir: &dyn Dir, name: &str, bytes: &[u8]) {
+            let _ = remove_if_present(dir, name);
+            let mut file = dir.create(name).unwrap();
+            file.write_at(0, bytes).unwrap();
+            file.sync().unwrap();
+            drop(file);
+            dir.sync().unwrap();
+        }
+
+        fn read_raw(dir: &dyn Dir, name: &str) -> Vec<u8> {
+            let file = dir.open(name).unwrap();
+            let mut bytes = vec![0u8; file.len().unwrap() as usize];
+            assert!(read_full(&*file, 0, &mut bytes).unwrap());
+            bytes
+        }
+
+        for version in [2u32, 0u32] {
+            // 1. SWEPT and EXPIRY refuse open before touching subdirs or temp files.
+            for (name, magic) in [(SWEPT, SWEPT_MAGIC), (EXPIRY, EXPIRY_MAGIC)] {
+                let clock = SimClock::new(0);
+                let disk = SimDisk::new(901 + u64::from(version), clock);
+                let root = disk.dir("b");
+                let raw = encode_mark_with_version(magic, version, 1234);
+                write_raw(&*root, name, &raw);
+                write_raw(&*root, SWEPT_TMP, b"keep-me");
+                let err = match FileBlobStore::open(Arc::clone(&root), BlobConfig::default()) {
+                    Ok(_) => panic!("expected open to refuse {name} version {version}"),
+                    Err(err) => err,
+                };
+                match err {
+                    StoreError::Corrupt(msg) => {
+                        assert!(msg.contains(name), "msg={msg}");
+                        assert!(msg.contains(&format!("version {version}")), "msg={msg}");
+                        assert!(
+                            msg.contains(&format!("version {MARK_VERSION}")),
+                            "msg={msg}"
+                        );
+                    }
+                    other => panic!("expected Corrupt for {name} v{version}, got {other:?}"),
+                }
+                assert_eq!(read_raw(&*root, name), raw);
+                assert!(root.exists(SWEPT_TMP).unwrap());
+                assert!(root.list_subdirs().unwrap().is_empty());
+
+                let report = verify_blobs(&*root, false).unwrap();
+                assert!(
+                    report.findings.iter().any(|f| f.file == name
+                        && f.detail.contains(&format!("version {version}"))),
+                    "findings={:?}",
+                    report.findings
+                );
+            }
+
+            // 2. pinned, joined, and sync_mark refuse unsupported versions cleanly.
+            let clock = SimClock::new(0);
+            let disk = SimDisk::new(905 + u64::from(version), clock);
+            let root = disk.dir("b");
+            let store = FileBlobStore::open(Arc::clone(&root), BlobConfig::default()).unwrap();
+
+            let p_name = pinned_name(0);
+            let s_name = sync_name(0);
+            let p_raw = encode_mark_with_version(PINNED_MAGIC, version, 7);
+            let j_raw = encode_mark_with_version(JOINED_MAGIC, version, 1);
+            let s_raw = encode_mark_with_version(SYNC_MAGIC, version, 9);
+            write_raw(&*root, &p_name, &p_raw);
+            write_raw(&*root, JOINED, &j_raw);
+            write_raw(&*root, &s_name, &s_raw);
+
+            match store.pinned(0) {
+                Err(StoreError::Corrupt(msg)) => {
+                    assert!(msg.contains(&p_name) && msg.contains(&format!("version {version}")));
+                }
+                other => panic!("expected Corrupt from pinned v{version}, got {other:?}"),
+            }
+            match store.joined() {
+                Err(StoreError::Corrupt(msg)) => {
+                    assert!(msg.contains(JOINED) && msg.contains(&format!("version {version}")));
+                }
+                other => panic!("expected Corrupt from joined v{version}, got {other:?}"),
+            }
+            match store.sync_mark(0) {
+                Err(StoreError::Corrupt(msg)) => {
+                    assert!(msg.contains(&s_name) && msg.contains(&format!("version {version}")));
+                }
+                other => panic!("expected Corrupt from sync_mark v{version}, got {other:?}"),
+            }
+
+            assert_eq!(read_raw(&*root, &p_name), p_raw);
+            assert_eq!(read_raw(&*root, JOINED), j_raw);
+            assert_eq!(read_raw(&*root, &s_name), s_raw);
+
+            let report = verify_blobs(&*root, false).unwrap();
+            for name in [p_name.as_str(), JOINED, s_name.as_str()] {
+                assert!(
+                    report.findings.iter().any(|f| f.file == name
+                        && f.detail.contains(&format!("version {version}"))),
+                    "missing finding for {name} v{version}: {:?}",
+                    report.findings
+                );
+            }
+        }
+
+        // 3. Bit-flip CRC damage on a version-2 mark remains Mark::Damaged.
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(920, clock);
+        let root = disk.dir("b");
+        let mut flipped = encode_mark_with_version(SWEPT_MAGIC, 2, 1234);
+        flipped[10] ^= 0x40;
+        write_raw(&*root, SWEPT, &flipped);
+        assert!(matches!(
+            read_mark(&*root, SWEPT, SWEPT_MAGIC).unwrap(),
+            Mark::Damaged
+        ));
     }
 }

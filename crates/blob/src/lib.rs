@@ -65,7 +65,7 @@ pub use file::{
 pub use mem::MemBlobStore;
 pub use off_wal::{
     BlobRef, ContentAddressedBlobStore, MemOffWalBlobStore, OFF_WAL_BLOB_HEADER_LEN,
-    OffWalBlobError, OffWalBlobSink, OffWalBlobSource,
+    OffWalBlobError, OffWalBlobReader, OffWalBlobSink, OffWalBlobSource,
 };
 pub use scope::{BlobScope, BlobSecret, MIN_SECRET_BYTES};
 pub use watermark::{

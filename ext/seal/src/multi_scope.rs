@@ -2602,9 +2602,14 @@ impl<E: Entropy> BlockSealer for MultiScopeKeyRing<E> {
             .fill_bytes(&mut nonce)
             .map_err(|_| BlockSealError::EntropyFailed)?;
         let ctx_bytes = context.encode();
-        let aad = header
-            .aad(DOMAIN_BLOCK_V1, &ctx_bytes)
+        let mut aad_buf = [0u8; SealedFrameHeader::FRAMED_LEN
+            + 8
+            + DOMAIN_BLOCK_V1.len()
+            + BlockContext::ENCODED_LEN];
+        let aad_len = header
+            .encode_aad_into(DOMAIN_BLOCK_V1, &ctx_bytes, &mut aad_buf)
             .map_err(|_| BlockSealError::CorruptFrame("block AAD encoding failed"))?;
+        let aad = &aad_buf[..aad_len];
 
         let mut out = Vec::with_capacity(SEALED_BLOCK_OVERHEAD + plaintext.len());
         header.write_framed(&mut out);
@@ -2615,7 +2620,7 @@ impl<E: Entropy> BlockSealer for MultiScopeKeyRing<E> {
             .block_aead
             .seal_in_place_separate_tag(
                 aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(aad.as_slice()),
+                aead::Aad::from(aad),
                 &mut out[ct_start..],
             )
             .map_err(|_| BlockSealError::Authentication)?;
@@ -2683,16 +2688,21 @@ impl<E: Entropy> BlockSealer for MultiScopeKeyRing<E> {
         }
 
         let ctx_bytes = context.encode();
-        let aad = header
-            .aad(DOMAIN_BLOCK_V1, &ctx_bytes)
+        let mut aad_buf = [0u8; SealedFrameHeader::FRAMED_LEN
+            + 8
+            + DOMAIN_BLOCK_V1.len()
+            + BlockContext::ENCODED_LEN];
+        let aad_len = header
+            .encode_aad_into(DOMAIN_BLOCK_V1, &ctx_bytes, &mut aad_buf)
             .map_err(|_| BlockSealError::CorruptFrame("block AAD encoding failed"))?;
+        let aad = &aad_buf[..aad_len];
         let nonce = aead::Nonce::try_assume_unique_for_key(nonce_slice)
             .map_err(|_| BlockSealError::Authentication)?;
 
         out.copy_from_slice(ciphertext);
         if entry
             .block_aead
-            .open_in_place_separate_tag(nonce, aead::Aad::from(aad.as_slice()), tag, out)
+            .open_in_place_separate_tag(nonce, aead::Aad::from(aad), tag, out)
             .is_err()
         {
             out.fill(0);

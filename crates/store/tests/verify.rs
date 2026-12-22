@@ -615,3 +615,113 @@ fn verify_segments_checks_park_subdir_and_superblock_chain() {
         gap.findings
     );
 }
+
+#[test]
+fn view_verifier_accepts_d514_superseded_record_and_rejects_bad_copy_or_batch_padding() {
+    use zero_rs_store::scan_copied_view;
+
+    let disk = sim(480);
+    let unit = disk.dir("view").write_unit() as u64;
+    let jname = "view-00000000000000000000.journal";
+
+    let mut store = FileViewStore::open(disk.dir("view"), ViewConfig::default()).unwrap();
+    let mut b1 = ViewBatch::new();
+    b1.put(b"a".to_vec(), b"1".to_vec());
+    store.commit(&b1, Lsn(1)).unwrap();
+
+    // Commit a second batch whose sync fails; crash process, reopen so D514
+    // writes a ZRVC copy after it, then close cleanly and crash power.
+    disk.fail_next_syncs(1);
+    let mut b2 = ViewBatch::new();
+    b2.put(b"b".to_vec(), b"2".to_vec());
+    assert!(store.commit(&b2, Lsn(2)).is_err());
+    drop(store);
+    disk.crash_process();
+
+    let reopened = FileViewStore::open(disk.dir("view"), ViewConfig::default()).unwrap();
+    let expected_cp = reopened.checkpoint();
+    reopened.close().unwrap();
+    disk.crash();
+
+    let raw = disk.read_file("view", jname).unwrap();
+    let copy_off = (0..raw.len())
+        .step_by(unit as usize)
+        .find(|&off| raw.get(off..off + 4) == Some(b"ZRVC"))
+        .expect("reopen must append a ZRVC copy record") as u64;
+    let rec2_off = 2 * unit;
+    let rec1_pad_off = unit + 16 + 16 + 8 + 1 + 1;
+    assert!(
+        copy_off >= rec2_off,
+        "copy_off={copy_off}, rec2_off={rec2_off}"
+    );
+    let named = u64::from_le_bytes(
+        raw[copy_off as usize + 16..copy_off as usize + 24]
+            .try_into()
+            .unwrap(),
+    );
+    assert!(
+        named == unit || named == rec2_off,
+        "unexpected named offset {named}"
+    );
+
+    // Tear the record named by the ZRVC copy (simulating a block tear where the
+    // failed sync's record did not survive intact, while the synced ZRVC copy did).
+    let tear_off = named;
+    assert!(disk.corrupt("view", jname, tear_off, 0xff));
+    assert!(disk.corrupt("view", jname, tear_off + 20, 0xaa));
+
+    let r = verify_view(&*ReadOnlyDir::wrap(disk.dir("view"))).unwrap();
+    assert!(
+        r.is_clean(),
+        "superseded record should be accepted: {:?}",
+        r.findings
+    );
+    assert_eq!(r.superseded_records, 1);
+    assert_eq!(r.checkpoint, Some(expected_cp));
+
+    // scan_copied_view(..., true) also accepts the superseded record without error.
+    let copied_ok = sim(481);
+    let jbytes = disk.read_file("view", jname).unwrap();
+    {
+        let mut f = copied_ok.dir("view").create(jname).unwrap();
+        f.write_at(0, &jbytes).unwrap();
+        f.sync().unwrap();
+    }
+    copied_ok.dir("view").sync().unwrap();
+    assert_eq!(
+        scan_copied_view(&*copied_ok.dir("view"), true).unwrap().0,
+        expected_cp
+    );
+
+    // Non-zero padding immediately before the ZRVC copy is also tolerated (D514).
+    let pad_before_copy = copy_off - 1;
+    assert!(disk.corrupt("view", jname, pad_before_copy, 0x55));
+    let r_pad = verify_view(&*ReadOnlyDir::wrap(disk.dir("view"))).unwrap();
+    assert!(
+        r_pad.is_clean(),
+        "non-zero padding before ZRVC copy must be ignored: {:?}",
+        r_pad.findings
+    );
+    assert_eq!(r_pad.superseded_records, 1);
+
+    // Negative case: corrupting the ZRVC copy itself is reported as damage.
+    assert!(disk.corrupt("view", jname, copy_off + 24, 0x01));
+    let r_bad_copy = verify_view(&*ReadOnlyDir::wrap(disk.dir("view"))).unwrap();
+    assert!(
+        !r_bad_copy.is_clean(),
+        "corrupted ZRVC copy must fail verification"
+    );
+
+    // Negative case: non-zero padding before a ZRVR batch record is reported as damage.
+    let clean = sim(482);
+    let mut s = FileViewStore::open(clean.dir("view"), ViewConfig::default()).unwrap();
+    s.commit(&b1, Lsn(1)).unwrap();
+    s.commit(&b2, Lsn(2)).unwrap();
+    s.close().unwrap();
+    assert!(clean.corrupt("view", jname, rec1_pad_off, 0x77));
+    let r_bad_pad = verify_view(&*ReadOnlyDir::wrap(clean.dir("view"))).unwrap();
+    assert!(
+        !r_bad_pad.is_clean(),
+        "non-zero padding before ZRVR batch must fail verification"
+    );
+}
