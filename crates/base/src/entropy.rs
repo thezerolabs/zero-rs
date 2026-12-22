@@ -2,8 +2,12 @@
 //!
 //! Production callers pass [`OsEntropy`], which draws directly from the
 //! operating system via `getrandom`. Deterministic simulations pass [`SimRng`],
-//! which wraps [`Rng`] so every key generation, nonce, salt, and
-//! randomized signature is bit-for-bit repeatable for a given seed.
+//! which wraps [`Rng`] so operations that consume [`Entropy`] are bit-for-bit
+//! repeatable for a given seed. AWS-LC public-key operations whose underlying
+//! implementations use internal RNG or hedged randomness are not reproducible
+//! from [`SimRng`] and take no [`Entropy`] parameter:
+//! `Es256KeyPair::{sign, sign_asn1}`, `Rs256KeyPair::{generate, generate_2048,
+//! sign}`, and `MlDsa65KeyPair::sign` (see `zero-rs-wire::crypto`).
 
 use std::fmt;
 use std::sync::{Arc, Mutex};

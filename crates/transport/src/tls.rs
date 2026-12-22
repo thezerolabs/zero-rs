@@ -70,7 +70,10 @@ pub const DEFAULT_TICKET_LIFETIME_SECS: u32 = 12 * 60 * 60;
 /// prevents unbounded startup allocations.
 pub const MAX_SESSION_CACHE_SIZE: usize = 1_048_576;
 
-/// Key-exchange and cipher-suite profile for TLS 1.3 configurations.
+/// Key-exchange and cipher-suite profile for TLS 1.3-only configurations
+/// (`server_config*_with_resumption*`, [`client_config_with_resumption`], and
+/// [`fast_resumption_client_config`], including all `zero-rs-server` TLS
+/// listeners).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TlsProfile {
@@ -114,10 +117,15 @@ impl TlsProfile {
     }
 }
 
-/// Builds an `aws-lc-rs` [`CryptoProvider`] for hybrid post-quantum TLS 1.3
-/// with `X25519MLKEM768` prioritized first, followed by classical `X25519`,
-/// `SECP256R1`, and `SECP384R1`, and 256-bit `TLS13_AES_256_GCM_SHA384` first
-/// among cipher suites.
+/// Builds an `aws-lc-rs` [`CryptoProvider`] prioritizing hybrid post-quantum
+/// key exchange (`X25519MLKEM768`) followed by classical `X25519`, `SECP256R1`,
+/// and `SECP384R1`, and 256-bit `TLS13_AES_256_GCM_SHA384` first among TLS 1.3
+/// cipher suites.
+///
+/// Built from `rustls::crypto::aws_lc_rs::default_provider()`, so it retains
+/// both TLS 1.3 and TLS 1.2 cipher suites; protocol versions are selected by
+/// each configuration builder (`with_safe_default_protocol_versions` for
+/// TLS 1.3 + TLS 1.2, or `with_protocol_versions(&[&TLS13])` for TLS 1.3 only).
 #[must_use]
 pub fn pq_crypto_provider() -> CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -248,12 +256,20 @@ pub struct TlsSessionResumptionConfig {
     pub tickets_per_handshake: usize,
     /// Enables stateless 256-bit AES-256-GCM session tickets via
     /// [`Aes256GcmTicketer`], seeded from the injected [`Entropy`] source.
+    ///
+    /// Stateless tickets are local to the ticketer's generated key(s) and are
+    /// not shared across server instances. They cannot be combined with 0-RTT
+    /// early data: setting both `stateless_tickets: true` and
+    /// `early_data: true` is rejected with [`TransportError::Config`].
     pub stateless_tickets: bool,
     /// Enables TLS 1.3 0-RTT early data on resumed sessions.
     ///
-    /// Note that stateless tickets can be replayed across servers; set
-    /// `stateless_tickets = false` when single-use anti-replay via the
-    /// in-memory cache is required for 0-RTT early data.
+    /// 0-RTT early data requires `stateless_tickets: false` (a stateful
+    /// single-use in-memory session cache so replayed tickets are rejected).
+    /// Setting `early_data: true` together with `stateless_tickets: true` is
+    /// rejected with [`TransportError::Config`]. When
+    /// `stateless_tickets: false` and `server_cache_size == 0`, session
+    /// resumption and early data both remain disabled.
     pub early_data: bool,
 }
 
@@ -623,7 +639,10 @@ enum EarlyOut {
     Closed,
 }
 
-/// Builds a server's TLS configuration.
+/// Builds a server's TLS configuration accepting **TLS 1.3 and TLS 1.2**.
+///
+/// All `zero-rs-server` listeners use [`server_config_from_with_resumption`]
+/// instead and therefore accept TLS 1.3 only.
 ///
 /// `alpn` lists the application protocols the server speaks, most preferred
 /// first: of the protocols a client offers, the server picks the one that
@@ -657,8 +676,9 @@ pub fn server_config(
     )
 }
 
-/// Builds a server's TLS configuration like [`server_config`], sizing its
-/// in-memory resumption cache to `session_cache_size` entries.
+/// Builds a server's TLS configuration accepting **TLS 1.3 and TLS 1.2**, like
+/// [`server_config`], sizing its in-memory resumption cache to
+/// `session_cache_size` entries.
 ///
 /// A size of `0` disables server-side session caching
 /// (`NoServerSessionStorage`), suppresses TLS 1.3 resumption tickets, and
@@ -685,7 +705,7 @@ pub fn server_config_with_session_cache(
 }
 
 /// Builds a client's TLS configuration that trusts the given root
-/// certificates.
+/// certificates and accepts **TLS 1.3 and TLS 1.2**.
 ///
 /// `alpn` lists the application protocols to offer. Sessions are remembered
 /// in memory and resumed, and early data is sent on a resumed session when
@@ -701,7 +721,8 @@ pub fn client_config(roots: rustls::RootCertStore, alpn: &[&[u8]]) -> Arc<rustls
     Arc::new(tune_client(config, alpn))
 }
 
-/// Builds a client's TLS configuration that accepts any server certificate.
+/// Builds a client's TLS configuration that accepts any server certificate and
+/// accepts **TLS 1.3 and TLS 1.2**.
 ///
 /// For tests and local development only: a connection made with it is
 /// encrypted, but nothing proves who the server is, so anyone on the path
@@ -1355,7 +1376,11 @@ pub fn mutual_verifiers(
 /// `certs`, chosen anew for each handshake, so that replacing them changes
 /// what later handshakes get without a new configuration.
 ///
-/// `alpn` and `early_data` are as for [`server_config`]. With `clients`,
+/// Builds a hot-reloadable server TLS configuration accepting **TLS 1.3 and
+/// TLS 1.2**, with `alpn` and `early_data` as for [`server_config`].
+///
+/// `zero-rs-server` listeners use [`server_config_from_with_resumption`]
+/// instead and therefore accept TLS 1.3 only. With `clients`,
 /// such as a verifier of [`ClientCerts::verifier`], the server asks each
 /// client for a certificate and checks it with that verifier; then no
 /// session is resumed and no early data is taken, so that every
@@ -1378,9 +1403,9 @@ pub fn server_config_from(
     )
 }
 
-/// Builds a server's TLS configuration like [`server_config_from`], sizing its
-/// in-memory resumption cache to `session_cache_size` entries when `clients` is
-/// `None`.
+/// Builds a server's TLS configuration accepting **TLS 1.3 and TLS 1.2**, like
+/// [`server_config_from`], sizing its in-memory resumption cache to
+/// `session_cache_size` entries when `clients` is `None`.
 ///
 /// A size of `0` disables server-side session caching
 /// (`NoServerSessionStorage`), suppresses TLS 1.3 resumption tickets, and
@@ -1660,8 +1685,8 @@ impl ServerCertVerifier for ServerRoots {
     }
 }
 
-/// Builds a mutual TLS 1.3 client configuration backed by hot-reloadable
-/// [`ServerRoots`] (for Dual-CA rotation) and a hot-reloadable
+/// Builds a mutual **TLS 1.3-only** client configuration backed by
+/// hot-reloadable [`ServerRoots`] (for Dual-CA rotation) and a hot-reloadable
 /// [`ClientIdentity`] (for leaf certificate rotation).
 ///
 /// Open connections continue undisturbed when either bundle is replaced; every
@@ -1699,6 +1724,13 @@ fn apply_resumption_config(
     keys: TicketKeys<'_>,
 ) -> Result<(), TransportError> {
     check_session_cache_size(resumption.server_cache_size)?;
+    if resumption.early_data && resumption.stateless_tickets {
+        return Err(TransportError::Config(
+            "TLS 1.3 0-RTT early data requires stateful single-use session storage \
+             (stateless_tickets = false)"
+                .into(),
+        ));
+    }
     if !resumption.stateless_tickets && resumption.server_cache_size == 0 {
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
@@ -1728,8 +1760,9 @@ fn apply_resumption_config(
     Ok(())
 }
 
-/// Builds a TLS 1.3 server configuration using `profile` and 256-bit symmetric
-/// PSK session resumption configured by `resumption` and seeded via `entropy`.
+/// Builds a **TLS 1.3-only** server configuration using `profile` and 256-bit
+/// symmetric PSK session resumption configured by `resumption` and seeded via
+/// `entropy`.
 ///
 /// The stateless ticket key rolls every half
 /// [`TlsSessionResumptionConfig::ticket_lifetime_secs`] on the system's
@@ -1775,9 +1808,10 @@ fn single_cert_with_resumption(
     Ok(Arc::new(config))
 }
 
-/// Builds a TLS 1.3 server configuration as [`server_config_with_resumption`]
-/// does, with every stateless ticket key drawn from `entropy` and rolled on
-/// `clock` (see [`Aes256GcmTicketer::with_clock`]).
+/// Builds a **TLS 1.3-only** server configuration as
+/// [`server_config_with_resumption`] does, with every stateless ticket key
+/// drawn from `entropy` and rolled on `clock` (see
+/// [`Aes256GcmTicketer::with_clock`]).
 pub fn server_config_with_resumption_clock(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
@@ -1797,9 +1831,12 @@ pub fn server_config_with_resumption_clock(
     )
 }
 
-/// Builds a hot-reloadable TLS 1.3 server configuration backed by [`ServerCerts`]
-/// with `profile` and 256-bit symmetric PSK session resumption configured by
-/// `resumption` and seeded via `entropy`.
+/// Builds a hot-reloadable **TLS 1.3-only** server configuration backed by
+/// [`ServerCerts`] with `profile` and 256-bit symmetric PSK session resumption
+/// configured by `resumption` and seeded via `entropy`.
+///
+/// All `zero-rs-server` TLS listeners are built with this function and
+/// therefore accept TLS 1.3 only.
 ///
 /// When `clients` is `Some`, session resumption is disabled so client
 /// certificates are verified on every handshake.
@@ -1825,7 +1862,7 @@ pub fn server_config_from_with_resumption(
     )
 }
 
-/// Builds a hot-reloadable TLS 1.3 server configuration as
+/// Builds a hot-reloadable **TLS 1.3-only** server configuration as
 /// [`server_config_from_with_resumption`] does, with every stateless ticket
 /// key drawn from `entropy` and rolled on `clock` (see
 /// [`Aes256GcmTicketer::with_clock`]).
@@ -1882,8 +1919,8 @@ pub fn client_session_cache(capacity: usize) -> Arc<ClientSessionMemoryCache> {
     Arc::new(ClientSessionMemoryCache::new(capacity))
 }
 
-/// Builds a TLS 1.3 client configuration using `profile` and `session_store`
-/// for 256-bit symmetric PSK session resumption.
+/// Builds a **TLS 1.3-only** client configuration using `profile` and
+/// `session_store` for 256-bit symmetric PSK session resumption.
 pub fn client_config_with_resumption(
     roots: rustls::RootCertStore,
     alpn: &[&[u8]],
@@ -1904,9 +1941,9 @@ pub fn client_config_with_resumption(
     Ok(Arc::new(config))
 }
 
-/// Builds a paired `(initial_pq, fast_resume)` TLS 1.3 client configuration
-/// sharing one certificate verifier, one client-credential resolver, and
-/// `session_store`.
+/// Builds a paired `(initial_pq, fast_resume)` **TLS 1.3-only** client
+/// configuration sharing one certificate verifier, one client-credential
+/// resolver, and `session_store`.
 ///
 /// `initial_pq` offers `X25519MLKEM768` first, with 256-bit AEAD, on a
 /// fresh handshake and stores stateless 256-bit PSK tickets in

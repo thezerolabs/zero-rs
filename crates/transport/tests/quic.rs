@@ -732,7 +732,7 @@ fn past_a_thousand_handshakes_a_new_client_proves_its_address_first() {
         }
         buf.clear();
     }
-    assert_eq!(answers.len(), flight.len(), "{answers:?}");
+    assert_eq!(answers.len(), 1, "{answers:?}");
     for answer in &answers {
         assert!(is_retry(answer), "{:x?}", &answer[..8]);
     }
@@ -812,7 +812,7 @@ fn a_client_that_answers_its_retry_is_taken_in_however_many_connections_are_held
         let retry = sent_to(&mut server, now, from);
         assert_eq!(
             retry.len(),
-            initial.len(),
+            1,
             "client {i} got {} answers for {} initial datagrams",
             retry.len(),
             initial.len()
@@ -997,6 +997,97 @@ fn trailing_initial_fragment_after_refusal_does_not_leak_connection_slot() {
 
     // A genuinely fresh connection immediately takes the freed slot.
     establish(&mut net, &tls);
+    assert_eq!(net.ends[SERVER].connections(), 2);
+}
+
+#[test]
+fn trailing_initial_fragment_after_retry_does_not_leak_connection_slot() {
+    let tls = Tls::new();
+    let server_cfg = QuicConfig {
+        retry_above: Some(1),
+        ..QuicConfig::default()
+    };
+    let mut net = Net::pair(&tls, QuicConfig::default(), server_cfg);
+    let to = net.addrs[SERVER];
+    let from = net.addrs[CLIENT];
+
+    // Start handshake 1 and deliver its Initial flight so active handshakes == retry_above (1).
+    let first = net.ends[CLIENT]
+        .connect(net.now, tls.client.clone(), to, "localhost")
+        .unwrap();
+    for datagram in sent_to(&mut net.ends[CLIENT], net.now, to) {
+        net.ends[SERVER].handle_datagram(net.now, from, None, None, &datagram);
+    }
+    assert_eq!(net.ends[SERVER].connections(), 1);
+    let first_reply = sent_to(&mut net.ends[SERVER], net.now, from);
+    assert!(!first_reply.is_empty());
+
+    // Start handshake 2 (multi-datagram PQ ClientHello).
+    let second = net.ends[CLIENT]
+        .connect(net.now, tls.client.clone(), to, "localhost")
+        .unwrap();
+    let mut flight = Vec::new();
+    loop {
+        let mut buf = Vec::new();
+        let Some(tx) = net.ends[CLIENT].poll_transmit(net.now, &mut buf) else {
+            break;
+        };
+        flight.push((tx, buf));
+    }
+    assert!(
+        flight.len() >= 2,
+        "expected multi-datagram PQ ClientHello, got {} datagram(s)",
+        flight.len()
+    );
+
+    // Deliver only fragment 1 while active handshakes == retry_above -> Retry emitted.
+    let (t0, b0) = &flight[0];
+    net.ends[SERVER].handle_datagram(net.now, from, None, t0.ecn, &b0[..t0.len]);
+    let retries = sent_to(&mut net.ends[SERVER], net.now, from);
+    assert_eq!(retries.len(), 1, "expected a single Retry for fragment 1");
+    assert!(is_retry(&retries[0]), "{:x?}", &retries[0][..8]);
+    assert_eq!(net.ends[SERVER].connections(), 1);
+
+    // Complete handshake 1 so active handshakes drops below retry_above (0 < 1).
+    for datagram in &first_reply {
+        net.ends[CLIENT].handle_datagram(net.now, to, None, None, datagram);
+    }
+    let mut first_connected = false;
+    net.run_until("first handshake completes", |net| {
+        if net
+            .take(CLIENT)
+            .iter()
+            .any(|(h, ev)| *h == first && matches!(ev, ConnEvent::Connected))
+        {
+            first_connected = true;
+        }
+        let _ = net.take(SERVER);
+        first_connected
+    });
+    assert_eq!(net.ends[SERVER].connections(), 1);
+
+    // Deliver trailing fragment(s) of handshake 2's pre-Retry flight -> must be ignored.
+    for (t, b) in &flight[1..] {
+        net.ends[SERVER].handle_datagram(net.now, from, None, t.ecn, &b[..t.len]);
+    }
+    assert_eq!(
+        net.ends[SERVER].connections(),
+        1,
+        "trailing Initial fragment after Retry must not open a zombie slot"
+    );
+
+    // Deliver the Retry back to handshake 2 and confirm its validated return completes.
+    net.ends[CLIENT].handle_datagram(net.now, to, None, None, &retries[0]);
+    let mut second_connected = false;
+    net.run_until("retried handshake completes", |net| {
+        for (h, ev) in net.take(CLIENT) {
+            if h == second && matches!(ev, ConnEvent::Connected) {
+                second_connected = true;
+            }
+        }
+        let _ = net.take(SERVER);
+        second_connected
+    });
     assert_eq!(net.ends[SERVER].connections(), 2);
 }
 

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "archive")]
 mod archive_cli;
 mod members_cli;
 mod ops_cli;
@@ -17,12 +18,24 @@ fn main() {
     let code = {
         let mut out = std::io::stdout().lock();
         let mut err = std::io::stderr().lock();
-        let code = if raw_args.first().and_then(|a| a.to_str()) == Some("archive") {
-            archive_cli::run(&raw_args[1..], false, &mut out, &mut err)
-        } else if raw_args.first().and_then(|a| a.to_str()) == Some("--json")
-            && raw_args.get(1).and_then(|a| a.to_str()) == Some("archive")
+        let code = if raw_args.first().and_then(|a| a.to_str()) == Some("archive")
+            || (raw_args.first().and_then(|a| a.to_str()) == Some("--json")
+                && raw_args.get(1).and_then(|a| a.to_str()) == Some("archive"))
         {
-            archive_cli::run(&raw_args[2..], true, &mut out, &mut err)
+            #[cfg(feature = "archive")]
+            {
+                let pre_json = raw_args.first().and_then(|a| a.to_str()) == Some("--json");
+                let skip = if pre_json { 2 } else { 1 };
+                archive_cli::run(&raw_args[skip..], pre_json, &mut out, &mut err)
+            }
+            #[cfg(not(feature = "archive"))]
+            {
+                let _ = writeln!(
+                    err,
+                    "zr-ctl: this binary was built without the `archive` feature"
+                );
+                2
+            }
         } else if members_cli::matches(&raw_args) {
             members_cli::run(&raw_args, &mut out, &mut err)
         } else if ops_cli::matches(&raw_args) {

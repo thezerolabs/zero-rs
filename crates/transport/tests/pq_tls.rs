@@ -725,3 +725,154 @@ fn dual_ca_and_leaf_cert_hot_reload_preserves_live_mtls_connections() {
     assert!(server_roots.lookups() >= 4);
     assert!(client_identity.lookups() >= 4);
 }
+
+#[test]
+fn resumption_builders_reject_early_data_with_stateless_tickets() {
+    let (chain, key) = identity();
+    let certs = Arc::new(ServerCerts::new(
+        CertTable::new(chain.clone(), key.clone_key()).unwrap(),
+    ));
+    let resumption = TlsSessionResumptionConfig {
+        early_data: true,
+        ..TlsSessionResumptionConfig::default()
+    };
+    assert!(resumption.stateless_tickets);
+    let entropy = SimRng::new(0x0376_0001);
+
+    assert!(matches!(
+        server_config_with_resumption(
+            chain,
+            key,
+            ALPN,
+            TlsProfile::HybridPq,
+            &resumption,
+            &entropy,
+        ),
+        Err(TransportError::Config(_))
+    ));
+    assert!(matches!(
+        server_config_from_with_resumption(
+            certs,
+            None,
+            ALPN,
+            TlsProfile::HybridPq,
+            &resumption,
+            &entropy,
+        ),
+        Err(TransportError::Config(_))
+    ));
+}
+
+#[test]
+fn stateful_early_data_accepts_once_and_rejects_replayed_first_flight() {
+    use std::io::{Read as _, Write as _};
+
+    let (chain, key) = identity();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(chain[0].clone()).unwrap();
+
+    let resumption = TlsSessionResumptionConfig {
+        stateless_tickets: false,
+        early_data: true,
+        tickets_per_handshake: 2,
+        ..TlsSessionResumptionConfig::default()
+    };
+    let server_cfg = server_config_with_resumption(
+        chain,
+        key,
+        ALPN,
+        TlsProfile::HybridPq,
+        &resumption,
+        &SimRng::new(0x0376_0002),
+    )
+    .unwrap();
+    let store = client_session_cache(16);
+    let client_cfg =
+        client_config_with_resumption(roots, ALPN, TlsProfile::HybridPq, store, true).unwrap();
+    let name = zero_rs_transport::pki_types::ServerName::try_from("localhost").unwrap();
+
+    let drive = |c: &mut rustls::ClientConnection, s: &mut rustls::ServerConnection| {
+        let mut buf = Vec::new();
+        for _ in 0..32 {
+            let mut moved = false;
+            while c.wants_write() {
+                buf.clear();
+                c.write_tls(&mut buf).unwrap();
+                if !buf.is_empty() {
+                    moved = true;
+                    s.read_tls(&mut buf.as_slice()).unwrap();
+                    s.process_new_packets().unwrap();
+                }
+            }
+            while s.wants_write() {
+                buf.clear();
+                s.write_tls(&mut buf).unwrap();
+                if !buf.is_empty() {
+                    moved = true;
+                    c.read_tls(&mut buf.as_slice()).unwrap();
+                    c.process_new_packets().unwrap();
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    };
+
+    // Initial full handshake to obtain stateful single-use tickets.
+    let mut c_init = rustls::ClientConnection::new(client_cfg.clone(), name.clone()).unwrap();
+    let mut s_init = rustls::ServerConnection::new(server_cfg.clone()).unwrap();
+    drive(&mut c_init, &mut s_init);
+    assert!(!c_init.is_handshaking() && !s_init.is_handshaking());
+    // Flush NewSessionTicket messages sent by the server after handshake.
+    let mut ticket_buf = Vec::new();
+    s_init.write_tls(&mut ticket_buf).unwrap();
+    c_init.read_tls(&mut ticket_buf.as_slice()).unwrap();
+    c_init.process_new_packets().unwrap();
+
+    // First resumed handshake accepts 0-RTT early data.
+    let mut c_first = rustls::ClientConnection::new(client_cfg.clone(), name.clone()).unwrap();
+    let mut s_first = rustls::ServerConnection::new(server_cfg.clone()).unwrap();
+    let wrote = c_first.early_data().unwrap().write(b"once").unwrap();
+    assert_eq!(wrote, 4);
+    drive(&mut c_first, &mut s_first);
+    assert!(c_first.is_early_data_accepted());
+    let mut got_early = Vec::new();
+    s_first
+        .early_data()
+        .unwrap()
+        .read_to_end(&mut got_early)
+        .unwrap();
+    assert_eq!(got_early, b"once");
+
+    // Second resumed handshake: capture the exact first flight, consume the
+    // single-use ticket on `s_consume`, then replay that exact first flight to
+    // `s_replay` and confirm early data is rejected.
+    let mut c_replay = rustls::ClientConnection::new(client_cfg, name).unwrap();
+    let wrote = c_replay.early_data().unwrap().write(b"replay").unwrap();
+    assert_eq!(wrote, 6);
+    let mut first_flight = Vec::new();
+    while c_replay.wants_write() {
+        c_replay.write_tls(&mut first_flight).unwrap();
+    }
+    assert!(!first_flight.is_empty());
+
+    let mut s_consume = rustls::ServerConnection::new(server_cfg.clone()).unwrap();
+    s_consume.read_tls(&mut first_flight.as_slice()).unwrap();
+    s_consume.process_new_packets().unwrap();
+    let mut consumed = Vec::new();
+    s_consume
+        .early_data()
+        .unwrap()
+        .read_to_end(&mut consumed)
+        .unwrap();
+    assert_eq!(consumed, b"replay");
+
+    let mut s_replay = rustls::ServerConnection::new(server_cfg).unwrap();
+    s_replay.read_tls(&mut first_flight.as_slice()).unwrap();
+    s_replay.process_new_packets().unwrap();
+    assert!(s_replay.early_data().is_none());
+    drive(&mut c_replay, &mut s_replay);
+    assert!(!c_replay.is_early_data_accepted());
+    assert!(!c_replay.is_handshaking() && !s_replay.is_handshaking());
+}

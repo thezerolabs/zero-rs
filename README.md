@@ -39,8 +39,11 @@ What each release brought, newest first:
   - **Post-quantum cryptography and TLS 1.3 (`aws-lc-rs`):** workspace-wide
     migration off `ring` to `aws-lc-rs` with injectable `Entropy` (`OsEntropy` /
     deterministic `SimRng`), hybrid PQ TLS 1.3 (`X25519MLKEM768` with classical
-    fallback), 256-bit stateless PSK resumption, FIPS 204 `ML-DSA-65` and
-    classical signature helpers, and atomic Dual-CA hot-reload.
+    ECDHE fallback within TLS 1.3 on `zero-rs-server` listeners and peer links;
+    lower-level `zero-rs-transport` / `zero-rs-client` compatibility builders
+    also accept TLS 1.2 for legacy endpoints), 256-bit stateless PSK resumption,
+    FIPS 204 `ML-DSA-65` and classical signature helpers, and atomic Dual-CA
+    hot-reload.
   - **Multi-tenant scheduling, durable timers, idempotency, and live migration:**
     128-bit sortable `NamespaceId`/`KeyScopeId`/`NodeId`, non-overflowing
     `HlcClock` and causal WAL envelopes, zero-allocation per-namespace DRR fair

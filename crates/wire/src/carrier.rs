@@ -1081,6 +1081,7 @@ impl WireCarrier {
                         request,
                         Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
                         started,
+                        gateway.budget(),
                     );
                     return;
                 }
@@ -1095,6 +1096,7 @@ impl WireCarrier {
                             "blob frames are not allowed on an attached connection",
                         ),
                         started,
+                        gateway.budget(),
                     );
                     return;
                 }
@@ -1111,7 +1113,7 @@ impl WireCarrier {
                         self.in_flight += 1;
                         self.note_in_flight(request, started);
                     }
-                    Err(refusal) => self.refuse(request, refusal, started),
+                    Err(refusal) => self.refuse(request, refusal, started, gateway.budget()),
                 }
             }
             ClientFrame::LoadBlob {
@@ -1125,6 +1127,7 @@ impl WireCarrier {
                         request,
                         Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
                         started,
+                        gateway.budget(),
                     );
                     return;
                 }
@@ -1139,6 +1142,7 @@ impl WireCarrier {
                             "blob frames are not allowed on an attached connection",
                         ),
                         started,
+                        gateway.budget(),
                     );
                     return;
                 }
@@ -1149,7 +1153,7 @@ impl WireCarrier {
                         self.in_flight += 1;
                         self.note_in_flight(request, started);
                     }
-                    Err(refusal) => self.refuse(request, refusal, started),
+                    Err(refusal) => self.refuse(request, refusal, started, gateway.budget()),
                 }
             }
             ClientFrame::Ping(body) => {
@@ -1344,7 +1348,7 @@ impl WireCarrier {
         if unsubscribe {
             self.refuse_ending(request, refusal, started, gateway);
         } else if !self.refuse_id_in_use(request, started, gateway) {
-            self.refuse(request, refusal, started);
+            self.refuse(request, refusal, started, gateway.budget());
         }
     }
 
@@ -1360,7 +1364,7 @@ impl WireCarrier {
         };
         self.sent(request);
         if !self.refuse_id_in_use(request, started, gateway) {
-            self.refuse(request, refusal, started);
+            self.refuse(request, refusal, started, gateway.budget());
         }
     }
 
@@ -1385,6 +1389,7 @@ impl WireCarrier {
                 request,
                 Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
                 started,
+                gateway.budget(),
             );
             return;
         }
@@ -1413,7 +1418,7 @@ impl WireCarrier {
                 RefusalCode::BadMessage,
                 "the request id of a subscribe must be greater than every request id sent before it",
             );
-            self.refuse(request, refusal, started);
+            self.refuse(request, refusal, started, gateway.budget());
             return;
         }
         if kind == Kind::Subscribe && self.subs.len() >= self.config.max_subscriptions {
@@ -1425,6 +1430,7 @@ impl WireCarrier {
                 request,
                 Refusal::new(RefusalCode::RateLimited, detail),
                 started,
+                gateway.budget(),
             );
             return;
         }
@@ -1455,7 +1461,7 @@ impl WireCarrier {
             Err(refusal) if kind == Kind::Unsubscribe => {
                 self.refuse_ending(request, refusal, started, gateway);
             }
-            Err(refusal) => self.refuse(request, refusal, started),
+            Err(refusal) => self.refuse(request, refusal, started, gateway.budget()),
         }
     }
 
@@ -1478,7 +1484,7 @@ impl WireCarrier {
         if self.subs.remove(&request).is_some() {
             gateway.drop_subscription(request);
         }
-        self.refuse(request, refusal, started);
+        self.refuse(request, refusal, started, gateway.budget());
     }
 
     /// Refuses a request sent under the id of a subscription the carrier
@@ -1520,12 +1526,15 @@ impl WireCarrier {
     }
 
     /// Queues the answer to a request the gateway would not take.
-    fn refuse(&mut self, request: RequestId, refusal: Refusal, started: Nanos) {
-        self.queue(&Outbound {
-            request,
-            reply: Reply::Refused(refusal),
-            promised: None,
-        });
+    fn refuse(&mut self, request: RequestId, refusal: Refusal, started: Nanos, budget: &Budget) {
+        self.queue(
+            &Outbound {
+                request,
+                reply: Reply::Refused(refusal),
+                promised: None,
+            },
+            budget,
+        );
         self.note_out_done(started);
     }
 
@@ -1536,7 +1545,12 @@ impl WireCarrier {
     /// says so, to a client that reads it, and the refusal `Internal`,
     /// whose outcome is not known, to any other, so that no client takes it
     /// to be safe to send again.
-    fn queue(&mut self, outbound: &Outbound) {
+    ///
+    /// For request replies that do not mutate `self.subs`, checks `budget`
+    /// with [`Budget::admit_reply`] after shrinking any already-flushed bytes
+    /// and replaces replies that do not fit with `Overloaded`
+    /// (`SHORT_OF_MEMORY`) while keeping the connection open.
+    fn queue(&mut self, outbound: &Outbound, budget: &Budget) {
         // A client is never sent a tag or a refusal code it did not say it
         // reads.
         let withheld = self.withhold(outbound);
@@ -1562,9 +1576,27 @@ impl WireCarrier {
             false => codec::without_marks(outbound),
         };
         let outbound = stripped.as_ref().unwrap_or(outbound);
+        let check_budget = matches!(
+            outbound.reply,
+            Reply::Accepted { .. }
+                | Reply::Rejected { .. }
+                | Reply::Answer { .. }
+                | Reply::Signalled
+                | Reply::BlobStored { .. }
+                | Reply::Blob { .. }
+                | Reply::Durable { .. }
+                | Reply::Boundaries { .. }
+                | Reply::Withheld { .. }
+                | Reply::ReplyErased { .. }
+        );
         let hint_only = self.not_leader == codec::NotLeaderForm::HintOnly;
         let max = self.max_out;
         let at = self.out.len();
+        let held_before = at - self.sent;
+        if check_budget {
+            self.charge.shrink(held_before);
+            self.input.shrink(self.decoder.buffered());
+        }
         if let Err(error) =
             frame::put_outbound_as(&mut self.out, outbound, max, self.promises, hint_only)
         {
@@ -1599,6 +1631,17 @@ impl WireCarrier {
             // of this size, or the reply `Withheld` with where its partition
             // stood, needs.
             let _ = frame::put_outbound_as(&mut self.out, &replaced, max, self.promises, false);
+        } else if check_budget {
+            let added = self.out.len() - at;
+            let uncharged_before = held_before.saturating_sub(self.charge.bytes());
+            let needed = uncharged_before.saturating_add(added);
+            if !budget.admit_reply(needed) {
+                self.out.truncate(at);
+                let mut refusal = Refusal::overloaded(1);
+                refusal.detail = SHORT_OF_MEMORY.to_string();
+                let replaced = Outbound::new(outbound.request, Reply::Refused(refusal));
+                let _ = frame::put_outbound_as(&mut self.out, &replaced, max, self.promises, false);
+            }
         }
         self.join(at);
     }
@@ -2112,7 +2155,7 @@ impl Carrier for WireCarrier {
                 }
             }
         } else {
-            self.queue(&out);
+            self.queue(&out, gateway.budget());
             if let Some(started) = started {
                 self.note_out_done(started);
             }

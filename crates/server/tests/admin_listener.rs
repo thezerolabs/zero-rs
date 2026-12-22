@@ -1021,3 +1021,66 @@ fn admin_https_hot_reload_rotates_admin_roots_and_keeps_identity_policy() {
     server.shutdown();
     rt.shutdown();
 }
+
+#[test]
+fn public_and_admin_tls_listeners_reject_tls_1_2_clients() {
+    let rt = runtime(1);
+    let cert = Issued::self_signed(&["localhost"]);
+    let tls = TlsSettings::new(vec![cert.der()], cert.key_der());
+    let server = Server::builder(&rt)
+        .tls(tls)
+        .admin_token(token())
+        .listen(Protocol::Https, local_v4())
+        .listen_with_admin(Protocol::Https, local_v4())
+        .start()
+        .unwrap();
+
+    let public_addr = server.addr(Protocol::Https).unwrap();
+    let admin_addr = server.addrs()[1].1;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls12_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    tls12_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls12_cfg = Arc::new(tls12_cfg);
+
+    for (label, addr) in [("public", public_addr), ("admin", admin_addr)] {
+        let sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let conn = ClientConnection::new(tls12_cfg.clone(), name).unwrap();
+        let mut stream = StreamOwned::new(conn, sock);
+        let res = stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let handshake_err = match res {
+            Ok(()) => stream.read(&mut [0u8; 64]).is_err(),
+            Err(_) => true,
+        };
+        assert!(
+            handshake_err
+                || stream.conn.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_2),
+            "{label} TLS listener must reject TLS 1.2 client"
+        );
+    }
+
+    // Confirm a TLS 1.3 client is accepted on the admin listener.
+    let status = https_raw(
+        admin_addr,
+        &cert.der(),
+        None,
+        "GET",
+        "/admin/node",
+        &format!("Authorization: Bearer {TOKEN}\r\n"),
+    )
+    .map(|(s, _, _)| s);
+    assert_eq!(status, Some(200));
+
+    server.shutdown();
+    rt.shutdown();
+}

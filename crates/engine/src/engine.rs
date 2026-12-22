@@ -6030,6 +6030,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     b"",
                     b"",
                 );
+                // Timer-synthesized commands bypass `Hooks::before_decide` (D45).
                 let decided =
                     self.core
                         .app
@@ -7551,6 +7552,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         }
         self.facts.clear();
         self.reply.clear();
+        // Timer-synthesized commands bypass `Hooks::before_decide` (D45).
         let decided = self
             .core
             .app

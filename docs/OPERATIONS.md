@@ -380,7 +380,7 @@ defaults).
 |---|---|---|---|---|---|
 | `zr_memory_held_bytes` | gauge | none | bytes | Bytes currently held against the memory budget: arriving bodies and the request heads kept with them, frames, packets and messages still arriving, MQTT session names and filters, subscription keys, queued output and link buffers, what QUIC may hold for each HTTP/3 client and each stream it has open, plus the full `buffer_pool` reservation when enabled (docs/SIZING.md, "What `memory_budget` counts"). | Watch proximity to `zr_memory_budget_bytes`; check for slow readers or large uploads. |
 | `zr_memory_budget_bytes` | gauge | none | bytes | Configured total memory budget (`ServerConfig::memory_budget`). Omitted when unlimited. | Adjust alongside host RAM and `buffer_pool` sizing. |
-| `zr_memory_refused_total` | counter | `reason` | refusals | Refusals for lack of memory: `budget` (global budget full, or for input still arriving, no more than `memory_reserve` left; HTTP/3 clients and streams refused for want of room count here too), `share` (single connection hit `connection_share`, or HTTP/3 clients and streams past `quic_memory`), `replies` (answer dropped/connection closed because connection had no reply room). | For `budget`, raise `memory_budget` or reduce slow-client limits; while `zr_memory_held_bytes` stays near `zr_memory_budget_bytes` less `memory_reserve`, many clients hold bodies open: see below; for `share`, raise `connection_share` for bindings with large bodies, or `quic_memory` for many HTTP/3 clients; for `replies`, inspect slow consumers. |
+| `zr_memory_refused_total` | counter | `reason` | refusals | Refusals for lack of memory: `budget` (global budget full, or for input still arriving, no more than `memory_reserve` left; HTTP/3 clients and streams refused for want of room count here too), `share` (single connection hit `connection_share`, or HTTP/3 clients and streams past `quic_memory`), `replies` (`Budget::admit_reply` refused to queue a native reply that did not fit the connection share or budget in `WireCarrier::queue`, answering that request alone with `Refused(Overloaded)` while keeping the connection open). | For `budget`, raise `memory_budget` or reduce slow-client limits; while `zr_memory_held_bytes` stays near `zr_memory_budget_bytes` less `memory_reserve`, many clients hold bodies open: see below; for `share`, raise `connection_share` for bindings with large bodies, or `quic_memory` for many HTTP/3 clients; for `replies`, inspect slow consumers. |
 
 A request body that arrives in pieces is kept only for a caller the
 gateway's `Authenticate`, `Tenant` and `Authorize` checks let through by the
@@ -836,7 +836,7 @@ and reject HTTP/TLS options (exit `2`).
 | `restore` | `<BACKUP> <DST>` | Verifies manifest/SHA-256, restores fresh directory, reseals replica superblocks with `recovering = true`. |
 | `drop-prepared-above-gap` | `<DIR>`, `--partition <N>` (when `<DIR>` is a node root with `partitions`) | Removes all-zero prepared WAL segments left strictly above a gap by an earlier 0.2.0 build. |
 | `view` | `status \| check \| backup \| restore \| put-run \| rebuild <DIR> ...` | Offline inspection, checksum/chain-hash verification (`--clear-mark`), hard-linked backup, repair paths `(a)`/`(b)`/`(b')`/`(c)`/`(d)`, and rebuild of stopped `DiskViewStore` directories. |
-| `archive` | `verify \| head \| compare \| restore \| rebuild ...` | Strictly read-only inspection, `manifest.zrm` + `mpage-*.zrm` SHA-256 chain verification, head comparison, verified record-stream restore (each supporting read-only `--second-copy <PATH>` on `verify` and `restore`), and `rebuild --second-copy <PATH> --dir <PATH> --partition <N> [--hydrate] [--allow-gaps]` to reconstruct a local archive directory from a `SecondCopy` alone. |
+| `archive` | `verify \| head \| compare \| restore [--allow-short] \| rebuild ...` | Strictly read-only inspection, `manifest.zrm` + `mpage-*.zrm` SHA-256 chain verification, head comparison, verified record-stream restore (each supporting read-only `--second-copy <PATH>` on `verify` and `restore`; `restore` fails with exit `1` if the archive does not cover the requested range unless `--allow-short` is given), and `rebuild --second-copy <PATH> --dir <PATH> --partition <N> [--hydrate] [--allow-gaps]` to reconstruct a local archive directory from a `SecondCopy` alone. |
 | `members` | `--addr <admin> [<partition>]` | Calls `GET /admin/members/<partition>` (or lists all partitions from `GET /admin/node`) to show epochs, members, pending changes, and learners. |
 | `add` | `<partition> <node> --at <new-admin> [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]` | Joins a learner on `<node>` and commits an `add` membership change via `/admin/members/join` and `/admin/members/change`. |
 | `remove` | `<partition> <node> [--stint <u64>] [--at <learner-admin>] [--hold <dur>] [--no-wait] [--yes]` | Removes a voting member (or drops a learner) from `<partition>`; requires `--yes` when fault tolerance drops. |
@@ -848,8 +848,8 @@ and reject HTTP/TLS options (exit `2`).
 | `format` | `--dir <path> --cluster-id <id> (--partition <p> \| --partitions <P> [--replicas <R>]) --node <id> --members <spec> [--routing-seed <32-hex>] [--peer-admin <addr>...] [--store <batches\|segments>] [--confirm-unreachable] [--no-peer-check]` | Formats initial format-4 superblock pair(s), `GroupArea` v1, and (with `--partitions`) `fleet.block` / `fleet.block.1` after verifying no peer already holds a formed group for that `cluster_id`. |
 | `drain` | `<node> [--partitions <n>] [--timeout <dur>]` | Transfers leadership off `<node>` across every partition it currently leads using `POST /admin/members/transfer-leadership` and `preferred_leaders`. |
 | `placement` | `--addr <admin> [--partition <p>] [--node <id>] [--timeout <dur>]` | Calls `GET /admin/placement` on `--addr` and prints the node's fleet table and node marks (optionally filtered by `--partition` or `--node`). |
-| `move` | `<partition> <from> <to> [--at <to-admin>] [--from-admin <addr>] [--peer/--client/--admin-addr] [--from-stint <u64>] [--hold <dur>] [--max-moves <n>] [--views <v1,v2>] [--keep] [--keep-learner] [--yes] [--cancel] [--stop-after <step>]` | Runs the idempotent 7-step `MoveStep` workflow (join learner, catch up, seed views/sinks, transfer leadership if needed, register/commit `replace`, forget retired replica). |
-| `rebalance` | `(--plan \| --apply) [--now] [--without <node>...] [--node <id=admin>...] [--max-moves <n>] [--hold <dur>] [--keep] [--yes]` | Computes (`--plan`) or executes (`--apply`) deterministic partition moves via `zr_core::placement::plan` and transfers leaders directly (optional `--now` compatibility alias). |
+| `move` | `<partition> <from> <to> [--at <to-admin>] [--from-admin <addr>] [--peer/--client/--admin-addr] [--from-stint <u64>] [--hold <dur>] [--max-moves <n>] [--views <v1,v2>] [--keep] [--keep-learner] [--yes] [--cancel] [--stop-after <step>]` | Runs the idempotent 7-step `MoveStep` workflow (join learner, catch up, seed views/sinks, transfer leadership if needed, register/commit `replace`, forget retired replica). When a retired source's admin address is unknown or unreachable, exits `0` and reports `forget pending` (run `zr-ctl forget --all-safe` on that node). |
+| `rebalance` | `(--plan \| --apply) [--now] [--without <node>...] [--node <id=admin>...] [--max-moves <n>] [--hold <dur>] [--keep] [--yes]` | Computes (`--plan`) or executes (`--apply`) deterministic partition moves via `zr_core::placement::plan` and transfers leaders directly (optional `--now` compatibility alias). Lists any unforgotten retired sources under `forget pending` in text and JSON output. |
 | `rebuild-view` | `<partition> <view> [--timeout <dur>]` | Triggers an online view rebuild on a running node via `POST /admin/views/rebuild` and polls `/admin/commands/<id>` until complete. |
 | `accept-loss` | `<partition> [--peer-admin <addr>...] [--timeout <dur>]` | Waives the `MemoryAcks::On` kept-memory rule across `--addr` (and optional `--peer-admin` peers to satisfy `restart_quorum`) via `POST /admin/accept-loss` and reports `durable_head` and the span of memory-acknowledged positions that may be lost. |
 
@@ -860,7 +860,7 @@ and reject HTTP/TLS options (exit `2`).
 | `0` | Success (`health` is `ok`; directory is clean; admin job succeeded or `unchanged`). |
 | `1` | Unwell (`degraded` or `stopped`), admin job `refused`, verification damage found, or directory operation refused (`InvalidData`, `AlreadyExists`, `WouldBlock`, `InvalidInput`). |
 | `2` | Invalid command line, unreadable `--roots` / `--token-file`, or unavailable compile-time feature. |
-| `3` | No answer, timeout, TLS verification failure, unexpected status (including `404` on non-metrics / non-admin listener), or OS I/O error. |
+| `3` | No answer, timeout (including membership/move `--timeout` expiry after `202 Accepted`, which prints `outcome unknown` and the command ID to poll), TLS verification failure, unexpected status (including `404` on non-metrics / non-admin listener and `404`/`5xx` on membership/move endpoints), or OS I/O error. |
 | `4` | Admin endpoint refused the credential (`401` or `403`). |
 
 ---
@@ -1358,6 +1358,20 @@ it is fully caught up before touching another.**
    follow [Rebuilding a view](#rebuilding-a-view) or reseed/rebuild the sink).
 6. Only once this replica is caught up and healthy, proceed to any other replica.
 
+### Files and permissions
+
+On Unix, `StdDir` creates data directories with mode `0700` and files (WAL
+segments, snapshots, batch logs, state stores, lock files, and staging files)
+with mode `0600` regardless of the process `umask`. Existing files or
+directories created earlier are left unchanged; restrict them with
+`chmod 0700` / `chmod 0600` when hardening an existing host.
+
+`AdminToken::from_file` opens the token file without following symlinks and
+refuses any regular file readable or writable by group or others
+(`mode & 0o077 != 0`), requiring owner-only permissions (`0600` or `0400`).
+Set `0600` or `0400` on TLS private keys, client/admin private keys, and
+sealing key files as well so other local users cannot read them.
+
 ### Rotating certificates, revocation lists, token keys, tokens, and seal keys
 
 #### 1. Public TLS certificates, SNI certificates, client roots, and admin roots
@@ -1655,7 +1669,11 @@ resuming from before the snapshot) encounters the error (`RefusalCode::Damaged`
 
 All directory tools stream files in bounded 64 KiB buffers, reject symlinks and
 path traversal (`..`, absolute paths, backslashes, NUL bytes), and require the
-default `dir` feature on `zr-ctl`.
+optional `dir` feature on `zr-ctl`. The WORM archive subcommands require the
+optional `archive` feature on `zr-ctl`. Build `zr-ctl` from `zero-rs-client`
+with `--features dir,archive` when local directory or archive subcommands are
+needed (default features enable `tls` only so library consumers do not pull in
+the embedded engine or archive crates).
 
 **Limit for replication groups.** A directory backup of a replica restores that
 replica's files, not the group's agreement. A restored replica comes back

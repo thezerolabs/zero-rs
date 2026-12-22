@@ -82,7 +82,14 @@ pub const DEFAULT_TLS_SLAB_MAX_RETAINED_CAP: usize = 64 * 1024;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TlsDataPath {
     /// Linux kernel TLS (`kTLS`) offload is available (`>= 6.1` with working
-    /// `TCP_ULP="tls"`). Plaintext writes go straight to the kernel socket.
+    /// `TCP_ULP="tls"` and AES-256-GCM `TLS_TX`/`TLS_RX`). Plaintext writes go
+    /// straight to the kernel socket.
+    ///
+    /// Once `TCP_ULP="tls"` is attached during [`install_ktls`] or
+    /// [`install_ktls_aes256_gcm`], it cannot be detached and `TLS_TX` may
+    /// already be active if a later step fails. On any installation `Err`,
+    /// callers must close and discard the socket rather than falling back to
+    /// user-space TLS record encryption on that fd.
     KernelTls,
     /// User-space TLS backed by [`TlsBufferSlab`] scratch buffers; idle
     /// connections hold zero bytes of TLS record buffers.
@@ -254,13 +261,35 @@ fn check_tls_module_loaded() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn attach_tcp_ulp_tls(fd: RawFd) -> io::Result<()> {
+    let ulp = b"tls\0";
+    // SAFETY: `fd` is a valid caller-owned established TCP socket kept open
+    // across this call; `ulp` is a valid 4-byte NUL-terminated ASCII ULP name
+    // matching `<linux/tcp.h>` `TCP_ULP`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_TCP,
+            libc::TCP_ULP,
+            ulp.as_ptr().cast::<libc::c_void>(),
+            ulp.len() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn probe_tcp_ulp_tls() -> bool {
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::io::AsRawFd as _;
 
     // Linux's `tls_init` requires the TCP socket to be in `TCP_ESTABLISHED`
     // state before attaching the `"tls"` ULP. Use a short-lived loopback pair
-    // that closes immediately before returning.
+    // that closes immediately before returning, and install dummy AES-256-GCM
+    // TX and RX crypto state to verify all three setsockopt calls succeed.
     let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
         return false;
     };
@@ -273,20 +302,9 @@ fn probe_tcp_ulp_tls() -> bool {
     let Ok((_server, _)) = listener.accept() else {
         return false;
     };
-    let ulp = b"tls\0";
-    // SAFETY: `client` is an open, established TCP socket borrowed across the
-    // `setsockopt` call, and `ulp` is a valid 4-byte NUL-terminated ASCII ULP
-    // name matching `<linux/tcp.h>` `TCP_ULP`.
-    let rc = unsafe {
-        libc::setsockopt(
-            client.as_raw_fd(),
-            libc::SOL_TCP,
-            libc::TCP_ULP,
-            ulp.as_ptr().cast::<libc::c_void>(),
-            ulp.len() as libc::socklen_t,
-        )
-    };
-    rc == 0
+    let dummy_tx = KtlsAes256GcmKeys::tls13([0x11; 32], [0x22; 8], [0x33; 4], [0; 8]);
+    let dummy_rx = KtlsAes256GcmKeys::tls13([0x44; 32], [0x55; 8], [0x66; 4], [0; 8]);
+    install_ktls_aes256_gcm(client.as_raw_fd(), &dummy_tx, &dummy_rx).is_ok()
 }
 
 /// TLS protocol version passed to Linux `kTLS` (`tls_crypto_info.version`).
@@ -740,6 +758,26 @@ fn set_ktls_direction(fd: RawFd, direction: i32, keys: &KtlsTrafficKeys) -> io::
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn install_ktls_with(
+    fd: RawFd,
+    tx_keys: &KtlsTrafficKeys,
+    rx_keys: &KtlsTrafficKeys,
+    mut attach_ulp: impl FnMut(RawFd) -> io::Result<()>,
+    mut set_direction: impl FnMut(RawFd, i32, &KtlsTrafficKeys) -> io::Result<()>,
+) -> io::Result<()> {
+    if fd < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid socket file descriptor for kTLS offload",
+        ));
+    }
+    attach_ulp(fd)?;
+    set_direction(fd, TLS_TX, tx_keys)?;
+    set_direction(fd, TLS_RX, rx_keys)?;
+    Ok(())
+}
+
 /// Installs Linux kernel TLS (`kTLS`) offload for both transmit (`TLS_TX`) and
 /// receive (`TLS_RX`) directions on an established TCP socket `fd` for any
 /// supported cipher suite (`AES-128-GCM`, `AES-256-GCM`, or
@@ -748,37 +786,20 @@ fn set_ktls_direction(fd: RawFd, direction: i32, keys: &KtlsTrafficKeys) -> io::
 /// Temporary UAPI crypto structs are wrapped in [`Wiped`] so secret bytes on
 /// the stack are overwritten with zeros before returning. Returns
 /// [`io::ErrorKind::Unsupported`] on non-Linux platforms.
+///
+/// # Error handling
+///
+/// `TCP_ULP` cannot be detached once attached, and `TLS_TX` may already be
+/// active when a subsequent `TLS_RX` call fails. On any `Err`, callers **must
+/// close and discard the socket** and must never fall back to user-space TLS
+/// record encryption on that fd.
 #[cfg(target_os = "linux")]
 pub fn install_ktls(
     fd: RawFd,
     tx_keys: &KtlsTrafficKeys,
     rx_keys: &KtlsTrafficKeys,
 ) -> io::Result<()> {
-    if fd < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid socket file descriptor for kTLS offload",
-        ));
-    }
-    let ulp = b"tls\0";
-    // SAFETY: `fd` is validated non-negative and refers to a caller-owned
-    // socket kept open across this call; `ulp` is a valid 4-byte NUL-terminated
-    // ASCII buffer passed to `SOL_TCP`/`TCP_ULP`.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_TCP,
-            libc::TCP_ULP,
-            ulp.as_ptr().cast::<libc::c_void>(),
-            ulp.len() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    set_ktls_direction(fd, TLS_TX, tx_keys)?;
-    set_ktls_direction(fd, TLS_RX, rx_keys)?;
-    Ok(())
+    install_ktls_with(fd, tx_keys, rx_keys, attach_tcp_ulp_tls, set_ktls_direction)
 }
 
 /// Installs Linux kernel TLS (`kTLS`) offload.
@@ -947,6 +968,13 @@ pub fn is_ktls_control_record_error(err: &io::Error) -> bool {
 ///
 /// The temporary UAPI crypto structs are wrapped in [`Wiped`] so secret bytes
 /// on the stack are overwritten with zeros before returning.
+///
+/// # Error handling
+///
+/// `TCP_ULP` cannot be detached once attached, and `TLS_TX` may already be
+/// active if `TLS_RX` fails. On any `Err`, callers **must close and discard the
+/// socket** and must never fall back to user-space TLS record encryption on
+/// that fd.
 ///
 /// Returns [`io::ErrorKind::Unsupported`] on non-Linux platforms.
 pub fn install_ktls_aes256_gcm(
@@ -1345,6 +1373,82 @@ mod tests {
         let keys = KtlsAes256GcmKeys::tls13([1; 32], [2; 8], [3; 4], [0; 8]);
         let err = install_ktls_aes256_gcm(0, &keys, &keys).expect_err("non-linux unsupported");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn install_ktls_with_injects_rx_failure_after_ulp_and_tx() {
+        let tx =
+            KtlsTrafficKeys::Aes256Gcm(KtlsAes256GcmKeys::tls13([1; 32], [2; 8], [3; 4], [0; 8]));
+        let rx =
+            KtlsTrafficKeys::Aes256Gcm(KtlsAes256GcmKeys::tls13([4; 32], [5; 8], [6; 4], [0; 8]));
+        let steps = std::cell::RefCell::new(Vec::new());
+        let err = install_ktls_with(
+            42,
+            &tx,
+            &rx,
+            |fd| {
+                assert_eq!(fd, 42);
+                steps.borrow_mut().push("ulp");
+                Ok(())
+            },
+            |fd, dir, _| {
+                assert_eq!(fd, 42);
+                if dir == TLS_TX {
+                    steps.borrow_mut().push("tx");
+                    Ok(())
+                } else {
+                    assert_eq!(dir, TLS_RX);
+                    steps.borrow_mut().push("rx");
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "injected rx failure",
+                    ))
+                }
+            },
+        )
+        .expect_err("injected RX failure must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(*steps.borrow(), vec!["ulp", "tx", "rx"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_simulated_rx_failure_leaves_tcp_ulp_attached() {
+        use std::net::{TcpListener, TcpStream};
+        use std::os::unix::io::AsRawFd as _;
+
+        if !probe_ktls_support().is_ktls_available() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let client = TcpStream::connect(addr).expect("connect loopback");
+        let (_server, _) = listener.accept().expect("accept loopback");
+        let fd = client.as_raw_fd();
+
+        let tx = KtlsTrafficKeys::Aes256Gcm(KtlsAes256GcmKeys::tls13(
+            [0x11; 32], [0x22; 8], [0x33; 4], [0; 8],
+        ));
+        let rx = KtlsTrafficKeys::Aes256Gcm(KtlsAes256GcmKeys::tls13(
+            [0x44; 32], [0x55; 8], [0x66; 4], [0; 8],
+        ));
+        let err = install_ktls_with(fd, &tx, &rx, attach_tcp_ulp_tls, |fd, dir, keys| {
+            if dir == TLS_TX {
+                set_ktls_direction(fd, TLS_TX, keys)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "simulated rx failure",
+                ))
+            }
+        })
+        .expect_err("simulated RX failure must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Re-attaching TCP_ULP="tls" fails with EEXIST because the kernel never
+        // detaches TCP_ULP once attached.
+        let reattach = attach_tcp_ulp_tls(fd).expect_err("TCP_ULP must remain attached");
+        assert_eq!(reattach.raw_os_error(), Some(libc::EEXIST));
     }
 
     #[cfg(target_os = "linux")]

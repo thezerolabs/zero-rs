@@ -567,9 +567,11 @@ serving normal traffic).
 - **Backlog overflow past `128 × E`.** Simultaneous SYN bursts larger than
   `128 × E` trigger drops or refusals and wait on client retry timers or TCP
   SYN retransmits (`~1 s` initial RTO on Linux). Always configure clients with
-  **exponential backoff and full jitter** (`zr-bench connections --storm-retries`
-  exercises bounded retry backoff). Storm behavior past the `128` backlog has
-  not yet been timed on the reference server.
+  **exponential backoff and full jitter** (`zero-rs-client` uses `20 ms` to
+  `1 s` exponential backoff with per-client full jitter `[0, pause]` and a
+  `[0, 20 ms]` initial delay after `GOAWAY`; `zr-bench connections
+  --storm-retries` exercises bounded retry backoff). Storm behavior past the
+  `128` backlog has not yet been timed on the reference server.
 - **TLS 1.3 resumption limits.** `TlsSettings::session_cache_size` defaults to
   `4,096` entries (`crates/transport/src/tls.rs`) and can be raised for larger
   fleets, though on ECDSA P-256 measured resumed handshakes (`188 µs` mean) were

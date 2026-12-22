@@ -828,6 +828,9 @@ struct Disk {
     /// Test switch that routes every slot of a handle through one shared
     /// writeback error cursor instead of one cursor per slot.
     shared_error_cursor: bool,
+    /// Test switch that makes a fault-injected failing directory sync return
+    /// `Ok(())` without flushing unpersisted directory entries.
+    swallow_failed_dir_sync: bool,
     /// Optional scripted `(write_delay, sync_delay)` pairs consumed by `K > 1`
     /// async writes before drawing from `rng`.
     scripted_times: VecDeque<(Nanos, Nanos)>,
@@ -2738,6 +2741,7 @@ impl SimDisk {
                 next_handle: 1,
                 next_op: 1,
                 shared_error_cursor: false,
+                swallow_failed_dir_sync: false,
                 scripted_times: VecDeque::new(),
                 dirs: BTreeMap::new(),
                 fail_syncs: 0,
@@ -2850,6 +2854,16 @@ impl SimDisk {
     /// earlier sync to report success for lost bytes.
     pub fn set_shared_error_cursor(&self, on: bool) {
         self.lock().shared_error_cursor = on;
+    }
+
+    /// Test switch: when `swallow` is `true`, a fault-injected failing
+    /// directory sync returns `Ok(())` without flushing unpersisted directory
+    /// entries to the durable crash image.
+    ///
+    /// Off (`false`) by default.
+    #[doc(hidden)]
+    pub fn set_swallow_failed_dir_sync(&self, swallow: bool) {
+        self.lock().swallow_failed_dir_sync = swallow;
     }
 
     /// Queues deterministic `(write_delay, sync_delay)` delays (relative to
@@ -3314,6 +3328,9 @@ impl SimDir {
                 dir.stats.lost_dirs += discarded;
             }
             d.settle_fresh(&self.path, false);
+            if d.swallow_failed_dir_sync {
+                return Ok(());
+            }
             return Err(injected(Call::DirSync.name()));
         }
         d.settle_fresh(&self.path, true);

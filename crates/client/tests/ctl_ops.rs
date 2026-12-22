@@ -202,14 +202,12 @@ impl FleetState {
                 .peer_addrs
                 .get(&node)
                 .map_or("127.0.0.1:17000", String::as_str);
-            let admin = self
-                .admin_addrs
-                .get(&node)
-                .map_or("127.0.0.1:18000", String::as_str);
+            let mut addrs = format!("{{\"use\":\"peer\",\"address\":\"{peer}\"}}");
+            if let Some(admin) = self.admin_addrs.get(&node) {
+                addrs.push_str(&format!(",{{\"use\":\"admin\",\"address\":\"{admin}\"}}"));
+            }
             ms.push_str(&format!(
-                "{{\"node\":{node},\"stint\":{stint},\"addresses\":[\
-                 {{\"use\":\"peer\",\"address\":\"{peer}\"}},\
-                 {{\"use\":\"admin\",\"address\":\"{admin}\"}}]}}"
+                "{{\"node\":{node},\"stint\":{stint},\"addresses\":[{addrs}]}}"
             ));
         }
         ms.push(']');
@@ -230,14 +228,12 @@ impl FleetState {
                 .peer_addrs
                 .get(&node)
                 .map_or("127.0.0.1:17000", String::as_str);
-            let admin = self
-                .admin_addrs
-                .get(&node)
-                .map_or("127.0.0.1:18000", String::as_str);
+            let mut addrs = format!("{{\"use\":\"peer\",\"address\":\"{peer}\"}}");
+            if let Some(admin) = self.admin_addrs.get(&node) {
+                addrs.push_str(&format!(",{{\"use\":\"admin\",\"address\":\"{admin}\"}}"));
+            }
             ms.push_str(&format!(
-                "{{\"node\":{node},\"stint\":{stint},\"addresses\":[\
-                 {{\"use\":\"peer\",\"address\":\"{peer}\"}},\
-                 {{\"use\":\"admin\",\"address\":\"{admin}\"}}]}}"
+                "{{\"node\":{node},\"stint\":{stint},\"addresses\":[{addrs}]}}"
             ));
         }
         ms.push(']');
@@ -448,10 +444,13 @@ impl FleetState {
     fn render_placement(&self) -> String {
         let mut nodes_json = Vec::new();
         for n in 0..self.node_count {
-            let admin = self.admin_addrs.get(&n).map_or("", String::as_str);
+            let admin_field = match self.admin_addrs.get(&n) {
+                Some(admin) => format!("\"{admin}\""),
+                None => "null".to_string(),
+            };
             nodes_json.push(format!(
                 "{{\"node\":{n},\"version\":1,\"counter\":1,\"draining\":false,\
-                 \"caught_up\":true,\"unheard\":[],\"admin_addr\":\"{admin}\"}}"
+                 \"caught_up\":true,\"unheard\":[],\"admin_addr\":{admin_field}}}"
             ));
         }
         let mut entries_json = Vec::new();
@@ -459,9 +458,12 @@ impl FleetState {
             let mut ms = Vec::new();
             for &(n, stint) in &p.members {
                 let peer = self.peer_addrs.get(&n).map_or("", String::as_str);
-                let admin = self.admin_addrs.get(&n).map_or("", String::as_str);
+                let admin_field = match self.admin_addrs.get(&n) {
+                    Some(admin) => format!("\"{admin}\""),
+                    None => "null".to_string(),
+                };
                 ms.push(format!(
-                    "{{\"node\":{n},\"stint\":{stint},\"peer_addr\":\"{peer}\",\"admin_addr\":\"{admin}\"}}"
+                    "{{\"node\":{n},\"stint\":{stint},\"peer_addr\":\"{peer}\",\"admin_addr\":{admin_field}}}"
                 ));
             }
             entries_json.push(format!(
@@ -2170,7 +2172,7 @@ fn move_cancel_waits_for_settling_primary_and_durable_view_quorum() {
         "--timeout",
         "500ms",
     ]);
-    assert_eq!(code2, 1, "{stderr2}");
+    assert_eq!(code2, 3, "{stderr2}");
     assert!(stderr2.contains("timed out"), "{stderr2}");
     {
         let st = fleet.state.lock().unwrap();
@@ -2237,8 +2239,8 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             "500ms",
         ]);
         assert_eq!(
-            code, 1,
-            "deadline inside cancel primary poll must exit 1: {stderr}"
+            code, 3,
+            "deadline inside cancel primary poll must exit 3: {stderr}"
         );
         assert!(stderr.contains("timed out"), "{stderr}");
         let st = fleet.state.lock().unwrap();
@@ -2247,7 +2249,7 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
     }
 
     // 2. Cancel wait loop: overall deadline expires *inside* target learner's
-    // `GET /admin/members/0` reply (must report timed-out exit 1, never false Done).
+    // `GET /admin/members/0` reply (must report timed-out exit 3, never false Done).
     {
         let fleet = setup_learner_fleet(7012, 0);
         fleet
@@ -2270,8 +2272,8 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             "500ms",
         ]);
         assert_eq!(
-            code, 1,
-            "deadline inside cancel learner poll must exit 1: {stderr}"
+            code, 3,
+            "deadline inside cancel learner poll must exit 3: {stderr}"
         );
         assert!(stderr.contains("timed out"), "{stderr}");
         let st = fleet.state.lock().unwrap();
@@ -2302,8 +2304,8 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             "500ms",
         ]);
         assert_eq!(
-            code, 1,
-            "deadline inside move wait poll must exit 1: {stderr}"
+            code, 3,
+            "deadline inside move wait poll must exit 3: {stderr}"
         );
         assert!(stderr.contains("timed out"), "{stderr}");
     }
@@ -2340,8 +2342,8 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             "500ms",
         ]);
         assert_eq!(
-            code, 1,
-            "timed-out re-read in Step::Wait must exit 1: {stderr}"
+            code, 3,
+            "timed-out re-read in Step::Wait must exit 3: {stderr}"
         );
         assert!(stderr.contains("timed out"), "{stderr}");
         let st = fleet.state.lock().unwrap();
@@ -2886,6 +2888,7 @@ fn now_flag_only_accepted_on_rebalance_and_help_and_scheme_checks() {
     assert!(m_http.contains("partition 0"), "{m_http}");
 }
 
+#[cfg(all(feature = "dir", feature = "archive"))]
 #[test]
 fn zr_ctl_help_covers_documented_commands_and_flags() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3059,4 +3062,257 @@ fn zr_ctl_help_covers_documented_commands_and_flags() {
             }
         }
     }
+}
+
+fn spawn_simple_http(
+    handler: impl Fn(&str) -> (&'static str, String) + Send + Sync + 'static,
+) -> (String, Arc<AtomicBool>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let handler = Arc::new(handler);
+    let handle = thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = hdr.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut body_buf = vec![0u8; content_len.min(64 * 1024)];
+                        let _ = std::io::Read::read_exact(&mut reader, &mut body_buf);
+                    }
+                    let (status, body) = handler(&req_line);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, stop, handle)
+}
+
+#[test]
+fn pending_202_timeout_and_http_404_503_exit_3_with_outcome_unknown() {
+    // 1. Accepted 202 command that stays pending past --timeout exits 3 and names
+    //    the command ID, poll path, and "outcome unknown".
+    let (pending_addr, p_stop, p_handle) = spawn_simple_http(|req| {
+        if req.starts_with("GET /admin/node ") {
+            (
+                "200 OK",
+                r#"{"node":0,"cluster":801,"partitions":[]}"#.to_string(),
+            )
+        } else if req.starts_with("GET /admin/members/0 ") {
+            (
+                "200 OK",
+                r#"{"partition":0,"cluster":801,"node":0,"state":"active","role":"member","consensus_role":"primary","stint":1,"epoch":1,"durable_epoch":1,"leader":0,"pending":{"change":{"kind":"add","member":{"node":3,"stint":7}}},"record":{"epoch":1,"q":1,"hash":1,"first_view":0,"members":[{"node":0,"stint":1,"addresses":[]}]}}"#.to_string(),
+            )
+        } else if req.starts_with("POST /admin/members/drop-change ") {
+            ("202 Accepted", r#"{"command":4242}"#.to_string())
+        } else if req.starts_with("GET /admin/commands/4242 ") {
+            (
+                "200 OK",
+                r#"{"command":4242,"status":"pending"}"#.to_string(),
+            )
+        } else {
+            ("404 Not Found", r#"{"detail":"not found"}"#.to_string())
+        }
+    });
+    let (code, _, stderr) = err_ctl(&[
+        "--addr",
+        &pending_addr,
+        "--timeout",
+        "350ms",
+        "drop-change",
+        "0",
+        "--node",
+        "3",
+        "--stint",
+        "7",
+    ]);
+    assert_eq!(code, 3, "pending 202 timeout must exit 3: {stderr}");
+    assert!(stderr.contains("outcome unknown"), "{stderr}");
+    assert!(stderr.contains("4242"), "{stderr}");
+    assert!(stderr.contains("/admin/commands/4242"), "{stderr}");
+    p_stop.store(true, Ordering::Relaxed);
+    let _ = p_handle.join();
+
+    // 2. Listener returning HTTP 404 or 503 exits 3 (not 1).
+    for (status, expected_text) in [("404 Not Found", "404"), ("503 Service Unavailable", "503")] {
+        let (addr, stop, handle) = spawn_simple_http(move |req| {
+            if req.starts_with("GET /admin/node ") {
+                (
+                    "200 OK",
+                    r#"{"node":0,"cluster":802,"partitions":[{"partition":0,"role":"member"}]}"#
+                        .to_string(),
+                )
+            } else {
+                (status, r#"{"detail":"simulated failure"}"#.to_string())
+            }
+        });
+        let (c, _, e) = err_ctl(&["--addr", &addr, "members", "0"]);
+        assert_eq!(c, 3, "HTTP {status} must exit 3: {e}");
+        assert!(e.contains(expected_text), "{e}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    // 3. Step::Forget must NOT swallow HTTP 404 or 503 from a reachable source.
+    for status in ["404 Not Found", "503 Service Unavailable"] {
+        let (bad_src, bs_stop, bs_handle) = spawn_simple_http(move |_req| {
+            (status, r#"{"detail":"source listener error"}"#.to_string())
+        });
+        let bad_src_arg = bad_src.clone();
+        let fleet = MockFleet::start(803, 4);
+        {
+            let mut st = fleet.state.lock().unwrap();
+            st.add_partition(0, &[1, 2, 3], 1);
+            let p0 = st.partitions.get_mut(&0).unwrap();
+            p0.epoch = 2;
+            for &(m, _) in &p0.members {
+                p0.durable_epoch.insert(m, 2);
+            }
+            p0.retired.insert(
+                0,
+                MockRetired {
+                    stint: 0,
+                    epoch: 2,
+                    forgotten: false,
+                },
+            );
+            st.admin_addrs.insert(0, bad_src);
+        }
+        let (c, _, e) = err_ctl(&[
+            "--addr",
+            fleet.addr(1),
+            "move",
+            "0",
+            "0",
+            "3",
+            "--from-admin",
+            &bad_src_arg,
+        ]);
+        assert_eq!(
+            c, 3,
+            "Step::Forget HTTP {status} from reachable source must exit 3 (not swallowed): {e}"
+        );
+        bs_stop.store(true, Ordering::Relaxed);
+        let _ = bs_handle.join();
+    }
+}
+
+#[test]
+fn move_and_rebalance_report_forget_pending_for_missing_or_unreachable_source() {
+    // 1. `move` with no source admin address exits 0 and reports forget pending.
+    let fleet = MockFleet::start(804, 4);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        st.add_partition(0, &[0, 1, 2], 1);
+        st.admin_addrs.remove(&0);
+    }
+    let addr1 = fleet.addr(1).to_string();
+    let addr3 = fleet.addr(3).to_string();
+
+    let (move_text, _) = ok_ctl(&["--addr", &addr1, "move", "0", "0", "3", "--at", &addr3]);
+    assert!(
+        move_text.contains("complete, forget pending"),
+        "{move_text}"
+    );
+    assert!(
+        move_text.contains("zr-ctl forget --all-safe"),
+        "{move_text}"
+    );
+
+    // Re-run when already committed and source admin address is still unknown.
+    let (rerun_text, _) = ok_ctl(&["--addr", &addr1, "move", "0", "0", "3", "--at", &addr3]);
+    assert!(
+        rerun_text.contains("already complete, forget pending"),
+        "{rerun_text}"
+    );
+
+    let (rerun_json, _) = ok_ctl(&[
+        "--addr", &addr1, "--json", "move", "0", "0", "3", "--at", &addr3,
+    ]);
+    assert!(
+        rerun_json.contains("\"forget_pending\":true"),
+        "{rerun_json}"
+    );
+
+    // 2. `rebalance --apply --without 0` when retired source 0's admin address is unknown.
+    let reb_unknown = MockFleet::start(805, 5);
+    {
+        let mut st = reb_unknown.state.lock().unwrap();
+        for p in 0..8u32 {
+            st.add_partition(p, &[0, 1, 2], 1);
+        }
+        st.admin_addrs.remove(&0);
+    }
+    let (reb_text, _) = ok_ctl(&[
+        "--addr",
+        reb_unknown.addr(1),
+        "rebalance",
+        "--apply",
+        "--without",
+        "0",
+    ]);
+    assert!(
+        reb_text.contains("rebalance --apply: complete"),
+        "{reb_text}"
+    );
+    assert!(reb_text.contains("forget pending"), "{reb_text}");
+    assert!(reb_text.contains("node 0"), "{reb_text}");
+    assert!(reb_text.contains("zr-ctl forget --all-safe"), "{reb_text}");
+
+    // 3. `rebalance --apply --now --without 0` JSON when retired source 0 is unreachable.
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead.local_addr().unwrap().to_string();
+    drop(dead);
+    let reb_unreach = MockFleet::start(806, 5);
+    {
+        let mut st = reb_unreach.state.lock().unwrap();
+        for p in 0..8u32 {
+            st.add_partition(p, &[0, 1, 2], 1);
+        }
+        st.admin_addrs.insert(0, dead_addr);
+    }
+    let (reb_json, _) = ok_ctl(&[
+        "--addr",
+        reb_unreach.addr(1),
+        "--json",
+        "rebalance",
+        "--apply",
+        "--now",
+        "--without",
+        "0",
+    ]);
+    assert!(reb_json.contains("\"forget_pending\":[{"), "{reb_json}");
+    assert!(reb_json.contains("\"node\":0"), "{reb_json}");
+    assert!(reb_json.contains("\"partition\":"), "{reb_json}");
 }

@@ -1845,14 +1845,9 @@ fn an_affine_pipeline_that_only_sends_is_told_to_receive_first_once_its_queue_is
     });
     let refused = refused.expect("sending was refused once four replies waited");
     assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
-    // The pipeline keeps at most four. A read may decode more into its
-    // connection's queue, which keeps to its own limit of four here, where
-    // no connection is lost: the ordinary connection and each attached one.
-    let most_allowed = 4 * (2 + affine.attached_count());
-    assert!(
-        most <= most_allowed,
-        "{most} replies waited, the most allowed is {most_allowed}"
-    );
+    // The shared queue across the ordinary connection, any attached
+    // connections, and the pipeline buffer never exceeds `max_queued` (4).
+    assert!(most <= 4, "{most} replies waited, the most allowed is 4");
     assert!(
         sent < 100,
         "all {sent} commands were sent without a receive"
@@ -1894,12 +1889,10 @@ fn pushes_read_while_an_affine_pipeline_waits_for_an_answer_stay_within_its_queu
     });
     let refused = refused.expect_err("the second send waited for room for ever");
     assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
-    // Four kept by the pipeline, and up to four in each connection's own
-    // queue, where no connection is lost.
-    let most_allowed = 4 * (2 + affine.attached_count());
+    // Strict shared queue cap across all connections and the pipeline buffer.
     assert!(
-        waiting <= most_allowed,
-        "{waiting} pushes waited, the most allowed is {most_allowed}"
+        waiting <= 4,
+        "{waiting} pushes waited, the most allowed is 4"
     );
     drop(affine);
     drop(proxy);
@@ -2059,10 +2052,17 @@ fn command_batch_checks_room_up_front_and_stashes_completed_chunks_on_mid_batch_
         ])
         .expect_err("full queue on partition 1 must fail command_batch with WouldBlock");
     assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-    match affine.query("balance", key0.clone(), "").unwrap() {
-        Reply::Answer { body, .. } => assert_eq!(
-            number(&body),
-            0,
+    assert_eq!(
+        affine
+            .query("balance", key0.clone(), "")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock,
+        "shared queue budget must also block synchronous calls on sibling partitions"
+    );
+    match handle.query(key0.as_str(), Query::Balance).wait() {
+        Outcome::Answer { answer, .. } => assert_eq!(
+            answer.0, 0,
             "partition 0 chunk must not execute when partition 1 lacks queue room"
         ),
         other => panic!("expected Answer, got {other:?}"),
@@ -2156,4 +2156,337 @@ fn command_batch_checks_room_up_front_and_stashes_completed_chunks_on_mid_batch_
     drop(proxy);
     server.shutdown();
     runtime.shutdown();
+}
+
+#[test]
+fn affine_shared_max_queued_caps_total_across_multiple_partitions() {
+    let logs = [MemLog::new(), MemLog::new()];
+    let live = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    let key0 = key_for(&live.handle(), 0);
+    let key1 = key_for(&live.handle(), 1);
+    let mut affine = AffineClient::connect(live.addr()).unwrap();
+    affine.set_keepalive(None).unwrap();
+    assert_eq!(affine.warm().unwrap(), 2);
+    affine.set_max_queued(4);
+
+    let (affine, refused, most, sent) = within(move || {
+        let mut affine = affine;
+        let mut pipe = affine.pipeline(8);
+        let mut refused = None;
+        let mut most = 0usize;
+        let mut sent = 0usize;
+        for i in 0..120 {
+            let key = if i % 2 == 0 {
+                key0.clone()
+            } else {
+                key1.clone()
+            };
+            match pipe.send(Message::query(0, "balance", key, "")) {
+                Ok(_) => sent += 1,
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+            most = most.max(pipe.waiting());
+        }
+        most = most.max(pipe.waiting());
+        let mut received = 0usize;
+        while pipe.in_flight() + pipe.waiting() > 0 {
+            let out = pipe.recv().unwrap();
+            assert!(matches!(out.reply, Reply::Answer { .. }), "{out:?}");
+            received += 1;
+            most = most.max(pipe.waiting());
+        }
+        assert_eq!(received, sent);
+        drop(pipe);
+        (affine, refused, most, sent)
+    });
+    let refused = refused.expect("sending must fail with WouldBlock once global queue hits 4");
+    assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
+    assert!(sent < 120, "all {sent} queries sent without receiving");
+    assert!(
+        most <= 4,
+        "global waiting count {most} exceeded shared max_queued of 4"
+    );
+    drop(affine);
+    live.stop();
+}
+
+#[test]
+fn affine_shared_max_queued_bytes_caps_total_across_multiple_partitions() {
+    let logs = [MemLog::new(), MemLog::new()];
+    let live = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    let key0 = key_for(&live.handle(), 0);
+    let key1 = key_for(&live.handle(), 1);
+    let mut affine = AffineClient::connect(live.addr()).unwrap();
+    affine.set_keepalive(None).unwrap();
+    assert_eq!(affine.warm().unwrap(), 2);
+
+    // Each `balance` answer for an untouched account carries `b"0"` (1 byte)
+    // plus 64 bytes of item overhead = 65 bytes. Setting the shared byte cap to
+    // 195 (3 * 65) with a high item cap must halt decoding at 3 items total
+    // across both attached partitions even with 8 replies pipelined.
+    affine.set_max_queued(100);
+    affine.set_max_queued_bytes(195);
+
+    let (mut affine, refused, most, sent) = within(move || {
+        let mut affine = affine;
+        let mut pipe = affine.pipeline(8);
+        let mut refused = None;
+        let mut most = 0usize;
+        let mut sent = 0usize;
+        for i in 0..120 {
+            let key = if i % 2 == 0 {
+                key0.clone()
+            } else {
+                key1.clone()
+            };
+            match pipe.send(Message::query(0, "balance", key, "")) {
+                Ok(_) => sent += 1,
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+            most = most.max(pipe.waiting());
+        }
+        most = most.max(pipe.waiting());
+        let mut received = 0usize;
+        while pipe.in_flight() + pipe.waiting() > 0 {
+            let out = pipe.recv().unwrap();
+            assert!(matches!(out.reply, Reply::Answer { .. }), "{out:?}");
+            received += 1;
+            most = most.max(pipe.waiting());
+        }
+        assert_eq!(received, sent);
+        drop(pipe);
+        (affine, refused, most, sent)
+    });
+    let refused = refused.expect("sending must fail with WouldBlock once global byte cap hits 195");
+    assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
+    assert!(sent < 120, "all {sent} queries sent without receiving");
+    assert!(
+        most <= 3,
+        "global waiting count {most} exceeded shared byte cap (3 x 65 = 195 bytes)"
+    );
+
+    // An oversized single reply (65 bytes > 10-byte cap) must still decode when
+    // the global queue is empty so the client never deadlocks.
+    affine.set_max_queued_bytes(10);
+    let key0 = key_for(&live.handle(), 0);
+    let reply = affine.query("balance", key0, "").unwrap();
+    assert!(matches!(reply, Reply::Answer { .. }), "{reply:?}");
+
+    drop(affine);
+    live.stop();
+}
+
+#[test]
+fn affine_alternating_round_trips_have_no_1ms_slice_penalty() {
+    let logs = [MemLog::new(), MemLog::new()];
+    let live = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    let key0 = key_for(&live.handle(), 0);
+    let key1 = key_for(&live.handle(), 1);
+    let sub0 = distinct_key_for(&live.handle(), 0, 1000);
+    let sub1 = distinct_key_for(&live.handle(), 1, 1000);
+
+    let mut affine = AffineClient::connect(live.addr()).unwrap();
+    affine.set_keepalive(None).unwrap();
+    assert_eq!(affine.warm().unwrap(), 2);
+
+    // Keep subscriptions active on both attached connections so every `recv()`
+    // multiplexes across both sockets via `wait_readable_fds`.
+    let (s0, r0) = affine.subscribe(sub0).unwrap();
+    assert!(matches!(r0, Reply::Subscribed { .. }), "{r0:?}");
+    let (s1, r1) = affine.subscribe(sub1).unwrap();
+    assert!(matches!(r1, Reply::Subscribed { .. }), "{r1:?}");
+
+    // Warm up caches and connection buffers.
+    for _ in 0..10 {
+        let _ = affine
+            .send(Message::query(0, "balance", key0.clone(), ""))
+            .unwrap();
+        let _ = affine.recv().unwrap();
+        let _ = affine
+            .send(Message::query(0, "balance", key1.clone(), ""))
+            .unwrap();
+        let _ = affine.recv().unwrap();
+    }
+
+    let waits_before = affine.recv_poll_waits();
+    let timeouts_before = affine.recv_poll_timeouts();
+    let mut samples = Vec::with_capacity(120);
+    for i in 0..120 {
+        let key = if i % 2 == 0 {
+            key0.clone()
+        } else {
+            key1.clone()
+        };
+        let t0 = Instant::now();
+        let req = affine.send(Message::query(0, "balance", key, "")).unwrap();
+        let got = affine.recv().unwrap();
+        samples.push(t0.elapsed());
+        assert_eq!(got.request, req);
+        assert!(matches!(got.reply, Reply::Answer { .. }), "{got:?}");
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    let total: Duration = samples.iter().copied().sum();
+    let mean = total / u32::try_from(samples.len()).unwrap();
+    let poll_waits = affine.recv_poll_waits() - waits_before;
+    let poll_timeouts = affine.recv_poll_timeouts() - timeouts_before;
+    assert_eq!(
+        poll_timeouts, 0,
+        "expected zero timed-out poll slices across 120 alternating round-trips, \
+         got poll_timeouts={poll_timeouts}, poll_waits={poll_waits}, median={median:?}, mean={mean:?}"
+    );
+    assert!(
+        poll_waits <= samples.len(),
+        "expected at most 1 poll wait per alternating reply, \
+         got poll_waits={poll_waits} for {} replies (median={median:?}, mean={mean:?})",
+        samples.len()
+    );
+
+    let _ = (s0, s1);
+    drop(affine);
+    live.stop();
+}
+
+#[test]
+#[ignore = "timed benchmark; run on a quiet host"]
+fn timed_affine_alternating_round_trips_match_single_connection_latency() {
+    let logs = [MemLog::new(), MemLog::new()];
+    let live = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    let key0 = key_for(&live.handle(), 0);
+    let key1 = key_for(&live.handle(), 1);
+    let sub0 = distinct_key_for(&live.handle(), 0, 1000);
+    let sub1 = distinct_key_for(&live.handle(), 1, 1000);
+
+    let mut affine = AffineClient::connect(live.addr()).unwrap();
+    affine.set_keepalive(None).unwrap();
+    assert_eq!(affine.warm().unwrap(), 2);
+
+    let (s0, r0) = affine.subscribe(sub0).unwrap();
+    assert!(matches!(r0, Reply::Subscribed { .. }), "{r0:?}");
+    let (s1, r1) = affine.subscribe(sub1).unwrap();
+    assert!(matches!(r1, Reply::Subscribed { .. }), "{r1:?}");
+
+    for _ in 0..10 {
+        let _ = affine
+            .send(Message::query(0, "balance", key0.clone(), ""))
+            .unwrap();
+        let _ = affine.recv().unwrap();
+        let _ = affine
+            .send(Message::query(0, "balance", key1.clone(), ""))
+            .unwrap();
+        let _ = affine.recv().unwrap();
+    }
+
+    let mut single_samples = Vec::with_capacity(120);
+    for _ in 0..120 {
+        let t0 = Instant::now();
+        let req = affine
+            .send(Message::query(0, "balance", key0.clone(), ""))
+            .unwrap();
+        let got = affine.recv().unwrap();
+        single_samples.push(t0.elapsed());
+        assert_eq!(got.request, req);
+        assert!(matches!(got.reply, Reply::Answer { .. }), "{got:?}");
+    }
+    single_samples.sort();
+    let single_median = single_samples[single_samples.len() / 2];
+
+    let mut alt_samples = Vec::with_capacity(120);
+    for i in 0..120 {
+        let key = if i % 2 == 0 {
+            key0.clone()
+        } else {
+            key1.clone()
+        };
+        let t0 = Instant::now();
+        let req = affine.send(Message::query(0, "balance", key, "")).unwrap();
+        let got = affine.recv().unwrap();
+        alt_samples.push(t0.elapsed());
+        assert_eq!(got.request, req);
+        assert!(matches!(got.reply, Reply::Answer { .. }), "{got:?}");
+    }
+    alt_samples.sort();
+    let alt_median = alt_samples[alt_samples.len() / 2];
+    assert!(
+        alt_median < Duration::from_micros(500),
+        "expected alternating median RTT < 500 us, got alt_median={alt_median:?}, single_median={single_median:?}"
+    );
+    assert!(
+        alt_median <= single_median + Duration::from_micros(50),
+        "expected alternating median within 50 us of single-partition median, \
+         got alt_median={alt_median:?}, single_median={single_median:?}"
+    );
+
+    let _ = (s0, s1);
+    drop(affine);
+    live.stop();
+}
+
+#[test]
+fn affine_idle_recv_times_out_and_wakes_immediately_on_second_partition_push() {
+    let logs = [MemLog::new(), MemLog::new()];
+    let live = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    let key0 = key_for(&live.handle(), 0);
+    let key1 = key_for(&live.handle(), 1);
+    let mut affine = AffineClient::connect(live.addr()).unwrap();
+    affine.set_keepalive(None).unwrap();
+    assert_eq!(affine.warm().unwrap(), 2);
+
+    let (_s0, r0) = affine.subscribe(key0).unwrap();
+    assert!(matches!(r0, Reply::Subscribed { .. }), "{r0:?}");
+    let (s1, r1) = affine.subscribe(key1.clone()).unwrap();
+    assert!(matches!(r1, Reply::Subscribed { .. }), "{r1:?}");
+
+    affine
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let idle_start = Instant::now();
+    let err = affine.recv().unwrap_err();
+    let idle_elapsed = idle_start.elapsed();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    assert!(
+        idle_elapsed >= Duration::from_millis(120),
+        "idle recv returned too early: {idle_elapsed:?}"
+    );
+
+    let handle = live.handle();
+    let push_key = key1;
+    let pusher = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        handle.command(push_key, Command::Deposit(1)).wait()
+    });
+    let wake_start = Instant::now();
+    let pushed = affine.recv().unwrap();
+    let wake_elapsed = wake_start.elapsed();
+    let _ = pusher.join().unwrap();
+    assert_eq!(pushed.request, s1);
+    assert!(matches!(pushed.reply, Reply::Push { .. }), "{pushed:?}");
+    assert!(
+        wake_elapsed < Duration::from_millis(120),
+        "push on second partition did not wake promptly: {wake_elapsed:?}"
+    );
+
+    drop(affine);
+    live.stop();
 }

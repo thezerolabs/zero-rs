@@ -4,12 +4,14 @@
 //! read in it that misses makes the run a miss, whatever it returns.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zr_core::record::RecordView;
 use zr_core::{
-    App, CodecCtx, DecideCtx, DecodeOutcome, Hooks, KeyRange, Log, Lsn, NotLoaded, Position,
-    StateStore, StateVersion, StoreError, TableId, Timestamp,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Hooks, KeyRange, Log, Lsn,
+    NotLoaded, PartitionId, Position, QueryCtx, StateStore, StateVersion, StoreError, TableId,
+    Timer, Timestamp,
 };
 use zr_state::MemStore;
 use zr_testkit::MemLog;
@@ -292,4 +294,276 @@ fn a_miss_in_the_hook_is_a_miss_of_the_run() {
     rig.settle();
     assert_eq!(rig.position(t), Lsn(1));
     assert_eq!(rig.e.stats().rejected, 0);
+}
+
+/// Counts how many times `before_decide` ran.
+struct CountBefore(Arc<AtomicUsize>);
+
+impl<A: App> Hooks<A> for CountBefore {
+    fn before_decide(
+        &mut self,
+        _command: &A::Command,
+        _ctx: &DecideCtx<'_>,
+    ) -> Result<Option<A::Command>, A::Rejection> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    }
+}
+
+/// Minimal tableless app whose due timer synthesizes an internal command.
+struct TimerApp;
+
+#[derive(Clone, Debug)]
+enum TimerCmd {
+    Arm { id: u64, after: u64 },
+    FromTimer(u64),
+    External,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TimerFact {
+    Armed { id: u64, due: u64, key: Vec<u8> },
+    Fired(u64),
+    External,
+}
+
+impl App for TimerApp {
+    type Command = TimerCmd;
+    type Query = ();
+    type Fact = TimerFact;
+    type Reply = ();
+    type Answer = u64;
+    type Rejection = String;
+    type State = u64;
+
+    fn init(&self, _partition: PartitionId) -> u64 {
+        0
+    }
+
+    fn decide(
+        &self,
+        _state: &u64,
+        command: &TimerCmd,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<TimerFact>,
+    ) -> Result<(), String> {
+        match command {
+            TimerCmd::Arm { id, after } => facts.push(TimerFact::Armed {
+                id: *id,
+                due: ctx.now.0.saturating_add(*after),
+                key: ctx.key.to_vec(),
+            }),
+            TimerCmd::FromTimer(id) => facts.push(TimerFact::Fired(*id)),
+            TimerCmd::External => facts.push(TimerFact::External),
+        }
+        Ok(())
+    }
+
+    fn apply(&self, state: &mut u64, fact: &TimerFact, ctx: &mut ApplyCtx<'_>) {
+        match fact {
+            TimerFact::Armed { id, due, key } => {
+                ctx.timers
+                    .set(Timer::new(*id, Timestamp(*due), key.clone(), Vec::new()));
+            }
+            TimerFact::Fired(_) | TimerFact::External => *state += 1,
+        }
+    }
+
+    fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
+        *state
+    }
+
+    fn on_timer(&self, _state: &u64, timer: &Timer) -> Option<TimerCmd> {
+        Some(TimerCmd::FromTimer(timer.id))
+    }
+
+    fn encode_fact(&self, fact: &TimerFact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        match fact {
+            TimerFact::Armed { id, due, key } => {
+                out.push(1);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&due.to_le_bytes());
+                out.extend_from_slice(key);
+            }
+            TimerFact::Fired(id) => {
+                out.push(2);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            TimerFact::External => out.push(3),
+        }
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<TimerFact>, CodecError> {
+        let Some((&tag, rest)) = bytes.split_first() else {
+            return Err(CodecError::new("empty fact"));
+        };
+        match tag {
+            1 if rest.len() >= 16 => {
+                let id = u64::from_le_bytes(rest[..8].try_into().unwrap());
+                let due = u64::from_le_bytes(rest[8..16].try_into().unwrap());
+                Ok(DecodeOutcome::Value(TimerFact::Armed {
+                    id,
+                    due,
+                    key: rest[16..].to_vec(),
+                }))
+            }
+            2 if rest.len() == 8 => {
+                let id = u64::from_le_bytes(rest[..8].try_into().unwrap());
+                Ok(DecodeOutcome::Value(TimerFact::Fired(id)))
+            }
+            3 if rest.is_empty() => Ok(DecodeOutcome::Value(TimerFact::External)),
+            _ => Err(CodecError::new("invalid fact")),
+        }
+    }
+
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
+
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
+    }
+}
+
+#[test]
+fn timer_command_skips_before_decide_without_tables() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Arc::new(TimerApp);
+    let log = MemLog::new();
+    let mut e = Engine::open(
+        Arc::clone(&app),
+        CountBefore(Arc::clone(&calls)),
+        Box::new(log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .expect("engine opens");
+
+    e.set_time(Timestamp(10));
+    e.command(
+        1,
+        &Caller::key(b"k"),
+        None,
+        TimerCmd::Arm { id: 9, after: 5 },
+    );
+    for _ in 0..100 {
+        e.tick();
+        while e.next_outcome().is_some() {}
+        if e.is_idle() {
+            break;
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Reset after arming so the assertions isolate the timer command vs the next caller command.
+    calls.store(0, Ordering::Relaxed);
+    e.set_time(Timestamp(100));
+    for _ in 0..100 {
+        e.tick();
+        while e.next_outcome().is_some() {}
+        if e.is_idle() && e.stats().timers_fired >= 1 {
+            break;
+        }
+    }
+    assert_eq!(e.stats().timers_fired, 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // Confirm the timer-synthesized command actually produced its fact in the log.
+    let mut saw_timer_fact = false;
+    let mut reader = log.reader().expect("log reader");
+    reader
+        .read(Lsn(1), usize::MAX, &mut |lsn, payload| {
+            let view = RecordView::parse(payload).expect("record");
+            let cctx = CodecCtx::new(0, view.key, Position { partition: 0, lsn });
+            for (idx, bytes) in view.facts().enumerate() {
+                if let DecodeOutcome::Value(TimerFact::Fired(9)) = app
+                    .decode_fact(
+                        bytes,
+                        &cctx.with_fact_position(idx as u32, view.fact_count()),
+                    )
+                    .expect("fact")
+                {
+                    saw_timer_fact = true;
+                }
+            }
+            Ok(())
+        })
+        .expect("read log");
+    assert!(saw_timer_fact, "expected timer command fact in log");
+
+    e.command(2, &Caller::key(b"k"), None, TimerCmd::External);
+    for _ in 0..100 {
+        e.tick();
+        while e.next_outcome().is_some() {}
+        if e.is_idle() {
+            break;
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn timer_command_skips_before_decide_with_tables() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut rig = Rig::new(CountBefore(Arc::clone(&calls)));
+    rig.at(10);
+    rig.send(
+        b"k",
+        Command::Remind {
+            id: 7,
+            after: 5,
+            item: b"x".to_vec(),
+        },
+    );
+    rig.settle();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Reset after arming so the assertions isolate the timer command vs the next caller command.
+    calls.store(0, Ordering::Relaxed);
+    rig.at(100);
+    rig.settle();
+    assert_eq!(rig.e.stats().timers_fired, 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // Confirm the timer-synthesized `Bump` command wrote its incremented item fact.
+    let app = Shelf::new();
+    let mut saw_bumped_item = false;
+    let mut reader = rig.log.reader().expect("log reader");
+    reader
+        .read(Lsn(1), usize::MAX, &mut |lsn, payload| {
+            let view = RecordView::parse(payload).expect("record");
+            let cctx = CodecCtx::new(0, view.key, Position { partition: 0, lsn });
+            for (idx, bytes) in view.facts().enumerate() {
+                if let DecodeOutcome::Value(Fact::Item(k, v)) = app
+                    .decode_fact(
+                        bytes,
+                        &cctx.with_fact_position(idx as u32, view.fact_count()),
+                    )
+                    .expect("fact")
+                    && k == b"x"
+                    && v == 1u64.to_le_bytes()
+                {
+                    saw_bumped_item = true;
+                }
+            }
+            Ok(())
+        })
+        .expect("read log");
+    assert!(saw_bumped_item, "expected timer command fact in log");
+
+    rig.send(
+        b"k",
+        Command::Put {
+            item: b"y".to_vec(),
+            value: b"1".to_vec(),
+        },
+    );
+    rig.settle();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

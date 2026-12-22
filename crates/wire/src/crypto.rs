@@ -10,17 +10,22 @@
 //! Production callers pass [`zr_base::OsEntropy`]; deterministic simulations
 //! pass [`zr_base::SimRng`]:
 //!
-//! * [`MlDsa65KeyPair::generate`], [`Ed25519KeyPair::generate`], and
-//!   [`Es256KeyPair::generate`] derive keys purely from the supplied [`Entropy`]
-//!   source, so repeated runs with the same `SimRng` seed produce bit-for-bit
-//!   identical key pairs without invoking operating-system randomness.
-//! * [`Ed25519KeyPair::sign`] (RFC 8032) and [`Rs256KeyPair::sign`] (RFC 8017
-//!   PKCS#1 v1.5) are inherently deterministic and yield bit-for-bit identical
-//!   signatures for a given key pair and message.
-//! * [`MlDsa65KeyPair::sign`] (FIPS 204 hedged signing) and
-//!   [`Es256KeyPair::sign`] (randomized ECDSA nonce) use AWS-LC's internal
-//!   hedging/nonce generation during signing; every produced signature verifies
-//!   against the deterministically generated public key.
+//! * **Deterministic from [`Entropy`]** (no operating-system randomness):
+//!   [`MlDsa65KeyPair::generate`], [`Ed25519KeyPair::generate`], and
+//!   [`Es256KeyPair::generate`] derive keys purely from the supplied
+//!   [`Entropy`] source, so repeated runs with the same `SimRng` seed produce
+//!   bit-for-bit identical key pairs.
+//! * **Inherently deterministic (no [`Entropy`] parameter):**
+//!   [`Ed25519KeyPair::sign`] / [`sign_ed25519`] (RFC 8032) and
+//!   [`Rs256KeyPair::sign`] / [`sign_rs256`] (RFC 8017 PKCS#1 v1.5) yield
+//!   bit-for-bit identical signatures for a given key pair and message.
+//! * **Uses AWS-LC internal RNG / hedged randomness (no [`Entropy`]
+//!   parameter):** [`MlDsa65KeyPair::sign`] (FIPS 204 hedged signing),
+//!   [`Es256KeyPair::sign`] / [`sign_es256`] / [`Es256KeyPair::sign_asn1`]
+//!   (randomized ECDSA nonce via `aws_lc_rs::rand::SystemRandom`), and
+//!   [`Rs256KeyPair::generate`] / [`Rs256KeyPair::generate_2048`] (RSA key
+//!   generation inside AWS-LC) do not accept [`Entropy`]; signatures still
+//!   verify against the generated public key.
 
 use std::fmt;
 
@@ -230,6 +235,9 @@ impl MlDsa65KeyPair {
 
     /// Signs `message` in pure FIPS 204 `ML-DSA-65` mode (empty context) and
     /// returns the 3,309-byte signature.
+    ///
+    /// Uses AWS-LC's internal FIPS 204 hedged signing randomness and therefore
+    /// takes no [`Entropy`] parameter.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mut sig = vec![0u8; ML_DSA_65_SIGNATURE_LEN];
         let len = self
@@ -456,12 +464,9 @@ impl Es256KeyPair {
 
     /// Signs `message` with `ES256` (fixed 64-byte `r || s`).
     ///
-    /// `entropy` is checked before signing to keep entropy threading uniform
-    /// across call sites; `aws-lc-rs` draws the per-signature ECDSA nonce
-    /// internally inside AWS-LC.
-    pub fn sign(&self, entropy: &dyn Entropy, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut probe = [0u8; 32];
-        entropy.fill_bytes(&mut probe)?;
+    /// Draws the per-signature ECDSA nonce from AWS-LC's internal RNG
+    /// (`SystemRandom`) and therefore takes no [`Entropy`] parameter.
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let sig = self
             .fixed
             .sign(&SystemRandom::new(), message)
@@ -471,9 +476,10 @@ impl Es256KeyPair {
 
     /// Signs `message` with ECDSA P-256 SHA-256 using ASN.1 DER signature
     /// encoding.
-    pub fn sign_asn1(&self, entropy: &dyn Entropy, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut probe = [0u8; 32];
-        entropy.fill_bytes(&mut probe)?;
+    ///
+    /// Draws the per-signature ECDSA nonce from AWS-LC's internal RNG
+    /// (`SystemRandom`) and therefore takes no [`Entropy`] parameter.
+    pub fn sign_asn1(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let sig = self
             .asn1
             .sign(&SystemRandom::new(), message)
@@ -503,12 +509,11 @@ impl fmt::Debug for Es256KeyPair {
 }
 
 /// Signs `message` with `ES256` (fixed 64-byte `r || s`).
-pub fn sign_es256(
-    key: &Es256KeyPair,
-    entropy: &dyn Entropy,
-    message: &[u8],
-) -> Result<Vec<u8>, CryptoError> {
-    key.sign(entropy, message)
+///
+/// Draws the per-signature ECDSA nonce from AWS-LC's internal RNG
+/// (`SystemRandom`) and therefore takes no [`Entropy`] parameter.
+pub fn sign_es256(key: &Es256KeyPair, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    key.sign(message)
 }
 
 /// Verifies a fixed 64-byte `ES256` (`r || s`) signature over `message`.
@@ -546,7 +551,8 @@ pub struct Rs256KeyPair {
 }
 
 impl Rs256KeyPair {
-    /// Generates a new RSA key pair of `size` bits via AWS-LC.
+    /// Generates a new RSA key pair of `size` bits via AWS-LC's internal RNG
+    /// (takes no [`Entropy`] parameter).
     pub fn generate(size: RsaKeySize) -> Result<Self, CryptoError> {
         let inner = AwsRsaKeyPair::generate(size.as_aws()).map_err(|_| CryptoError::InvalidKey)?;
         Ok(Self { inner })
@@ -766,7 +772,7 @@ mod tests {
         assert_eq!(kp_a.to_pkcs8().unwrap(), kp_b.to_pkcs8().unwrap());
         assert_ne!(kp_a.public_key_bytes(), kp_c.public_key_bytes());
 
-        let sig_fixed = sign_es256(&kp_a, &rng_a, MSG).unwrap();
+        let sig_fixed = sign_es256(&kp_a, MSG).unwrap();
         assert_eq!(sig_fixed.len(), ES256_SIGNATURE_LEN);
         assert!(
             verify_signature(
@@ -788,7 +794,7 @@ mod tests {
             Err(CryptoError::VerificationFailed)
         );
 
-        let sig_asn1 = kp_a.sign_asn1(&rng_a, MSG).unwrap();
+        let sig_asn1 = kp_a.sign_asn1(MSG).unwrap();
         assert!(verify_signature(SignatureAlg::Es256Asn1, &spki, MSG, &sig_asn1).is_ok());
         assert_eq!(
             verify_es256_asn1(kp_a.public_key_bytes(), OTHER, &sig_asn1),

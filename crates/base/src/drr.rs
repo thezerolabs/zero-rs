@@ -6,7 +6,11 @@
 //! round-robin ring, and item slot slab — is pre-allocated up front so
 //! steady-state [`push`](DrrScheduler::push), [`pop`](DrrScheduler::pop), and
 //! [`set_quantum`](DrrScheduler::set_quantum) perform O(1) amortized work with
-//! zero heap allocations on the hot path.
+//! zero heap allocations on the hot path. When every active head exceeds its
+//! namespace deficit after a full pass of the active ring, [`pop`](DrrScheduler::pop)
+//! fast-forwards deficits across all active namespaces so every call finishes
+//! in O(`active_len`) worst-case work (`<= 2 * active_len + 1` loop iterations)
+//! with no stall regardless of `cost / quantum`.
 
 use std::fmt;
 
@@ -505,11 +509,28 @@ impl<T> DrrScheduler<T> {
         Ok(())
     }
 
-    /// Dequeues the next command according to Deficit Round-Robin fairness in
-    /// O(1) amortized time with zero heap allocations.
+    /// Dequeues the next command according to Deficit Round-Robin fairness with
+    /// zero heap allocations.
+    ///
+    /// Steady-state work is O(1) amortized. When every active namespace's head
+    /// exceeds its deficit across a full ring pass, deficits are fast-forwarded
+    /// together, bounding every call to O(`active_len`) worst-case work
+    /// (`<= 2 * active_len + 1` loop iterations) regardless of `cost / quantum`.
     pub fn pop(&mut self) -> Option<TaggedCommand<T>> {
+        self.pop_counting().0
+    }
+
+    /// Runs [`Self::pop`] and returns `(command, loop_iterations)`.
+    #[inline]
+    fn pop_counting(&mut self) -> (Option<TaggedCommand<T>>, usize) {
+        let mut unaffordable_streak = 0usize;
+        let mut iterations = 0usize;
         loop {
-            let ns_idx = self.front_active()? as usize;
+            iterations += 1;
+            let Some(ns_idx) = self.front_active() else {
+                return (None, iterations);
+            };
+            let ns_idx = ns_idx as usize;
             let head_slot = self.ns_slots[ns_idx].head;
             if head_slot == NONE {
                 self.ns_slots[ns_idx].active = false;
@@ -517,6 +538,7 @@ impl<T> DrrScheduler<T> {
                 self.pop_active();
                 self.current_credited = false;
                 self.maybe_reclaim_ns(ns_idx);
+                unaffordable_streak = 0;
                 continue;
             }
 
@@ -534,17 +556,6 @@ impl<T> DrrScheduler<T> {
                     .cost
                     .max(1),
             );
-
-            // When only one namespace is active, fast-forward deficit in O(1)
-            // so a very large cost never spins.
-            if self.active_len == 1 && item_cost > self.ns_slots[ns_idx].deficit {
-                let q = u64::from(self.ns_slots[ns_idx].quantum.max(1));
-                let needed = item_cost - self.ns_slots[ns_idx].deficit;
-                let extra_rounds = needed.div_ceil(q);
-                self.ns_slots[ns_idx].deficit = self.ns_slots[ns_idx]
-                    .deficit
-                    .saturating_add(extra_rounds.saturating_mul(q));
-            }
 
             if item_cost <= self.ns_slots[ns_idx].deficit {
                 self.ns_slots[ns_idx].deficit -= item_cost;
@@ -584,12 +595,57 @@ impl<T> DrrScheduler<T> {
                         self.current_credited = false;
                     }
                 }
-                return Some(cmd);
+                return (Some(cmd), iterations);
             }
             // Keep accumulated deficit and rotate to the back of the active ring.
             self.pop_active();
             self.push_active(ns_idx as u32);
             self.current_credited = false;
+            unaffordable_streak += 1;
+            if unaffordable_streak == self.active_len {
+                self.fast_forward_active_round();
+                unaffordable_streak = 0;
+            }
+        }
+    }
+
+    /// Credits `(min_rounds - 1) * quantum_i` to every active namespace so the
+    /// next normal ring traversal credits the final round in exact ring order.
+    fn fast_forward_active_round(&mut self) {
+        let cap = self.active_ring.len();
+        let mut min_rounds = u64::MAX;
+        for offset in 0..self.active_len {
+            let ring_pos = (self.active_head + offset) % cap;
+            let ns_idx = self.active_ring[ring_pos] as usize;
+            let ns = &self.ns_slots[ns_idx];
+            if ns.head == NONE {
+                return;
+            }
+            let item_cost = u64::from(
+                self.item_slots[ns.head as usize]
+                    .item
+                    .as_ref()
+                    .expect("queued slot holds an item")
+                    .cost
+                    .max(1),
+            );
+            if item_cost <= ns.deficit {
+                return;
+            }
+            let q = u64::from(ns.quantum.max(1));
+            let rounds = (item_cost - ns.deficit).div_ceil(q);
+            min_rounds = min_rounds.min(rounds);
+        }
+        if min_rounds == u64::MAX || min_rounds <= 1 {
+            return;
+        }
+        let extra = min_rounds - 1;
+        for offset in 0..self.active_len {
+            let ring_pos = (self.active_head + offset) % cap;
+            let ns_idx = self.active_ring[ring_pos] as usize;
+            let ns = &mut self.ns_slots[ns_idx];
+            let q = u64::from(ns.quantum.max(1));
+            ns.deficit = ns.deficit.saturating_add(extra.saturating_mul(q));
         }
     }
 
@@ -897,6 +953,186 @@ mod tests {
             assert_eq!(sched.tracked_namespaces(), 0);
             assert!(sched.is_empty());
         }
+    }
+
+    #[test]
+    fn fast_forwards_two_active_namespaces_with_max_cost_and_bounds_iterations() {
+        let cfg = DrrConfig {
+            default_quantum: 1,
+            max_namespaces: 4,
+            per_namespace_cap: 4,
+        };
+        let mut sched = DrrScheduler::new(cfg);
+        let ns_a = NamespaceId::new(1);
+        let ns_b = NamespaceId::new(2);
+        sched
+            .push(TaggedCommand::with_cost(ns_a, u32::MAX, "a0"))
+            .unwrap();
+        sched.push(TaggedCommand::with_cost(ns_a, 1, "a1")).unwrap();
+        sched
+            .push(TaggedCommand::with_cost(ns_b, u32::MAX, "b0"))
+            .unwrap();
+        sched.push(TaggedCommand::with_cost(ns_b, 1, "b1")).unwrap();
+
+        let active = sched.active_namespaces();
+        let (first, iters1) = sched.pop_counting();
+        assert_eq!(first.unwrap().item, "a0");
+        assert!(iters1 <= 2 * active + 1, "iters1={iters1}, active={active}");
+        assert_eq!(
+            sched.ns_slots[sched.find_ns_probe(ns_a).unwrap().1 as usize].deficit,
+            0
+        );
+        assert_eq!(
+            sched.ns_slots[sched.find_ns_probe(ns_b).unwrap().1 as usize].deficit,
+            u64::from(u32::MAX) - 1
+        );
+
+        let active = sched.active_namespaces();
+        let (second, iters2) = sched.pop_counting();
+        assert_eq!(second.unwrap().item, "b0");
+        assert!(iters2 <= 2 * active + 1, "iters2={iters2}, active={active}");
+        assert_eq!(
+            sched.ns_slots[sched.find_ns_probe(ns_b).unwrap().1 as usize].deficit,
+            0
+        );
+
+        let (third, iters3) = sched.pop_counting();
+        assert_eq!(third.unwrap().item, "a1");
+        assert!(iters3 <= 2 * 2 + 1);
+        let (fourth, iters4) = sched.pop_counting();
+        assert_eq!(fourth.unwrap().item, "b1");
+        assert!(iters4 <= 3);
+    }
+
+    #[test]
+    fn fast_forwards_max_namespaces_with_max_cost_in_exact_ring_order() {
+        let cfg = DrrConfig::default();
+        assert_eq!(cfg.max_namespaces, 256);
+        let mut sched = DrrScheduler::new(DrrConfig {
+            default_quantum: 1,
+            max_namespaces: cfg.max_namespaces,
+            per_namespace_cap: 1,
+        });
+        for i in 0..cfg.max_namespaces {
+            sched
+                .push(TaggedCommand::with_cost(
+                    NamespaceId::new(i as u128 + 1),
+                    u32::MAX,
+                    i,
+                ))
+                .unwrap();
+        }
+        for expected in 0..cfg.max_namespaces {
+            let active = sched.active_namespaces();
+            let (cmd, iters) = sched.pop_counting();
+            assert_eq!(cmd.unwrap().item, expected);
+            assert!(
+                iters <= 2 * active + 1,
+                "expected={expected}, iters={iters}, active={active}"
+            );
+        }
+        assert!(sched.is_empty());
+    }
+
+    #[test]
+    fn fast_forward_preserves_mixed_large_cost_order_and_residual_deficits() {
+        let cfg = DrrConfig {
+            default_quantum: 1,
+            max_namespaces: 4,
+            per_namespace_cap: 2,
+        };
+        let mut sched = DrrScheduler::new(cfg);
+        let ns_a = NamespaceId::new(1);
+        let ns_b = NamespaceId::new(2);
+        let ns_c = NamespaceId::new(3);
+        sched.set_quantum(ns_a, 1).unwrap();
+        sched.set_quantum(ns_b, 3).unwrap();
+        sched.set_quantum(ns_c, 2).unwrap();
+
+        // Expected round counts from zero deficit:
+        // ns_a: ceil((u32::MAX - 9) / 1)
+        // ns_b: ceil(u32::MAX / 3) = 1_431_655_765  (wins first: 1_431_655_765 * 3 == u32::MAX)
+        // ns_c: ceil((u32::MAX - 1) / 2) = 2_147_483_647
+        // Actually set explicit mixed costs so tie-breaking & residuals are easy to verify:
+        let cost_a = u32::MAX - 1;
+        let cost_b = u32::MAX;
+        let cost_c = u32::MAX - 10;
+        let cost_a_tail = 1u32;
+        let cost_b_tail = 1u32;
+        let cost_c_tail = 1u32;
+
+        // First winner is ns_b at round R = ceil(u32::MAX / 3) = 1_431_655_765:
+        //   after round R for ns_a: deficit = R * 1 = 1_431_655_765
+        //   after round R for ns_b: deficit = R * 3 - u32::MAX = 0 (since u32::MAX = 3 * 1_431_655_765)
+        //   after round R - 1 for ns_c: deficit = (R - 1) * 2 = 2_863_311_528 (not yet visited in round R)
+        let r_b = u64::from(cost_b).div_ceil(3);
+        assert_eq!(r_b * 3, u64::from(cost_b));
+        assert!(r_b * 2 < u64::from(cost_c));
+        assert!(r_b < u64::from(cost_a));
+
+        sched
+            .push(TaggedCommand::with_cost(ns_a, cost_a, "a0"))
+            .unwrap();
+        sched
+            .push(TaggedCommand::with_cost(ns_a, cost_a_tail, "a1"))
+            .unwrap();
+        sched
+            .push(TaggedCommand::with_cost(ns_b, cost_b, "b0"))
+            .unwrap();
+        sched
+            .push(TaggedCommand::with_cost(ns_b, cost_b_tail, "b1"))
+            .unwrap();
+        sched
+            .push(TaggedCommand::with_cost(ns_c, cost_c, "c0"))
+            .unwrap();
+        sched
+            .push(TaggedCommand::with_cost(ns_c, cost_c_tail, "c1"))
+            .unwrap();
+
+        let (first, iters1) = sched.pop_counting();
+        assert_eq!(first.unwrap().item, "b0");
+        assert!(iters1 <= 2 * 3 + 1, "iters1={iters1}");
+
+        let def = |s: &DrrScheduler<&str>, ns: NamespaceId| {
+            s.ns_slots[s.find_ns_probe(ns).unwrap().1 as usize].deficit
+        };
+        assert_eq!(def(&sched, ns_a), r_b);
+        assert_eq!(def(&sched, ns_b), 0);
+        assert_eq!(def(&sched, ns_c), (r_b - 1) * 2);
+
+        // Next in ring order is ns_c, which still needs ceil((cost_c - (r_b - 1)*2) / 2) rounds;
+        // ns_a needs ceil((cost_a - r_b) / 1) > that, and ns_b has head cost 1 so it pops on its
+        // normal visit in round r_b (deficit becomes 3, pays 1, residual 2)!
+        let (second, iters2) = sched.pop_counting();
+        assert_eq!(second.unwrap().item, "b1");
+        assert!(iters2 <= 2 * 3 + 1, "iters2={iters2}");
+        assert_eq!(def(&sched, ns_c), r_b * 2);
+        assert_eq!(def(&sched, ns_a), r_b + 1);
+
+        // Now only ns_c and ns_a remain in order `[c, a]` with `def_c = r_b * 2`
+        // and `def_a = r_b + 1` (`a` is already one round ahead of `c`). When `c`
+        // reaches round `r_c`, `a` has received `(r_b + 1) + (r_c - r_b - 1) = r_c`
+        // rounds. `c0` leaves residual `r_c * 2 - cost_c == 1`, so `c1` (cost 1)
+        // stays at the front and pops on the very next call without crediting `a`.
+        let r_c = u64::from(cost_c).div_ceil(2);
+        let (third, iters3) = sched.pop_counting();
+        assert_eq!(third.unwrap().item, "c0");
+        assert!(iters3 <= 2 * 2 + 1, "iters3={iters3}");
+        assert_eq!(def(&sched, ns_c), r_c * 2 - u64::from(cost_c));
+        assert_eq!(def(&sched, ns_a), r_c);
+
+        let (fourth, iters4) = sched.pop_counting();
+        assert_eq!(fourth.unwrap().item, "c1");
+        assert!(iters4 <= 2 * 2 + 1, "iters4={iters4}");
+        assert_eq!(def(&sched, ns_a), r_c);
+
+        let (fifth, iters5) = sched.pop_counting();
+        assert_eq!(fifth.unwrap().item, "a0");
+        assert!(iters5 <= 3, "iters5={iters5}");
+        let (sixth, iters6) = sched.pop_counting();
+        assert_eq!(sixth.unwrap().item, "a1");
+        assert!(iters6 <= 3, "iters6={iters6}");
+        assert!(sched.is_empty());
     }
 
     #[cfg(not(loom))]

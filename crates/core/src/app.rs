@@ -1484,9 +1484,11 @@ pub trait Hooks<A: App>: Send + 'static {
     /// record's facts until the record is durable only if this is `true`.
     const AFTER_COMMIT: bool = false;
 
-    /// Runs before every run of `decide`, with that run's context, and may
-    /// give a command to decide in this run in place of `command`, or reject
-    /// it. This is where work such as sealing fields belongs.
+    /// Runs before [`App::decide`] for every externally submitted command, with
+    /// that run's context, and may give a command to decide in this run in
+    /// place of `command`, or reject it. This is where work such as sealing
+    /// fields belongs. Commands synthesized internally by [`App::on_timer`] go
+    /// straight to [`App::decide`] without calling `before_decide` (per D45).
     ///
     /// `Ok(None)` decides the command as it is; `Ok(Some(c))` decides `c` in
     /// this run, while the command set aside stays as it arrived, so the next

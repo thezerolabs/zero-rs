@@ -48,6 +48,15 @@ const MAX_RECENT_REFUSED: usize = 256;
 /// How long a refused `(orig_dst_cid, peer)` entry is retained before expiring.
 const RECENT_REFUSED_TTL: Nanos = 5 * SECOND;
 
+/// How many recently retried `(orig_dst_cid, peer)` Initial flights are
+/// remembered so trailing fragments of an unvalidated multi-datagram
+/// ClientHello that already received a Retry are ignored instead of opening a
+/// half-open slot if `handshakes` falls below `retry_above` before they arrive.
+const MAX_RECENT_RETRIED: usize = 256;
+
+/// How long a retried `(orig_dst_cid, peer)` entry is retained before expiring.
+const RECENT_RETRIED_TTL: Nanos = 5 * SECOND;
+
 /// The latest time the endpoint follows the caller's clock to, about 146
 /// years. It keeps the time arithmetic far from overflow.
 const MAX_NANOS: Nanos = 1 << 62;
@@ -2409,6 +2418,11 @@ pub struct QuicEndpoint {
     /// flights so trailing fragments of a refused multi-datagram ClientHello
     /// cannot open a zombie connection if capacity frees immediately after.
     recently_refused: VecDeque<(quinn::ConnectionId, SocketAddr, Nanos)>,
+    /// Bounded FIFO of recently retried `(orig_dst_cid, peer, at)` Initial
+    /// flights so trailing unvalidated fragments after a Retry are ignored
+    /// instead of opening a half-open slot when `handshakes` drops below
+    /// `retry_above`.
+    recently_retried: VecDeque<(quinn::ConnectionId, SocketAddr, Nanos)>,
     /// Working space for the protocol library, which wants an empty buffer.
     scratch: Vec<u8>,
     /// Working space for `handle_timeout`.
@@ -2556,6 +2570,7 @@ impl QuicEndpoint {
             drained: BTreeSet::new(),
             responses: VecDeque::new(),
             recently_refused: VecDeque::new(),
+            recently_retried: VecDeque::new(),
             scratch: Vec::new(),
             due: Vec::new(),
             client: None,
@@ -2710,6 +2725,12 @@ impl QuicEndpoint {
                     self.respond(&refusal);
                     return true;
                 }
+                if incoming.remote_address_validated() {
+                    self.remove_recently_retried(now, cid, peer);
+                } else if self.was_recently_retried(now, cid, peer) {
+                    self.inner.ignore(incoming);
+                    return true;
+                }
                 if self.is_full() {
                     self.note_refused(now, cid, peer);
                     let refusal = self.inner.refuse(incoming, &mut self.scratch);
@@ -2725,7 +2746,10 @@ impl QuicEndpoint {
                     .is_some_and(|most| self.handshakes >= most);
                 if asks && !incoming.remote_address_validated() {
                     match self.inner.retry(incoming, &mut self.scratch) {
-                        Ok(retry) => self.respond(&retry),
+                        Ok(retry) => {
+                            self.note_retried(now, cid, peer);
+                            self.respond(&retry);
+                        }
                         Err(error) => self.inner.ignore(error.into_incoming()),
                     }
                     return true;
@@ -3055,6 +3079,54 @@ impl QuicEndpoint {
             self.recently_refused.pop_front();
         }
         self.recently_refused.push_back((cid, peer, now));
+    }
+
+    fn prune_recently_retried(&mut self, now: Nanos) {
+        while let Some(&(_, _, at)) = self.recently_retried.front() {
+            if now.saturating_sub(at) >= RECENT_RETRIED_TTL {
+                self.recently_retried.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn was_recently_retried(
+        &mut self,
+        now: Nanos,
+        cid: quinn::ConnectionId,
+        peer: SocketAddr,
+    ) -> bool {
+        self.prune_recently_retried(now);
+        self.recently_retried
+            .iter()
+            .any(|&(c, p, _)| c == cid && p == peer)
+    }
+
+    fn remove_recently_retried(&mut self, now: Nanos, cid: quinn::ConnectionId, peer: SocketAddr) {
+        self.prune_recently_retried(now);
+        if let Some(idx) = self
+            .recently_retried
+            .iter()
+            .position(|&(c, p, _)| c == cid && p == peer)
+        {
+            self.recently_retried.remove(idx);
+        }
+    }
+
+    fn note_retried(&mut self, now: Nanos, cid: quinn::ConnectionId, peer: SocketAddr) {
+        self.prune_recently_retried(now);
+        if self
+            .recently_retried
+            .iter()
+            .any(|&(c, p, _)| c == cid && p == peer)
+        {
+            return;
+        }
+        if self.recently_retried.len() == MAX_RECENT_RETRIED {
+            self.recently_retried.pop_front();
+        }
+        self.recently_retried.push_back((cid, peer, now));
     }
 
     /// Follows the caller's clock, which may not go back, and returns the

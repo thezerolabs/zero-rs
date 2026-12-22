@@ -9,10 +9,12 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   `Accepted` only after the record that holds its facts has been written and
   the sync has returned (fixed rule 1). This holds for every answer that
   could reveal a fact: a rejection, a query answer, the stored reply to a
-  repeated command, an item pushed to a subscriber. A command that asked for
-  the weaker promise of "Answers from replicated memory (opt-in)", and a
-  subscriber or query that asked for the memory point, are answered before
-  the disk holds the facts; see that section.
+  repeated command, an item pushed to a subscriber. Three opt-outs release
+  answers before the disk holds the facts: single-node `Durability::Relaxed`
+  (`RuntimeConfig.engine.durability = Durability::Relaxed`, D49), a command
+  that asked for the weaker promise of "Answers from replicated memory
+  (opt-in)", and a subscriber or query that asked for the memory point; see
+  those sections.
 - **Only `SyncMode::Full` survives power loss.** It is the default. It uses
   `fdatasync` on Linux and `F_FULLFSYNC` on macOS. `SyncMode::Os` on macOS
   hands the data to the drive without asking it to flush its cache.
@@ -103,7 +105,9 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   replay. Partitions are independent, and positions from two partitions
   cannot be compared (D94).
 - **A query sees every command its partition has decided,** including ones
-  not yet durable. The answer is held back until they are durable.
+  not yet durable. Under the default `Durability::Strict`, the answer is held
+  back until they are durable; under single-node `Durability::Relaxed` (D49),
+  or when the caller asks for the memory point, it is released once decided.
 - **To read a write through another path, pass its position.** A query
   carries `after`: it is answered once its partition has applied that
   position.
@@ -258,23 +262,35 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
 - **A command with an idempotency key is decided at most once while it is
   remembered.** Sending it again returns the first reply, marked as a
   repeat, also after a restart (D42).
-- **A key is scoped to its routing key** (D43). The same idempotency key
-  under two routing keys means two commands, and a repeat of one never gets
-  the other's reply, even if the two routing keys have the same hash. Of two
-  such commands only the first is remembered while it is held (D154).
+- **A key is scoped to its routing key** (D43) **and, by default, to the
+  caller's tenant and principal.** The same idempotency key under two routing
+  keys means two commands, and a repeat of one never gets the other's reply,
+  even if the two routing keys have the same hash: waiting entries with the
+  same hash are kept in a collision chain and matched by their exact routing
+  key and caller scope (superseding D154). When `EngineConfig::idem_scope` is
+  `true` (the default), the gateway also scopes each key to the caller's
+  length-prefixed `(tenant, principal)` established by the checks, so callers
+  of another tenant or principal neither receive the stored reply nor collide
+  on the same key.
 - **The memory is bounded.** The table holds a limited number of entries
   and bytes, and forgets the oldest first (`idem_entries`, `idem_bytes`; the
-  bytes are the replies and their routing keys). A repeat that comes after
-  its entry was forgotten is decided again.
+  bytes count the replies, their routing keys, and the caller scope framing
+  when `idem_scope` is enabled). A repeat that comes after its entry was
+  forgotten is decided again.
 - **A reply larger than `idem_bytes` is never remembered,** so a repeat of
   its command is always decided again. Nothing else is forgotten to make
   room for it (D147). A configuration that lowers `idem_bytes` from its
-  256 MiB default should keep it at least the longest routing key taken
-  plus the longest reply the application gives.
-- **Callers who do not trust each other need unguessable keys.** Anyone who
-  can send to a routing key, and who knows or guesses an idempotency key used
-  with it, gets that command's reply. Use 128 random bits, or put the
-  principal into the routing key.
+  256 MiB default should keep it at least the longest routing key plus the
+  longest caller scope framing plus the longest reply the application gives.
+- **Callers who share a scope need unguessable keys.** With
+  `EngineConfig::idem_scope = true` (the default), callers of different
+  tenants or principals are isolated; callers who share one `(tenant,
+  principal)` scope (including unauthenticated callers, who share the empty
+  principal within a tenant), deployments that set `idem_scope = false`, and
+  unscoped legacy entries replayed from records written before scopes until
+  they age out (`idem_legacy_max_records`, 65,536 records by default) can
+  still see one another's replies if they guess an idempotency key. Use 128
+  random bits, or authenticate callers so each gets its own principal.
 - **A rejected command is not remembered** (D44). Sending it again decides
   it again, against the state as it is then.
 - **A key derived from what a protocol carried is the deployment's own.**

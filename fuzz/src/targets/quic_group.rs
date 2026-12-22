@@ -45,7 +45,8 @@ fn groups() -> &'static [QuicGroup; 3] {
 /// - A long header (the first bit 1) is followed by the version, four bytes,
 ///   then the ID's length, one byte, then the ID. Only the versions whose
 ///   long packet types are numbered as in QUIC 1 are read: 1, and the drafts
-///   29 to 32. Of those types, Initial (0) and 0-RTT (1) carry an ID the
+///   29 to 34 (`quinn::DEFAULT_SUPPORTED_VERSIONS`). Of those types, Initial (0)
+///   and 0-RTT (1) carry an ID the
 ///   client chose, and are served where they land; Handshake (2) and Retry
 ///   (3) carry one the server issued.
 /// - An ID of another length than the members issue is no member's.
@@ -55,7 +56,7 @@ fn routed_by(datagram: &[u8]) -> Option<&[u8]> {
         return datagram.get(1..1 + ID_LEN);
     }
     let version = u32::from_be_bytes(datagram.get(1..5)?.try_into().ok()?);
-    let numbered_as_quic_1 = version == 1 || (0xff00_001d..=0xff00_0020).contains(&version);
+    let numbered_as_quic_1 = version == 1 || (0xff00_001d..=0xff00_0022).contains(&version);
     let packet_type = (first >> 4) & 0x03;
     if !numbered_as_quic_1 || packet_type < 2 {
         return None;
@@ -171,6 +172,12 @@ mod tests {
         assert_eq!(routed_by(&handshake), Some(&id[..]), "a Retry");
         handshake[4] = 2;
         assert_eq!(routed_by(&handshake), None, "an unknown version");
+        let draft33 = [0xe0, 0xff, 0x00, 0x00, 0x21, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(routed_by(&draft33), Some(&id[..]), "draft 33");
+        let draft34 = [0xe0, 0xff, 0x00, 0x00, 0x22, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(routed_by(&draft34), Some(&id[..]), "draft 34");
+        let draft35 = [0xe0, 0xff, 0x00, 0x00, 0x23, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(routed_by(&draft35), None, "draft 35");
         assert_eq!(routed_by(&short[..8]), None, "an ID cut short");
         assert_eq!(routed_by(&[]), None);
     }

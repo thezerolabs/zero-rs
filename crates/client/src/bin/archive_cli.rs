@@ -57,7 +57,7 @@ usage: zr-ctl [--json] archive verify --dir <PATH> [--second-copy <PATH>]
        zr-ctl [--json] archive head --dir <PATH> [--json]
        zr-ctl [--json] archive compare --a <DIR_A> --b <DIR_B> [--json]
        zr-ctl [--json] archive restore --dir <PATH> [--second-copy <PATH>]
-              --from <LSN> [--to <LSN>] --out <FILE> [--force] [--json]
+              --from <LSN> [--to <LSN>] --out <FILE> [--force] [--allow-short] [--json]
        zr-ctl [--json] archive rebuild --second-copy <PATH> --dir <PATH>
               --partition <N> [--hydrate] [--allow-gaps] [--json]";
 
@@ -73,7 +73,8 @@ commands:
   head     print the manifest chain head, wholeness, log_floor, and local_bytes
   compare  compare chain heads of two partition archive directories
   restore  stream verified records in [from, to] to a length-prefixed LE binary
-           file (u64 lsn, u64 timestamp_ns, u32 payload_len, payload)
+           file (u64 lsn, u64 timestamp_ns, u32 payload_len, payload); fails if
+           the archive ends before the requested range unless --allow-short is set
   rebuild  rebuild manifest.zrm (plus mpage-*.zrm and optionally .zra files with
            --hydrate) into an empty --dir from --second-copy alone
 
@@ -113,6 +114,7 @@ struct RestoreArgs {
     to: Option<Lsn>,
     out: PathBuf,
     force: bool,
+    allow_short: bool,
     json: bool,
 }
 
@@ -383,6 +385,7 @@ fn parse_restore(args: &[OsString], pre_json: bool) -> Result<Command, String> {
     let mut to: Option<u64> = None;
     let mut out: Option<PathBuf> = None;
     let mut force = false;
+    let mut allow_short = false;
     let mut json = pre_json;
 
     let mut i = 0usize;
@@ -397,6 +400,10 @@ fn parse_restore(args: &[OsString], pre_json: bool) -> Result<Command, String> {
             Some("--force") => {
                 reject_inline("--force", inline_val)?;
                 force = true;
+            }
+            Some("--allow-short") => {
+                reject_inline("--allow-short", inline_val)?;
+                allow_short = true;
             }
             Some("--dir") => {
                 let val = take_value("--dir", inline_val, args, &mut i)?;
@@ -457,6 +464,7 @@ fn parse_restore(args: &[OsString], pre_json: bool) -> Result<Command, String> {
         to: to_lsn,
         out,
         force,
+        allow_short,
         json,
     }))
 }
@@ -1563,6 +1571,25 @@ fn run_restore_with_dirs(
         }
     }
 
+    let head = manifest_head(&manifest);
+    let head_lsn = (head.last_lsn.0 > 0).then_some(head.last_lsn);
+    let range_short = head_lsn.is_none()
+        || head_lsn < Some(cfg.from)
+        || cfg.to.is_some_and(|end| head_lsn < Some(end));
+    if !cfg.allow_short && range_short {
+        let head_disp = head_lsn.map_or_else(|| "empty".to_string(), |lsn| lsn.0.to_string());
+        let to_disp = cfg
+            .to
+            .map_or_else(|| "end".to_string(), |lsn| lsn.0.to_string());
+        let _ = writeln!(
+            err,
+            "error: requested range {}..={to_disp} extends past archive head_lsn={head_disp}; \
+             pass --allow-short to allow a short restore",
+            cfg.from.0
+        );
+        return EXIT_UNWELL;
+    }
+
     let (parent_dir, tmp_file, mut guard) = match create_temp_output(&cfg.out) {
         Ok(created) => created,
         Err(io_err) => {
@@ -1740,6 +1767,22 @@ fn run_restore_with_dirs(
         }
     }
 
+    let short = records_written == 0
+        || head_lsn < Some(cfg.from)
+        || cfg.to.is_some_and(|end| last_written < Some(end));
+    if !cfg.allow_short
+        && (records_written == 0 || cfg.to.is_some_and(|end| last_written < Some(end)))
+    {
+        let head_disp = head_lsn.map_or_else(|| "empty".to_string(), |lsn| lsn.0.to_string());
+        let last_disp = last_written.map_or_else(|| "none".to_string(), |lsn| lsn.0.to_string());
+        let _ = writeln!(
+            err,
+            "error: restore ended short at last_lsn={last_disp} (head_lsn={head_disp}); \
+             pass --allow-short to publish partial output"
+        );
+        return EXIT_UNWELL;
+    }
+
     if let Err(flush_err) = writer.flush() {
         let _ = writeln!(err, "error: failed flushing output file: {flush_err}");
         return EXIT_IO;
@@ -1795,7 +1838,9 @@ fn run_restore_with_dirs(
         push_opt_lsn(&mut line, first_written);
         line.push_str(",\"last_lsn\":");
         push_opt_lsn(&mut line, last_written);
-        line.push_str(",\"out\":");
+        line.push_str(",\"head_lsn\":");
+        push_opt_lsn(&mut line, head_lsn);
+        let _ = write!(line, ",\"short\":{short},\"out\":");
         push_json_str(&mut line, &cfg.out.to_string_lossy());
         line.push('}');
         let _ = writeln!(out, "{line}");
@@ -1805,10 +1850,12 @@ fn run_restore_with_dirs(
             .map_or_else(|| "end".to_string(), |lsn| lsn.0.to_string());
         let first_disp = first_written.map_or(0, |lsn| lsn.0);
         let last_disp = last_written.map_or(0, |lsn| lsn.0);
+        let head_disp = head_lsn.map_or_else(|| "empty".to_string(), |lsn| lsn.0.to_string());
         let _ = writeln!(
             out,
             "partition={} incarnation={} from={} to={to_disp} records={records_written} \
-             bytes={bytes_written} first_lsn={first_disp} last_lsn={last_disp} out={}",
+             bytes={bytes_written} first_lsn={first_disp} last_lsn={last_disp} \
+             head_lsn={head_disp} short={short} out={}",
             manifest.partition,
             manifest.incarnation,
             cfg.from.0,
@@ -2485,6 +2532,7 @@ mod tests {
                 to: None,
                 out: out_path.clone(),
                 force: false,
+                allow_short: false,
                 json: false,
             };
             let mut out = Vec::new();

@@ -55,6 +55,16 @@ pub const INTERNAL_TAG_BIT: u64 = 1 << 63;
 #[cfg(target_os = "linux")]
 const PROVIDE_TAG: u64 = INTERNAL_TAG_BIT | 1;
 
+/// Bit marking replenish `PROVIDE_BUFFERS` SQEs whose low 32 bits encode
+/// `(start_id << 16) | run_len`. Always paired with [`INTERNAL_TAG_BIT`].
+#[cfg(any(target_os = "linux", test))]
+const PROVIDE_REPLENISH_BIT: u64 = 1 << 62;
+
+#[cfg(any(target_os = "linux", test))]
+const fn encode_provide_replenish_tag(start_id: u16, run_len: u16) -> u64 {
+    INTERNAL_TAG_BIT | PROVIDE_REPLENISH_BIT | ((start_id as u64) << 16) | (run_len as u64)
+}
+
 #[cfg(target_os = "linux")]
 const CANCEL_TAG: u64 = INTERNAL_TAG_BIT | 2;
 
@@ -403,7 +413,7 @@ enum SlotState {
     Free,
     /// Provided to the Linux kernel via `IORING_OP_PROVIDE_BUFFERS`. User space
     /// must not read or write this slot while in this state.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     Provided,
     /// Leased to exactly one live [`BufLease`].
     Leased,
@@ -658,6 +668,26 @@ impl ProvidedBufPool {
             st.slots[idx] = SlotState::PendingReplenish;
             st.provided -= 1;
             st.pending_replenish.push(buf_id);
+        }
+    }
+
+    /// Rolls back slots in `start_id..start_id + run_len` that are currently in
+    /// `SlotState::Provided` back to `SlotState::PendingReplenish` after a
+    /// failed replenish `PROVIDE_BUFFERS` CQE.
+    #[cfg(any(target_os = "linux", test))]
+    fn rollback_failed_provide(&self, start_id: u16, run_len: u16) {
+        let mut st = self.inner.lock_state();
+        for offset in 0..run_len {
+            let Some(id) = start_id.checked_add(offset) else {
+                break;
+            };
+            let idx = usize::from(id);
+            if st.slots.get(idx) == Some(&SlotState::Provided) {
+                st.slots[idx] = SlotState::PendingReplenish;
+                st.provided = st.provided.saturating_sub(1);
+                st.replenishes_total = st.replenishes_total.saturating_sub(1);
+                st.pending_replenish.push(id);
+            }
         }
     }
 }
@@ -1288,7 +1318,7 @@ impl UringRecvRing {
                 start_id,
             )
             .build()
-            .user_data(PROVIDE_TAG);
+            .user_data(encode_provide_replenish_tag(start_id, run_len));
 
             // Transition this run to `Provided` before exposing pointers to the
             // kernel; if pushing or submitting fails, roll them back below.
@@ -1400,6 +1430,21 @@ impl UringRecvRing {
         ))
     }
 
+    /// Rolls back a failed replenish `PROVIDE_BUFFERS` run encoded in
+    /// `user_data` back to `SlotState::PendingReplenish`.
+    #[cfg(any(target_os = "linux", test))]
+    fn handle_provide_cqe(pool: &ProvidedBufPool, user_data: u64, result: i32) {
+        if user_data & INTERNAL_TAG_BIT == 0 || user_data & PROVIDE_REPLENISH_BIT == 0 {
+            return;
+        }
+        if result >= 0 {
+            return;
+        }
+        let start_id = ((user_data >> 16) & 0xffff) as u16;
+        let run_len = (user_data & 0xffff) as u16;
+        pool.rollback_failed_provide(start_id, run_len);
+    }
+
     #[cfg(target_os = "linux")]
     fn reap_cqes(&mut self) {
         for cqe in self.ring.completion() {
@@ -1408,6 +1453,7 @@ impl UringRecvRing {
             let flags = cqe.flags();
 
             if tag & INTERNAL_TAG_BIT != 0 {
+                Self::handle_provide_cqe(&self.pool, tag, res);
                 continue;
             }
             Self::note_completion(&mut self.armed, flags);
@@ -1477,7 +1523,9 @@ impl UringRecvRing {
             if tag == DRAIN_TAG {
                 cancel_done = true;
                 cancel_unknown |= cqe.result() == -libc::EINVAL;
-            } else if tag & INTERNAL_TAG_BIT == 0 {
+            } else if tag & INTERNAL_TAG_BIT != 0 {
+                Self::handle_provide_cqe(&self.pool, tag, cqe.result());
+            } else {
                 Self::note_completion(&mut self.armed, cqe.flags());
             }
         }
@@ -1888,5 +1936,88 @@ mod tests {
             .join()
             .expect("drop on another thread");
         assert!(slots.upgrade().is_none(), "an idle ring leaked its buffers");
+    }
+
+    #[test]
+    fn handle_provide_cqe_rolls_back_slots_and_stats_on_enomem() {
+        let pool = ProvidedBufPool::new(BufRingConfig::new(2, 6, 1024)).expect("create pool");
+        {
+            let mut st = pool.inner.lock_state();
+            st.free_list.clear();
+            st.slots.fill(SlotState::Provided);
+            st.provided = 6;
+            st.replenishes_total = 6;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let ring = UringRecvRing { pool: pool.clone() };
+        #[cfg(target_os = "linux")]
+        let ring = UringRecvRing {
+            ring: IoUring::new(8).expect("create test ring"),
+            pool: pool.clone(),
+            pending_events: VecDeque::new(),
+            armed: 0,
+            armer: None,
+        };
+
+        let tag = encode_provide_replenish_tag(1, 3);
+        // Ensure zero collision with CANCEL_TAG / DRAIN_TAG / PROVIDE_TAG.
+        assert_ne!(tag & INTERNAL_TAG_BIT, 0);
+        assert_ne!(tag & PROVIDE_REPLENISH_BIT, 0);
+        assert_eq!(
+            tag,
+            INTERNAL_TAG_BIT | PROVIDE_REPLENISH_BIT | (1 << 16) | 3
+        );
+
+        // Positive result does not roll back.
+        UringRecvRing::handle_provide_cqe(&ring.pool, tag, 0);
+        assert_eq!(pool.stats().provided, 6);
+        assert_eq!(pool.stats().pending_replenish, 0);
+
+        // Negative result (-ENOMEM) rolls slots 1..4 back to PendingReplenish.
+        UringRecvRing::handle_provide_cqe(&ring.pool, tag, -libc::ENOMEM);
+        let stats = pool.stats();
+        assert_eq!(stats.provided, 3);
+        assert_eq!(stats.pending_replenish, 3);
+        assert_eq!(stats.replenishes_total, 3);
+        {
+            let st = pool.inner.lock_state();
+            assert_eq!(st.slots[0], SlotState::Provided);
+            assert_eq!(st.slots[1], SlotState::PendingReplenish);
+            assert_eq!(st.slots[2], SlotState::PendingReplenish);
+            assert_eq!(st.slots[3], SlotState::PendingReplenish);
+            assert_eq!(st.slots[4], SlotState::Provided);
+            assert_eq!(st.slots[5], SlotState::Provided);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_failed_provide_cqe_rolls_back_slots_and_stats() {
+        if !probe_multishot_recv_support().is_supported() {
+            return;
+        }
+        let mut ring =
+            UringRecvRing::new(BufRingConfig::new(12, 4, 4096), 16).expect("create UringRecvRing");
+        let bad_tag = encode_provide_replenish_tag(0, 2);
+        // `nbufs = 0` causes io_uring to fail PROVIDE_BUFFERS immediately with
+        // -EINVAL without mutating the kernel buffer group or reading memory.
+        let bad_provide = opcode::ProvideBuffers::new(std::ptr::null_mut(), 4096, 0, 12, 0)
+            .build()
+            .user_data(bad_tag);
+        // SAFETY: `nbufs = 0` with a null pointer is rejected by the kernel
+        // with `-EINVAL` before dereferencing `addr`, and we wait for its CQE
+        // before returning.
+        unsafe {
+            ring.ring
+                .submission()
+                .push(&bad_provide)
+                .expect("push invalid provide");
+        }
+        ring.ring.submit_and_wait(1).expect("wait invalid provide");
+        assert!(!ring.has_pending_completions());
+
+        let stats = ring.pool().stats();
+        assert_eq!(stats.provided, 2);
+        assert_eq!(stats.pending_replenish, 2);
     }
 }

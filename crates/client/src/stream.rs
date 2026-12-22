@@ -7,6 +7,8 @@
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, TcpStream};
+#[cfg(unix)]
+use std::os::fd::{AsFd as _, BorrowedFd};
 
 #[cfg(feature = "tls")]
 use crate::tls::TlsStream;
@@ -27,6 +29,22 @@ impl Stream {
             Stream::Plain(socket) => socket,
             #[cfg(feature = "tls")]
             Stream::Tls(tls) => tls.socket(),
+        }
+    }
+
+    /// Borrowed socket descriptor for readiness waiting via `poll(2)`.
+    #[cfg(unix)]
+    pub(crate) fn poll_fd(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.socket().as_fd())
+    }
+
+    /// Whether decrypted bytes are already buffered inside the stream layer
+    /// (for example inside rustls) and ready to be returned without polling.
+    pub(crate) fn has_buffered_plaintext(&self) -> bool {
+        match self {
+            Stream::Plain(_) => false,
+            #[cfg(feature = "tls")]
+            Stream::Tls(tls) => tls.has_buffered_plaintext(),
         }
     }
 

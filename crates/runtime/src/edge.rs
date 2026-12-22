@@ -218,8 +218,8 @@ use zr_base::{SmallBytes, mpsc};
 #[cfg(feature = "latency-breakdown")]
 use zr_core::Nanos;
 use zr_core::{
-    App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, PartitionRule, Promise, ReadSet, Refusal,
-    RefusalCode, Release,
+    App, BlobRef, IdemDomain, IdemKey, Incarnation, Lsn, PartitionId, PartitionRule, Promise,
+    ReadSet, Refusal, RefusalCode, Release,
 };
 use zr_engine::Outcome;
 
@@ -1533,7 +1533,7 @@ impl<A: App> EdgePort<A> {
         request: u64,
         tenant: impl Into<SmallBytes>,
         partition: PartitionId,
-        incarnation: u32,
+        incarnation: Incarnation,
         lsn: Lsn,
     ) -> Result<(), Refusal> {
         if partition >= self.shared.cfg.partitions {
@@ -1546,7 +1546,7 @@ impl<A: App> EdgePort<A> {
         let waiting = self.waiting(&tenant);
         let message = Request::WaitDurable {
             to,
-            incarnation,
+            incarnation: incarnation.0,
             lsn,
         };
         self.send((conn, request), partition, slot, waiting, message)
@@ -1588,8 +1588,10 @@ impl<A: App> EdgePort<A> {
 
     /// Ends the subscription that was made with this connection, request and
     /// key, for `tenant`, the tenant the gateway's checks gave the request,
-    /// under which it takes its place in the partition's queue. Answered
-    /// with `Unsubscribed`.
+    /// under which it takes its place in the partition's queue. When `tenant`
+    /// is empty and this port still holds a recorded tenant for `(conn,
+    /// request)`, that recorded tenant is used without removing the entry;
+    /// a non-empty `tenant` is kept as given. Answered with `Unsubscribed`.
     ///
     /// It can only reduce work, so it is never refused at the port's share
     /// of the partition's queue, at what its tenant may hold of it or for
@@ -1609,7 +1611,16 @@ impl<A: App> EdgePort<A> {
         let key = key.into();
         let partition = self.shared.route_local(&key)?;
         let ports = self.ports();
-        let slot = self.places.slot_to_hold(partition, &tenant.into(), ports);
+        let tenant = tenant.into();
+        let tenant = if tenant.is_empty() {
+            self.subscribed
+                .get(&(self.generation, conn, request))
+                .map(|(recorded, _)| recorded.clone())
+                .unwrap_or(tenant)
+        } else {
+            tenant
+        };
+        let slot = self.places.slot_to_hold(partition, &tenant, ports);
         #[cfg(feature = "latency-breakdown")]
         let stamped = match self.pending_stamps.take() {
             Some((c, r, read, decode)) if c == conn && r == request => {

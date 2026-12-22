@@ -21,11 +21,11 @@ const NONCE_LEN: usize = 6;
 /// The most members a group can have: as many as two bytes can name.
 const MOST_MEMBERS: usize = 1 << 16;
 
-/// Whether the long headers of `version` are read here: QUIC 1 and the
-/// drafts the protocol library still speaks, which number their packet
-/// types the same way.
+/// Whether the long headers of `version` are read here: the versions
+/// `quinn-proto` supports by default (QUIC v1 and supported drafts), which
+/// number their packet types the same way.
 fn known_version(version: u32) -> bool {
-    version == 1 || (0xff00_001d..=0xff00_0020).contains(&version)
+    quinn::DEFAULT_SUPPORTED_VERSIONS.contains(&version)
 }
 
 /// The QUIC endpoints of one server that share a UDP port, one for each of
@@ -305,6 +305,22 @@ mod tests {
         assert_eq!(group.member_of(&short(&id)[..CID_LEN]), None);
         assert_eq!(group.member_of(&[]), None);
         assert_eq!(group.member_of(&long(2, 1, &id)[..10]), None);
+    }
+
+    #[test]
+    fn every_default_supported_version_including_drafts_33_and_34_routes_to_its_member() {
+        let group = QuicGroup::new(5).unwrap();
+        let id = group.ids(3).generate_cid();
+        assert!(quinn::DEFAULT_SUPPORTED_VERSIONS.contains(&0xff00_0021));
+        assert!(quinn::DEFAULT_SUPPORTED_VERSIONS.contains(&0xff00_0022));
+        for &version in quinn::DEFAULT_SUPPORTED_VERSIONS {
+            assert_eq!(
+                group.member_of(&long(2, version, &id)),
+                Some(3),
+                "version {version:#x} should route to its member"
+            );
+        }
+        assert_eq!(group.member_of(&long(2, 0x6b33_43cf, &id)), None);
     }
 
     #[test]

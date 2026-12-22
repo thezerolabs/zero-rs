@@ -51,7 +51,9 @@
 //! [`put_group_record`] writes it, and [`RecordWriter`] cannot: a record it
 //! finishes has the flags it was begun with, whatever the encoders of its
 //! facts wrote. A reader refuses bit 2 beside another flag or in a record
-//! of version 2, and every flag above bit 3, which no record has.
+//! of version 2, and every flag above bit 4 (bits 5 to 7), which no record
+//! has; the five defined flag bits are `0..=4` (`HAS_IDEM`, `HAS_TIMER`,
+//! `GROUP`, `SYSTEM`, and [`RECORD_FLAG_INCARNATION`]).
 //!
 //! # The system record
 //!
@@ -674,9 +676,10 @@ fn patch_var4(slot: &mut [u8], v: usize) {
 ///
 /// A record with an empty key and no facts may be the system's own: a group
 /// record, which carries a change of the members of the partition's
-/// replication group and has [`RecordView::body`], or a system record, which
-/// carries entries the system keeps and has [`RecordView::system`]. To
-/// everything that
+/// replication group and has [`RecordView::body`], a system record, which
+/// carries entries the system keeps and has [`RecordView::system`], or an
+/// incarnation record, which carries an incarnation transition and has
+/// [`RecordView::incarnation`]. To everything that
 /// follows the log it is a record as any other, with its time, an empty
 /// key, an empty reply and no facts. It is at its position like every
 /// record, so whoever reads the log passes over nothing: it moves a
@@ -715,14 +718,18 @@ pub struct RecordView<'a> {
 impl<'a> RecordView<'a> {
     /// Parses a record payload of either version. A group record parses
     /// with an empty key, an empty reply, no facts, and its body; a system
-    /// record the same way, with its kind and entries.
+    /// record the same way, with its kind and entries; and an incarnation
+    /// record the same way, with its [`IncarnationBody`].
     ///
-    /// A record with a flag this version does not know is refused, as is
-    /// the flag of a group or a system record beside another flag or in a
-    /// record of version 2, a group record whose body is not exactly as
-    /// long as the record says, and a system record whose body is not
-    /// exactly a kind and whole entries. So a record has one form, and none
-    /// reads as another kind than it was written as.
+    /// The five valid flag bits are `0..=4`: `HAS_IDEM` (bit 0), `HAS_TIMER`
+    /// (bit 1), `GROUP` (bit 2), `SYSTEM` / [`RECORD_FLAG_SYSTEM`] (bit 3), and
+    /// [`RECORD_FLAG_INCARNATION`] (bit 4). Unknown flag bits `5..=7` are
+    /// refused, as is `GROUP`, `SYSTEM`, or [`RECORD_FLAG_INCARNATION`] beside
+    /// another flag or in a record of version 2, a group record whose body is
+    /// not exactly as long as the record says, a system record whose body is
+    /// not exactly a kind and whole entries, and an incarnation record whose
+    /// body fails validation. So a record has one form, and none reads as
+    /// another kind than it was written as.
     pub fn parse(payload: &'a [u8]) -> Result<RecordView<'a>, CodecError> {
         if payload.len() < 10 {
             return Err(truncated());
@@ -1141,5 +1148,67 @@ mod tests {
         let mut b0_hash = out;
         b0_hash[16..24].copy_from_slice(&0u64.to_le_bytes());
         assert!(RecordView::parse(&b0_hash).is_err());
+    }
+
+    #[test]
+    fn accepts_each_defined_flag_alone_and_refuses_unknown_bits_5_to_7() {
+        let mut idem_rec = Vec::new();
+        RecordWriter::begin(
+            &mut idem_rec,
+            Timestamp(10),
+            Some(IdemKey(7)),
+            None,
+            b"k",
+            b"r",
+        )
+        .finish();
+        assert_eq!(idem_rec[1], HAS_IDEM);
+        assert_eq!(RecordView::parse(&idem_rec).unwrap().idem, Some(IdemKey(7)));
+
+        let mut timer_rec = Vec::new();
+        RecordWriter::begin(&mut timer_rec, Timestamp(11), None, Some(42), b"k", b"r").finish();
+        assert_eq!(timer_rec[1], HAS_TIMER);
+        assert_eq!(RecordView::parse(&timer_rec).unwrap().timer, Some(42));
+
+        let mut group_rec = Vec::new();
+        put_group_record(&mut group_rec, Timestamp(12), b"grp").unwrap();
+        assert_eq!(group_rec[1], GROUP);
+        assert_eq!(
+            RecordView::parse(&group_rec).unwrap().body,
+            Some(&b"grp"[..])
+        );
+
+        let mut sys_rec = Vec::new();
+        put_system_record(&mut sys_rec, Timestamp(13), 1, &[(b"k", Timestamp(99))]).unwrap();
+        assert_eq!(sys_rec[1], SYSTEM);
+        assert_eq!(
+            RecordView::parse(&sys_rec).unwrap().system.unwrap().kind(),
+            1
+        );
+
+        let inc_body = IncarnationBody {
+            incarnation: 1,
+            boundary: Lsn::ZERO,
+            hash: 0,
+            decided_at: 100,
+        };
+        let mut inc_rec = Vec::new();
+        put_incarnation_record(&mut inc_rec, Timestamp(14), inc_body).unwrap();
+        assert_eq!(inc_rec[1], RECORD_FLAG_INCARNATION);
+        assert_eq!(
+            RecordView::parse(&inc_rec).unwrap().incarnation,
+            Some(inc_body)
+        );
+
+        let mut plain = Vec::new();
+        RecordWriter::begin(&mut plain, Timestamp(15), None, None, b"k", b"r").finish();
+        for bit in [1u8 << 5, 1u8 << 6, 1u8 << 7] {
+            let mut bad = plain.clone();
+            bad[1] |= bit;
+            assert!(
+                RecordView::parse(&bad).is_err(),
+                "unknown flag bit {bit:#04x} must be refused"
+            );
+        }
     }
 }

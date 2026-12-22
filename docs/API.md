@@ -9,12 +9,12 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3195 |
+| Externally visible public items | 3197 |
 | Public `enum` types | 397 |
-| Public `struct` types with public fields | 654 |
+| Public `struct` types with public fields | 655 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 211 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 834 |
+| Decisions — `frozen` (enums & public-field structs) | 835 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 457 |
 
 ## Stability Rules
@@ -505,6 +505,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | `IdemDeriver` | struct | opaque | opaque struct (private fields) |
 | `IdemDomain` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
 | `IdemKey` | struct | frozen | newtype/tuple value (1 pub field) |
+| `Incarnation` | struct | frozen | newtype/tuple value (1 pub field) |
 | `KERNEL_TABLES` | const | — | constant |
 | `KeyDestroyReason` | enum | frozen | fixed enum (2 variants) |
 | `KeyRange` | struct | opaque | opaque struct (private fields) |
@@ -1326,6 +1327,7 @@ Source root: `crates/io/src/lib.rs` (349 public items).
 | `system::set_busy_poll` | fn | — | function |
 | `system::total_bytes` | fn | — | function |
 | `system::wait_readable` | fn | — | function |
+| `system::wait_readable_fds` | fn | — | function |
 | `system::wait_writable` | fn | — | function |
 | `thread::CoreSet` | struct | opaque | opaque struct (private fields) |
 | `thread::KeptOn` | struct | opaque | opaque struct (private fields) |

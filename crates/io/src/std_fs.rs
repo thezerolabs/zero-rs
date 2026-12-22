@@ -545,6 +545,22 @@ fn lists_more_than_directories(
     Ok(false)
 }
 
+/// Creates `path` and any missing parent directories with owner-only mode
+/// `0o700` on Unix.
+#[cfg(unix)]
+fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
 impl StdDir {
     /// Opens `path` as a directory, creating it and its parents if needed.
     ///
@@ -596,7 +612,7 @@ impl StdDir {
     ) -> io::Result<Arc<StdDir>> {
         check_writes_in_flight(opts.writes_in_flight)?;
         let path = path.to_path_buf();
-        fs::create_dir_all(&path)?;
+        create_private_dir_all(&path)?;
         sync_levels_without_a_file(&path, sync)?;
         let uring = opts.uring && uring_available();
         let flush = match shares_full_flushes(&opts) {
@@ -641,7 +657,7 @@ impl StdDir {
     fn child(&self, name: &str) -> io::Result<StdDir> {
         check_name(name)?;
         let path = self.path.join(name);
-        fs::create_dir_all(&path)?;
+        create_private_dir_all(&path)?;
         let flush = match &self.flush {
             Some(shared) if fs::metadata(&path)?.dev() == shared.dev => Some(shared.clone()),
             Some(_) => Some(DeviceFlush::of(&path)?),
@@ -830,7 +846,7 @@ fn sync_dir(path: &Path, mode: SyncMode) -> io::Result<()> {
 
 /// Syncs the directory open as `dir` as `mode` says.
 fn sync_dir_file(dir: &fs::File, mode: SyncMode) -> io::Result<()> {
-    sync_dir_with(
+    sync_dir_with_fallback(
         mode,
         || dir.sync_all(),
         || {
@@ -853,7 +869,7 @@ fn sync_dir_file(dir: &fs::File, mode: SyncMode) -> io::Result<()> {
 /// the full sync is the failure of the sync: it is returned, and the
 /// directory is not synced again, because a sync made after one that failed
 /// can succeed without the changes the failed one was for (D30, DX11702).
-fn sync_dir_with(
+pub(crate) fn sync_dir_with_fallback(
     mode: SyncMode,
     full: impl FnOnce() -> io::Result<()>,
     plain: impl FnOnce() -> io::Result<()>,
@@ -981,6 +997,7 @@ impl Dir for StdDir {
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)?;
         self.wrap(file, path, name)
     }
@@ -1394,6 +1411,7 @@ impl StdDir {
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
             .open(self.path.join(name))?;
         match file.try_lock() {
             Ok(()) => {
@@ -1468,6 +1486,7 @@ fn prepare(
         .read(true)
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(path)?;
     let result = (|| {
         // Writing the zeros, instead of only reserving the space, means that
@@ -2697,7 +2716,7 @@ mod tests {
         plain: io::Result<()>,
     ) -> (io::Result<()>, u32, u32) {
         let (mut fulls, mut plains) = (0, 0);
-        let result = sync_dir_with(
+        let result = sync_dir_with_fallback(
             mode,
             || {
                 fulls += 1;
@@ -3253,6 +3272,61 @@ mod tests {
         assert!(outcome.1.is_ok());
         file.set_wake(None);
         drop(file);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_dirs_and_files_use_private_modes() {
+        const CHILD_ENV: &str = "ZR_PRIVATE_MODE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test executable");
+            let status = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("std_fs::tests::created_dirs_and_files_use_private_modes")
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("spawn child test process");
+            assert!(status.success(), "child mode check failed: {status}");
+            return;
+        }
+
+        // Only mutate process umask inside the isolated child process so
+        // parallel tests in the parent process never race on global state.
+        // SAFETY: `umask` takes a scalar mode mask and always succeeds.
+        unsafe {
+            libc::umask(0o022);
+        }
+
+        let root = temp_dir("private-modes");
+        let _ = fs::remove_dir_all(&root);
+        let dir = StdDir::open(&root, opts()).unwrap();
+        let sub = dir.subdir("sub").unwrap();
+        let created = dir.create("data").unwrap();
+        drop(created);
+        let mut prep = dir.begin_prepare("prep", 4096);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(res) = prep.poll() {
+                res.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline, "prepare timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let lock = dir.lock("lock").unwrap();
+        drop(lock);
+        drop((sub, dir));
+
+        for d in [root.as_path(), &root.join("sub")] {
+            let mode = fs::metadata(d).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o700, "dir {} had mode {mode:#o}", d.display());
+        }
+        for f in [root.join("data"), root.join("prep"), root.join("lock")] {
+            let mode = fs::metadata(&f).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o600, "file {} had mode {mode:#o}", f.display());
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 }

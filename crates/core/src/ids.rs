@@ -39,6 +39,29 @@ impl fmt::Display for Lsn {
     }
 }
 
+/// Partition incarnation number: incremented when a view change waives the
+/// memory-holder quorum so older incarnations can be distinguished from the
+/// current one without confusing an incarnation with a [`PartitionId`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Incarnation(pub u32);
+
+impl Incarnation {
+    /// The initial incarnation before any waiver.
+    pub const ZERO: Incarnation = Incarnation(0);
+
+    /// Returns the raw incarnation number.
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for Incarnation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// A point in the whole log: a partition and a position in it.
 ///
 /// Replies carry one, and a later read can ask to wait for it.

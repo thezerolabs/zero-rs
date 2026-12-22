@@ -118,10 +118,11 @@
 //!   seed, so no client can compute one from an id; with no seed, in a
 //!   directory made before seeds, they are a hash of the id that anyone can
 //!   compute. A client that knows another's id can still send it, so the id
-//!   should be random. Keys are not kept apart by caller
-//!   either: when two callers on the same accounts send the same id, the
-//!   later one is given the earlier one's answers, and its commands are
-//!   taken as repeats and not carried out.
+//!   should be random. Idempotency keys are scoped by routing key and, with
+//!   `EngineConfig::idem_scope = true` (the default), by caller tenant and
+//!   principal; keys are shared only within the same `(tenant, principal)`
+//!   scope (such as unauthenticated callers) or when `idem_scope` is
+//!   disabled.
 //! * Of the limits in the Session object, the binding enforces
 //!   `maxSizeRequest`, `maxCallsInRequest` and `maxSizeUpload`. The others
 //!   are announced for the application and the server around it to keep.

@@ -260,6 +260,7 @@ pub(crate) fn try_direct(dir: &Path, unit: usize) -> io::Result<()> {
         .write(true)
         .create(true)
         .truncate(true)
+        .mode(0o600)
         .open(&path)?;
     let tried = write_direct_block(&file, &path, unit);
     drop(file);
@@ -359,6 +360,7 @@ pub(crate) fn try_writes_in_flight(path: &Path, slots: usize) -> io::Result<()> 
         .write(true)
         .create(true)
         .truncate(true)
+        .mode(0o600)
         .open(&probe)?;
     let tried = write_through_each(path, &file, slots);
     drop(file);

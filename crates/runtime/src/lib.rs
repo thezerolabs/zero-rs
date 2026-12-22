@@ -338,7 +338,7 @@ pub use zr_cluster::{
     plan_leader_transfers, quorum,
 };
 pub use zr_core::placement::DrainPlanError;
-pub use zr_core::{EraseKeyStore, KeyDestroyReason, Promise, SinkEvent, SinkMode};
+pub use zr_core::{EraseKeyStore, Incarnation, KeyDestroyReason, Promise, SinkEvent, SinkMode};
 pub use zr_engine::CausalCommand;
 pub use zr_engine::{
     DiskTimerWheel, DrainReport, Durability, EngineConfig, EngineStats, MissingBlob, Outcome,

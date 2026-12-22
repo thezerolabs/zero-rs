@@ -20,6 +20,8 @@
 use std::fmt;
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
 use std::path::PathBuf;
 
 /// Size of `struct nvme_uring_cmd` in Linux `<linux/nvme_ioctl.h>`, in bytes.
@@ -777,9 +779,11 @@ pub fn parse_identify_namespace(buf: &[u8]) -> io::Result<NvmeNamespaceIdentity>
 /// Parses `MDTS` (byte 77) from a 4096-byte NVMe Identify Controller (`CNS = 0x01`)
 /// buffer using `CAP.MPSMIN = 0` (4096 bytes, `2^12`).
 ///
-/// Using the minimum NVMe page size (4096 bytes) is conservative: controllers
-/// with a larger `CAP.MPSMIN` have a strictly larger hardware transfer limit,
-/// so chunks bounded by this value never exceed hardware `MDTS`.
+/// Using the minimum NVMe page size (4096 bytes) gives a lower bound on the
+/// controller's hardware `MDTS` limit, not the full host limit: Linux also
+/// caps single pass-through commands by the queue's `max_hw_sectors_kb` and
+/// `max_segments * page_size`, so [`NvmeNamespace::open`] clamps the effective
+/// transfer cap against sysfs queue limits via `clamp_transfer_bytes`.
 ///
 /// Returns `Ok(None)` when `MDTS == 0` (no controller-reported transfer limit),
 /// or `Ok(Some(max_bytes))` capped at `1u32 << 30` (1 GiB) when `mdts >= 18`.
@@ -983,6 +987,164 @@ pub fn discover_nvme_generic() -> io::Result<Vec<PathBuf>> {
     }
 }
 
+/// Clamps an NVMe single-command transfer size against controller `MDTS` (or
+/// [`DEFAULT_MAX_TRANSFER_BYTES`] when `mdts_bytes` is `None`) and optional
+/// Linux queue limits (`max_hw_sectors_kb * 1024` and
+/// `max_segments * page_bytes`), rounded down to a multiple of `block_bytes`
+/// and at least `block_bytes`.
+#[doc(hidden)]
+pub fn clamp_transfer_bytes(
+    mdts_bytes: Option<u32>,
+    block_bytes: u32,
+    max_hw_sectors_kb: Option<u64>,
+    max_segments: Option<u64>,
+    page_bytes: usize,
+) -> u32 {
+    let mut limit = u64::from(mdts_bytes.unwrap_or(DEFAULT_MAX_TRANSFER_BYTES));
+    if let Some(kb) = max_hw_sectors_kb.filter(|&v| v > 0) {
+        limit = limit.min(kb.saturating_mul(1024));
+    }
+    if let Some(segs) = max_segments.filter(|&v| v > 0)
+        && page_bytes > 0
+    {
+        limit = limit.min(segs.saturating_mul(page_bytes as u64));
+    }
+    let clamped = limit.min(u64::from(u32::MAX)) as u32;
+    if block_bytes == 0 {
+        return clamped;
+    }
+    let aligned = (clamped / block_bytes) * block_bytes;
+    aligned.max(block_bytes)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_sysfs_u64(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let val = text.trim().parse::<u64>().ok()?;
+    (val > 0).then_some(val)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_queue_limits_from_dir(queue_dir: &Path) -> (Option<u64>, Option<u64>) {
+    (
+        parse_sysfs_u64(&queue_dir.join("max_hw_sectors_kb")),
+        parse_sysfs_u64(&queue_dir.join("max_segments")),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn merge_queue_limits(
+    queue_dir: &Path,
+    max_hw_sectors_kb: &mut Option<u64>,
+    max_segments: &mut Option<u64>,
+) {
+    let (kb, segs) = read_queue_limits_from_dir(queue_dir);
+    if max_hw_sectors_kb.is_none() {
+        *max_hw_sectors_kb = kb;
+    }
+    if max_segments.is_none() {
+        *max_segments = segs;
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_sysfs_queue_limits_under(
+    sys_root: &Path,
+    is_char_dev: bool,
+    major: u32,
+    minor: u32,
+) -> (Option<u64>, Option<u64>) {
+    let mut max_hw_sectors_kb = None;
+    let mut max_segments = None;
+
+    if !is_char_dev {
+        let block_dir = sys_root.join("dev/block").join(format!("{major}:{minor}"));
+        merge_queue_limits(
+            &block_dir.join("queue"),
+            &mut max_hw_sectors_kb,
+            &mut max_segments,
+        );
+        if max_hw_sectors_kb.is_none() || max_segments.is_none() {
+            merge_queue_limits(
+                &block_dir.join("../queue"),
+                &mut max_hw_sectors_kb,
+                &mut max_segments,
+            );
+        }
+        return (max_hw_sectors_kb, max_segments);
+    }
+
+    let char_dir = sys_root.join("dev/char").join(format!("{major}:{minor}"));
+    merge_queue_limits(
+        &char_dir.join("queue"),
+        &mut max_hw_sectors_kb,
+        &mut max_segments,
+    );
+    if max_hw_sectors_kb.is_none() || max_segments.is_none() {
+        merge_queue_limits(
+            &char_dir.join("../queue"),
+            &mut max_hw_sectors_kb,
+            &mut max_segments,
+        );
+    }
+    let dev_dir = char_dir.join("device");
+    if max_hw_sectors_kb.is_none() || max_segments.is_none() {
+        merge_queue_limits(
+            &dev_dir.join("queue"),
+            &mut max_hw_sectors_kb,
+            &mut max_segments,
+        );
+    }
+    if (max_hw_sectors_kb.is_none() || max_segments.is_none())
+        && let Some(target) = std::fs::read_link(&char_dir).ok()
+        && let Some(name) = target.file_name().and_then(|n| n.to_str())
+        && let Some((ctrl, ns)) = parse_nvme_generic_name(name)
+    {
+        merge_queue_limits(
+            &dev_dir.join(format!("nvme{ctrl}n{ns}")).join("queue"),
+            &mut max_hw_sectors_kb,
+            &mut max_segments,
+        );
+    }
+    if (max_hw_sectors_kb.is_none() || max_segments.is_none())
+        && let Ok(entries) = std::fs::read_dir(&dev_dir)
+    {
+        let mut names: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let s = name.to_str()?;
+                let rest = s.strip_prefix("nvme")?;
+                let (ctrl, ns) = rest.split_once('n')?;
+                (parse_strict_u32(ctrl).is_some() && parse_strict_u32(ns).is_some())
+                    .then(|| e.path().join("queue"))
+            })
+            .collect();
+        names.sort();
+        for qdir in names {
+            merge_queue_limits(&qdir, &mut max_hw_sectors_kb, &mut max_segments);
+            if max_hw_sectors_kb.is_some() && max_segments.is_some() {
+                break;
+            }
+        }
+    }
+    (max_hw_sectors_kb, max_segments)
+}
+
+#[cfg(target_os = "linux")]
+fn read_sysfs_queue_limits(file: &std::fs::File) -> (Option<u64>, Option<u64>) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let Ok(meta) = file.metadata() else {
+        return (None, None);
+    };
+    let rdev = meta.rdev();
+    let major = libc::major(rdev) as u32;
+    let minor = libc::minor(rdev) as u32;
+    let is_char_dev = meta.file_type().is_char_device();
+    read_sysfs_queue_limits_under(Path::new("/sys"), is_char_dev, major, minor)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     #[cfg(not(any(
@@ -1008,11 +1170,11 @@ mod linux {
     use io_uring::{IoUring, cqueue, opcode, squeue, types};
 
     use super::{
-        DEFAULT_MAX_TRANSFER_BYTES, NVME_ADMIN_IDENTIFY, NVME_IDENTIFY_BYTES,
-        NVME_IDENTIFY_CNS_CTRL, NVME_IDENTIFY_CNS_NS, NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_ID,
-        NVME_URING_CMD_IO, NvmeAdminCmd, NvmeError, NvmeGeometry, NvmeOptions, NvmeStatus,
-        NvmeUringCmd, decode_cqe_result, encode_flush, encode_read, encode_write_fua,
-        parse_identify_controller_mdts, parse_identify_namespace,
+        NVME_ADMIN_IDENTIFY, NVME_IDENTIFY_BYTES, NVME_IDENTIFY_CNS_CTRL, NVME_IDENTIFY_CNS_NS,
+        NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_ID, NVME_URING_CMD_IO, NvmeAdminCmd, NvmeError,
+        NvmeGeometry, NvmeOptions, NvmeStatus, NvmeUringCmd, clamp_transfer_bytes,
+        decode_cqe_result, encode_flush, encode_read, encode_write_fua,
+        parse_identify_controller_mdts, parse_identify_namespace, read_sysfs_queue_limits,
     };
 
     /// Maximum cached DMA staging buffer size kept between synchronous commands.
@@ -1258,17 +1420,20 @@ mod linux {
                     format!("NVMe namespace {}: {err}", path.display()),
                 )
             })?;
-            let max_transfer_bytes = match admin_identify_ioctl(&file, 0, NVME_IDENTIFY_CNS_CTRL) {
+            let (max_hw_sectors_kb, max_segments) = read_sysfs_queue_limits(&file);
+            let mdts_bytes = match admin_identify_ioctl(&file, 0, NVME_IDENTIFY_CNS_CTRL) {
                 Ok(ctrl_buf) => {
-                    match parse_identify_controller_mdts(ctrl_buf.as_slice(NVME_IDENTIFY_BYTES))? {
-                        Some(mdts_bytes) => mdts_bytes,
-                        None => id_ns
-                            .block_bytes
-                            .saturating_mul(super::NVME_MAX_BLOCKS_PER_CMD),
-                    }
+                    parse_identify_controller_mdts(ctrl_buf.as_slice(NVME_IDENTIFY_BYTES))?
                 }
-                Err(_) => DEFAULT_MAX_TRANSFER_BYTES.max(id_ns.block_bytes),
+                Err(_) => None,
             };
+            let max_transfer_bytes = clamp_transfer_bytes(
+                mdts_bytes,
+                id_ns.block_bytes,
+                max_hw_sectors_kb,
+                max_segments,
+                crate::page_size(),
+            );
             let usable_blocks = id_ns.nsze.min(id_ns.ncap);
             let geometry = NvmeGeometry {
                 nsid,
@@ -1628,3 +1793,104 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<NvmeNamespace>();
 };
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{DEFAULT_MAX_TRANSFER_BYTES, clamp_transfer_bytes, read_sysfs_queue_limits_under};
+
+    fn temp_sysfs(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zr-nvme-sysfs-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn clamp_transfer_bytes_respects_mdts_default_and_queue_limits() {
+        // MDTS == 0 with no sysfs limits falls back to conservative default, not 256 MiB.
+        assert_eq!(
+            clamp_transfer_bytes(None, 4096, None, None, 4096),
+            DEFAULT_MAX_TRANSFER_BYTES
+        );
+        // max_hw_sectors_kb clamps below MDTS and rounds down to block_bytes.
+        assert_eq!(
+            clamp_transfer_bytes(Some(1 << 20), 4096, Some(67), None, 4096),
+            64 * 1024
+        );
+        // max_segments * page_bytes clamps below both MDTS and max_hw_sectors_kb.
+        assert_eq!(
+            clamp_transfer_bytes(Some(1 << 20), 4096, Some(512), Some(8), 4096),
+            32 * 1024
+        );
+        // Floor at one logical block when limits are smaller than block_bytes.
+        assert_eq!(
+            clamp_transfer_bytes(Some(1024), 4096, Some(1), Some(1), 512),
+            4096
+        );
+        // Zero sysfs entries are ignored rather than collapsing the cap.
+        assert_eq!(
+            clamp_transfer_bytes(Some(256 * 1024), 4096, Some(0), Some(0), 4096),
+            256 * 1024
+        );
+    }
+
+    #[test]
+    fn read_sysfs_queue_limits_handles_block_parent_and_char_ng_layouts() {
+        let root = temp_sysfs("layouts");
+
+        // Block device queue directly under dev/block/<major>:<minor>/queue.
+        let blk_q = root.join("dev/block/259:1/queue");
+        fs::create_dir_all(&blk_q).unwrap();
+        fs::write(blk_q.join("max_hw_sectors_kb"), "256\n").unwrap();
+        fs::write(blk_q.join("max_segments"), "64\n").unwrap();
+        assert_eq!(
+            read_sysfs_queue_limits_under(&root, false, 259, 1),
+            (Some(256), Some(64))
+        );
+
+        // Partition node falls back to ../queue.
+        let part_dir = root.join("dev/block/259:2");
+        fs::create_dir_all(&part_dir).unwrap();
+        let parent_q = root.join("dev/block/queue");
+        fs::create_dir_all(&parent_q).unwrap();
+        fs::write(parent_q.join("max_hw_sectors_kb"), "128\n").unwrap();
+        fs::write(parent_q.join("max_segments"), "32\n").unwrap();
+        assert_eq!(
+            read_sysfs_queue_limits_under(&root, false, 259, 2),
+            (Some(128), Some(32))
+        );
+
+        // Char ng device with queue directly under device/queue.
+        let ch_direct_q = root.join("dev/char/240:1/device/queue");
+        fs::create_dir_all(&ch_direct_q).unwrap();
+        fs::write(ch_direct_q.join("max_hw_sectors_kb"), "96\n").unwrap();
+        fs::write(ch_direct_q.join("max_segments"), "24\n").unwrap();
+        assert_eq!(
+            read_sysfs_queue_limits_under(&root, true, 240, 1),
+            (Some(96), Some(24))
+        );
+
+        // Char ng device whose controller device directory holds nvme0n1/queue.
+        let ch_ns_q = root.join("dev/char/240:2/device/nvme0n1/queue");
+        fs::create_dir_all(&ch_ns_q).unwrap();
+        fs::write(ch_ns_q.join("max_hw_sectors_kb"), "64\n").unwrap();
+        fs::write(ch_ns_q.join("max_segments"), "16\n").unwrap();
+        assert_eq!(
+            read_sysfs_queue_limits_under(&root, true, 240, 2),
+            (Some(64), Some(16))
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

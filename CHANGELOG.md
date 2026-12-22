@@ -4,6 +4,19 @@
 
 ### Fixed
 
+- **Lightweight `zero-rs-client` default features (`zero-rs-client`, `scripts`, D863, #356):** Default features are now `["tls"]` (turning `dir` off by default and gating `zr-archive` / `archive_cli` / `ctl_archive` behind new opt-in feature `archive`), keeping downstream library builds free of engine and archive crates; `scripts/multiprocess.sh` builds `zr-ctl --features dir,archive`, and `scripts/gate.sh` checks `zero-rs-client` with default features.
+- **Typed `Incarnation` newtype on `wait_durable*` (`zero-rs-core`, `zero-rs-runtime`, `zero-rs-client`, D864, #357):** Added `Incarnation(pub u32)` so swapping `(partition, incarnation)` arguments on `Client::wait_durable*`, `AffineClient::wait_durable*`, `Handle::wait_durable`, and `EdgePort::wait_durable` is a compile-time `E0308` error.
+- **Timer `before_decide` and record flag doc alignment (`zero-rs-core`, `zero-rs-engine`, D865, #358, #360):** Documented that `App::on_timer` commands bypass `Hooks::before_decide` per `D45` (with table and non-table regression tests) and aligned `crates/core/src/record.rs` docs to valid flag bits `0..=4` (refusing `5..=7`, with unit test).
+- **Multi-namespace DRR fast-forward (`zero-rs-base`, D866, #359):** Added `unaffordable_streak` + `fast_forward_active_round` in `DrrScheduler::pop` so `pop` completes in `<= 2 * active_len + 1` iterations regardless of `cost / quantum` with identical round-robin order and deficits.
+- **`AffineClient` `poll(2)` multiplexing and strict shared queue budget (`zero-rs-io`, `zero-rs-client`, D867, #361, #504):** Added `zr_io::system::wait_readable_fds`, tracked `plaintext_remaining` in `TlsStream`, replaced `MULTI_RECV_SLICE` (1 ms) with multi-fd `poll(2)` multiplexing, and enforced strict shared `(max_queued, max_queued_bytes)` totals across `stashed` and every connection (superseding `D645`).
+- **Full-jitter client reconnect backoff (`zero-rs-client`, `docs/SIZING.md`, D868, #362):** Added per-client `BackoffRng` full jitter `[0, pause]` (`20 ms` doubling to `1 s`) in `Client::redial` and a `[0, 20 ms]` initial delay after `GOAWAY`.
+- **`zr-ctl` exit codes, `forget pending`, safe `drop-change`, and `--allow-short` (`zero-rs-client`, `docs`, D869–D872, #363–#366):** Returned exit `3` with `"outcome unknown"`, command ID, and poll path on membership/move timeouts and unexpected HTTP statuses (`404`/`5xx`); reported `forget pending` on `move` and `rebalance --apply` when a source admin address is missing or unreachable; stopped unfiltered `drop-change` from sending `{"expected":null}` and validated `--at` before mutating the primary; and added `--allow-short` to `zr-ctl archive restore`, refusing short/empty restores with exit `1` naming `head_lsn` while preserving `--out`.
+- **Private directory/file modes and `AdminToken::from_file` checks (`zero-rs-io`, `zero-rs-server`, `docs/OPERATIONS.md`, D873, #367):** Created `StdDir` directories `0700` and files `0600` on Unix regardless of `umask`, refused `AdminToken::from_file` regular files with `mode & 0o077 != 0` via `open_readonly_nofollow`, and added a "Files and permissions" section to `docs/OPERATIONS.md`.
+- **Durability and idempotency guarantee alignment (`docs/GUARANTEES.md`, `zero-rs-jmap`, D874, #368, #374):** Added single-node `Durability::Relaxed` (`D49`) to Durability and Query bullets and updated Idempotency bullets and JMAP docs for `EngineConfig::idem_scope = true` `(tenant, principal)` scoping, collision-chain retention of same-hash routing keys (superseding `D154`), and scope framing in `idem_bytes`.
+- **Simulated dir-sync swallowing mutation test (`zero-rs-io`, `zero-rs-sim`, D875, #369):** Exposed `sync_dir_with_fallback` and `#[doc(hidden)] SimDisk::set_swallow_failed_dir_sync(bool)` with a seed-sweep regression test proving swallowed directory syncs fail durability while propagation passes.
+- **Per-reply `Budget::admit_reply` enforcement (`zero-rs-wire`, `docs/OPERATIONS.md`, D876, #370):** Wired `admit_reply` into `WireCarrier::queue` (replacing over-budget non-subscription replies with `Refusal::overloaded(1)` while keeping the connection open), activating `zr_memory_refused_total{reason="replies"}`.
+- **TLS/crypto/QUIC correctness and docs (`zero-rs-transport`, `zero-rs-wire`, `zero-rs-base`, `zero-rs-client`, `zero-rs-server`, `zero-rs-sim`, D877, #371, #372, #376, #377, #502):** Documented TLS 1.3 vs TLS 1.2 protocol versions with pinning tests; removed the discarded `probe` and `entropy` param from `Es256KeyPair::{sign, sign_asn1}` and `sign_es256`; rejected `early_data && stateless_tickets` with `TransportError::Config` (fixing `server.rs` `session_cache_size(0)` startup); tracked `recently_retried` QUIC Initial flights (256 / 5 s) to drop unvalidated trailing fragments after `Retry`; and matched `quinn::DEFAULT_SUPPORTED_VERSIONS` in `QuicGroup::member_of` (covering drafts 33 and 34).
+- **NVMe queue limits, kTLS probe/docs, unsubscribe tenant lookup, and `io_uring` replenish rollback (`zero-rs-io`, `zero-rs-store`, `zero-rs-runtime`, `zero-rs-server`, D878, #373, #375, #378, #381):** Clamped NVMe `max_transfer_bytes` against Linux sysfs `max_hw_sectors_kb` and `max_segments * page_bytes`; extended Linux `probe_tcp_ulp_tls` to verify `TLS_TX` and `TLS_RX` AES-256-GCM and documented closing sockets on kTLS install error; looked up empty `tenant` in `EdgePort::unsubscribe_for` from `self.subscribed`; and tagged `UringRecvRing::replenish` SQEs to roll failed `PROVIDE_BUFFERS` CQEs back to `PendingReplenish`.
 - **Coalesced delta-sync indication and idempotency-key propagation (`zero-rs-wal`, `zero-rs-cluster`, D847, #460):** Documented `DeltaCompactor`'s full-value replacement contract, added `MAX_DELTA_BATCH_COALESCED`, `BATCH_FLAG_COALESCED`, 76-byte `CoalescedDelta`, `DeltaBatch::{coalesced, coalesced_records}`, `CompactedDeltas::coalesced_records`, `DeltaSyncStats::coalesced_batches_received`, `DeltaSyncPeer::coalesced_batches_received`, and `DeltaSyncSession::has_idempotency_key`, encoded coalesced entries across `v1..=v3` with zero uncoalesced overhead, and suppressed both relay re-delivery and new-record client retries of coalesced keys in `BoundedIdempotencySet` without falsely proving unreceived origins.
 - **Refusal-vs-sync guarantee alignment (`zero-rs-engine`, `docs/GUARANTEES.md`, D848, #461):** Aligned `docs/GUARANTEES.md` and `Engine::next_outcome` docs with `Engine::refuse_held`, distinguishing immediate refusals decided without undurable state from state/LSN-dependent refusals that wait for preceding records to settle (superseding D68 and D158 for those cases).
 - **Blob mark version refusal (`zero-rs-blob`, D849, #462):** Added `Mark::Version(u32)` checking length, magic, and CRC-32C before version, pre-checked `swept.time` and `expiry.time` before any writes or cleanup in `FileBlobStore::open`, refused later versions naming the version in `pinned`, `joined`, and `sync_mark`, and reported findings in `verify_blobs`.
@@ -220,6 +233,10 @@
 - **`zero-rs-blob`:**
   - `zero-rs-blob::EvictableBlobCache::store` now returns a read-only `OffWalBlobReader<'_>` (`OffWalBlobSource` only) instead of `&ContentAddressedBlobStore` (D862, #488).
 - **`zero-rs-client`:**
+  - Default features changed from `["tls", "dir"]` to `["tls"]`, and `zr-archive` / `zr-ctl archive` moved behind new opt-in feature `archive` (D863, #356).
+  - `zero-rs-client::Client::wait_durable`, `zero-rs-client::Client::wait_durable_on`, `zero-rs-client::AffineClient::wait_durable`, and `zero-rs-client::AffineClient::wait_durable_on` now take `Incarnation` instead of bare `u32` (D864, #357).
+  - `AffineClient` and `AffinePipeline` now enforce `set_max_queued` and `set_max_queued_bytes` strictly across all connections combined instead of per connection (D867, #504).
+  - `zr-ctl` membership/move commands now exit `3` (instead of `1`) on timeouts and unexpected HTTP statuses (`404`/`5xx`), and `zr-ctl archive restore` now exits `1` on short/empty ranges unless `--allow-short` is passed (D869, D872, #363, #366).
   - `zero-rs-client::ClientError` is now `#[non_exhaustive]`, gained `Refused`, and `zero-rs-client::ClientError::NotCaughtUp` gained `retry_after_ms`.
 - **`zero-rs-cluster`:**
   - `zero-rs-cluster::BlobCounters` gained `damaged_local`.
@@ -238,6 +255,7 @@
 - **`zero-rs-mqtt`:**
   - `zero-rs-mqtt::MqttConfig` gained `max_keep_alive` (D825, #431).
 - **`zero-rs-runtime`:**
+  - `zero-rs-runtime::Handle::wait_durable` and `zero-rs-runtime::EdgePort::wait_durable` now take `Incarnation` instead of bare `u32` (D864, #357).
   - `zero-rs-runtime::ActiveMembers` gained `addresses`, `views_live`, `skipped_views`, and `sinks_live`.
   - `zero-rs-runtime::AdminCommand` is now `#[non_exhaustive]` and gained `AcceptLoss`, `FenceReadOnly`, and `UnfenceReadOnly`.
   - `zero-rs-runtime::AdminOutcome` is now `#[non_exhaustive]` and gained `AcceptedLoss`, `FencedReadOnly`, and `UnfencedReadOnly`.
@@ -262,6 +280,7 @@
 - **`zero-rs-seal`:**
   - `zero-rs-seal::CounterNonces::seeded_by`, `zero-rs-seal::MultiScopeKeyRing::with_entropy`, and `zero-rs-seal::Sealed::seeded_by` are now gated behind `#[cfg(any(test, feature = "testing"))]` (D834, #494).
 - **`zero-rs-server`:**
+  - `AdminToken::from_file` now opens without following symlinks and refuses regular files with `mode & 0o077 != 0` on Unix (D873, #367).
   - `zero-rs-server::EdgeStats` gained `connection_panics` and `link_bytes`.
   - `zero-rs-server::ServerConfig` gained `link_memory` and `event_sink`.
 - **`zero-rs-sim`:**
@@ -281,7 +300,10 @@
 - **`zero-rs-web`:**
   - `zero-rs-web::FanoutReport` gained `queued` and `incomplete`, and no longer implements `Copy`.
   - `zero-rs-web::GatewayHandler` no longer implements `Drop` (`WebTally::closed` moved onto `Drop` for the internal `Socket` struct).
+- **`zero-rs-transport`:**
+  - `apply_resumption_config` now rejects `TlsSessionResumptionConfig { early_data: true, stateless_tickets: true, .. }` with `TransportError::Config` (D877, #376).
 - **`zero-rs-wire`:**
+  - `zero-rs-wire::Es256KeyPair::sign`, `zero-rs-wire::Es256KeyPair::sign_asn1`, `zero-rs-wire::sign_es256`, `zero-rs-wire::crypto::Es256KeyPair::sign`, `zero-rs-wire::crypto::Es256KeyPair::sign_asn1`, and `zero-rs-wire::crypto::sign_es256` removed the unused `entropy: &dyn Entropy` parameter (D877, #372).
   - `zero-rs-wire::ClientError` is now `#[non_exhaustive]`.
   - `zero-rs-wire::frame::ServerHello` gained `cluster_id`.
 

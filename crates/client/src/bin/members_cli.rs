@@ -36,7 +36,7 @@ pub(crate) fn http_err_code(status: u16) -> i32 {
     if matches!(status, 401 | 403) {
         EXIT_CREDENTIAL
     } else {
-        EXIT_REFUSED
+        EXIT_CONNECT
     }
 }
 
@@ -435,6 +435,34 @@ impl HttpClient {
         parse_json(&reply.body).map_err(|e| (EXIT_REFUSED, format!("{addr} GET {path}: {e}")))
     }
 
+    pub(crate) fn get_members_if_present(
+        &self,
+        addr: &str,
+        partition: u32,
+        deadline: Instant,
+    ) -> Result<Option<JsonVal>, (i32, String)> {
+        let path = format!("/admin/members/{partition}");
+        let reply = self
+            .request(addr, "GET", &path, None, deadline)
+            .map_err(|e| (EXIT_CONNECT, e))?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        if reply.status != 200 {
+            return Err((
+                http_err_code(reply.status),
+                format!(
+                    "{addr} GET {path} returned HTTP {}: {}",
+                    reply.status,
+                    extract_error_detail(&reply.body)
+                ),
+            ));
+        }
+        parse_json(&reply.body)
+            .map(Some)
+            .map_err(|e| (EXIT_REFUSED, format!("{addr} GET {path}: {e}")))
+    }
+
     pub(crate) fn submit_and_wait(
         &self,
         addr: &str,
@@ -472,32 +500,53 @@ impl HttpClient {
                     let err = (EXIT_CONNECT, e);
                     if is_deadline_timeout(&err, deadline) {
                         return Err((
-                            EXIT_REFUSED,
-                            format!("timed out waiting for command {cmd_id} on {addr}"),
+                            EXIT_CONNECT,
+                            format!(
+                                "timed out waiting for command {cmd_id} on {addr} \
+                                 (outcome unknown; poll GET {poll_path})"
+                            ),
                         ));
                     }
-                    return Err(err);
+                    return Err((
+                        EXIT_CONNECT,
+                        format!(
+                            "lost connection waiting for command {cmd_id} on {addr} \
+                             (outcome unknown; poll GET {poll_path}): {}",
+                            err.1
+                        ),
+                    ));
                 }
             };
             if status_reply.status != 200 {
                 return Err((
                     http_err_code(status_reply.status),
                     format!(
-                        "{addr} GET {poll_path} returned HTTP {}: {}",
+                        "{addr} GET {poll_path} returned HTTP {} while waiting for command \
+                         {cmd_id} (outcome unknown): {}",
                         status_reply.status,
                         extract_error_detail(&status_reply.body)
                     ),
                 ));
             }
-            let val = parse_json(&status_reply.body)
-                .map_err(|e| (EXIT_REFUSED, format!("{addr} GET {poll_path}: {e}")))?;
+            let val = parse_json(&status_reply.body).map_err(|e| {
+                (
+                    EXIT_CONNECT,
+                    format!(
+                        "{addr} GET {poll_path} returned invalid JSON for command {cmd_id} \
+                         (outcome unknown): {e}"
+                    ),
+                )
+            })?;
             match val.str_field("status") {
                 Some("pending") => {
                     sleep_bounded(backoff, deadline);
                     if Instant::now() >= deadline {
                         return Err((
-                            EXIT_REFUSED,
-                            format!("timed out waiting for command {cmd_id} on {addr}"),
+                            EXIT_CONNECT,
+                            format!(
+                                "timed out waiting for command {cmd_id} on {addr} \
+                                 (outcome unknown; poll GET {poll_path})"
+                            ),
                         ));
                     }
                     backoff = (backoff * 2).min(Duration::from_millis(100));
@@ -505,8 +554,11 @@ impl HttpClient {
                 Some("done") | Some("refused") => return Ok(val),
                 other => {
                     return Err((
-                        EXIT_REFUSED,
-                        format!("{addr} GET {poll_path}: unexpected status {other:?}"),
+                        EXIT_CONNECT,
+                        format!(
+                            "{addr} GET {poll_path}: unexpected status {other:?} for command \
+                             {cmd_id} (outcome unknown)"
+                        ),
                     ));
                 }
             }
@@ -1907,9 +1959,13 @@ pub(crate) fn submit_change_following_leader(
     for attempt in 0..10 {
         let res = match client.submit_and_wait(&addr, "/admin/members/change", body, deadline) {
             Ok(r) => r,
-            Err(err) if attempt > 0 && is_deadline_timeout(&err, deadline) => {
+            Err(err)
+                if attempt > 0
+                    && is_deadline_timeout(&err, deadline)
+                    && !err.1.contains("outcome unknown") =>
+            {
                 return Err((
-                    EXIT_REFUSED,
+                    EXIT_CONNECT,
                     format!("timed out waiting for primary for partition {partition}"),
                 ));
             }
@@ -1927,7 +1983,7 @@ pub(crate) fn submit_change_following_leader(
                     Ok(_) => {}
                     Err(err) if is_deadline_timeout(&err, deadline) => {
                         return Err((
-                            EXIT_REFUSED,
+                            EXIT_CONNECT,
                             format!("timed out waiting for primary for partition {partition}"),
                         ));
                     }
@@ -1939,7 +1995,7 @@ pub(crate) fn submit_change_following_leader(
             sleep_bounded(Duration::from_millis(50), deadline);
             if Instant::now() >= deadline {
                 return Err((
-                    EXIT_REFUSED,
+                    EXIT_CONNECT,
                     format!("timed out waiting for primary for partition {partition}"),
                 ));
             }
@@ -2091,7 +2147,7 @@ fn wait_for_epoch_and_condition(
                 if expired {
                     let detail = format_last_state(&last_snap, &last_err);
                     return Err((
-                        EXIT_REFUSED,
+                        EXIT_CONNECT,
                         format!(
                             "timed out waiting for partition {partition} to adopt epoch >= {min_epoch} ({detail})"
                         ),
@@ -2103,7 +2159,7 @@ fn wait_for_epoch_and_condition(
         if Instant::now() >= deadline {
             let detail = format_last_state(&last_snap, &last_err);
             return Err((
-                EXIT_REFUSED,
+                EXIT_CONNECT,
                 format!(
                     "timed out waiting for partition {partition} to adopt epoch >= {min_epoch} ({detail})"
                 ),
@@ -2277,14 +2333,17 @@ pub(crate) fn drop_change_on_primary(
             Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
             Err(err) => {
                 if is_deadline_timeout(&err, deadline) {
-                    if attempt > 0 {
+                    if attempt > 0 && !err.1.contains("outcome unknown") {
                         return Err((
-                            EXIT_REFUSED,
+                            EXIT_CONNECT,
                             format!(
                                 "timed out waiting for primary to drop change on partition {partition}"
                             ),
                         ));
                     }
+                    return Err(err);
+                }
+                if err.1.contains("outcome unknown") {
                     return Err(err);
                 }
                 if let Ok((next_addr, _)) = resolve_primary(client, start_addr, partition, deadline)
@@ -2302,7 +2361,7 @@ pub(crate) fn drop_change_on_primary(
         if reason == "not_primary" {
             if Instant::now() >= deadline {
                 return Err((
-                    EXIT_REFUSED,
+                    EXIT_CONNECT,
                     format!(
                         "timed out waiting for primary to drop change on partition {partition}"
                     ),
@@ -2318,7 +2377,7 @@ pub(crate) fn drop_change_on_primary(
             sleep_bounded(Duration::from_millis(50), deadline);
             if Instant::now() >= deadline {
                 return Err((
-                    EXIT_REFUSED,
+                    EXIT_CONNECT,
                     format!(
                         "timed out waiting for primary to drop change on partition {partition}"
                     ),
@@ -2747,7 +2806,7 @@ fn wait_for_epoch_on_admins(
         sleep_bounded(Duration::from_millis(50), deadline);
         if Instant::now() >= deadline {
             return Err((
-                EXIT_REFUSED,
+                EXIT_CONNECT,
                 format!(
                     "timed out waiting for partition {partition} majority to reach durable epoch \
                      {min_epoch}"
@@ -3114,6 +3173,27 @@ fn cmd_address(
     emit_result(&final_snap, "address", parsed.json, out)
 }
 
+fn resolve_drop_change_expected(
+    node_opt: Option<u16>,
+    stint_opt: Option<u64>,
+    pending_change: Option<&JsonVal>,
+) -> Result<Option<String>, (i32, String)> {
+    match (node_opt, stint_opt) {
+        (Some(n), Some(s)) => Ok(Some(format!(
+            "{{\"kind\":\"learner\",\"node\":{n},\"stint\":{s}}}"
+        ))),
+        (Some(_), None) | (None, Some(_)) => Err((
+            EXIT_USAGE,
+            "drop-change requires both --node and --stint when filtering expected learner"
+                .to_string(),
+        )),
+        // Pass the visible pending change's exact identity so a concurrent
+        // replacement is never dropped accidentally. If none is visible, return
+        // `None` so callers never send `{"expected":null}`.
+        (None, None) => Ok(pending_change.and_then(build_expected_from_change)),
+    }
+}
+
 fn cmd_drop_change(
     client: &HttpClient,
     parsed: &ParsedArgs,
@@ -3123,39 +3203,15 @@ fn cmd_drop_change(
     let addr = require_addr(parsed)?;
     let partition = parse_u32_pos(&parsed.positionals, 0, "partition")?;
     let (primary_addr, snap) = resolve_primary(client, addr, partition, deadline)?;
-    let pending_learner = snap
-        .get("pending")
-        .and_then(|p| p.get("change"))
-        .and_then(extract_learner_from_change);
+    let pending_change = snap.get("pending").and_then(|p| p.get("change"));
+    let pending_learner = pending_change.and_then(extract_learner_from_change);
 
-    let expected_json = match (parsed.node_opt, parsed.stint) {
-        (Some(n), Some(s)) => {
-            format!("{{\"kind\":\"learner\",\"node\":{n},\"stint\":{s}}}")
-        }
-        (Some(_), None) | (None, Some(_)) => {
-            return Err((
-                EXIT_USAGE,
-                "drop-change requires both --node and --stint when filtering expected learner"
-                    .to_string(),
-            ));
-        }
-        (None, None) => {
-            // If a pending change is visible, pass its exact identity so a concurrent
-            // replacement change is never dropped accidentally.
-            match snap
-                .get("pending")
-                .and_then(|p| p.get("change"))
-                .and_then(build_expected_from_change)
-            {
-                Some(exp) => exp,
-                None => "null".to_string(),
-            }
-        }
-    };
-    let res = drop_change_on_primary(client, &primary_addr, partition, &expected_json, deadline)?;
+    let expected_json =
+        resolve_drop_change_expected(parsed.node_opt, parsed.stint, pending_change)?;
 
-    if let Some(learner_addr) = parsed.at.as_deref() {
-        let info = client.get_node(learner_addr, deadline)?;
+    // Validate learner-side flags and node identity strictly before mutating
+    // the primary's registered change.
+    let learner_target = if let Some(learner_addr) = parsed.at.as_deref() {
         let expected_node = parsed.node_opt.or(pending_learner.map(|(n, _)| n));
         let expected_stint = parsed.stint.or(pending_learner.map(|(_, s)| s));
         let Some(expect_node) = expected_node else {
@@ -3165,7 +3221,31 @@ fn cmd_drop_change(
                     .to_string(),
             ));
         };
+        let info = client.get_node(learner_addr, deadline)?;
         verify_node_number(learner_addr, &info, expect_node).map_err(|e| (EXIT_REFUSED, e))?;
+        Some((learner_addr, expected_stint))
+    } else {
+        None
+    };
+
+    let Some(expected_json) = expected_json else {
+        if parsed.json {
+            let _ = writeln!(
+                out,
+                "{{\"outcome\":{{\"dropped\":false,\"kind\":\"dropped_change\"}},\"status\":\"done\"}}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "drop-change partition {partition}: no pending change (dropped=false)"
+            );
+        }
+        return Ok(());
+    };
+
+    let res = drop_change_on_primary(client, &primary_addr, partition, &expected_json, deadline)?;
+
+    if let Some((learner_addr, expected_stint)) = learner_target {
         let drop_body = match expected_stint {
             Some(s) => format!("{{\"partition\":{partition},\"stint\":{s}}}"),
             None => format!("{{\"partition\":{partition}}}"),
@@ -4217,5 +4297,34 @@ mod tests {
         .unwrap_err();
         assert_eq!(err3.0, EXIT_REFUSED);
         assert!(err3.1.contains("--force"), "unexpected error: {}", err3.1);
+    }
+
+    #[test]
+    fn resolve_drop_change_expected_never_emits_null() {
+        assert_eq!(resolve_drop_change_expected(None, None, None), Ok(None));
+
+        let unknown = parse_json(br#"{"kind":"unknown_future_op"}"#).unwrap();
+        assert_eq!(
+            resolve_drop_change_expected(None, None, Some(&unknown)),
+            Ok(None)
+        );
+
+        let add_change = parse_json(br#"{"kind":"add","member":{"node":3,"stint":9}}"#).unwrap();
+        assert_eq!(
+            resolve_drop_change_expected(None, None, Some(&add_change)),
+            Ok(Some(r#"{"kind":"add","node":3,"stint":9}"#.to_string()))
+        );
+
+        assert_eq!(
+            resolve_drop_change_expected(Some(4), Some(12), None),
+            Ok(Some(
+                r#"{"kind":"learner","node":4,"stint":12}"#.to_string()
+            ))
+        );
+
+        let partial = resolve_drop_change_expected(Some(4), None, None).unwrap_err();
+        assert_eq!(partial.0, EXIT_USAGE);
+        let partial2 = resolve_drop_change_expected(None, Some(12), None).unwrap_err();
+        assert_eq!(partial2.0, EXIT_USAGE);
     }
 }

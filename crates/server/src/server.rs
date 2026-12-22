@@ -1505,7 +1505,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 stateless_tickets: use_stateless,
                 server_cache_size: session_cache_size,
                 ticket_lifetime_secs,
-                early_data: early && (use_stateless || session_cache_size > 0),
+                early_data: early && !use_stateless && session_cache_size > 0,
                 ..zr_transport::TlsSessionResumptionConfig::default()
             };
             let built = zr_transport::server_config_from_with_resumption(

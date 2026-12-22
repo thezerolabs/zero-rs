@@ -820,3 +820,151 @@ mod tls_tests {
         }
     }
 }
+
+#[test]
+fn drop_change_rejects_wrong_at_before_mutating_primary_and_skips_null_post() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn spawn_http_mock(
+        handler: impl Fn(&str) -> (&'static str, String) + Send + Sync + 'static,
+    ) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = bind_ephemeral();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let handler = Arc::new(handler);
+        let handle = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut hdr = String::new();
+                            if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = hdr.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if content_len > 0 {
+                            let mut body_buf = vec![0u8; content_len.min(64 * 1024)];
+                            let _ = std::io::Read::read_exact(&mut reader, &mut body_buf);
+                        }
+                        let (status, body) = handler(&req_line);
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (addr, stop, handle)
+    }
+
+    // 1. Wrong --at with a pending add change on primary exits 1 with zero POSTs.
+    let primary_posts = Arc::new(AtomicUsize::new(0));
+    let primary_posts_srv = Arc::clone(&primary_posts);
+    let (primary_addr, p_stop, p_handle) = spawn_http_mock(move |req| {
+        if req.starts_with("POST /admin/members/drop-change ") {
+            primary_posts_srv.fetch_add(1, Ordering::SeqCst);
+            ("202 Accepted", r#"{"command":1}"#.to_string())
+        } else if req.starts_with("GET /admin/node ") {
+            (
+                "200 OK",
+                r#"{"node":0,"cluster":77,"partitions":[]}"#.to_string(),
+            )
+        } else if req.starts_with("GET /admin/members/0 ") {
+            (
+                "200 OK",
+                r#"{"partition":0,"cluster":77,"node":0,"state":"active","role":"member","consensus_role":"primary","stint":1,"epoch":1,"durable_epoch":1,"leader":0,"pending":{"change":{"kind":"add","member":{"node":3,"stint":9}}},"record":{"epoch":1,"q":1,"hash":1,"first_view":0,"members":[{"node":0,"stint":1,"addresses":[]}]}}"#.to_string(),
+            )
+        } else {
+            ("404 Not Found", r#"{"detail":"not found"}"#.to_string())
+        }
+    });
+    let (wrong_learner_addr, l_stop, l_handle) = spawn_http_mock(|req| {
+        if req.starts_with("GET /admin/node ") {
+            (
+                "200 OK",
+                r#"{"node":5,"cluster":77,"partitions":[]}"#.to_string(),
+            )
+        } else {
+            ("404 Not Found", r#"{"detail":"not found"}"#.to_string())
+        }
+    });
+
+    let (code, _, stderr) = err_ctl(&[
+        "--addr",
+        &primary_addr,
+        "drop-change",
+        "0",
+        "--at",
+        &wrong_learner_addr,
+    ]);
+    assert_eq!(code, 1, "expected EXIT_REFUSED for wrong --at: {stderr}");
+    assert!(
+        stderr.contains("expected node 3") && stderr.contains("reported node 5"),
+        "{stderr}"
+    );
+    assert_eq!(
+        primary_posts.load(Ordering::SeqCst),
+        0,
+        "wrong --at must never mutate primary's registered change"
+    );
+    p_stop.store(true, Ordering::Relaxed);
+    l_stop.store(true, Ordering::Relaxed);
+    let _ = p_handle.join();
+    let _ = l_handle.join();
+
+    // 2. Unfiltered drop-change when no pending change is visible sends zero POSTs.
+    let idle_posts = Arc::new(AtomicUsize::new(0));
+    let idle_posts_srv = Arc::clone(&idle_posts);
+    let (idle_addr, i_stop, i_handle) = spawn_http_mock(move |req| {
+        if req.starts_with("POST ") {
+            idle_posts_srv.fetch_add(1, Ordering::SeqCst);
+            (
+                "500 Internal Server Error",
+                r#"{"detail":"unexpected post"}"#.to_string(),
+            )
+        } else if req.starts_with("GET /admin/node ") {
+            (
+                "200 OK",
+                r#"{"node":0,"cluster":77,"partitions":[]}"#.to_string(),
+            )
+        } else if req.starts_with("GET /admin/members/0 ") {
+            (
+                "200 OK",
+                r#"{"partition":0,"cluster":77,"node":0,"state":"active","role":"member","consensus_role":"primary","stint":1,"epoch":1,"durable_epoch":1,"leader":0,"pending":null,"record":{"epoch":1,"q":1,"hash":1,"first_view":0,"members":[{"node":0,"stint":1,"addresses":[]}]}}"#.to_string(),
+            )
+        } else {
+            ("404 Not Found", r#"{"detail":"not found"}"#.to_string())
+        }
+    });
+    let out = ok_ctl(&["--addr", &idle_addr, "drop-change", "0"]);
+    assert!(out.contains("no pending change"), "{out}");
+    assert!(out.contains("dropped=false"), "{out}");
+    assert_eq!(idle_posts.load(Ordering::SeqCst), 0);
+    i_stop.store(true, Ordering::Relaxed);
+    let _ = i_handle.join();
+}

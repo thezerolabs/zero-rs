@@ -759,53 +759,61 @@ fn map_deadline<T>(
 ) -> Result<T, (i32, String)> {
     match res {
         Ok(v) => Ok(v),
-        Err(err) if is_deadline_timeout(&err, deadline) => Err(on_timeout()),
+        Err(err) if is_deadline_timeout(&err, deadline) && !err.1.contains("outcome unknown") => {
+            Err(on_timeout())
+        }
         Err(err) => Err(err),
     }
+}
+
+enum PostCmdErr {
+    PostTransport(String),
+    Other((i32, String)),
 }
 
 /// Submits a POST admin command that either responds synchronously (`200` with
 /// `{"status": "done"|"refused", ...}`) or asynchronously (`202` with
 /// `{"command": <id>}` polled on `/admin/commands/<id>` or
-/// `/admin/members/status/<id>`).
-fn post_admin_cmd(
+/// `/admin/members/status/<id>`). Distinguishes a transport failure on the
+/// initial POST from HTTP errors or post-`202` poll failures.
+fn post_admin_cmd_inner(
     client: &HttpClient,
     addr: &str,
     path: &str,
     body: &str,
     deadline: Instant,
-) -> Result<JsonVal, (i32, String)> {
+) -> Result<JsonVal, PostCmdErr> {
     let reply = client
         .request(addr, "POST", path, Some(body.as_bytes()), deadline)
-        .map_err(|e| (EXIT_CONNECT, e))?;
+        .map_err(PostCmdErr::PostTransport)?;
     if reply.status == 200 {
         let val = parse_json(&reply.body)
-            .map_err(|e| (EXIT_REFUSED, format!("{addr} POST {path}: {e}")))?;
+            .map_err(|e| PostCmdErr::Other((EXIT_REFUSED, format!("{addr} POST {path}: {e}"))))?;
         return match val.str_field("status") {
             Some("done" | "refused") => Ok(val),
-            other => Err((
+            other => Err(PostCmdErr::Other((
                 EXIT_REFUSED,
                 format!("{addr} POST {path}: unexpected status {other:?}"),
-            )),
+            ))),
         };
     }
     if reply.status != 202 {
-        return Err((
+        return Err(PostCmdErr::Other((
             http_err_code(reply.status),
             format!(
                 "{addr} POST {path} returned HTTP {}: {}",
                 reply.status,
                 extract_error_detail(&reply.body)
             ),
-        ));
+        )));
     }
-    let accepted =
-        parse_json(&reply.body).map_err(|e| (EXIT_REFUSED, format!("{addr} POST {path}: {e}")))?;
+    let accepted = parse_json(&reply.body)
+        .map_err(|e| PostCmdErr::Other((EXIT_REFUSED, format!("{addr} POST {path}: {e}"))))?;
     let cmd_id = accepted.u64_field("command").ok_or_else(|| {
-        (
+        PostCmdErr::Other((
             EXIT_REFUSED,
             format!("{addr} POST {path}: missing command id"),
-        )
+        ))
     })?;
     let mut poll_path = format!("/admin/commands/{cmd_id}");
     let mut tried_fallback = false;
@@ -816,12 +824,22 @@ fn post_admin_cmd(
             Err(e) => {
                 let err = (EXIT_CONNECT, e);
                 if is_deadline_timeout(&err, deadline) {
-                    return Err((
-                        EXIT_REFUSED,
-                        format!("timed out waiting for command {cmd_id} on {addr}"),
-                    ));
+                    return Err(PostCmdErr::Other((
+                        EXIT_CONNECT,
+                        format!(
+                            "timed out waiting for command {cmd_id} on {addr} \
+                             (outcome unknown; poll GET {poll_path})"
+                        ),
+                    )));
                 }
-                return Err(err);
+                return Err(PostCmdErr::Other((
+                    EXIT_CONNECT,
+                    format!(
+                        "lost connection waiting for command {cmd_id} on {addr} \
+                         (outcome unknown; poll GET {poll_path}): {}",
+                        err.1
+                    ),
+                )));
             }
         };
         if status_reply.status == 404 && !tried_fallback {
@@ -830,37 +848,64 @@ fn post_admin_cmd(
             continue;
         }
         if status_reply.status != 200 {
-            return Err((
+            return Err(PostCmdErr::Other((
                 http_err_code(status_reply.status),
                 format!(
-                    "{addr} GET {poll_path} returned HTTP {}: {}",
+                    "{addr} GET {poll_path} returned HTTP {} while waiting for command {cmd_id} \
+                     (outcome unknown): {}",
                     status_reply.status,
                     extract_error_detail(&status_reply.body)
                 ),
-            ));
+            )));
         }
-        let val = parse_json(&status_reply.body)
-            .map_err(|e| (EXIT_REFUSED, format!("{addr} GET {poll_path}: {e}")))?;
+        let val = parse_json(&status_reply.body).map_err(|e| {
+            PostCmdErr::Other((
+                EXIT_CONNECT,
+                format!(
+                    "{addr} GET {poll_path} returned invalid JSON for command {cmd_id} \
+                     (outcome unknown): {e}"
+                ),
+            ))
+        })?;
         match val.str_field("status") {
             Some("pending") => {
                 sleep_bounded(backoff, deadline);
                 if Instant::now() >= deadline {
-                    return Err((
-                        EXIT_REFUSED,
-                        format!("timed out waiting for command {cmd_id} on {addr}"),
-                    ));
+                    return Err(PostCmdErr::Other((
+                        EXIT_CONNECT,
+                        format!(
+                            "timed out waiting for command {cmd_id} on {addr} \
+                             (outcome unknown; poll GET {poll_path})"
+                        ),
+                    )));
                 }
                 backoff = (backoff * 2).min(Duration::from_millis(100));
             }
             Some("done" | "refused") => return Ok(val),
             other => {
-                return Err((
-                    EXIT_REFUSED,
-                    format!("{addr} GET {poll_path}: unexpected status {other:?}"),
-                ));
+                return Err(PostCmdErr::Other((
+                    EXIT_CONNECT,
+                    format!(
+                        "{addr} GET {poll_path}: unexpected status {other:?} for command {cmd_id} \
+                         (outcome unknown)"
+                    ),
+                )));
             }
         }
     }
+}
+
+fn post_admin_cmd(
+    client: &HttpClient,
+    addr: &str,
+    path: &str,
+    body: &str,
+    deadline: Instant,
+) -> Result<JsonVal, (i32, String)> {
+    post_admin_cmd_inner(client, addr, path, body, deadline).map_err(|err| match err {
+        PostCmdErr::PostTransport(e) => (EXIT_CONNECT, e),
+        PostCmdErr::Other(e) => e,
+    })
 }
 
 /// Issues `POST /admin/members/transfer-leadership` following `not_primary` /
@@ -883,9 +928,13 @@ fn post_transfer_following_leader(
             deadline,
         ) {
             Ok(r) => r,
-            Err(err) if attempt > 0 && is_deadline_timeout(&err, deadline) => {
+            Err(err)
+                if attempt > 0
+                    && is_deadline_timeout(&err, deadline)
+                    && !err.1.contains("outcome unknown") =>
+            {
                 return Err((
-                    EXIT_REFUSED,
+                    EXIT_CONNECT,
                     format!("timed out waiting for primary for partition {partition}"),
                 ));
             }
@@ -906,7 +955,7 @@ fn post_transfer_following_leader(
             sleep_bounded(Duration::from_millis(25), deadline);
             if Instant::now() >= deadline {
                 return Err((
-                    EXIT_REFUSED,
+                    EXIT_CONNECT,
                     format!("timed out waiting for primary for partition {partition}"),
                 ));
             }
@@ -2730,7 +2779,7 @@ fn wait_leader_changed(
             }
             Err(err) if is_deadline_timeout(&err, deadline) => {
                 return Err((
-                    EXIT_REFUSED,
+                    EXIT_CONNECT,
                     format!(
                         "timed out waiting for partition {partition} leadership to leave node \
                          {avoid_node}"
@@ -2742,7 +2791,7 @@ fn wait_leader_changed(
         sleep_bounded(Duration::from_millis(20), deadline);
         if Instant::now() >= deadline {
             return Err((
-                EXIT_REFUSED,
+                EXIT_CONNECT,
                 format!(
                     "timed out waiting for partition {partition} leadership to leave node \
                      {avoid_node}"
@@ -3552,9 +3601,12 @@ fn execute_move(
             resolve_primary(client, cur_primary, params.partition, deadline)?;
         let mut lsnap_out = None;
         if let Some(ta) = to_admin.as_deref() {
-            match client.get_members(ta, params.partition, deadline) {
-                Ok(lsnap) => {
+            match client.get_members_if_present(ta, params.partition, deadline) {
+                Ok(Some(lsnap)) => {
                     lsnap_out = Some(lsnap);
+                }
+                Ok(None) => {
+                    // 404 (not held on target yet / already dropped) leaves `ms.learner == None`.
                 }
                 Err(err) if is_deadline_timeout(&err, deadline) => return Err(err),
                 Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
@@ -3567,9 +3619,7 @@ fn execute_move(
                         return Err((EXIT_CONNECT, msg));
                     }
                 }
-                Err(_) => {
-                    // 404 (not held on target yet / already dropped) leaves `ms.learner == None`.
-                }
+                Err(err) => return Err(err),
             }
         }
         let primary_obs = slot_snapshot_from_json(&psnap);
@@ -3725,7 +3775,7 @@ fn execute_move(
 
     let move_timed_out = || {
         (
-            EXIT_REFUSED,
+            EXIT_CONNECT,
             stop_reason_text(&Stop::TimedOut, params.partition, params.from, params.to),
         )
     };
@@ -3763,9 +3813,10 @@ fn execute_move(
                         Ok(_) => {
                             steps_run.push("drop-change".to_string());
                         }
+                        Err(err) if err.1.contains("outcome unknown") => return Err(err),
                         Err(err)
                             if is_deadline_timeout(&err, deadline)
-                                || (err.0 == EXIT_REFUSED && err.1.contains("timed out")) =>
+                                || (err.0 == EXIT_CONNECT && err.1.contains("timed out")) =>
                         {
                             return Err(move_timed_out());
                         }
@@ -3853,7 +3904,7 @@ fn execute_move(
                 // Never drop a learner without a fresh state read; keep the
                 // learner and report the move timeout.
                 return Err(match last_timeout_msg {
-                    Some(msg) => (EXIT_REFUSED, msg),
+                    Some(msg) => (EXIT_CONNECT, msg),
                     None => move_timed_out(),
                 });
             }
@@ -4036,7 +4087,7 @@ fn execute_move(
                     params.to, params.partition
                 );
                 if Instant::now() >= deadline {
-                    return Err((EXIT_REFUSED, timeout_msg));
+                    return Err((EXIT_CONNECT, timeout_msg));
                 }
                 sleep_bounded(Duration::from_millis(25), deadline);
                 let mut caught_up_now = false;
@@ -4056,7 +4107,7 @@ fn execute_move(
                             caught_up_now = true;
                         }
                         Err(err) if is_deadline_timeout(&err, deadline) => {
-                            return Err((EXIT_REFUSED, timeout_msg));
+                            return Err((EXIT_CONNECT, timeout_msg));
                         }
                         _ => {}
                     }
@@ -4084,7 +4135,7 @@ fn execute_move(
                         });
                     }
                 } else if Instant::now() >= deadline {
-                    return Err((EXIT_REFUSED, timeout_msg));
+                    return Err((EXIT_CONNECT, timeout_msg));
                 } else {
                     last_timeout_msg = Some(timeout_msg);
                 }
@@ -4127,7 +4178,7 @@ fn execute_move(
                 let mut views_now_live = false;
                 if to_rebuild.is_empty() {
                     if Instant::now() >= deadline {
-                        return Err((EXIT_REFUSED, views_timeout_msg));
+                        return Err((EXIT_CONNECT, views_timeout_msg));
                     }
                     sleep_bounded(Duration::from_millis(25), deadline);
                     match client.get_members(ta, params.partition, deadline) {
@@ -4142,13 +4193,13 @@ fn execute_move(
                             };
                         }
                         Err(err) if is_deadline_timeout(&err, deadline) => {
-                            return Err((EXIT_REFUSED, views_timeout_msg));
+                            return Err((EXIT_CONNECT, views_timeout_msg));
                         }
                         Err(_) => {}
                     }
                     if !views_now_live {
                         if Instant::now() >= deadline {
-                            return Err((EXIT_REFUSED, views_timeout_msg));
+                            return Err((EXIT_CONNECT, views_timeout_msg));
                         }
                         last_timeout_msg = Some(views_timeout_msg);
                     }
@@ -4160,7 +4211,7 @@ fn execute_move(
                         let res = map_deadline(
                             post_admin_cmd(client, ta, "/admin/views/rebuild", &body, deadline),
                             deadline,
-                            || (EXIT_REFUSED, views_timeout_msg.clone()),
+                            || (EXIT_CONNECT, views_timeout_msg.clone()),
                         )?;
                         if res.str_field("status") != Some("done") {
                             let reason = res.str_field("reason").unwrap_or("refused");
@@ -4180,7 +4231,7 @@ fn execute_move(
                             Err(why) => return Err((EXIT_REFUSED, why)),
                         },
                         Err(err) if is_deadline_timeout(&err, deadline) => {
-                            return Err((EXIT_REFUSED, views_timeout_msg));
+                            return Err((EXIT_CONNECT, views_timeout_msg));
                         }
                         Err(_) => {
                             last_timeout_msg = Some(views_timeout_msg);
@@ -4390,7 +4441,10 @@ fn execute_move(
                             return Err((code, msg));
                         }
                     }
-                    Err(err) if is_deadline_timeout(&err, deadline) => {
+                    Err(err)
+                        if is_deadline_timeout(&err, deadline)
+                            && !err.1.contains("outcome unknown") =>
+                    {
                         return Err(move_timed_out());
                     }
                     Err(e) => return Err(e),
@@ -4403,7 +4457,7 @@ fn execute_move(
                     params.partition, params.from, params.to
                 );
                 if Instant::now() >= deadline {
-                    return Err((EXIT_REFUSED, timeout_msg));
+                    return Err((EXIT_CONNECT, timeout_msg));
                 }
                 sleep_bounded(Duration::from_millis(25), deadline);
                 let mut committed_now = false;
@@ -4449,13 +4503,13 @@ fn execute_move(
                         }
                     }
                     Err(err) if is_deadline_timeout(&err, deadline) => {
-                        return Err((EXIT_REFUSED, timeout_msg));
+                        return Err((EXIT_CONNECT, timeout_msg));
                     }
                     Err(_) => {}
                 }
                 if !committed_now {
                     if Instant::now() >= deadline {
-                        return Err((EXIT_REFUSED, timeout_msg));
+                        return Err((EXIT_CONNECT, timeout_msg));
                     }
                     last_timeout_msg = Some(timeout_msg);
                 }
@@ -4463,6 +4517,14 @@ fn execute_move(
             Step::Forget => {
                 let Some(fa) = from_admin.as_deref() else {
                     forget_pending = true;
+                    if !params.json {
+                        let _ = writeln!(
+                            out,
+                            "move partition {}: source node {} admin address unknown; run \
+                             `zr-ctl forget --all-safe` on node {}",
+                            params.partition, params.from, params.from
+                        );
+                    }
                     return Ok(MoveSummary {
                         partition: params.partition,
                         from: params.from,
@@ -4499,13 +4561,13 @@ fn execute_move(
                     );
                     sleep_bounded(Duration::from_millis(25), deadline);
                     if Instant::now() >= deadline {
-                        return Err((EXIT_REFUSED, forget_refuse_msg));
+                        return Err((EXIT_CONNECT, forget_refuse_msg));
                     }
                     last_timeout_msg = Some(forget_refuse_msg);
                     continue;
                 }
                 let body = format!("{{\"partition\":{}}}", params.partition);
-                match post_admin_cmd(client, fa, "/admin/members/forget", &body, deadline) {
+                match post_admin_cmd_inner(client, fa, "/admin/members/forget", &body, deadline) {
                     Ok(res) if res.str_field("status") == Some("done") => {
                         steps_run.push("forget".to_string());
                         if !params.json {
@@ -4543,7 +4605,7 @@ fn execute_move(
                             format!("forget on {fa} refused ({reason}): {detail}"),
                         ));
                     }
-                    Err((EXIT_CONNECT, _)) => {
+                    Err(PostCmdErr::PostTransport(_)) => {
                         // Source node is unreachable after replacement committed: leave
                         // cleanup to `zr-ctl forget --all-safe` once it returns.
                         forget_pending = true;
@@ -4551,8 +4613,8 @@ fn execute_move(
                             let _ = writeln!(
                                 out,
                                 "move partition {}: source node {} unreachable for forget; run \
-                                 `zr-ctl forget --all-safe` when it returns",
-                                params.partition, params.from
+                                 `zr-ctl forget --all-safe` on node {} when it returns",
+                                params.partition, params.from, params.from
                             );
                         }
                         return Ok(MoveSummary {
@@ -4567,7 +4629,7 @@ fn execute_move(
                             forget_pending,
                         });
                     }
-                    Err(e) => return Err(e),
+                    Err(PostCmdErr::Other(e)) => return Err(e),
                 }
             }
             Step::Wait(Wait::OtherChange(_)) | Step::Wait(Wait::Leader) => {
@@ -4714,10 +4776,30 @@ fn cmd_move(
             summary.partition, summary.from, summary.to
         );
     } else if summary.steps_run.is_empty() {
+        if summary.forget_pending {
+            let _ = writeln!(
+                out,
+                "move partition {} ({} -> {}): already complete, forget pending \
+                 (run `zr-ctl forget --all-safe` on node {})",
+                summary.partition, summary.from, summary.to, summary.from
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "move partition {} ({} -> {}): already complete",
+                summary.partition, summary.from, summary.to
+            );
+        }
+    } else if summary.forget_pending {
         let _ = writeln!(
             out,
-            "move partition {} ({} -> {}): already complete",
-            summary.partition, summary.from, summary.to
+            "move partition {} ({} -> {}): complete, forget pending (steps: {}; \
+             run `zr-ctl forget --all-safe` on node {})",
+            summary.partition,
+            summary.from,
+            summary.to,
+            summary.steps_run.join(" -> "),
+            summary.from
         );
     } else {
         let _ = writeln!(
@@ -4965,6 +5047,7 @@ fn cmd_rebalance(
         .map(|p| lists.members(p).to_vec())
         .collect();
     let mut executed_moves: Vec<Move> = Vec::with_capacity(plan.moves().len());
+    let mut pending_forgets: Vec<(u32, u16)> = Vec::new();
     for (idx, mv) in plan.moves().iter().enumerate() {
         let to_admin = admin_map.get(&mv.to).cloned();
         let from_admin = admin_map.get(&mv.from).cloned();
@@ -5000,18 +5083,24 @@ fn cmd_rebalance(
             stop_after: None,
             json: parsed.json,
         };
-        if let Err((code, msg)) = execute_move(client, &move_params, deadline, out) {
-            return Err((
-                code,
-                format!(
-                    "rebalance --apply stopped at move {}/{} (partition {} {} -> {}): {msg}",
-                    idx + 1,
-                    plan.moves().len(),
-                    mv.partition,
-                    mv.from,
-                    mv.to
-                ),
-            ));
+        let summary = match execute_move(client, &move_params, deadline, out) {
+            Ok(summary) => summary,
+            Err((code, msg)) => {
+                return Err((
+                    code,
+                    format!(
+                        "rebalance --apply stopped at move {}/{} (partition {} {} -> {}): {msg}",
+                        idx + 1,
+                        plan.moves().len(),
+                        mv.partition,
+                        mv.from,
+                        mv.to
+                    ),
+                ));
+            }
+        };
+        if summary.forget_pending {
+            pending_forgets.push((summary.partition, summary.from));
         }
         if let Some(ms) = cur_members.get_mut(mv.partition as usize) {
             for n in ms.iter_mut() {
@@ -5069,6 +5158,15 @@ fn cmd_rebalance(
                 JsonVal::Obj(o)
             })
             .collect();
+        let forget_pending_json: Vec<JsonVal> = pending_forgets
+            .iter()
+            .map(|&(p, from)| {
+                let mut o = BTreeMap::new();
+                o.insert("partition".to_string(), JsonVal::Num(u64::from(p)));
+                o.insert("node".to_string(), JsonVal::Num(u64::from(from)));
+                JsonVal::Obj(o)
+            })
+            .collect();
         let mut obj = BTreeMap::new();
         obj.insert("mode".to_string(), JsonVal::Str("apply".to_string()));
         obj.insert("moves_applied".to_string(), JsonVal::Arr(moves_json));
@@ -5076,14 +5174,33 @@ fn cmd_rebalance(
             "transfers_applied".to_string(),
             JsonVal::Arr(transfers_json),
         );
+        obj.insert(
+            "forget_pending".to_string(),
+            JsonVal::Arr(forget_pending_json),
+        );
         let _ = writeln!(out, "{}", JsonVal::Obj(obj).to_json());
-    } else {
+    } else if pending_forgets.is_empty() {
         let _ = writeln!(
             out,
             "rebalance --apply: complete ({} move(s), {} leadership transfer(s))",
             executed_moves.len(),
             executed_transfers.len()
         );
+    } else {
+        let _ = writeln!(
+            out,
+            "rebalance --apply: complete ({} move(s), {} leadership transfer(s), {} forget pending)",
+            executed_moves.len(),
+            executed_transfers.len(),
+            pending_forgets.len()
+        );
+        for &(p, from) in &pending_forgets {
+            let _ = writeln!(
+                out,
+                "  forget pending: partition {p} on node {from}; run `zr-ctl forget --all-safe` \
+                 on node {from}"
+            );
+        }
     }
     Ok(())
 }

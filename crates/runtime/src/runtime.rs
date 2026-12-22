@@ -12,11 +12,11 @@ use bytes::Bytes;
 use zr_base::{CachePadded, DrrConfig, Histogram, Latency, SmallBytes, mpsc};
 use zr_cluster::{IncarnationChange, MemoryStats, ReadOnlyFence};
 use zr_core::{
-    App, BlobRef, BlobStore, CodecError, EraseKeyStore, Hooks, IdemDeriver, IdemKey, LogAnchor,
-    LogError, LogHalt, LogReader, LogReaderFactory, Lsn, OpenCut, PartitionId, PartitionRule,
-    Partitioner, Position, Projection, Promise, Refusal, RefusalCode, RoutingHash, Run, RunKind,
-    Scrub, ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore, StateStore, StateVersion,
-    StoreError, Timestamp, ViewStore,
+    App, BlobRef, BlobStore, CodecError, EraseKeyStore, Hooks, IdemDeriver, IdemKey, Incarnation,
+    LogAnchor, LogError, LogHalt, LogReader, LogReaderFactory, Lsn, OpenCut, PartitionId,
+    PartitionRule, Partitioner, Position, Projection, Promise, Refusal, RefusalCode, RoutingHash,
+    Run, RunKind, Scrub, ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore, StateStore,
+    StateVersion, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Durability, Engine, EngineConfig,
@@ -4960,10 +4960,20 @@ impl<A: App> Handle<A> {
     }
 
     /// Waits until `lsn` in `incarnation` is durable on `partition`.
+    ///
+    /// Swapping `partition` and `incarnation` is rejected at compile time:
+    ///
+    /// ```compile_fail,E0308
+    /// # use zero_rs_runtime::{Handle, Incarnation};
+    /// # use zr_core::{App, Lsn};
+    /// # fn swapped<A: App>(handle: &Handle<A>) {
+    /// let _ = handle.wait_durable(Incarnation(0), 0, Lsn(1));
+    /// # }
+    /// ```
     pub fn wait_durable(
         &self,
         partition: PartitionId,
-        incarnation: u32,
+        incarnation: Incarnation,
         lsn: Lsn,
     ) -> Call<Outcome<A>> {
         if partition >= self.shared.cfg.partitions {
@@ -4971,7 +4981,7 @@ impl<A: App> Handle<A> {
         }
         self.request(partition, |to| Request::WaitDurable {
             to,
-            incarnation,
+            incarnation: incarnation.0,
             lsn,
         })
     }

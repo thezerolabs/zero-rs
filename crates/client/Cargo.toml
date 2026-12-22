@@ -12,21 +12,30 @@ autobins = false
 name = "zr-ctl"
 path = "src/bin/zr-ctl.rs"
 
+[[test]]
+name = "ctl_archive"
+required-features = ["archive"]
+
 [features]
-default = ["tls", "dir"]
+default = ["tls"]
 # Connections over TLS: `Client::connect_tls`, `GroupClient::with_tls` and
 # `zr-ctl --tls`. Without it the crate has no TLS library among its
 # dependencies.
 tls = ["dep:rustls"]
 # Local data-directory commands in `zr-ctl`: `verify`, `backup`, `restore`,
-# and `drop-prepared-above-gap`.
+# and `drop-prepared-above-gap`. Off by default so library consumers do not
+# compile the embedded engine crates.
 dir = ["dep:zr-runtime"]
+# WORM archive commands in `zr-ctl`: `archive verify`, `archive head`,
+# `archive compare`, and `archive restore`. Off by default so library
+# consumers do not compile `zero-rs-archive`.
+archive = ["dep:zr-archive"]
 
 [dependencies]
 zr-gateway.workspace = true
 zr-wire.workspace = true
 zr-core.workspace = true
-zr-archive.workspace = true
+zr-archive = { workspace = true, optional = true }
 zr-io.workspace = true
 zr-runtime = { workspace = true, optional = true }
 bytes.workspace = true

@@ -6,7 +6,7 @@ use std::ffi::CString;
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::TcpStream;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -421,6 +421,79 @@ fn poll_fd(stream: &TcpStream, events: libc::c_short, timeout: Duration) -> bool
     // whose descriptor is borrowed from the live `TcpStream` across the call.
     let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
     rc > 0
+}
+
+/// Waits on all descriptors in `fds` simultaneously via `poll(2)` until at
+/// least one reports readability, hangup, error, or invalid descriptor, until
+/// `timeout` expires (`None` waits without bound), or until interrupted by a
+/// signal (`EINTR`).
+///
+/// Clears `ready` on entry, pushes the indices of ready descriptors in `fds`,
+/// and returns how many indices were pushed. Returns `Ok(0)` immediately when
+/// `fds` is empty, on timeout, or on `EINTR`.
+pub fn wait_readable_fds(
+    fds: &[BorrowedFd<'_>],
+    timeout: Option<Duration>,
+    ready: &mut Vec<usize>,
+) -> io::Result<usize> {
+    ready.clear();
+    if fds.is_empty() {
+        return Ok(0);
+    }
+    let ms = match timeout {
+        None => -1,
+        Some(d) if d.is_zero() => 0,
+        Some(d) => {
+            let ceil_ms = d
+                .as_millis()
+                .saturating_add(u128::from(d.subsec_nanos() % 1_000_000 != 0));
+            libc::c_int::try_from(ceil_ms).unwrap_or(libc::c_int::MAX)
+        }
+    };
+    let mut stack = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 16];
+    let mut heap = Vec::new();
+    let pfds: &mut [libc::pollfd] = if fds.len() <= stack.len() {
+        for (slot, fd) in stack[..fds.len()].iter_mut().zip(fds.iter()) {
+            slot.fd = fd.as_raw_fd();
+            slot.events = libc::POLLIN;
+            slot.revents = 0;
+        }
+        &mut stack[..fds.len()]
+    } else {
+        heap.reserve(fds.len());
+        for fd in fds {
+            heap.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        &mut heap
+    };
+    // SAFETY: `pfds` holds `fds.len()` initialized `libc::pollfd` entries whose
+    // descriptors are borrowed for at least the duration of this call.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms) };
+    if rc == 0 {
+        return Ok(0);
+    }
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            return Ok(0);
+        }
+        return Err(err);
+    }
+    let mask = libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+    for (idx, pfd) in pfds.iter().enumerate() {
+        if pfd.revents & mask != 0 {
+            ready.push(idx);
+        }
+    }
+    Ok(ready.len())
 }
 
 /// Installs an irreversible thread-local Linux `seccomp-bpf` filter that kills
@@ -846,5 +919,66 @@ mod tests {
         assert!(wait_writable(&client, Duration::from_millis(50)));
         client.write_all(b"p").expect("write byte");
         assert!(wait_readable(&server, Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn wait_readable_fds_handles_timeout_single_ready_and_hangup() {
+        let mut p1 = [0 as libc::c_int; 2];
+        let mut p2 = [0 as libc::c_int; 2];
+        // SAFETY: `p1` and `p2` are valid writable 2-int arrays for `pipe(2)`.
+        assert_eq!(unsafe { libc::pipe(p1.as_mut_ptr()) }, 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::pipe(p2.as_mut_ptr()) }, 0);
+        struct CloseOnDrop(libc::c_int);
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    // SAFETY: closes the owned pipe descriptor once.
+                    unsafe { libc::close(self.0) };
+                }
+            }
+        }
+        let r1 = CloseOnDrop(p1[0]);
+        let w1 = CloseOnDrop(p1[1]);
+        let r2 = CloseOnDrop(p2[0]);
+        let mut w2 = CloseOnDrop(p2[1]);
+
+        // SAFETY: descriptors remain open for the duration of these borrows.
+        let fds = unsafe { [BorrowedFd::borrow_raw(r1.0), BorrowedFd::borrow_raw(r2.0)] };
+        let mut ready = vec![99];
+
+        assert_eq!(
+            wait_readable_fds(&[], Some(Duration::from_millis(10)), &mut ready).unwrap(),
+            0
+        );
+        assert!(ready.is_empty());
+
+        assert_eq!(
+            wait_readable_fds(&fds, Some(Duration::from_millis(10)), &mut ready).unwrap(),
+            0
+        );
+        assert!(ready.is_empty());
+
+        let byte = 0x5au8;
+        // SAFETY: `w1.0` is an open pipe write end and `byte` is 1 live byte.
+        assert_eq!(unsafe { libc::write(w1.0, (&raw const byte).cast(), 1) }, 1);
+        assert_eq!(
+            wait_readable_fds(&fds, Some(Duration::from_millis(200)), &mut ready).unwrap(),
+            1
+        );
+        assert_eq!(ready, vec![0]);
+
+        let mut sink = 0u8;
+        // SAFETY: `r1.0` has 1 readable byte and `sink` is 1 writable byte.
+        assert_eq!(unsafe { libc::read(r1.0, (&raw mut sink).cast(), 1) }, 1);
+
+        // SAFETY: closing `w2` triggers `POLLHUP` on `r2`.
+        unsafe { libc::close(w2.0) };
+        w2.0 = -1;
+        assert_eq!(
+            wait_readable_fds(&fds, Some(Duration::from_millis(200)), &mut ready).unwrap(),
+            1
+        );
+        assert_eq!(ready, vec![1]);
     }
 }

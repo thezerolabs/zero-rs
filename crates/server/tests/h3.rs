@@ -2026,3 +2026,22 @@ fn http3_requests_record_edge_and_command_latency() {
     server.shutdown();
     runtime.shutdown();
 }
+
+#[test]
+fn http3_server_starts_and_serves_with_session_cache_size_zero() {
+    let runtime = runtime(1);
+    let tls = TlsSettings::self_signed(&["localhost"])
+        .unwrap()
+        .with_session_cache_size(0);
+    let server = Server::builder(&runtime)
+        .tls(tls)
+        .listen(Protocol::Http3, local())
+        .start()
+        .unwrap();
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    let dep = h3.request("POST", "/c/deposit?key=h3zero", "7");
+    assert_eq!((dep.status, dep.text()), (200, "7"));
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
