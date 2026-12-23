@@ -2213,6 +2213,14 @@ impl Replica {
                 }
                 let reached = match broken {
                     Some(damage) => Err(damage),
+                    None if r.member_role == MemberRole::Member
+                        && found[..check_end]
+                            .iter()
+                            .filter(|b| b.first > r.record.q)
+                            .any(|b| b.header.is_some_and(|h| h.view > sb.voted_view)) =>
+                    {
+                        Err("the log holds a batch from a view after the superblock's voted view")
+                    }
                     None => r.reach(c, sb.commit_chain_hash, open_end),
                 };
                 match reached {
@@ -4337,6 +4345,19 @@ impl Replica {
             let Some(frame) = self.arrived.remove(&first) else {
                 break;
             };
+            if self.anchored && mh.header.view > self.view {
+                if self.ops.len().saturating_add(2) > self.cfg.max_disk_ops() {
+                    self.arrived.insert(first, frame);
+                    break;
+                }
+                let prev_view = self.view;
+                self.view = mh.header.view;
+                if !self.write_superblock(out) {
+                    self.view = prev_view;
+                    self.arrived.insert(first, frame);
+                    break;
+                }
+            }
             if let Some(i) = self.log.index_starting(first) {
                 let e = self.log.get(i);
                 if !e.intact && e.last == mh.header.last().0 && e.hash == Some(mh.hash()) {
@@ -4760,11 +4781,18 @@ impl Replica {
             return;
         };
         let (inc, inc_at) = self.log_incarnation();
+        let adopted_voted_view = self
+            .log
+            .entries()
+            .iter()
+            .filter(|e| e.first > ad.record.q)
+            .filter_map(|e| e.header.map(|h| h.view))
+            .fold(ad.record.first_view, u64::max);
         let state = SuperblockState {
             cluster_id: self.cfg.cluster_id,
             partition: self.cfg.partition,
             view: ad.record.first_view,
-            voted_view: ad.record.first_view,
+            voted_view: adopted_voted_view,
             commit_lsn: Lsn(ad.commit_at),
             commit_chain_hash: ad.commit_hash,
             base: Lsn(ad.base_at),
@@ -4928,7 +4956,18 @@ impl Replica {
             .rolling_upgrade
             .set_active_members(self.members.iter().map(|m| m.node));
         // R8: view belongs to the epoch and may be lower than the old epoch's view.
-        self.view = self.record.first_view;
+        let adopted_voted_view = self
+            .log
+            .entries()
+            .iter()
+            .filter(|e| e.first > self.record.q)
+            .filter_map(|e| e.header.map(|h| h.view))
+            .fold(self.record.first_view, u64::max);
+        self.view = if ad.stay_primary {
+            self.record.first_view
+        } else {
+            adopted_voted_view
+        };
         self.log_view = self.record.first_view;
         self.commit = self.commit.max(ad.commit_at);
         self.commit_mem = self.commit_mem.max(self.commit);
@@ -6750,6 +6789,14 @@ impl Replica {
             });
         }
         Ok(true)
+    }
+
+    /// Test-only hook simulating a silent loss of `pending_change` on a stable
+    /// primary without advancing the view or emitting `Output::Proposed`.
+    #[doc(hidden)]
+    pub fn clear_pending_change_for_test(&mut self) -> bool {
+        self.end_active_hold(self.last_now);
+        self.pending_change.take().is_some()
     }
 
     /// Tells the primary that its engine refused the last [`Output::HandOut`]
@@ -10625,7 +10672,10 @@ impl Replica {
     /// of it the primary had when it was last heard from, and drops
     /// anything of its own beyond that (D309, D316).
     fn declare(&mut self, out: &mut Vec<Output>) {
-        if self.disk_stalled || self.log_view == self.view {
+        if self.disk_stalled
+            || self.ops.len().saturating_add(1) >= self.cfg.max_disk_ops()
+            || self.log_view == self.view
+        {
             return;
         }
         let Some(s) = &self.sync else {
@@ -13417,6 +13467,17 @@ impl Replica {
                 if !self.room() {
                     return;
                 }
+                if self.anchored && h.view > self.view {
+                    if self.ops.len().saturating_add(2) > self.cfg.max_disk_ops() {
+                        return;
+                    }
+                    let prev_view = self.view;
+                    self.view = h.view;
+                    if !self.write_superblock(out) {
+                        self.view = prev_view;
+                        return;
+                    }
+                }
                 self.fetch.remove(&first);
                 if let Some(body) = inc_body
                     && !self.verify_incarnation_body_at(first, body, out)
@@ -13495,6 +13556,17 @@ impl Replica {
                 {
                     return;
                 }
+                if self.anchored && h.view > self.view {
+                    if self.ops.len().saturating_add(2) > self.cfg.max_disk_ops() {
+                        return;
+                    }
+                    let prev_view = self.view;
+                    self.view = h.view;
+                    if !self.write_superblock(out) {
+                        self.view = prev_view;
+                        return;
+                    }
+                }
                 debug_assert!(!self.log.is_joined(first));
                 self.fetch.remove(&first);
                 self.held = self.held.min(first - 1);
@@ -13557,6 +13629,17 @@ impl Replica {
             }
             if !self.room() {
                 return;
+            }
+            if self.anchored && mh.header.view > self.view {
+                if self.ops.len().saturating_add(2) > self.cfg.max_disk_ops() {
+                    return;
+                }
+                let prev_view = self.view;
+                self.view = mh.header.view;
+                if !self.write_superblock(out) {
+                    self.view = prev_view;
+                    return;
+                }
             }
             if let Some((mh, frame)) = self.repairs.remove(&first) {
                 if mh.is_incarnation()
@@ -16087,6 +16170,8 @@ mod tests {
         let boot = Boot {
             superblock: Some(SuperblockState {
                 cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
                 ..SuperblockState::default()
             }),
             area: None,
@@ -16140,6 +16225,8 @@ mod tests {
         let boot = Boot {
             superblock: Some(SuperblockState {
                 cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
                 ..SuperblockState::default()
             }),
             area: None,
@@ -16232,6 +16319,8 @@ mod tests {
         let boot = Boot {
             superblock: Some(SuperblockState {
                 cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
                 ..SuperblockState::default()
             }),
             area: None,
@@ -17791,7 +17880,10 @@ mod tests {
         let mut cfg = Config::new(CLUSTER, 0, 0, 3, 5);
         cfg.snapshot_window = 4;
         cfg.snapshot_chunk = 64;
-        let h1 = header(1, 0);
+        let h1 = BatchHeader {
+            view: 0,
+            ..header(1, 0)
+        };
         let boot = Boot {
             superblock: Some(SuperblockState {
                 cluster_id: CLUSTER,
@@ -17915,7 +18007,10 @@ mod tests {
             let mut cfg = Config::new(CLUSTER, 0, 0, 3, 5);
             cfg.snapshot_window = 4;
             cfg.snapshot_chunk = 64;
-            let h1 = header(1, 0);
+            let h1 = BatchHeader {
+                view: 0,
+                ..header(1, 0)
+            };
             let sb = SuperblockState {
                 cluster_id: CLUSTER,
                 view: 0,

@@ -21,15 +21,16 @@
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use zero_rs_client::{GroupClient, IdemKey, RefusalCode, Reply};
 use zr_core::RoutingSeed;
 use zr_runtime::{
-    AddressUse, DEFAULT_CHANGE_HOLD, DirStorage, GroupConfig, GroupRecord, LearnerMove, LinkConfig,
-    Member, MemberAddress, MemberChange, Members, MembershipError, PartitionSlotState, PeerLinks,
-    ReplicaConfig, Role, Runtime, TcpLinks, TransferStatus,
+    AddressUse, DEFAULT_CHANGE_HOLD, DirStorage, GroupConfig, GroupRecord, Inbound, LearnerMove,
+    LinkConfig, Member, MemberAddress, MemberChange, Members, MembershipError, PartitionSlotState,
+    PeerLinks, ReplicaConfig, Role, Runtime, TcpLinks, TransferStatus,
 };
 use zr_server::{AdminToken, Protocol, Server};
 use zr_testkit::Ledger;
@@ -108,15 +109,67 @@ impl LiveNode {
     }
 }
 
+struct Deaf {
+    links: TcpLinks,
+    deaf: u16,
+    heard: Arc<AtomicBool>,
+}
+
+impl PeerLinks for Deaf {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> std::io::Result<()> {
+        self.links.start(inbound)
+    }
+
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        self.links.cluster(cluster_id)
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        if to == self.deaf && !self.heard.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.links.send(to, version, message)
+    }
+
+    fn versions(&self, into: &mut [u16]) {
+        self.links.versions(into);
+    }
+
+    fn version(&self, node: u16) -> u16 {
+        self.links.version(node)
+    }
+
+    fn peer(&self, node: u16, address: Option<&str>) {
+        self.links.peer(node, address);
+    }
+
+    fn peer_count(&self) -> usize {
+        self.links.peer_count()
+    }
+
+    fn stop(&self) {
+        self.links.stop();
+    }
+}
+
 fn start_tcp_node(cluster_id: u64, me: u16, dir: &Path) -> LiveNode {
-    let links = Arc::new(TcpLinks::listen(me, bind_ephemeral(), LinkConfig::default()).unwrap());
+    start_tcp_node_over(cluster_id, me, dir, |links| Arc::new(links))
+}
+
+fn start_tcp_node_over(
+    cluster_id: u64,
+    me: u16,
+    dir: &Path,
+    over: impl FnOnce(TcpLinks) -> Arc<dyn PeerLinks>,
+) -> LiveNode {
+    let links = TcpLinks::listen(me, bind_ephemeral(), LinkConfig::default()).unwrap();
     let peer_addr = links.local_addr();
     let mut cfg = GroupConfig::node(cluster_id, me, SEED).with_peer_address(peer_addr.to_string());
     cfg.tune = quick;
     let runtime = Runtime::builder(Ledger)
         .partitions(1)
         .storage(DirStorage::open(dir).unwrap())
-        .group(cfg, links as Arc<dyn PeerLinks>)
+        .group(cfg, over(links))
         .start()
         .unwrap();
     let server = Server::builder(&runtime)
@@ -158,17 +211,19 @@ fn form_initial_group(nodes: &[Option<LiveNode>], initial: &[usize]) {
 }
 
 fn wait_durable_epoch(nodes: &[Option<LiveNode>], indices: &[usize], epoch: u32) {
-    wait_durable_epoch_or_resubmit(nodes, indices, epoch, None);
+    wait_durable_epoch_or_resubmit(nodes, indices, epoch, None).unwrap_or_else(|e| panic!("{e}"));
 }
 
 fn wait_durable_epoch_or_resubmit(
     nodes: &[Option<LiveNode>],
     indices: &[usize],
     epoch: u32,
-    resubmit: Option<&MemberChange>,
-) {
+    resubmit: Option<(&MemberChange, u64)>,
+) -> Result<usize, String> {
     let deadline = Instant::now() + PATIENCE;
     let mut idle_primary_polls: u32 = 0;
+    let mut current_view = resubmit.map_or(0, |(_, view)| view);
+    let mut resubmits = 0usize;
     loop {
         let ready = indices.iter().all(|&i| {
             nodes[i].as_ref().is_some_and(|n| {
@@ -180,11 +235,11 @@ fn wait_durable_epoch_or_resubmit(
             })
         });
         if ready {
-            return;
+            return Ok(resubmits);
         }
-        if let Some(change) = resubmit {
+        if let Some((change, _)) = resubmit {
             let mut any_reached_epoch = false;
-            let mut idle_primary_idx = None;
+            let mut idle_primary = None;
             for (idx, slot) in nodes.iter().enumerate() {
                 let Some(n) = slot.as_ref() else {
                     continue;
@@ -197,15 +252,24 @@ fn wait_durable_epoch_or_resubmit(
                     } else if active.consensus_role == Role::Primary
                         && active.info.pending.is_none()
                         && active.info.open_entry.is_none()
+                        && !active.info.settling
                     {
-                        idle_primary_idx = Some(idx);
+                        idle_primary = Some((idx, active.view));
                     }
                 }
             }
-            if !any_reached_epoch && let Some(primary_idx) = idle_primary_idx {
+            if !any_reached_epoch && let Some((primary_idx, primary_view)) = idle_primary {
+                if primary_view <= current_view {
+                    return Err(format!(
+                        "primary {primary_idx} in view {primary_view} (<= submitted view {current_view}) \
+                         lost pending change before epoch {epoch}"
+                    ));
+                }
                 idle_primary_polls = idle_primary_polls.saturating_add(1);
                 if idle_primary_polls >= 4 {
                     idle_primary_polls = 0;
+                    resubmits += 1;
+                    current_view = primary_view;
                     let _ = nodes[primary_idx].as_ref().unwrap().runtime.change(
                         0,
                         change.clone(),
@@ -216,14 +280,15 @@ fn wait_durable_epoch_or_resubmit(
                 idle_primary_polls = 0;
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for durable_epoch >= {epoch} on {indices:?}; states={:?}",
-            indices
-                .iter()
-                .map(|&i| (i, nodes[i].as_ref().and_then(|n| n.runtime.members(0).ok())))
-                .collect::<Vec<_>>()
-        );
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for durable_epoch >= {epoch} on {indices:?}; states={:?}",
+                indices
+                    .iter()
+                    .map(|&i| (i, nodes[i].as_ref().and_then(|n| n.runtime.members(0).ok())))
+                    .collect::<Vec<_>>()
+            ));
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -302,7 +367,11 @@ fn wait_primary_is(nodes: &[Option<LiveNode>], active: &[usize], target: usize) 
     }
 }
 
-fn register_change_on_primary(nodes: &[Option<LiveNode>], active: &[usize], change: MemberChange) {
+fn register_change_on_primary(
+    nodes: &[Option<LiveNode>],
+    active: &[usize],
+    change: MemberChange,
+) -> u64 {
     let deadline = Instant::now() + PATIENCE;
     loop {
         assert!(
@@ -310,12 +379,23 @@ fn register_change_on_primary(nodes: &[Option<LiveNode>], active: &[usize], chan
             "timed out registering membership change {change:?}"
         );
         let (primary_idx, _) = wait_primary(nodes, active);
+        let submitted_view = nodes[primary_idx]
+            .as_ref()
+            .unwrap()
+            .runtime
+            .members(0)
+            .ok()
+            .and_then(|pm| match pm.state {
+                PartitionSlotState::Active(a) => Some(a.view),
+                _ => None,
+            })
+            .expect("primary active view");
         match nodes[primary_idx].as_ref().unwrap().runtime.change(
             0,
             change.clone(),
             DEFAULT_CHANGE_HOLD,
         ) {
-            Ok(_) => return,
+            Ok(_) => return submitted_view,
             Err(MembershipError::Change { .. } | MembershipError::Busy(_)) => {
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -341,10 +421,16 @@ fn add_member(nodes: &[Option<LiveNode>], active: &[usize], newcomer: usize, nex
     );
     let member = Member::new(newcomer as u16, join.stint, join.addresses).unwrap();
     let change = MemberChange::Add(member);
-    register_change_on_primary(nodes, active, change.clone());
+    let submitted_view = register_change_on_primary(nodes, active, change.clone());
     let mut after: Vec<usize> = active.to_vec();
     after.push(newcomer);
-    wait_durable_epoch_or_resubmit(nodes, &after, next_epoch, Some(&change));
+    let resubmits =
+        wait_durable_epoch_or_resubmit(nodes, &after, next_epoch, Some((&change, submitted_view)))
+            .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        resubmits, 0,
+        "unexpected resubmit(s) adding node {newcomer}"
+    );
 }
 
 fn replace_member(
@@ -386,12 +472,18 @@ fn replace_member(
         old_stint,
         new: new_member,
     };
-    register_change_on_primary(nodes, active, change.clone());
+    let submitted_view = register_change_on_primary(nodes, active, change.clone());
     let after: Vec<usize> = active
         .iter()
         .map(|&i| if i == old_idx { new_idx } else { i })
         .collect();
-    wait_durable_epoch_or_resubmit(nodes, &after, next_epoch, Some(&change));
+    let resubmits =
+        wait_durable_epoch_or_resubmit(nodes, &after, next_epoch, Some((&change, submitted_view)))
+            .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        resubmits, 0,
+        "unexpected resubmit(s) replacing {old_idx} with {new_idx}"
+    );
     wait_retired(nodes[old_idx].as_ref().unwrap(), next_epoch);
 }
 
@@ -407,9 +499,15 @@ fn remove_member(nodes: &[Option<LiveNode>], active: &[usize], old_idx: usize, n
         node: old_idx as u16,
         stint: old_stint,
     };
-    register_change_on_primary(nodes, active, change.clone());
+    let submitted_view = register_change_on_primary(nodes, active, change.clone());
     let after: Vec<usize> = active.iter().copied().filter(|&i| i != old_idx).collect();
-    wait_durable_epoch_or_resubmit(nodes, &after, next_epoch, Some(&change));
+    let resubmits =
+        wait_durable_epoch_or_resubmit(nodes, &after, next_epoch, Some((&change, submitted_view)))
+            .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        resubmits, 0,
+        "unexpected resubmit(s) removing node {old_idx}"
+    );
     wait_retired(nodes[old_idx].as_ref().unwrap(), next_epoch);
 }
 
@@ -598,6 +696,98 @@ fn group_client_single_seed_walks_membership_changes_over_tcp() {
     let seed0 = nodes[0].as_ref().unwrap().client_addr;
     let mut client = GroupClient::new(vec![seed0]);
     run_walk_of_changes(&mut nodes, &mut client);
+
+    for slot in nodes.drain(..).flatten() {
+        slot.shutdown();
+    }
+}
+
+#[test]
+fn clearing_pending_change_on_stable_primary_fails_group_walk_helper() {
+    let folder = Folder::new("clear-pending-walk");
+    let dirs: Vec<PathBuf> = (0..4).map(|i| folder.sub(&format!("n{i}"))).collect();
+    let heard = Arc::new(AtomicBool::new(false));
+    let mut nodes: Vec<Option<LiveNode>> = (0..3)
+        .map(|i| {
+            let heard = heard.clone();
+            Some(start_tcp_node_over(503, i as u16, &dirs[i], |links| {
+                Arc::new(Deaf {
+                    links,
+                    deaf: 3,
+                    heard,
+                })
+            }))
+        })
+        .collect();
+    nodes.push(None);
+    form_initial_group(&nodes, &[0, 1, 2]);
+
+    let heard3 = heard.clone();
+    nodes[3] = Some(start_tcp_node_over(503, 3, &dirs[3], |links| {
+        Arc::new(Deaf {
+            links,
+            deaf: 3,
+            heard: heard3,
+        })
+    }));
+    let (primary_idx, record) = wait_primary(&nodes, &[0, 1, 2]);
+    let join = nodes[3]
+        .as_ref()
+        .unwrap()
+        .runtime
+        .join(0, record, LearnerMove { replace: None })
+        .unwrap();
+    let member = Member::new(3, join.stint, join.addresses).unwrap();
+    let change = MemberChange::Add(member);
+    let submitted_view = register_change_on_primary(&nodes, &[0, 1, 2], change.clone());
+
+    let wait_pending = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(pm) = nodes[primary_idx].as_ref().unwrap().runtime.members(0)
+            && let PartitionSlotState::Active(a) = pm.state
+            && a.info.pending.is_some()
+            && a.info.open_entry.is_none()
+        {
+            assert_eq!(a.info.record.epoch, 0);
+            break;
+        }
+        assert!(Instant::now() < wait_pending, "pending change never parked");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let cleared = nodes[primary_idx]
+        .as_ref()
+        .unwrap()
+        .runtime
+        .clear_pending_change_for_test(0)
+        .expect("clear_pending_change_for_test");
+    assert!(cleared, "expected active pending change to clear");
+
+    let wait_cleared = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(pm) = nodes[primary_idx].as_ref().unwrap().runtime.members(0)
+            && let PartitionSlotState::Active(a) = pm.state
+            && a.info.pending.is_none()
+        {
+            assert_eq!(a.view, submitted_view);
+            break;
+        }
+        assert!(
+            Instant::now() < wait_cleared,
+            "pending change did not clear"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let err =
+        wait_durable_epoch_or_resubmit(&nodes, &[0, 1, 2, 3], 1, Some((&change, submitted_view)))
+            .expect_err(
+                "stable primary with cleared pending change must fail instead of resubmitting",
+            );
+    assert!(
+        err.contains("lost pending change"),
+        "unexpected wait error: {err}"
+    );
 
     for slot in nodes.drain(..).flatten() {
         slot.shutdown();

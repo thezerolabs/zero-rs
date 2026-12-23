@@ -204,6 +204,119 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Reading {
     }
 }
 
+/// One slot in [`AllowingReading::requests`]: either a request accepted by the
+/// reference reader or a request skipped because its target or host failed
+/// with an allow-listed reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AllowedRequest {
+    /// A request accepted by the reference reader.
+    Accepted(Request),
+    /// A request skipped for an allow-listed target or host reason after
+    /// consuming its body framing.
+    Allowed(&'static str),
+}
+
+/// What [`read_allowing`] read from a connection's bytes while continuing past
+/// allow-listed target or host disagreements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowingReading {
+    /// Accepted requests and allow-listed skips, in order.
+    pub requests: Vec<AllowedRequest>,
+    /// How it ended.
+    pub end: End,
+    /// Where each empty line skipped before a request line starts.
+    pub empty_lines: Vec<usize>,
+    /// Where reading stopped.
+    pub stopped_at: usize,
+}
+
+/// Reads every request in `bytes` like [`read`], except that when a request's
+/// target or `Host` field fails with a reason accepted by `allow`, it skips
+/// that request's body framing, records [`AllowedRequest::Allowed`], and
+/// continues comparing subsequent pipelined requests.
+pub fn read_allowing(
+    bytes: &[u8],
+    limits: &Limits,
+    allow: impl Fn(&'static str) -> bool,
+) -> AllowingReading {
+    let mut requests = Vec::new();
+    let mut empty_lines = Vec::new();
+    let mut at = 0;
+    loop {
+        while let Some(n) = empty_line(&bytes[at..]) {
+            empty_lines.push(at);
+            at += n;
+        }
+        let start = at;
+        if at == bytes.len() {
+            return AllowingReading {
+                requests,
+                end: End::Clean,
+                empty_lines,
+                stopped_at: start,
+            };
+        }
+        let (slot, framing, close, len) = match read_head_allowing(&bytes[at..], limits, &allow) {
+            Ok(head) => head,
+            Err(why) => {
+                return AllowingReading {
+                    requests,
+                    end: End::Refused(why),
+                    empty_lines,
+                    stopped_at: start,
+                };
+            }
+        };
+        at += len;
+        let body = match framing {
+            Framing::Length(n) => match usize::try_from(n) {
+                Ok(n) if bytes.len() - at >= n => {
+                    let body = bytes[at..at + n].to_vec();
+                    at += n;
+                    Ok(body)
+                }
+                _ => Err("the body ends early"),
+            },
+            Framing::Chunked => read_chunked(bytes, &mut at, limits),
+        };
+        match (slot, body) {
+            (AllowedRequest::Accepted(mut req), Ok(body)) => {
+                req.body = Some(body);
+                requests.push(AllowedRequest::Accepted(req));
+            }
+            (AllowedRequest::Allowed(why), Ok(_)) => {
+                requests.push(AllowedRequest::Allowed(why));
+            }
+            (AllowedRequest::Accepted(req), Err(why)) => {
+                requests.push(AllowedRequest::Accepted(req));
+                return AllowingReading {
+                    requests,
+                    end: End::Refused(why),
+                    empty_lines,
+                    stopped_at: start,
+                };
+            }
+            (AllowedRequest::Allowed(allowed_why), Err(why)) => {
+                requests.push(AllowedRequest::Allowed(allowed_why));
+                return AllowingReading {
+                    requests,
+                    end: End::Refused(why),
+                    empty_lines,
+                    stopped_at: start,
+                };
+            }
+        }
+        if close {
+            return AllowingReading {
+                requests,
+                end: End::Closed,
+                empty_lines,
+                stopped_at: start,
+            };
+        }
+    }
+}
+
 /// The length of the empty line at the front of `bytes`, if there is one.
 fn empty_line(bytes: &[u8]) -> Option<usize> {
     if bytes.starts_with(b"\r\n") {
@@ -311,6 +424,82 @@ fn read_head(bytes: &[u8], limits: &Limits) -> Result<Head, &'static str> {
         close,
         len,
     })
+}
+
+fn read_head_allowing(
+    bytes: &[u8],
+    limits: &Limits,
+    allow: &impl Fn(&'static str) -> bool,
+) -> Result<(AllowedRequest, Framing, bool, usize), &'static str> {
+    let (lines, len) = head_lines(bytes, limits.max_head)?;
+    let (line, field_lines) = lines.split_first().ok_or("no request line")?;
+    if line.contains(&b'\r') {
+        return Err("a bare CR in the request line");
+    }
+    let mut parts = line.split(|&b| b == b' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("the request line is not three parts split by single spaces");
+    };
+    if !is_token(method) {
+        return Err("the method is not a token");
+    }
+    let http10 = match version {
+        b"HTTP/1.1" => false,
+        b"HTTP/1.0" => true,
+        _ => return Err("not HTTP/1.0 or HTTP/1.1"),
+    };
+    if field_lines.len() > limits.max_fields {
+        return Err("more field lines than the limit");
+    }
+    let mut fields = Vec::with_capacity(field_lines.len());
+    for line in field_lines {
+        fields.push(field_line(line)?);
+    }
+    if method.len() > limits.max_method {
+        return Err("a method longer than any implemented");
+    }
+    if method == b"CONNECT" {
+        return Err("CONNECT is not implemented");
+    }
+    let mut allowed_reason = None;
+    let target = match request_target(target, method) {
+        Ok(target) => Some(target),
+        Err(why) if allow(why) => {
+            allowed_reason = Some(why);
+            None
+        }
+        Err(why) => return Err(why),
+    };
+    let host = match host(&fields, http10) {
+        Ok(host) => Some(host),
+        Err(why) if allow(why) => {
+            if allowed_reason.is_none() {
+                allowed_reason = Some(why);
+            }
+            None
+        }
+        Err(why) => return Err(why),
+    };
+    let framing = framing(&fields, http10)?;
+    let close = http10 || has_option(&fields, b"connection", b"close");
+    let slot = match (allowed_reason, target, host) {
+        (Some(why), _, _) => AllowedRequest::Allowed(why),
+        (None, Some(target), Some(host)) => {
+            let authority = target.authority.or(host).unwrap_or_default();
+            AllowedRequest::Accepted(Request {
+                method: method.to_vec(),
+                authority,
+                path: target.path,
+                query: target.query,
+                fields,
+                body: None,
+            })
+        }
+        _ => unreachable!("no allow-listed reason means both target and host succeeded"),
+    };
+    Ok((slot, framing, close, len))
 }
 
 /// One field line: `field-name ":" OWS field-value OWS` (RFC 9112 section

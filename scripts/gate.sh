@@ -19,8 +19,8 @@
 #           the tests again.
 #   deny    cargo deny check with deny.toml, for the workspace and for the fuzz workspace: the
 #           advisories, the yanked versions, the licences, the banned crates and the sources
-#   loom    the loom models of zero-rs-base, zero-rs-state and zero-rs-runtime compile (the
-#           nightly runs them)
+#   loom    the loom models of zero-rs-base, zero-rs-io, zero-rs-state and zero-rs-runtime compile
+#           (the nightly runs them)
 #   interop scripts/interop.sh: third-party clients (OpenSSL, curl, quiche-client, aioquic, Node,
 #           Python, and Paho when present) against one live zr-ledger across all 10 protocols
 #
@@ -174,12 +174,12 @@ step_test() {
   return "$_st_rc"
 }
 
-# step_loom: the loom models of zero-rs-base, zero-rs-state and zero-rs-runtime still compile.
-# The nightly runs them (scripts/nightly.sh loom, loom-state, loom-runtime); this step only builds
-# them, into a directory of their own, so that a model that stops compiling fails the commit that
-# broke it (issue #221).
+# step_loom: the loom models of zero-rs-base, zero-rs-io, zero-rs-state and zero-rs-runtime still
+# compile. The nightly runs them (scripts/nightly.sh loom, loom-io, loom-state, loom-runtime); this
+# step only builds them, into a directory of their own, so that a model that stops compiling fails
+# the commit that broke it (issue #221).
 step_loom() {
-  RUSTFLAGS="--cfg loom" cargo test -p zero-rs-base -p zero-rs-state -p zero-rs-runtime --lib \
+  RUSTFLAGS="--cfg loom" cargo test -p zero-rs-base -p zero-rs-io -p zero-rs-state -p zero-rs-runtime --lib \
     --release --no-run --target-dir target/loom
 }
 

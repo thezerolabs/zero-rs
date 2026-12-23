@@ -33,28 +33,7 @@ const ALLOCATIONS: Linear = Linear {
 };
 
 /// The server takes blocks the reader refuses, and RFC 9113 has it refuse.
-const OPEN: &[Open] = &[
-    Open {
-        reason: "a block with no size update where a lowered limit needs one",
-        rule: "RFC 9113 section 4.3.1: once a reduction of SETTINGS_HEADER_TABLE_SIZE below the \
-               table's current size is acknowledged, an endpoint MUST treat a field block that \
-               does not start with a conformant dynamic table size update as a connection \
-               error of type COMPRESSION_ERROR; an empty block does not start with one",
-        at: "protocols/h2/src/hpack/decoder.rs, decode_block, which asks for the update only \
-             when a field begins (started), so that a block with no field passes and the \
-             update is owed by the block after it",
-    },
-    Open {
-        reason: "a first size update past the lowered limit",
-        rule: "RFC 9113 section 4.3.1: the update a block must start with after a reduction is \
-               conformant only if it sets a size no larger than the reduced maximum, and RFC \
-               7541 section 4.2 has the smallest maximum since the last update signalled; a \
-               block whose first update is larger MUST be a connection error",
-        at: "protocols/h2/src/hpack/decoder.rs, decode_block, which holds the first update only \
-             to the last limit set by set_max_table_size, not to the lowest since the last \
-             update, so that a limit lowered and raised again takes any size up to the raised one",
-    },
-];
+const OPEN: &[Open] = &[];
 
 /// Runs one input.
 pub fn run(data: &[u8]) {
@@ -90,6 +69,20 @@ fn owned(fields: &[(Bytes, Bytes)]) -> Vec<Field> {
 }
 
 fn hpack(input: &mut Input<'_>) {
+    hpack_with(input, OPEN, |decoder, block, fields| {
+        decoder.decode(block, fields)
+    });
+}
+
+fn hpack_with(
+    input: &mut Input<'_>,
+    open: &'static [Open],
+    mut decode_block: impl FnMut(
+        &mut Decoder,
+        &[u8],
+        &mut Vec<(Bytes, Bytes)>,
+    ) -> Result<(), DecodeError>,
+) {
     let mut limit = table_limit(input);
     let mut list = list_limit(input);
     let mut decoder = Decoder::new(limit, list);
@@ -109,7 +102,7 @@ fn hpack(input: &mut Input<'_>) {
             _ => {
                 let block = input.piece();
                 let mut fields = Vec::new();
-                let server = decoder.decode(block, &mut fields);
+                let server = decode_block(&mut decoder, block, &mut fields);
                 let expected = reader.block(block);
                 let fields = owned(&fields);
                 match (server, expected) {
@@ -130,9 +123,11 @@ fn hpack(input: &mut Input<'_>) {
                         reader = Hpack::new(limit, list);
                     }
                     (Ok(()) | Err(DecodeError::ListTooLarge), Block::Broken(why))
-                        if reference::open("fuzz_hcodec_diff", OPEN, why).is_some() =>
+                        if reference::open("fuzz_hcodec_diff", open, why).is_some() =>
                     {
-                        return;
+                        decoder = Decoder::new(limit, list);
+                        reader = Hpack::new(limit, list);
+                        continue;
                     }
                     (server, expected) => panic!(
                         "the server decodes the block {block:02x?} as {server:?}, giving \
@@ -275,31 +270,107 @@ mod tests {
         }
     }
 
-    /// Each open finding still holds: the server still takes a block the
-    /// reader refuses for each reason in `OPEN`. Once the server is mended,
-    /// this fails, and the entry is taken out.
+    /// All former open HPACK findings are resolved: `OPEN` is empty and the
+    /// server rejects both former blocks with the matching fatal error.
     #[test]
-    fn the_open_findings_still_hold() {
-        // A limit lowered to 100, then an empty block; and a limit lowered
-        // to 0 and raised to 4096 again, then a block that updates the
-        // table to 4096 and gives :method GET.
-        let cases: [(&[usize], Vec<u8>); 2] =
-            [(&[100], Vec::new()), (&[0, 4096], hex("3f e1 1f 82"))];
-        assert_eq!(cases.len(), OPEN.len(), "a block for each entry");
-        for ((limits, block), open) in cases.iter().zip(OPEN) {
+    fn the_open_findings_are_resolved() {
+        assert!(OPEN.is_empty(), "OPEN must be empty: {OPEN:?}");
+        let cases: [(&[usize], Vec<u8>, &str, DecodeError); 2] = [
+            (
+                &[100],
+                Vec::new(),
+                "a block with no size update where a lowered limit needs one",
+                DecodeError::MissingSizeUpdate,
+            ),
+            (
+                &[0, 4096],
+                hex("3f e1 1f 82"),
+                "a first size update past the lowered limit",
+                DecodeError::SizeUpdateTooLarge,
+            ),
+        ];
+        for (limits, block, reason, want_err) in cases {
             let mut decoder = Decoder::new(4096, usize::MAX);
             let mut reader = Hpack::new(4096, usize::MAX);
-            for &limit in *limits {
+            for &limit in limits {
                 decoder.set_max_table_size(limit);
                 reader.set_limit(limit);
             }
-            assert_eq!(reader.block(block), Block::Broken(open.reason));
+            assert_eq!(reader.block(&block), Block::Broken(reason));
             let mut fields = Vec::new();
             assert_eq!(
-                decoder.decode(block, &mut fields),
-                Ok(()),
-                "the server takes {block:02x?}"
+                decoder.decode(&block, &mut fields),
+                Err(want_err),
+                "the server must refuse {block:02x?}"
             );
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn regression_after_an_allow_listed_block_still_fails() {
+        static SYNTHETIC_OPEN: &[Open] = &[Open {
+            reason: "a block with no size update where a lowered limit needs one",
+            rule: "synthetic",
+            at: "synthetic",
+        }];
+        let mut alone = Script::new();
+        alone
+            .u16(4096)
+            .u16(u16::MAX)
+            .byte(0)
+            .u16(100)
+            .byte(2)
+            .piece(&[]);
+        let alone_bytes = alone.build();
+        hpack_with(
+            &mut Input::new(&alone_bytes),
+            SYNTHETIC_OPEN,
+            |decoder, block, fields| {
+                if block.is_empty() {
+                    Ok(())
+                } else {
+                    decoder.decode(block, fields)
+                }
+            },
+        );
+
+        let mut ok_after = Script::new();
+        ok_after
+            .u16(4096)
+            .u16(u16::MAX)
+            .byte(0)
+            .u16(100)
+            .byte(2)
+            .piece(&[])
+            .byte(2)
+            .piece(&[0x82]);
+        let ok_bytes = ok_after.build();
+        hpack_with(
+            &mut Input::new(&ok_bytes),
+            SYNTHETIC_OPEN,
+            |decoder, block, fields| {
+                if block.is_empty() {
+                    Ok(())
+                } else {
+                    decoder.decode(block, fields)
+                }
+            },
+        );
+
+        // Planted disagreement on the block *after* the allow-listed empty block must panic.
+        hpack_with(
+            &mut Input::new(&ok_bytes),
+            SYNTHETIC_OPEN,
+            |decoder, block, fields| {
+                if block.is_empty() {
+                    Ok(())
+                } else {
+                    fields.push((Bytes::from_static(b":method"), Bytes::from_static(b"POST")));
+                    let _ = decoder;
+                    Ok(())
+                }
+            },
+        );
     }
 }

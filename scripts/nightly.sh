@@ -44,8 +44,8 @@
 # segment-backed replica logs with production's defaults, four reused segments and grouped
 # appends (ZR_SIM_SEG_REUSE, ZR_SIM_SEG_GROUP; issue #223). The damage step runs the group chaos
 # plans with damaged disks, damaged snapshots and reconfiguration at NIGHTLY_CLUSTER_SEEDS (issue
-# #227). The loom-state and loom-runtime steps run the models of zero-rs-state and
-# zero-rs-runtime as loom runs zero-rs-base's (issue #221). The minver step stages a clean copy of
+# #227). The loom-io, loom-state and loom-runtime steps run the models of zero-rs-io, zero-rs-state
+# and zero-rs-runtime as loom runs zero-rs-base's (issue #221). The minver step stages a clean copy of
 # HEAD under target/nightly/minver/src and verifies `cargo +<nightly> update -Z
 # direct-minimal-versions` followed by `cargo +<nightly> check --workspace --all-features` without
 # touching the repository's Cargo.lock (issue #389).
@@ -95,6 +95,7 @@ steps() {
 miri     scripts/miri.sh
 minver   rm -rf target/nightly/minver && mkdir -p target/nightly/minver/src && git archive HEAD | tar -x -C target/nightly/minver/src && (cd target/nightly/minver/src && CARGO_TARGET_DIR="\$root/target/nightly/minver/target" cargo +$minver_toolchain update -Z direct-minimal-versions && CARGO_TARGET_DIR="\$root/target/nightly/minver/target" cargo +$minver_toolchain check --workspace --all-features) && rm -rf target/nightly/minver
 loom     RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-base --lib --release --target-dir target/loom -- model::
+loom-io     RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-io --lib --release --target-dir target/loom -- model::
 loom-state  RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-state --lib --release --target-dir target/loom -- model::
 loom-runtime  RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-runtime --lib --release --target-dir target/loom -- model::
 fuzz     FUZZ_JOBS="$fuzz_jobs" scripts/fuzz.sh run all "$fuzz_seconds"

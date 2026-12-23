@@ -154,6 +154,10 @@ pub(crate) struct Shared {
     /// a time. What it guards: whether this log releases nothing more, after
     /// a sync failed while a segment was released (DX11322).
     release_stopped: Mutex<bool>,
+    /// Incremented whenever a `dir.sync()` on `dir` fails while the log is
+    /// open, invalidating any concurrent background segment preparation whose
+    /// directory entry may have been dropped by that failed sync.
+    dir_sync_fail_gen: AtomicU64,
 }
 
 impl Shared {
@@ -265,6 +269,7 @@ impl Shared {
                     // The rename is not known to be durable: stop further
                     // releases until the next open and do not offer the file
                     // for reuse.
+                    self.dir_sync_fail_gen.fetch_add(1, Ordering::SeqCst);
                     *stopped = true;
                     failed = Some(e);
                     break;
@@ -323,6 +328,8 @@ impl Shared {
             // When this fails the removals are in doubt and nothing else
             // is: a segment that comes back is empty.
             if let Err(e) = self.dir.sync() {
+                self.dir_sync_fail_gen.fetch_add(1, Ordering::SeqCst);
+                *stopped = true;
                 failed.get_or_insert(e);
             }
         }
@@ -440,6 +447,7 @@ enum Spare {
     Preparing {
         pending: Box<dyn Pending>,
         from_pool: bool,
+        dir_gen: u64,
     },
     Ready {
         kind: SegKind,
@@ -448,7 +456,6 @@ enum Spare {
     /// too.
     Failed {
         error: io::Error,
-        from_pool: bool,
     },
 }
 
@@ -755,8 +762,13 @@ impl Drop for Wal {
         self.active.file.set_wake(None);
         self.stop_archive_shipper();
         self.finish_idle();
-        if let Spare::Preparing { pending, .. } = std::mem::replace(&mut self.spare, Spare::None) {
-            let _ = wait(pending);
+        if let Spare::Preparing {
+            pending, dir_gen, ..
+        } = std::mem::replace(&mut self.spare, Spare::None)
+            && wait(pending).is_ok()
+            && self.shared.dir_sync_fail_gen.load(Ordering::SeqCst) != dir_gen
+        {
+            let _ = self.shared.dir.remove(&segment_name(self.active.seq + 1));
         }
     }
 }
@@ -2407,7 +2419,8 @@ impl Wal {
                 earlier_header = Some(h.seq);
                 true
             } else if got == SEG_HEADER
-                && ((closed.is_none() && segment_noise(&head))
+                && ((closed.is_none_or(|c| c.seq < seq && !c.left_unwritten(seq))
+                    && segment_noise(&head))
                     || (allow_reused_blank
                         && closed.is_none_or(|c| c.seq < seq)
                         && segment_noise_for(&head, seq)))
@@ -3027,6 +3040,7 @@ impl Wal {
             halted: Arc::new(AtomicBool::new(false)),
             segments: Mutex::new(valid),
             release_stopped: Mutex::new(false),
+            dir_sync_fail_gen: AtomicU64::new(0),
         });
         let slot_bytes = (active.align as usize).max(IDLE_SLOT_MIN);
         let head_offset = active.offset;
@@ -3270,7 +3284,10 @@ impl Wal {
                     last: Lsn(sealed.last_lsn),
                 },
             )
-            .map_err(|e| ArchiveCutError::Disk(LogError::Io(e)))?;
+            .map_err(|e| {
+                self.shared.dir_sync_fail_gen.fetch_add(1, Ordering::SeqCst);
+                ArchiveCutError::Disk(LogError::Io(e))
+            })?;
             self.shared
                 .archived_seq
                 .fetch_max(sealed.segment_seq, Ordering::Release);
@@ -3348,33 +3365,50 @@ impl Wal {
         } else {
             None
         };
+        let dir_gen = self.shared.dir_sync_fail_gen.load(Ordering::SeqCst);
         if let Some(pool_seq) = pooled {
             self.spare = Spare::Preparing {
                 pending: self.shared.dir.begin_rename(&pool_name(pool_seq), &name),
                 from_pool: true,
+                dir_gen,
             };
         } else {
             self.spare = Spare::Preparing {
                 pending: self.shared.dir.begin_prepare(&name, self.cfg.segment_size),
                 from_pool: false,
+                dir_gen,
             };
         }
     }
 
     fn poll_spare(&mut self) {
-        if let Spare::Preparing { pending, from_pool } = &mut self.spare {
-            let from_pool = *from_pool;
+        if let Spare::Preparing {
+            pending,
+            from_pool,
+            dir_gen,
+        } = &mut self.spare
+        {
+            let (from_pool, dir_gen) = (*from_pool, *dir_gen);
             match pending.poll() {
                 None => {}
                 Some(Ok(())) => {
-                    let kind = if from_pool {
-                        SegKind::Reused
+                    if self.shared.dir_sync_fail_gen.load(Ordering::SeqCst) != dir_gen {
+                        let _ = self.shared.dir.remove(&segment_name(self.active.seq + 1));
+                        self.spare = Spare::Failed {
+                            error: io::Error::other(
+                                "directory sync failed during segment preparation",
+                            ),
+                        };
                     } else {
-                        SegKind::Fresh
-                    };
-                    self.spare = Spare::Ready { kind };
+                        let kind = if from_pool {
+                            SegKind::Reused
+                        } else {
+                            SegKind::Fresh
+                        };
+                        self.spare = Spare::Ready { kind };
+                    }
                 }
-                Some(Err(error)) => self.spare = Spare::Failed { error, from_pool },
+                Some(Err(error)) => self.spare = Spare::Failed { error },
             }
         }
     }
@@ -3397,18 +3431,26 @@ impl Wal {
             }
             match std::mem::replace(&mut self.spare, Spare::None) {
                 Spare::Ready { kind } => break kind,
-                Spare::Preparing { pending, from_pool } => {
-                    self.spare = Spare::Preparing { pending, from_pool };
+                Spare::Preparing {
+                    pending,
+                    from_pool,
+                    dir_gen,
+                } => {
+                    self.spare = Spare::Preparing {
+                        pending,
+                        from_pool,
+                        dir_gen,
+                    };
                     return Ok(());
                 }
-                Spare::Failed { error, from_pool } => {
-                    if from_pool {
-                        // If the new name exists, the directory sync failed and
-                        // which name survives a crash is in doubt: remove it
-                        // unwritten so nothing writes into it. If absent, the
-                        // `.pool` file remains on disk for a later open.
-                        let to = segment_name(self.active.seq + 1);
-                        let _ = self.shared.dir.remove(&to);
+                Spare::Failed { error, .. } => {
+                    // Always remove the candidate name before retrying so we
+                    // never reuse a tainted cached dentry after a failed sync.
+                    let to = segment_name(self.active.seq + 1);
+                    if let Err(rm_err) = self.shared.dir.remove(&to)
+                        && rm_err.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(LogError::Io(rm_err));
                     }
                     if retried {
                         return Err(LogError::Io(error));
@@ -3582,7 +3624,11 @@ impl Wal {
                 }),
                 Ok(false) => dir.create(IDLE_NAME).and_then(|mut f| {
                     f.set_len(total_len)?;
-                    dir.sync()?;
+                    if let Err(e) = dir.sync() {
+                        self.shared.dir_sync_fail_gen.fetch_add(1, Ordering::SeqCst);
+                        let _ = dir.remove(IDLE_NAME);
+                        return Err(e);
+                    }
                     Ok(f)
                 }),
                 Err(e) => Err(e),

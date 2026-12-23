@@ -55,10 +55,11 @@ use crate::work::{self, Linear, counted};
 
 /// Time in nanoseconds allowed for each byte of simulated WAL data constructed
 /// from a short input in [`damaged_log`] and [`built_log`], beyond the base
-/// per-input-byte budget (`D462`).
+/// per-input-byte budget (`D462`). Calibrated to 10x the measured Linux
+/// `--release` peak of `488.5 ns/built_byte` at `8,192` bytes, rounded up.
 const TIME_BUILT: Linear = Linear {
     base: 0,
-    per_unit: 2_000,
+    per_unit: 5_000,
 };
 
 /// What opening a log, reading it, appending to it and opening it again
@@ -1644,6 +1645,7 @@ fn append(wal: &mut Wal, clock: &SimClock, records: &[Vec<u8>]) -> Result<Lsn, L
 /// A log written through the log, then damaged. The model is exact unless
 /// the damage could have forged a checksum.
 fn damaged_log(input: &mut Input<'_>, given: usize) {
+    let started = work::stats_wanted().then(std::time::Instant::now);
     let clock = SimClock::new(0);
     let disk = SimDisk::new(u64::from(input.byte()), clock.clone());
     let mut model: Vec<Vec<u8>> = Vec::new();
@@ -1682,10 +1684,17 @@ fn damaged_log(input: &mut Input<'_>, given: usize) {
         Expect::Model(&model)
     };
     let on_disk = stored(&disk) as u64;
-    work::allow(TIME_BUILT.at(on_disk.max(written)));
+    let built = on_disk.max(written);
+    work::allow(TIME_BUILT.at(built));
     let units = given as u64 + on_disk;
     let ((), allocations) = counted(|| check_log(&disk, &clock, input, expect));
     LOG_ALLOCATIONS.check("log allocations", allocations, units);
+    if let Some(started) = started
+        && built > 0
+    {
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        work::note("wal built time in nanoseconds", elapsed_ns, built);
+    }
 }
 
 /// Damages one file of the log as the input says. Returns whether the
@@ -1761,6 +1770,7 @@ fn damage(disk: &SimDisk, input: &mut Input<'_>) -> bool {
 /// secret the log is opened with or another, what follows the batches, a
 /// segment prepared after the last, and the file a close in order leaves.
 fn built_log(input: &mut Input<'_>, given: usize) {
+    let started = work::stats_wanted().then(std::time::Instant::now);
     let clock = SimClock::new(0);
     let disk = SimDisk::new(0, clock.clone());
     let dir = disk.dir("wal");
@@ -1873,6 +1883,12 @@ fn built_log(input: &mut Input<'_>, given: usize) {
     let units = given as u64 + on_disk;
     let ((), allocations) = counted(|| check_log(&disk, &clock, input, Expect::Anything));
     LOG_ALLOCATIONS.check("log allocations", allocations, units);
+    if let Some(started) = started
+        && on_disk > 0
+    {
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        work::note("wal built time in nanoseconds", elapsed_ns, on_disk);
+    }
 }
 
 /// The file a close in order leaves.
@@ -3180,26 +3196,113 @@ mod tests {
 
     #[test]
     fn logs_built_from_short_inputs_are_allowed_time_for_what_was_built() {
-        let short_damaged_logs: &[&[u8]] = &[
-            &[
-                0x07, 0xf8, 0xfd, 0xff, 0xfe, 0x05, 0x66, 0x21, 0xb3, 0x2b, 0x97, 0x02, 0x00, 0x14,
-                0x01, 0x01, 0x00, 0x3c, 0x30, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x14, 0x01, 0x01,
-                0x00, 0x00, 0x05, 0x61, 0x8d, 0xfe, 0xf7, 0xa5, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00,
-            ],
-            &[
-                0x07, 0xf8, 0xfd, 0xff, 0x05, 0x2a, 0x00, 0x17, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00,
-                0x05, 0x61, 0xad, 0x01, 0x73, 0x81, 0x07, 0x07, 0x00,
-            ],
+        // Non-log modes (0..=6 and 9) must allow zero extra built time.
+        let all_seeds = seeds();
+        for mode in [0u8, 1, 2, 3, 4, 5, 6, 9] {
+            let sample = all_seeds
+                .iter()
+                .find(|s| s.first().copied().is_some_and(|b| b % 10 == mode))
+                .unwrap_or_else(|| panic!("missing seed for mode {mode}"));
+            assert_eq!(
+                work::allowed(sample, run),
+                0,
+                "mode {mode} must not allow built WAL time"
+            );
+        }
+
+        let short_damaged_logs: &[(&[u8], u64)] = &[
+            (
+                &[
+                    0x07, 0xf8, 0xfd, 0xff, 0xfe, 0x05, 0x66, 0x21, 0xb3, 0x2b, 0x97, 0x02, 0x00,
+                    0x14, 0x01, 0x01, 0x00, 0x3c, 0x30, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x14,
+                    0x01, 0x01, 0x00, 0x00, 0x05, 0x61, 0x8d, 0xfe, 0xf7, 0xa5, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00,
+                ],
+                53_292,
+            ),
+            (
+                &[
+                    0x07, 0xf8, 0xfd, 0xff, 0x05, 0x2a, 0x00, 0x17, 0x04, 0x00, 0x00, 0x00, 0x02,
+                    0x00, 0x05, 0x61, 0xad, 0x01, 0x73, 0x81, 0x07, 0x07, 0x00,
+                ],
+                53_292,
+            ),
         ];
-        for data in short_damaged_logs {
+        for (data, expected_built) in short_damaged_logs {
             let allowed = work::allowed(data, run);
-            assert!(
-                allowed > 0,
-                "short damaged_log input ({} bytes) must allow time for built WAL data",
-                data.len()
+            assert_eq!(
+                allowed,
+                TIME_BUILT.at(*expected_built),
+                "short damaged_log input ({} bytes) allowed {allowed} ({} built units)",
+                data.len(),
+                allowed / TIME_BUILT.per_unit
             );
             crate::RECORD_WAL.fuzz(data);
         }
+
+        // Constructed built_log with one 4096-byte segment and no closed file.
+        let built = Script::new()
+            .byte(8) // mode built_log
+            .byte(0) // seq = 1
+            .byte(1) // 1 segment
+            .byte(2) // format 3
+            .byte(0) // how = 0 (size = SEGMENT, len = SEGMENT)
+            .byte(1) // 1 frame
+            .byte(0) // built_frame how = 0
+            .byte(0) // 1 record
+            .piece(b"one")
+            .byte(0) // after = 0 (no spare segment, no closed file)
+            .build();
+        assert_eq!(work::allowed(&built, run), TIME_BUILT.at(SEGMENT));
+        crate::RECORD_WAL.fuzz(&built);
+
+        // Truncated damaged_log (both segments cut to 0 bytes): on_disk == 0, uses written.
+        let rec_body = vec![b'a'; 100];
+        let expected_written = rec_body.len() as u64 + 64;
+        let truncated = Script::new()
+            .byte(7) // mode damaged_log
+            .byte(0) // disk seed
+            .byte(1) // 1 loop step
+            .byte(0) // append branch (% 8 != 7)
+            .byte(0) // 1 record in batch
+            .piece(&rec_body)
+            .byte(1) // close (% 3 != 0)
+            .byte(0) // no crash
+            .byte(2) // 2 damages (cut both segment files)
+            .byte(0) // file idx 0
+            .byte(2) // damage kind 2: set_len
+            .u16(0) // truncate to 0 bytes (below(4097) reads u16)
+            .byte(1) // file idx 1
+            .byte(2) // damage kind 2: set_len
+            .u16(0) // truncate to 0 bytes (below(4097) reads u16)
+            .build();
+        assert_eq!(
+            work::allowed(&truncated, run),
+            TIME_BUILT.at(expected_written)
+        );
+        crate::RECORD_WAL.fuzz(&truncated);
+
+        // Resized damaged_log (segment extended past 4096): on_disk == 2 * 4096 + 200 > written.
+        let grown = vec![b'b'; 200];
+        let resized = Script::new()
+            .byte(7) // mode damaged_log
+            .byte(0) // disk seed
+            .byte(1) // 1 loop step
+            .byte(0) // append branch
+            .byte(0) // 1 record in batch
+            .piece(b"hi")
+            .byte(1) // no close
+            .byte(0) // no crash
+            .byte(1) // 1 damage
+            .byte(0) // file idx 0
+            .byte(4) // damage kind 4: write_at
+            .u16(SEGMENT as u16) // write at EOF (below(4097) reads u16)
+            .piece(&grown)
+            .build();
+        assert_eq!(
+            work::allowed(&resized, run),
+            TIME_BUILT.at(2 * SEGMENT + grown.len() as u64)
+        );
+        crate::RECORD_WAL.fuzz(&resized);
     }
 }

@@ -10,15 +10,17 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use serde_json::{Value, json};
 use zero_rs_server::{AdminToken, PeerTls, Protocol, Server, TlsLinks, TlsSettings};
 use zr_client::ctl::parse_node_info;
 use zr_core::{IdemKey, RefusalCode, RoutingSeed};
 use zr_runtime::{
-    Call, DirStorage, GroupConfig, LinkConfig, Outcome, PeerLinks, ReplicaConfig, Runtime, TcpLinks,
+    Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, ReplicaConfig, Runtime,
+    TcpLinks,
 };
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 use zr_transport::pki_types::pem::PemObject;
@@ -306,15 +308,68 @@ impl LiveNode {
     }
 }
 
+struct Deaf {
+    links: TcpLinks,
+    deaf: u16,
+    heard: Arc<AtomicBool>,
+}
+
+impl PeerLinks for Deaf {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        self.links.start(inbound)
+    }
+
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        self.links.cluster(cluster_id)
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        if to == self.deaf && !self.heard.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.links.send(to, version, message)
+    }
+
+    fn versions(&self, into: &mut [u16]) {
+        self.links.versions(into);
+    }
+
+    fn version(&self, node: u16) -> u16 {
+        self.links.version(node)
+    }
+
+    fn peer(&self, node: u16, address: Option<&str>) {
+        self.links.peer(node, address);
+    }
+
+    fn peer_count(&self) -> usize {
+        self.links.peer_count()
+    }
+
+    fn stop(&self) {
+        self.links.stop();
+    }
+}
+
 fn start_tcp_node(cluster_id: u64, me: u16, dir: &Path, listener: TcpListener) -> LiveNode {
-    let links = Arc::new(TcpLinks::listen(me, listener, LinkConfig::default()).unwrap());
+    start_tcp_node_over(cluster_id, me, dir, listener, |links| Arc::new(links))
+}
+
+fn start_tcp_node_over(
+    cluster_id: u64,
+    me: u16,
+    dir: &Path,
+    listener: TcpListener,
+    over: impl FnOnce(TcpLinks) -> Arc<dyn PeerLinks>,
+) -> LiveNode {
+    let links = TcpLinks::listen(me, listener, LinkConfig::default()).unwrap();
     let peer_addr = links.local_addr();
     let mut cfg = GroupConfig::node(cluster_id, me, SEED).with_peer_address(peer_addr.to_string());
     cfg.tune = quick;
     let runtime = Runtime::builder(Ledger)
         .partitions(1)
         .storage(DirStorage::open(dir).unwrap())
-        .group(cfg, links as Arc<dyn PeerLinks>)
+        .group(cfg, over(links))
         .start()
         .unwrap();
     let server = Server::builder(&runtime)
@@ -471,14 +526,19 @@ fn find_primary_admin(
     }
 }
 
-fn post_change_on_primary(client: &AdminClient, nodes: &[Option<LiveNode>], payload: &Value) {
+fn post_change_on_primary(
+    client: &AdminClient,
+    nodes: &[Option<LiveNode>],
+    payload: &Value,
+) -> u64 {
     let deadline = Instant::now() + PATIENCE;
     loop {
         assert!(Instant::now() < deadline, "change {payload} timed out");
-        let (_, primary_addr, _) = find_primary_admin(client, nodes);
+        let (_, primary_addr, snap) = find_primary_admin(client, nodes);
+        let submitted_view = snap["view"].as_u64().expect("primary view");
         let res = client.post_cmd(primary_addr, "/admin/members/change", payload);
         if res["status"].as_str() == Some("done") {
-            return;
+            return submitted_view;
         }
         let reason = res["reason"].as_str().unwrap_or("");
         assert!(
@@ -495,7 +555,8 @@ fn wait_durable_epoch_http(
     indices: &[usize],
     epoch: u64,
 ) {
-    wait_durable_epoch_http_or_resubmit(client, nodes, indices, epoch, None);
+    wait_durable_epoch_http_or_resubmit(client, nodes, indices, epoch, None)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 fn wait_durable_epoch_http_or_resubmit(
@@ -503,10 +564,12 @@ fn wait_durable_epoch_http_or_resubmit(
     nodes: &[Option<LiveNode>],
     indices: &[usize],
     epoch: u64,
-    resubmit: Option<&Value>,
-) {
+    resubmit: Option<(&Value, u64)>,
+) -> Result<usize, String> {
     let deadline = Instant::now() + PATIENCE;
     let mut idle_primary_polls: u32 = 0;
+    let mut current_view = resubmit.map_or(0, |(_, view)| view);
+    let mut resubmits = 0usize;
     loop {
         let mut snaps: Vec<(usize, SocketAddr, u16, Value)> = Vec::with_capacity(nodes.len());
         for (i, slot) in nodes.iter().enumerate() {
@@ -526,37 +589,47 @@ fn wait_durable_epoch_http_or_resubmit(
             })
         });
         if ready {
-            return;
+            return Ok(resubmits);
         }
-        if let Some(payload) = resubmit {
+        if let Some((payload, _)) = resubmit {
             let any_reached_epoch = snaps.iter().any(|(_, _, st, m)| {
                 *st == 200
                     && m["state"].as_str() == Some("active")
                     && m["epoch"].as_u64().is_some_and(|e| e >= epoch)
             });
-            let idle_primary_addr = snaps.iter().find_map(|(_, addr, st, m)| {
+            let idle_primary = snaps.iter().find_map(|(_, addr, st, m)| {
                 (*st == 200
                     && m["state"].as_str() == Some("active")
                     && m["consensus_role"].as_str() == Some("primary")
                     && m["epoch"].as_u64().is_some_and(|e| e < epoch)
                     && m["pending"].is_null()
-                    && m["open_entry"].is_null())
-                .then_some(*addr)
+                    && m["open_entry"].is_null()
+                    && !m["settling"].as_bool().unwrap_or(false))
+                .then(|| (*addr, m["view"].as_u64().unwrap_or(0)))
             });
-            if !any_reached_epoch && let Some(primary_addr) = idle_primary_addr {
+            if !any_reached_epoch && let Some((primary_addr, primary_view)) = idle_primary {
+                if primary_view <= current_view {
+                    return Err(format!(
+                        "primary {primary_addr} in view {primary_view} (<= submitted view {current_view}) \
+                         lost pending change before epoch {epoch}; snapshots={snaps:?}"
+                    ));
+                }
                 idle_primary_polls = idle_primary_polls.saturating_add(1);
                 if idle_primary_polls >= 4 {
                     idle_primary_polls = 0;
+                    resubmits += 1;
+                    current_view = primary_view;
                     let _ = client.post_cmd(primary_addr, "/admin/members/change", payload);
                 }
             } else {
                 idle_primary_polls = 0;
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for durable_epoch >= {epoch} on {indices:?}; snapshots={snaps:?}"
-        );
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for durable_epoch >= {epoch} on {indices:?}; snapshots={snaps:?}"
+            ));
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -568,8 +641,19 @@ fn post_change_and_wait_durable_epoch(
     epoch: u64,
     payload: &Value,
 ) {
-    post_change_on_primary(client, nodes, payload);
-    wait_durable_epoch_http_or_resubmit(client, nodes, indices, epoch, Some(payload));
+    let submitted_view = post_change_on_primary(client, nodes, payload);
+    let resubmits = wait_durable_epoch_http_or_resubmit(
+        client,
+        nodes,
+        indices,
+        epoch,
+        Some((payload, submitted_view)),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        resubmits, 0,
+        "unexpected resubmit(s) waiting for epoch {epoch}: {payload}"
+    );
 }
 
 fn wait_retired_http(client: &AdminClient, addr: SocketAddr, epoch: u64) -> Value {
@@ -1031,6 +1115,142 @@ fn three_servers_mutual_tls_with_suffix_certs_add_remove_replace_and_restart() {
     assert_eq!(balance(&nodes, "mtls"), 70);
     assert_eq!(deposit(&nodes, "mtls", 5, 5), 75);
     assert_eq!(balance(&nodes, "mtls"), 75);
+
+    for slot in nodes.into_iter().flatten() {
+        slot.shutdown();
+    }
+}
+
+#[test]
+fn clearing_pending_change_on_stable_primary_fails_wait_instead_of_resubmitting() {
+    let cluster_id = 203;
+    let folder = Folder::new("clear-pending");
+    let dirs: Vec<PathBuf> = (0..4).map(|i| folder.sub(&format!("n{i}"))).collect();
+    let client = AdminClient::Http;
+    let heard = Arc::new(AtomicBool::new(false));
+
+    let mut nodes: [Option<LiveNode>; 4] = [None, None, None, None];
+    for (i, slot) in nodes.iter_mut().enumerate().take(3) {
+        let heard = heard.clone();
+        *slot = Some(start_tcp_node_over(
+            cluster_id,
+            i as u16,
+            &dirs[i],
+            bind_ephemeral(),
+            |links| {
+                Arc::new(Deaf {
+                    links,
+                    deaf: 3,
+                    heard,
+                })
+            },
+        ));
+    }
+
+    let formation_members: Vec<Value> = (0..3)
+        .map(|i| {
+            let n = nodes[i].as_ref().unwrap();
+            json!({
+                "node": i,
+                "stint": 0,
+                "addresses": [
+                    { "use": "peer", "address": n.peer_addr.to_string() },
+                    { "use": "admin", "address": n.admin_addr.to_string() }
+                ]
+            })
+        })
+        .collect();
+    let new_group_body = json!({ "partition": 0, "members": formation_members });
+    for slot in &nodes[..3] {
+        let res = client.post_cmd(
+            slot.as_ref().unwrap().admin_addr,
+            "/admin/members/new-group",
+            &new_group_body,
+        );
+        assert_eq!(res["status"].as_str(), Some("done"), "{res}");
+    }
+    wait_durable_epoch_http(&client, &nodes, &[0, 1, 2], 0);
+
+    // Join node 3 while it cannot hear peer messages so `pending` stays parked.
+    let heard3 = heard.clone();
+    nodes[3] = Some(start_tcp_node_over(
+        cluster_id,
+        3,
+        &dirs[3],
+        bind_ephemeral(),
+        |links| {
+            Arc::new(Deaf {
+                links,
+                deaf: 3,
+                heard: heard3,
+            })
+        },
+    ));
+    let (primary_idx, primary_addr, primary_snap) = find_primary_admin(&client, &nodes);
+    let join3 = client.post_cmd(
+        nodes[3].as_ref().unwrap().admin_addr,
+        "/admin/members/join",
+        &json!({ "partition": 0, "record": primary_snap["record"] }),
+    );
+    assert_eq!(join3["status"].as_str(), Some("done"), "{join3}");
+    let stint3 = join3["outcome"]["stint"].as_u64().unwrap();
+    let payload = json!({
+        "partition": 0,
+        "kind": "add",
+        "member": { "node": 3, "stint": stint3, "addresses": join3["outcome"]["addresses"] }
+    });
+    let submitted_view = post_change_on_primary(&client, &nodes, &payload);
+
+    let wait_pending = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (st, snap) = client.get_json(primary_addr, "/admin/members/0");
+        assert_eq!(st, 200);
+        if !snap["pending"].is_null() && snap["open_entry"].is_null() {
+            assert_eq!(snap["epoch"].as_u64(), Some(0));
+            break;
+        }
+        assert!(
+            Instant::now() < wait_pending,
+            "pending change never stayed parked on primary {primary_idx}: {snap}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let cleared = nodes[primary_idx]
+        .as_ref()
+        .unwrap()
+        .runtime
+        .clear_pending_change_for_test(0)
+        .expect("clear_pending_change_for_test");
+    assert!(cleared, "expected an active pending change to clear");
+
+    let wait_cleared = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (st, snap) = client.get_json(primary_addr, "/admin/members/0");
+        assert_eq!(st, 200);
+        if snap["pending"].is_null() {
+            assert_eq!(snap["view"].as_u64(), Some(submitted_view));
+            break;
+        }
+        assert!(
+            Instant::now() < wait_cleared,
+            "pending change did not clear on primary {primary_idx}: {snap}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let err = wait_durable_epoch_http_or_resubmit(
+        &client,
+        &nodes,
+        &[0, 1, 2, 3],
+        1,
+        Some((&payload, submitted_view)),
+    )
+    .expect_err("stable primary with cleared pending change must fail instead of resubmitting");
+    assert!(
+        err.contains("lost pending change"),
+        "unexpected wait error: {err}"
+    );
 
     for slot in nodes.into_iter().flatten() {
         slot.shutdown();

@@ -240,19 +240,348 @@ fn injected_sim_rng_gives_bit_for_bit_identical_seal_auth_and_transport_outputs(
 
     let group_a = QuicGroup::with_entropy(4, &SimRng::new(seed)).unwrap();
     let group_b = QuicGroup::with_entropy(4, &SimRng::new(seed)).unwrap();
+    let group_c = QuicGroup::with_entropy(4, &SimRng::new(seed ^ 0x9999)).unwrap();
     assert_eq!(group_a.members(), 4);
     assert_eq!(group_b.members(), 4);
     assert!(
+        QuicGroup::new(4)
+            .unwrap()
+            .deterministic_fingerprint()
+            .is_none()
+    );
+    let fp_a = group_a.deterministic_fingerprint().expect("seeded fp a");
+    let fp_b = group_b.deterministic_fingerprint().expect("seeded fp b");
+    let fp_c = group_c.deterministic_fingerprint().expect("seeded fp c");
+    assert_eq!(fp_a, fp_b);
+    assert_ne!(fp_a, fp_c);
+
+    for member in 0..4usize {
+        let cids_a = group_a.sample_cids(member, 8);
+        let cids_b = group_b.sample_cids(member, 8);
+        let cids_c = group_c.sample_cids(member, 8);
+        assert_eq!(cids_a, cids_b);
+        assert_ne!(cids_a, cids_c);
+        for cid in &cids_a {
+            let mut short_pkt = Vec::with_capacity(1 + cid.len() + 32);
+            short_pkt.push(0x40);
+            short_pkt.extend_from_slice(cid);
+            short_pkt.extend_from_slice(&[0u8; 32]);
+            assert_eq!(group_a.member_of(&short_pkt), Some(member));
+            assert_eq!(group_b.member_of(&short_pkt), Some(member));
+        }
+    }
+
+    assert!(
         QuicEndpoint::new_with_entropy(QuicConfig::default(), None, &SimRng::new(seed)).is_ok()
     );
-    assert!(
-        QuicEndpoint::in_group_with_entropy(
+
+    let reset_bytes = |group: &QuicGroup, ep_seed: u64, member: usize| -> Vec<u8> {
+        let mut ep = QuicEndpoint::in_group_with_entropy(
             QuicConfig::default(),
             None,
-            &SimRng::new(seed),
-            &group_a,
-            2,
+            &SimRng::new(ep_seed),
+            group,
+            member,
         )
-        .is_ok()
+        .unwrap();
+        let cid = group.sample_cids(member, 1)[0];
+        let mut unknown = Vec::with_capacity(1 + cid.len() + 64);
+        unknown.push(0x40);
+        unknown.extend_from_slice(&cid);
+        unknown.extend_from_slice(&[0xaa; 64]);
+        let peer =
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4433);
+        ep.handle_datagram(1_000_000, peer, None, None, &unknown);
+        let mut tx = Vec::new();
+        let _ = ep.poll_transmit(1_000_000, &mut tx);
+        tx
+    };
+    let reset_a = reset_bytes(&group_a, seed, 2);
+    let reset_b = reset_bytes(&group_b, seed, 2);
+    let reset_c = reset_bytes(&group_c, seed ^ 0x9999, 2);
+    assert!(
+        !reset_a.is_empty(),
+        "expected stateless reset datagram bytes"
     );
+    assert_eq!(reset_a, reset_b);
+    assert_ne!(reset_a, reset_c);
+}
+
+#[test]
+fn seeded_sim_world_with_pq_and_classical_crypto_is_bit_for_bit_repeatable() {
+    use std::sync::Arc;
+    use zero_rs_sim::{LOG_DIR, SimConfig, World};
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+    };
+    use zr_engine::Outcome;
+
+    #[derive(Clone)]
+    struct CryptoWorldApp {
+        pq_pub: Vec<u8>,
+        ed_pub: Vec<u8>,
+        auth_keys: Arc<Keys>,
+        seal_ring: Arc<KeyRing>,
+        group_fp: [u8; 32],
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CryptoCmd {
+        ed_sig: Vec<u8>,
+        token: Vec<u8>,
+        sealed: Vec<u8>,
+        group_fp: [u8; 32],
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CryptoFact {
+        ed_sig: Vec<u8>,
+        token: Vec<u8>,
+        sealed: Vec<u8>,
+        group_fp: [u8; 32],
+    }
+
+    impl App for CryptoWorldApp {
+        type Command = CryptoCmd;
+        type Query = ();
+        type Fact = CryptoFact;
+        type Reply = u64;
+        type Answer = Vec<[u8; 32]>;
+        type Rejection = &'static str;
+        type State = Vec<[u8; 32]>;
+
+        fn init(&self, _partition: PartitionId) -> Self::State {
+            Vec::new()
+        }
+
+        fn decide(
+            &self,
+            state: &Self::State,
+            cmd: &Self::Command,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<Self::Fact>,
+        ) -> Result<u64, &'static str> {
+            verify_ed25519(&self.ed_pub, PAYLOAD, &cmd.ed_sig).map_err(|_| "bad ed25519")?;
+            verify(&self.auth_keys, &cmd.token, Timestamp(10_000)).map_err(|_| "bad token")?;
+            let opened = envelope::open(&self.seal_ring, Kind::Fact, &cmd.sealed)
+                .map_err(|_| "bad sealed")?;
+            if opened != PAYLOAD
+                || cmd.group_fp != self.group_fp
+                || self.pq_pub.len() != ML_DSA_65_PUBLIC_KEY_LEN
+            {
+                return Err("mismatch");
+            }
+            facts.push(CryptoFact {
+                ed_sig: cmd.ed_sig.clone(),
+                token: cmd.token.clone(),
+                sealed: cmd.sealed.clone(),
+                group_fp: cmd.group_fp,
+            });
+            Ok(state.len() as u64 + 1)
+        }
+
+        fn apply(&self, state: &mut Self::State, fact: &Self::Fact, _ctx: &mut ApplyCtx<'_>) {
+            state.push(fact.group_fp);
+        }
+
+        fn query(&self, state: &Self::State, _query: &(), _ctx: &QueryCtx<'_>) -> Self::Answer {
+            state.clone()
+        }
+
+        fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&(fact.ed_sig.len() as u32).to_le_bytes());
+            out.extend_from_slice(&fact.ed_sig);
+            out.extend_from_slice(&(fact.token.len() as u32).to_le_bytes());
+            out.extend_from_slice(&fact.token);
+            out.extend_from_slice(&(fact.sealed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&fact.sealed);
+            out.extend_from_slice(&fact.group_fp);
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+            let mut pos = 0usize;
+            let take = |pos: &mut usize, n: usize| -> Result<&[u8], CodecError> {
+                let end = pos
+                    .checked_add(n)
+                    .ok_or_else(|| CodecError::new("overflow"))?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| CodecError::new("truncated"))?;
+                *pos = end;
+                Ok(slice)
+            };
+            let take_vec = |pos: &mut usize| -> Result<Vec<u8>, CodecError> {
+                let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;
+                Ok(take(pos, len)?.to_vec())
+            };
+            let ed_sig = take_vec(&mut pos)?;
+            let token = take_vec(&mut pos)?;
+            let sealed = take_vec(&mut pos)?;
+            let fp: [u8; 32] = take(&mut pos, 32)?.try_into().unwrap();
+            if pos != bytes.len() {
+                return Err(CodecError::new("trailing"));
+            }
+            Ok(DecodeOutcome::Value(CryptoFact {
+                ed_sig,
+                token,
+                sealed,
+                group_fp: fp,
+            }))
+        }
+
+        fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&reply.to_le_bytes());
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u64>, CodecError> {
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("bad reply len"))?;
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+        }
+    }
+
+    type WorldTrace = (Vec<u64>, Vec<[u8; 32]>, Vec<(String, Vec<u8>)>);
+    let run_world = |seed: u64| -> WorldTrace {
+        let master = SimRng::new(seed);
+        let pq_rng = master.fork();
+        let ed_rng = master.fork();
+        let auth_rng = master.fork();
+        let seal_rng = master.fork();
+        let group_rng = master.fork();
+
+        // Deterministic ML-DSA-65 keygen + signature verification (hedged
+        // signature bytes are intentionally NOT persisted into WAL facts).
+        let pq_kp = MlDsa65KeyPair::generate(&pq_rng).unwrap();
+        let pq_pub = pq_kp.public_key_bytes().to_vec();
+        let pq_sig = pq_kp.sign(PAYLOAD).unwrap();
+        assert!(
+            verify_signature(
+                SignatureAlg::MlDsa65,
+                &pq_kp.public_key_spki_der().unwrap(),
+                PAYLOAD,
+                &pq_sig,
+            )
+            .is_ok()
+        );
+
+        let ed_kp = Ed25519KeyPair::generate(&ed_rng).unwrap();
+        let ed_pub = ed_kp.public_key_bytes().to_vec();
+        let ed_sig = sign_ed25519(&ed_kp, PAYLOAD).unwrap().to_vec();
+
+        let auth_keys = Arc::new(Keys::generate(1, &auth_rng).unwrap());
+        let token_id = TokenId::generate(&auth_rng).unwrap();
+        let claims = Claims::new("sim-node", Timestamp(20_000))
+            .unwrap()
+            .with_tenant("sim-tenant")
+            .unwrap()
+            .with_id(token_id)
+            .with_issued_at(Timestamp(1_000));
+        let token = issue(&auth_keys, &claims).into_bytes();
+
+        let key_bytes = seal_rng.array::<32>().unwrap();
+        let seal_ring = Arc::new(KeyRing::new(1, Algorithm::Aes256Gcm, &key_bytes).unwrap());
+        let nonces = CounterNonces::seeded_by(&seal_rng).unwrap();
+
+        let group = QuicGroup::with_entropy(4, &group_rng).unwrap();
+        let group_fp = group.deterministic_fingerprint().unwrap();
+
+        let app = CryptoWorldApp {
+            pq_pub,
+            ed_pub,
+            auth_keys,
+            seal_ring: Arc::clone(&seal_ring),
+            group_fp,
+        };
+        let mut world = World::new(
+            app,
+            SimConfig {
+                seed,
+                segment_size: 16 * 1024,
+                ..SimConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut replies = Vec::new();
+        for i in 0..8u64 {
+            let mut sealed = Vec::new();
+            envelope::seal(&seal_ring, &nonces, Kind::Fact, PAYLOAD, &mut sealed).unwrap();
+            let key = format!("crypto/{i:02}");
+            let tok = world.command(
+                key.as_bytes(),
+                None,
+                CryptoCmd {
+                    ed_sig: ed_sig.clone(),
+                    token: token.clone(),
+                    sealed,
+                    group_fp,
+                },
+            );
+            for (t, out) in world.settle() {
+                if t == tok {
+                    match out {
+                        Outcome::Accepted { reply, .. } => replies.push(reply),
+                        other => panic!("unexpected outcome: {other:?}"),
+                    }
+                }
+            }
+        }
+
+        world.crash().unwrap();
+        world.check().unwrap();
+
+        let qtok = world.query(b"crypto/00", None, ());
+        let state = world
+            .settle()
+            .into_iter()
+            .find_map(|(t, out)| match out {
+                Outcome::Answer { answer, .. } if t == qtok => Some(answer),
+                _ => None,
+            })
+            .expect("query answer");
+        assert_eq!(state.len(), 8);
+
+        let log_dir = world.disk().dir(LOG_DIR);
+        let mut segs: Vec<String> = log_dir
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.ends_with(".seg"))
+            .collect();
+        segs.sort();
+        assert!(!segs.is_empty());
+        let seg_bytes: Vec<(String, Vec<u8>)> = segs
+            .into_iter()
+            .map(|name| {
+                let f = log_dir.open(&name).unwrap();
+                let len = f.len().unwrap() as usize;
+                let mut buf = vec![0u8; len];
+                if len > 0 {
+                    f.read_at(0, &mut buf).unwrap();
+                }
+                (name, buf)
+            })
+            .collect();
+        (replies, state, seg_bytes)
+    };
+
+    let (rep_a, state_a, segs_a) = run_world(0x0416_0001);
+    let (rep_b, state_b, segs_b) = run_world(0x0416_0001);
+    let (_rep_c, state_c, segs_c) = run_world(0x0416_0002);
+
+    assert_eq!(rep_a, rep_b);
+    assert_eq!(state_a, state_b);
+    assert_eq!(segs_a, segs_b);
+    assert_eq!(rep_a, (1..=8).collect::<Vec<_>>());
+    assert_ne!(state_a, state_c);
+    assert_ne!(segs_a, segs_c);
 }

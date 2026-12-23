@@ -23,7 +23,7 @@ use zr_http::{HttpHandler, HttpOut, HttpRequest, HttpResponse};
 
 use crate::edge::{Bounds, Edge, Setup};
 use crate::input::{Input, Script, split};
-use crate::reference::http1::{self, End, Limits, Reading, Request};
+use crate::reference::http1::{self, AllowedRequest, AllowingReading, End, Limits, Request};
 use crate::reference::{self, Open};
 use crate::work::{Linear, counted};
 
@@ -37,55 +37,11 @@ const ALLOCATIONS: Linear = Linear {
 
 /// The server takes requests the reader refuses, and RFC 9112 or RFC 9110
 /// has it refuse.
-const OPEN: &[Open] = &[
-    Open {
-        reason: "the host is not uri-host with an optional port",
-        rule: "RFC 9112 section 3.2: a server MUST respond with 400 to a request with a Host \
-               field of an invalid value; the value is uri-host [ \":\" port ] (RFC 9110 \
-               section 7.2), so a percent sign not followed by two hexadecimal digits, a \
-               bracket that opens no IP literal, or a second colon makes it invalid",
-        at: "protocols/hcodec/src/request.rs, valid_authority, which checks only that each byte \
-             may appear somewhere in an authority; called by host_of in protocols/h1/src/parse.rs",
-    },
-    Open {
-        reason: "the path of an origin-form target is not an absolute path",
-        rule: "RFC 9112 section 3: a recipient of an invalid request-line SHOULD respond with 400 \
-               or 301; the path is absolute-path (RFC 9110 section 4.1), made of pchar, so a \
-               percent sign not followed by two hexadecimal digits makes it invalid",
-        at: "protocols/h1/src/parse.rs, split_target, which takes the path as the request line's \
-             parser left it, checking no percent-encoding",
-    },
-    Open {
-        reason: "the query of the target is not a query",
-        rule: "RFC 9112 section 3: a recipient of an invalid request-line SHOULD respond with 400 \
-               or 301; the query is RFC 3986's, made of pchar, \"/\" and \"?\", so a brace, a \
-               bar, a caret or a percent sign not followed by two hexadecimal digits makes it \
-               invalid",
-        at: "protocols/h1/src/parse.rs, split_target, which takes the query as the request \
-             line's parser left it, checking no percent-encoding and no character",
-    },
-    Open {
-        reason: "the authority of the target is not valid",
-        rule: "RFC 9112 section 3: a recipient of an invalid request-line SHOULD respond with 400 \
-               or 301; the authority of an http or https target is uri-host [ \":\" port ] \
-               (RFC 9110 section 4.2.1)",
-        at: "protocols/h1/src/parse.rs, split_target, which checks the authority with \
-             valid_authority of protocols/hcodec/src/request.rs",
-    },
-];
+const OPEN: &[Open] = &[];
 
 /// The server reads the same bytes differently whole and in pieces, where
 /// it must read them the same however they arrive.
-const OPEN_SPLIT: &[Open] = &[Open {
-    reason: "an empty line before a request is split between its CR and LF",
-    rule: "RFC 9112 section 2.2: a server SHOULD ignore at least one empty line received before \
-           the request line; it does when the line arrives whole, and not when its CR ends one \
-           read and its LF starts the next: it then takes the CR for the start of a request, \
-           so that at the end of the bytes it answers 400 where it would close in silence, and \
-           the line counts toward the head's limit of bytes and its deadline",
-    at: "protocols/h1/src/carrier.rs, advance_head, which takes a head as started once the \
-         buffer holds anything that skip_empty_lines leaves, a lone CR among it",
-}];
+const OPEN_SPLIT: &[Open] = &[];
 
 /// What one connection may cost, for each byte of input.
 const BOUNDS: Bounds = Bounds {
@@ -112,6 +68,15 @@ pub fn run(data: &[u8]) {
 }
 
 fn compare(input: &mut Input<'_>, units: u64) {
+    compare_with(input, units, OPEN, OPEN_SPLIT);
+}
+
+fn compare_with(
+    input: &mut Input<'_>,
+    units: u64,
+    open: &'static [Open],
+    open_split: &'static [Open],
+) {
     let flags = input.byte();
     let pattern = if flags & 1 != 0 { input.u64() } else { 0 };
     let config = if flags & 2 != 0 {
@@ -125,17 +90,22 @@ fn compare(input: &mut Input<'_>, units: u64) {
     };
     let bytes = input.rest();
     let shown = String::from_utf8_lossy(bytes);
-    let expected = http1::read(bytes, &limits(&config));
+    let expected = http1::read_allowing(bytes, &limits(&config), |reason| {
+        reference::open("fuzz_h1_diff", open, reason).is_some()
+    });
     let (requests, refused) = server(&[bytes], config.clone(), units);
     if pattern != 0 {
         // How the bytes arrive is the network's business, not the client's.
         let pieces = split(bytes, pattern);
         let in_pieces = server(&pieces, config.clone(), units);
         if in_pieces != (requests.clone(), refused) {
-            let rejoined = joined(bytes, &pieces, &expected);
+            let rejoined = joined(bytes, &pieces, &expected, open);
+            let split_open = open_split
+                .first()
+                .and_then(|entry| reference::open("fuzz_h1_diff", open_split, entry.reason));
             let known = rejoined.len() < pieces.len()
                 && server(&rejoined, config, units) == (requests.clone(), refused)
-                && reference::open("fuzz_h1_diff", OPEN_SPLIT, OPEN_SPLIT[0].reason).is_some();
+                && split_open.is_some();
             assert!(
                 known,
                 "the server reads {shown:?} differently whole and in pieces: {:?} and {in_pieces:?}",
@@ -143,23 +113,51 @@ fn compare(input: &mut Input<'_>, units: u64) {
             );
         }
     }
-    if let End::Refused(reason) = expected.end
-        && requests.len() > expected.requests.len()
-        && reference::open("fuzz_h1_diff", OPEN, reason).is_some()
-    {
-        assert_eq!(
-            requests[..expected.requests.len()],
-            expected.requests[..],
-            "the server and the reader read different requests from {shown:?} before the \
-             request the reader refuses: {reason}"
-        );
-        return;
+    compare_readings(&shown, &requests, refused, &expected);
+}
+
+/// Compares the server's accepted requests and refusal flag against
+/// [`AllowingReading`], skipping allow-listed slots while still checking every
+/// subsequent pipelined request.
+fn compare_readings(shown: &str, requests: &[Request], refused: bool, expected: &AllowingReading) {
+    let mut server_idx = 0usize;
+    for slot in &expected.requests {
+        match slot {
+            AllowedRequest::Allowed(reason) => {
+                if server_idx < requests.len() {
+                    server_idx += 1;
+                    continue;
+                }
+                if refused {
+                    // Server rejected the allow-listed request and closed cleanly.
+                    return;
+                }
+                panic!(
+                    "the server neither took nor refused the allow-listed request ({reason}) in \
+                     {shown:?}"
+                );
+            }
+            AllowedRequest::Accepted(want) => {
+                let got = requests.get(server_idx).unwrap_or_else(|| {
+                    panic!(
+                        "the server stopped before request {server_idx} in {shown:?}: got \
+                         {requests:?}, expected {expected:?}"
+                    )
+                });
+                assert_eq!(
+                    got, want,
+                    "the server and the reader read different request {server_idx} from {shown:?}, \
+                     which the reader ends with {:?}",
+                    expected.end
+                );
+                server_idx += 1;
+            }
+        }
     }
     assert_eq!(
-        requests, expected.requests,
-        "the server and the reader read different requests from {shown:?}, which the reader \
-         ends with {:?}",
-        expected.end
+        server_idx,
+        requests.len(),
+        "the server read extra requests from {shown:?}: {requests:?} vs {expected:?}"
     );
     let reader_refused = matches!(expected.end, End::Refused(_));
     assert_eq!(
@@ -193,9 +191,16 @@ fn limits(config: &H1Config) -> Limits {
 /// which the server takes and reads on from, it cannot say where the
 /// server's next request starts, so every CR split from its LF there is
 /// put back together.
-fn joined<'a>(bytes: &'a [u8], pieces: &[&[u8]], reading: &Reading) -> Vec<&'a [u8]> {
+fn joined<'a>(
+    bytes: &'a [u8],
+    pieces: &[&[u8]],
+    reading: &AllowingReading,
+    open: &[Open],
+) -> Vec<&'a [u8]> {
     let unread = match reading.end {
-        End::Refused(reason) if OPEN.iter().any(|open| open.reason == reason) => reading.stopped_at,
+        End::Refused(reason) if open.iter().any(|entry| entry.reason == reason) => {
+            reading.stopped_at
+        }
         _ => bytes.len(),
     };
     let splits_an_empty_line = |end: usize| {
@@ -388,31 +393,43 @@ mod tests {
         assert!(refused(b"HTTP/1.1 505 HTTP Version Not Supported\r\n\r\n"));
     }
 
-    /// Each open finding still holds: the server still takes what the
-    /// reader refuses for each reason in `OPEN`, and still reads an empty
-    /// line split between its CR and LF otherwise than whole. Once the
-    /// server is mended, this fails, and the entry is taken out.
+    /// All former open HTTP/1.1 findings are resolved: `OPEN` and `OPEN_SPLIT`
+    /// are empty, the server refuses every former malformed request, and split
+    /// empty lines match whole reads.
     #[test]
-    fn the_open_findings_still_hold() {
+    fn the_open_findings_are_resolved() {
+        assert!(OPEN.is_empty(), "OPEN must be empty: {OPEN:?}");
+        assert!(
+            OPEN_SPLIT.is_empty(),
+            "OPEN_SPLIT must be empty: {OPEN_SPLIT:?}"
+        );
         let config = H1Config::default();
-        let shown: [(&[u8], &str); 4] = [
-            (b"GET / HTTP/1.1\r\nHost: h%din\r\n\r\n", OPEN[0].reason),
-            (b"GET /% HTTP/1.1\r\nHost: h\r\n\r\n", OPEN[1].reason),
-            (b"GET /?} HTTP/1.1\r\nHost: h\r\n\r\n", OPEN[2].reason),
+        let former: [(&[u8], &str); 4] = [
+            (
+                b"GET / HTTP/1.1\r\nHost: h%din\r\n\r\n",
+                "the host is not uri-host with an optional port",
+            ),
+            (
+                b"GET /% HTTP/1.1\r\nHost: h\r\n\r\n",
+                "the path of an origin-form target is not an absolute path",
+            ),
+            (
+                b"GET /?} HTTP/1.1\r\nHost: h\r\n\r\n",
+                "the query of the target is not a query",
+            ),
             (
                 b"GET http://a:b:c/ HTTP/1.1\r\nHost: h\r\n\r\n",
-                OPEN[3].reason,
+                "the authority of the target is not valid",
             ),
         ];
-        assert_eq!(shown.len(), OPEN.len(), "an input for each entry");
-        for (text, reason) in shown {
+        for (text, reason) in former {
             let reading = http1::read(text, &limits(&config));
             assert_eq!(reading.end, End::Refused(reason));
             let (requests, refused) = server(&[text], config.clone(), text.len() as u64);
             assert_eq!(
                 (requests.len(), refused),
-                (1, false),
-                "the server takes {:?}",
+                (0, true),
+                "the server must refuse {:?}",
                 String::from_utf8_lossy(text)
             );
         }
@@ -422,36 +439,76 @@ mod tests {
         assert_eq!(reading.empty_lines, [0]);
         assert_eq!(server(&[text], config.clone(), 2), (Vec::new(), false));
         let pieces: [&[u8]; 2] = [b"\r", b"\n"];
+        assert_eq!(server(&pieces, config.clone(), 2), (Vec::new(), false));
+        let after: &[u8] = b"\r\nPOS /;. HTTP/1.1\r\nHost: ht:TranE-ncodig: \n\n\r\n";
+        let data = Script::new().byte(1).u64(1).raw(after).build();
+        compare(&mut Input::new(&data), data.len() as u64);
+        let split_trailing: [&[u8]; 3] = [b"\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n", b"\r", b"\n"];
         assert_eq!(
-            server(&pieces, config, 2),
-            (Vec::new(), true),
-            "{}",
-            OPEN_SPLIT[0].reason
+            server(&split_trailing, config.clone(), 31),
+            server(&[b"\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n\r\n"], config, 31)
         );
-        assert_eq!(joined(text, &pieces, &reading), [text]);
     }
 
-    /// An empty line split between its CR and LF after a request that the
-    /// reader refuses for an open finding, and the server takes, is the
-    /// open split: the reader reads no further, so it cannot say that the
-    /// line is empty. Found so, with the Host refused and the last line
-    /// split.
     #[test]
-    fn a_split_past_a_request_the_server_takes_for_an_open_finding_is_known() {
-        let text: &[u8] = b"\r\nPOS /;. HTTP/1.1\r\nHost: ht:TranE-ncodig: \n\n\r\n";
-        let data = Script::new().byte(1).u64(1).raw(text).build();
-        compare(&mut Input::new(&data), data.len() as u64);
-        let reading = http1::read(text, &limits(&H1Config::default()));
-        assert_eq!(reading.end, End::Refused(OPEN[0].reason));
-        assert_eq!(reading.stopped_at, 2);
-        let pieces = split(text, 1);
-        let rejoined = joined(text, &pieces, &reading);
-        assert!(rejoined.len() < pieces.len());
-        assert!(
-            rejoined
-                .windows(2)
-                .all(|w| !w[0].ends_with(b"\r") || !w[1].starts_with(b"\n")),
-            "no CR is left apart from its LF past the request refused: {rejoined:?}"
+    #[should_panic]
+    fn regression_after_an_allow_listed_host_still_fails() {
+        static SYNTHETIC_OPEN: &[Open] = &[Open {
+            reason: "the host is not uri-host with an optional port",
+            rule: "synthetic",
+            at: "synthetic",
+        }];
+        let config = H1Config::default();
+        let allow = |reason: &'static str| {
+            reference::open("fuzz_h1_diff", SYNTHETIC_OPEN, reason).is_some()
+        };
+        let first_req = Request {
+            method: b"GET".to_vec(),
+            authority: b"h%din".to_vec(),
+            path: b"/".to_vec(),
+            query: Vec::new(),
+            fields: vec![
+                (b"host".to_vec(), b"h%din".to_vec()),
+                (b"content-length".to_vec(), b"3".to_vec()),
+            ],
+            body: Some(b"abc".to_vec()),
+        };
+        let second_req = Request {
+            method: b"GET".to_vec(),
+            authority: b"h".to_vec(),
+            path: b"/ok".to_vec(),
+            query: Vec::new(),
+            fields: vec![(b"host".to_vec(), b"h".to_vec())],
+            body: Some(Vec::new()),
+        };
+        // Allow-listed request alone passes.
+        let alone = b"GET / HTTP/1.1\r\nHost: h%din\r\nContent-Length: 3\r\n\r\nabc";
+        let expected_alone = http1::read_allowing(alone, &limits(&config), allow);
+        compare_readings(
+            "alone",
+            std::slice::from_ref(&first_req),
+            false,
+            &expected_alone,
+        );
+        // Allow-listed request followed by a matching pipelined request passes.
+        let pipe =
+            b"GET / HTTP/1.1\r\nHost: h%din\r\nContent-Length: 3\r\n\r\nabcGET /ok HTTP/1.1\r\nHost: h\r\n\r\n";
+        let expected_pipe = http1::read_allowing(pipe, &limits(&config), allow);
+        assert_eq!(expected_pipe.requests.len(), 2);
+        compare_readings(
+            "pipe-ok",
+            &[first_req.clone(), second_req.clone()],
+            false,
+            &expected_pipe,
+        );
+        // Planted disagreement on the request *after* the allow-listed one must panic.
+        let mut wrong_second = second_req;
+        wrong_second.path = b"/wrong".to_vec();
+        compare_readings(
+            "pipe-bad",
+            &[first_req, wrong_second],
+            false,
+            &expected_pipe,
         );
     }
 }

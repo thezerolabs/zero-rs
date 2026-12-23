@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aws_lc_rs::{hkdf, hmac};
+use aws_lc_rs::{digest, hkdf, hmac};
 use quinn_proto as quinn;
 use zr_base::wipe::Wiped;
 use zr_base::{Entropy, OsEntropy, Rng};
@@ -191,6 +191,69 @@ impl QuicGroup {
             member,
             nonce_source,
         }
+    }
+
+    /// Samples `count` deterministic connection IDs for `member` when this
+    /// group was created with [`QuicGroup::with_entropy`].
+    #[doc(hidden)]
+    pub fn sample_cids(&self, member: usize, count: usize) -> Vec<[u8; CID_LEN]> {
+        if member >= self.inner.members {
+            return Vec::new();
+        }
+        let mut ids = self.ids(member);
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let cid = quinn::ConnectionIdGenerator::generate_cid(&mut ids);
+            let mut arr = [0u8; CID_LEN];
+            arr.copy_from_slice(&cid);
+            out.push(arr);
+        }
+        out
+    }
+
+    /// Computes a deterministic SHA-256 fingerprint folding `members`,
+    /// `cid_seed`, `reset_key`, `token_key`, `mask_key`, and sampled CIDs.
+    ///
+    /// Returns `None` when the group uses OS randomness instead of an injected
+    /// [`Entropy`] source.
+    #[doc(hidden)]
+    pub fn deterministic_fingerprint(&self) -> Option<[u8; 32]> {
+        struct Len32;
+        impl hkdf::KeyType for Len32 {
+            fn len(&self) -> usize {
+                32
+            }
+        }
+        let cid_seed = self.inner.cid_seed?;
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(b"zr-quic-group-fp-v1");
+        ctx.update(&(self.inner.members as u64).to_le_bytes());
+        ctx.update(&cid_seed.to_le_bytes());
+
+        let reset_tag = hmac::sign(&self.inner.reset_key, b"zr-quic-group-fp-reset-v1");
+        ctx.update(reset_tag.as_ref());
+
+        let mut token_bytes = [0u8; 32];
+        let okm = self
+            .inner
+            .token_key
+            .expand(&[b"zr-quic-group-fp-token-v1"], Len32)
+            .ok()?;
+        okm.fill(&mut token_bytes).ok()?;
+        ctx.update(&token_bytes);
+
+        let mask_tag = hmac::sign(&self.inner.mask_key, b"zr-quic-group-fp-mask-v1");
+        ctx.update(mask_tag.as_ref());
+
+        for member in 0..self.inner.members.min(16) {
+            for cid in self.sample_cids(member, 4) {
+                ctx.update(&cid);
+            }
+        }
+        let sum = ctx.finish();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(sum.as_ref());
+        Some(out)
     }
 
     pub(crate) fn reset_key(&self) -> Arc<hmac::Key> {

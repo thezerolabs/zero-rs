@@ -20,9 +20,10 @@ pub struct Decoder {
     /// The largest table size the peer may choose.
     limit: usize,
     max_list_size: usize,
-    /// The limit dropped below the table's size, so the next block has to
-    /// begin with a size update.
-    update_required: bool,
+    /// The lowest limit set below the table's size since the last dynamic
+    /// table size update; the next block must begin with a size update to at
+    /// most this value.
+    required_size_update: Option<usize>,
     scratch: Vec<u8>,
 }
 
@@ -37,7 +38,7 @@ impl Decoder {
             table: DynamicTable::new(max_table_size),
             limit: max_table_size,
             max_list_size,
-            update_required: false,
+            required_size_update: None,
             scratch: Vec::new(),
         }
     }
@@ -54,7 +55,10 @@ impl Decoder {
         self.limit = max_table_size;
         if self.table.max_size() > max_table_size {
             self.table.set_max_size(max_table_size);
-            self.update_required = true;
+            self.required_size_update = Some(
+                self.required_size_update
+                    .map_or(max_table_size, |required| required.min(max_table_size)),
+            );
         }
     }
 
@@ -129,8 +133,12 @@ impl Decoder {
                 if size > self.limit {
                     return Err(DecodeError::SizeUpdateTooLarge);
                 }
+                if let Some(required) = self.required_size_update.take()
+                    && size > required
+                {
+                    return Err(DecodeError::SizeUpdateTooLarge);
+                }
                 self.table.set_max_size(size);
-                self.update_required = false;
                 continue;
             } else {
                 // Literal without indexing, or never indexed (sections 6.2.2
@@ -145,6 +153,9 @@ impl Decoder {
                 fields.push((name, value));
             }
         }
+        if self.required_size_update.is_some() {
+            return Err(DecodeError::MissingSizeUpdate);
+        }
         if too_large {
             Err(DecodeError::ListTooLarge)
         } else {
@@ -154,7 +165,7 @@ impl Decoder {
 
     /// Notes that a block has reached its first field.
     fn started(&mut self, at_start: &mut bool) -> Result<(), DecodeError> {
-        if *at_start && self.update_required {
+        if *at_start && self.required_size_update.is_some() {
             return Err(DecodeError::MissingSizeUpdate);
         }
         *at_start = false;
@@ -460,9 +471,12 @@ mod tests {
         decoder.set_max_table_size(50);
         assert_eq!((decoder.table_size(), decoder.max_table_size()), (40, 50));
 
-        // An empty block does not settle it; a block of fields without the
-        // update is an error.
-        assert_eq!(decode(&mut decoder, &[]), Ok(Vec::new()));
+        // An empty block does not settle it; neither does a block of fields
+        // without the update.
+        assert_eq!(
+            decode(&mut decoder, &[]),
+            Err(DecodeError::MissingSizeUpdate)
+        );
         assert_eq!(
             decode(&mut decoder, &[0x82]),
             Err(DecodeError::MissingSizeUpdate)
@@ -477,6 +491,24 @@ mod tests {
             decode(&mut decoder, &[0x82]).is_ok(),
             "one update is enough"
         );
+
+        // Lowering then raising keeps the lowest lowered limit required for
+        // the first update; a second update may raise back up to the new limit.
+        let mut decoder = fresh();
+        decoder.set_max_table_size(100);
+        decoder.set_max_table_size(300);
+        assert_eq!(
+            decode(&mut decoder, &size_update(200)),
+            Err(DecodeError::SizeUpdateTooLarge)
+        );
+        let mut decoder = fresh();
+        decoder.set_max_table_size(100);
+        decoder.set_max_table_size(300);
+        let mut block = size_update(100);
+        block.extend_from_slice(&size_update(300));
+        block.push(0x82);
+        assert!(decode(&mut decoder, &block).is_ok());
+        assert_eq!(decoder.max_table_size(), 300);
 
         // Lowering to a value the table already respects asks for nothing.
         let mut decoder = Decoder::new(100, usize::MAX);

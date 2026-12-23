@@ -249,6 +249,7 @@ pub(super) fn walk(
     policy: MarkPolicy,
     max_file_bytes: u64,
     holds: impl Fn(u64) -> bool,
+    inside_headerless: impl Fn(u64) -> bool,
 ) -> io::Result<Walked> {
     let mut walked = Walked::default();
     let listed = dir.list()?;
@@ -397,7 +398,9 @@ pub(super) fn walk(
         } else if end.is_some_and(|end| end <= held) {
             true
         } else if first <= held {
-            if !holds(first) {
+            let split_remainder =
+                !entry.relabelled && entry.header.is_none() && inside_headerless(first);
+            if !holds(first) && !split_remainder {
                 return Err(unsound(
                     "a parked batch starts inside a batch the segments hold and ends past them",
                 ));

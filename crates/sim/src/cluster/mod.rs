@@ -63,6 +63,8 @@ use zr_store::segments::{Part, PartKind, SegmentCounters, Shape, segment_file};
 use zr_testkit::Ledger;
 use zr_testkit::inbox::{Command as InboxCommand, Inbox};
 use zr_testkit::ledger::{Command, Query};
+
+use crate::follow::Followers;
 use zr_wal::SuperblockState;
 use zr_wal::batch::{BatchMark, batch_header_hash_for, batch_records, check_replica_batch_mark};
 
@@ -190,6 +192,11 @@ pub struct ClusterConfig {
     /// Minimum wall-clock interval in milliseconds between two automatic
     /// incarnation changes on the same partition.
     pub incarnation_auto_window_ms: u64,
+    /// Whether each replica's [`SimDisk`] runs `begin_prepare` asynchronously
+    /// across multiple crashable steps (`SimPrepare`). Defaults to `false` so
+    /// existing deterministic and directed tests keep synchronous spare
+    /// readiness and unchanged RNG streams (`DX16001`).
+    pub async_prepare: bool,
 }
 
 fn as_is(_: &mut Config) {}
@@ -236,6 +243,7 @@ impl ClusterConfig {
             memory_acks: MemoryAcks::Off,
             on_loss: OnLoss::Automatic,
             incarnation_auto_window_ms: DEFAULT_INCARNATION_AUTO_WINDOW_MS,
+            async_prepare: false,
         }
     }
 
@@ -437,10 +445,8 @@ pub struct ClusterPlan {
     ///
     /// It is how a run gives the disks of at most f replicas what a group
     /// is not expected to survive on a majority of its disks: calls that
-    /// fail, a disk that is full, and bits that rot. Writes reported
-    /// durable that are lost or misdirected go there too when a run asks
-    /// for them, though a group does not yet survive them even on one
-    /// replica (DX16507).
+    /// fail, a disk that is full, bits that rot, and synced writes that are
+    /// lost or misdirected.
     pub damaged_disk: Option<Faults>,
     /// How long the group may take to settle once the faults stop.
     pub settle_within: Nanos,
@@ -1181,6 +1187,7 @@ impl ClusterWorld {
                     ReplicaStore::format(&disk, cfg.store, SIM_CLUSTER, PARTITION)
                         .expect("a disk with no faults armed formats");
                 }
+                disk.set_async_prepare(cfg.async_prepare);
                 let drift = cfg.max_drift_ppm.min(900_000) as i64;
                 Node {
                     node_id,
@@ -1836,6 +1843,10 @@ impl ClusterWorld {
             self.handle(i, end);
             if self.nodes[i].pending_hand_out.is_some() {
                 self.try_submit_raw_hand_out(i, end);
+            }
+            if let Some(mut s) = self.served.take() {
+                s.tick(i, now, self.nodes[i].replica.as_ref(), &mut self.history);
+                self.served = Some(s);
             }
             if let Some(mut b) = self.blobs.take() {
                 b.tick(i, now, &mut self.history);
@@ -3142,6 +3153,10 @@ impl ClusterWorld {
                     if role == Role::Primary {
                         self.history.primary(epoch, node_id, view);
                     }
+                    let local_now = self.local(i, t);
+                    if let Some(s) = self.served.as_mut() {
+                        s.on_role(i, role, view, local_now);
+                    }
                     if let Some(mut b) = self.blobs.take() {
                         let local_now = self.local(i, t);
                         let (fence_view, loading_open_entry) =
@@ -3237,6 +3252,9 @@ impl ClusterWorld {
                                 if let Some(r) = self.nodes[i].replica.as_ref()
                                     && r.role() != Role::Primary
                                 {
+                                    if let Some(s) = self.served.as_mut() {
+                                        s.on_role(i, r.role(), r.view(), local_now);
+                                    }
                                     b.on_role(
                                         i,
                                         local_now,
@@ -3251,6 +3269,9 @@ impl ClusterWorld {
                                 if let Some(r) = self.nodes[i].replica.as_ref()
                                     && r.role() == Role::Primary
                                 {
+                                    if let Some(s) = self.served.as_mut() {
+                                        s.on_role(i, r.role(), r.view(), local_now);
+                                    }
                                     b.on_role(
                                         i,
                                         local_now,
@@ -3590,6 +3611,36 @@ impl ClusterWorld {
                 let boot_incs = store.boot_incarnations().to_vec();
                 let stored_wv = store.stored_wire_versions();
                 let local_versions = self.nodes[i].versions;
+                let max_snap = if boot.superblock.is_some_and(|sb| !sb.recovering)
+                    && boot.batches.iter().all(|b| b.header.is_some())
+                {
+                    self.nodes[i]
+                        .files
+                        .intact()
+                        .ok()
+                        .and_then(|v| v.iter().map(|(l, _)| l.0).max())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut snap_distrusted = false;
+                if max_snap > 0
+                    && let Some(sb) = boot.superblock
+                    && !sb.recovering
+                {
+                    let boot_head = boot
+                        .batches
+                        .last()
+                        .and_then(|b| b.header.map(|h| h.last().0))
+                        .unwrap_or(sb.base.0);
+                    if max_snap > boot_head {
+                        boot.superblock = Some(SuperblockState {
+                            recovering: true,
+                            ..sb
+                        });
+                        snap_distrusted = true;
+                    }
+                }
                 match Replica::new_with_incarnations(cfg, boot, &boot_incs, now, &mut self.out) {
                     Ok(mut r) => {
                         if let Err(refusal) = r.boot_rolling_upgrade(local_versions, stored_wv) {
@@ -3617,8 +3668,8 @@ impl ClusterWorld {
                         }
                         let s = self.nodes[i].disk.stats();
                         let lied = s.lost_writes + s.misdirected_writes;
-                        if r.counters().distrusted_logs > 0 {
-                            if lied == 0 {
+                        if r.counters().distrusted_logs > 0 || snap_distrusted {
+                            if lied == 0 && !snap_distrusted {
                                 self.history.broke(
                                     ClusterRule::TrustedLog,
                                     format!(
@@ -3672,7 +3723,7 @@ impl ClusterWorld {
                             .collect();
                         if let Some(s) = self.served.as_mut() {
                             if let Some(r) = self.nodes[i].replica.as_mut() {
-                                s.started(i, open, r, &chosen_boundaries, &mut self.history);
+                                s.started(i, open, r, &chosen_boundaries, now, &mut self.history);
                             }
                         } else if let Some(mut b) = self.blobs.take() {
                             if let Some(r) = self.nodes[i].replica.as_ref() {
@@ -5451,6 +5502,30 @@ impl ClusterWorld {
         }
     }
 
+    /// Attaches views and sinks ([`Followers`]) to every running and future
+    /// replica of a group started with [`ClusterWorld::served`].
+    pub fn attach_followers(&mut self, followers: Followers<Ledger>) {
+        let roles: Vec<(Option<u64>, Role)> = (0..self.n)
+            .map(|i| match self.nodes[i].replica.as_ref() {
+                Some(r) => (Some(r.view()), r.role()),
+                None => (None, Role::Stopped),
+            })
+            .collect();
+        let clocks: Vec<Nanos> = (0..self.n).map(|i| self.local(i, self.now)).collect();
+        if let Some(s) = self.served.as_mut() {
+            s.attach_followers(followers, &roles, &clocks, &mut self.history);
+        }
+    }
+
+    /// Plants a defect in a served group where backup `EveryNode` sinks read
+    /// up to `replica.head()` instead of `replica.readable()`.
+    #[doc(hidden)]
+    pub fn set_plant_backup_sink_reads_head(&mut self, on: bool) {
+        if let Some(s) = self.served.as_mut() {
+            s.set_plant_backup_sink_reads_head(on);
+        }
+    }
+
     /// Submits a ledger command directly to replica `node` in a served group
     /// with the caller's routing key, tenant, and principal. Returns the
     /// request token whose final outcome can later be retrieved with
@@ -6646,6 +6721,19 @@ pub fn run_served(
     plan: &ClusterPlan,
 ) -> Result<ClusterReport, Box<ClusterFailure>> {
     run_group(ClusterWorld::served(cfg), plan)
+}
+
+/// Runs a served group with attached views and sinks through `plan`, using the
+/// same damage injection, operator loss waiver, and final crash durability
+/// checks as [`run_served`].
+pub fn run_served_with_followers(
+    cfg: ClusterConfig,
+    plan: &ClusterPlan,
+    followers: crate::follow::Followers<zr_testkit::Ledger>,
+) -> Result<ClusterReport, Box<ClusterFailure>> {
+    let mut world = ClusterWorld::served(cfg);
+    world.attach_followers(followers);
+    run_group(world, plan)
 }
 
 /// Returns the anchored voting member slots when a `MemoryAcks::On` group is

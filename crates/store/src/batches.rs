@@ -3655,7 +3655,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(phases, 4);
+        assert_eq!(phases, 7);
     }
 
     #[test]

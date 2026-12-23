@@ -7,15 +7,19 @@
 //! directory of its own on the simulated disk, and every recovery opens its
 //! store or sink there again.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use zr_core::{
-    App, CodecCtx, DecodeOutcome, LogReader, Lsn, PartitionId, Position, Projection, Sink,
-    SinkError, StoreError, Timestamp, ViewBatch, ViewRead, ViewStore,
+    App, CodecCtx, DecodeOutcome, LogReader, Lsn, Nanos, PartitionId, Position, Projection, Sink,
+    SinkError, SinkEvent, SinkMode, StoreError, Timestamp, ViewBatch, ViewRead, ViewStore,
 };
 use zr_engine::{
-    EngineError, Follower, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_scan,
+    EngineError, Follower, SharedView, SinkFollower, SinkLead, ViewFollower, view_checkpoint,
+    view_scan,
 };
 use zr_io::{Clock, Dir};
 use zr_store::dview::{DiskViewConfig, DiskViewStore};
@@ -31,11 +35,12 @@ pub const VIEW_DIR: &str = "view";
 /// views are.
 pub const SINK_DIR: &str = "sink";
 
-type MakeProjection<A> = Box<dyn FnMut() -> Box<dyn Projection<A>>>;
-type OpenView =
-    Box<dyn FnMut(Arc<dyn Dir>, Arc<dyn Clock>) -> Result<Box<dyn ViewStore>, StoreError>>;
-type OpenSink = Box<dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn Sink>, SinkError>>;
-type ReadSink = Box<dyn FnMut(&dyn Dir) -> Result<Vec<Delivered>, String>>;
+type MakeProjection<A> = Rc<RefCell<Box<dyn FnMut() -> Box<dyn Projection<A>>>>>;
+type OpenView = Rc<
+    RefCell<Box<dyn FnMut(Arc<dyn Dir>, Arc<dyn Clock>) -> Result<Box<dyn ViewStore>, StoreError>>>,
+>;
+type OpenSink = Rc<RefCell<Box<dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn Sink>, SinkError>>>>;
+type ReadSink = Rc<RefCell<Box<dyn FnMut(&dyn Dir) -> Result<Vec<Delivered>, String>>>>;
 
 /// Outcome of checking one follower slot against the log.
 pub(crate) enum SlotCheck {
@@ -70,7 +75,7 @@ pub struct Delivered {
 /// with the functions given here.
 pub struct Followers<A: App> {
     views: Vec<(MakeProjection<A>, OpenView)>,
-    sinks: Vec<(OpenSink, ReadSink)>,
+    sinks: Vec<(SinkMode, Duration, OpenSink, ReadSink)>,
 }
 
 impl<A: App> Default for Followers<A> {
@@ -97,8 +102,10 @@ impl<A: App> Followers<A> {
         projection: impl FnMut() -> Box<dyn Projection<A>> + 'static,
         mut open: impl FnMut(Arc<dyn Dir>) -> Result<Box<dyn ViewStore>, StoreError> + 'static,
     ) -> Followers<A> {
-        self.views
-            .push((Box::new(projection), Box::new(move |dir, _| open(dir))));
+        self.views.push((
+            Rc::new(RefCell::new(Box::new(projection))),
+            Rc::new(RefCell::new(Box::new(move |dir, _| open(dir)))),
+        ));
         self
     }
 
@@ -110,7 +117,10 @@ impl<A: App> Followers<A> {
         open: impl FnMut(Arc<dyn Dir>, Arc<dyn Clock>) -> Result<Box<dyn ViewStore>, StoreError>
         + 'static,
     ) -> Followers<A> {
-        self.views.push((Box::new(projection), Box::new(open)));
+        self.views.push((
+            Rc::new(RefCell::new(Box::new(projection))),
+            Rc::new(RefCell::new(Box::new(open))),
+        ));
         self
     }
 
@@ -138,12 +148,109 @@ impl<A: App> Followers<A> {
     /// The check holds a sink to what the JSON Lines sink promises: every
     /// record once, in order, from the first.
     pub fn sink(
-        mut self,
+        self,
         open: impl FnMut(Arc<dyn Dir>) -> Result<Box<dyn Sink>, SinkError> + 'static,
         read: impl FnMut(&dyn Dir) -> Result<Vec<Delivered>, String> + 'static,
     ) -> Followers<A> {
-        self.sinks.push((Box::new(open), Box::new(read)));
+        self.sink_with_mode(SinkMode::Every, Duration::from_millis(50), open, read)
+    }
+
+    /// Adds a sink running in `mode` (`EveryNode` or `LeaderOnly` with backup
+    /// poll interval `poll`).
+    pub fn sink_with_mode(
+        mut self,
+        mode: SinkMode,
+        poll: Duration,
+        open: impl FnMut(Arc<dyn Dir>) -> Result<Box<dyn Sink>, SinkError> + 'static,
+        read: impl FnMut(&dyn Dir) -> Result<Vec<Delivered>, String> + 'static,
+    ) -> Followers<A> {
+        self.sinks.push((
+            mode,
+            poll,
+            Rc::new(RefCell::new(Box::new(open))),
+            Rc::new(RefCell::new(Box::new(read))),
+        ));
         self
+    }
+
+    /// Total number of views and sinks configured.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.views.len() + self.sinks.len()
+    }
+
+    /// Whether slot index `k` is a `SinkMode::LeaderOnly` sink.
+    pub(crate) fn is_leader_sink(&self, k: usize) -> bool {
+        k.checked_sub(self.views.len())
+            .and_then(|s| self.sinks.get(s))
+            .is_some_and(|(mode, ..)| *mode == SinkMode::LeaderOnly)
+    }
+
+    /// Reads back sink slot `k` (in overall slot numbering) from `dir`.
+    pub(crate) fn read_sink(&mut self, k: usize, dir: &dyn Dir) -> Result<Vec<Delivered>, String> {
+        let s = k
+            .checked_sub(self.views.len())
+            .ok_or_else(|| format!("slot {k} is not a sink"))?;
+        let (_, _, _, read) = &self.sinks[s];
+        let mut r = read.borrow_mut();
+        r(dir)
+    }
+
+    /// Builds fresh follower slots for another host sharing the factory
+    /// closures, adapting each projection from `A` to `B`.
+    pub(crate) fn make_slots_mapped<B: App>(
+        &self,
+        wrap: impl Fn(Box<dyn Projection<A>>) -> Box<dyn Projection<B>> + Clone + 'static,
+    ) -> Vec<Slot<B>> {
+        let views = self
+            .views
+            .iter()
+            .enumerate()
+            .map(|(i, (projection, open))| {
+                let projection = projection.clone();
+                let wrap = wrap.clone();
+                let mapped: MakeProjection<B> = Rc::new(RefCell::new(Box::new(move || {
+                    let inner = (projection.borrow_mut())();
+                    wrap(inner)
+                })));
+                Slot {
+                    name: format!("view {i}"),
+                    dir: format!("{VIEW_DIR}/{i}"),
+                    make: Make::View {
+                        projection: mapped,
+                        open: open.clone(),
+                        store: None,
+                    },
+                    follower: None,
+                    lead: None,
+                    busy: false,
+                    failed: false,
+                    settled: Lsn::ZERO,
+                    closed_at: Some(Lsn::ZERO),
+                    last_damage: None,
+                }
+            });
+        let sinks = self
+            .sinks
+            .iter()
+            .enumerate()
+            .map(|(i, (mode, poll, open, read))| Slot {
+                name: format!("sink {i}"),
+                dir: format!("{SINK_DIR}/{i}"),
+                make: Make::Sink {
+                    mode: *mode,
+                    poll: *poll,
+                    open: open.clone(),
+                    read: read.clone(),
+                },
+                follower: None,
+                lead: None,
+                busy: false,
+                failed: false,
+                settled: Lsn::ZERO,
+                closed_at: Some(Lsn::ZERO),
+                last_damage: None,
+            });
+        views.chain(sinks).collect()
     }
 
     /// The followers as the world runs them, each with its directory.
@@ -161,6 +268,7 @@ impl<A: App> Followers<A> {
                     store: None,
                 },
                 follower: None,
+                lead: None,
                 busy: false,
                 failed: false,
                 settled: Lsn::ZERO,
@@ -171,11 +279,17 @@ impl<A: App> Followers<A> {
             .sinks
             .into_iter()
             .enumerate()
-            .map(|(i, (open, read))| Slot {
+            .map(|(i, (mode, poll, open, read))| Slot {
                 name: format!("sink {i}"),
                 dir: format!("{SINK_DIR}/{i}"),
-                make: Make::Sink { open, read },
+                make: Make::Sink {
+                    mode,
+                    poll,
+                    open,
+                    read,
+                },
                 follower: None,
+                lead: None,
                 busy: false,
                 failed: false,
                 settled: Lsn::ZERO,
@@ -195,9 +309,67 @@ enum Make<A: App> {
         store: Option<SharedView>,
     },
     Sink {
+        mode: SinkMode,
+        poll: Duration,
         open: OpenSink,
         read: ReadSink,
     },
+}
+
+#[allow(clippy::large_enum_variant)]
+enum SlotFollower<A: App> {
+    View(ViewFollower<A>),
+    Sink(SinkFollower),
+}
+
+impl<A: App> SlotFollower<A> {
+    fn out_of_service(&self) -> Option<String> {
+        match self {
+            SlotFollower::View(v) => v.out_of_service(),
+            SlotFollower::Sink(s) => s.out_of_service(),
+        }
+    }
+
+    fn pin(&self) -> Option<Lsn> {
+        match self {
+            SlotFollower::View(v) => v.pin(),
+            SlotFollower::Sink(s) => s.pin(),
+        }
+    }
+
+    fn settled(&self) -> Lsn {
+        match self {
+            SlotFollower::View(v) => v.settled(),
+            SlotFollower::Sink(s) => s.settled(),
+        }
+    }
+
+    fn step(&mut self) -> Result<bool, EngineError> {
+        match self {
+            SlotFollower::View(v) => v.step(),
+            SlotFollower::Sink(s) => s.step(),
+        }
+    }
+
+    fn in_flight(&self) -> bool {
+        match self {
+            SlotFollower::View(v) => v.in_flight(),
+            SlotFollower::Sink(s) => s.in_flight(),
+        }
+    }
+
+    fn set_snapshot(&mut self, newest: Lsn) {
+        if let SlotFollower::Sink(s) = self {
+            s.set_snapshot(newest);
+        }
+    }
+
+    fn is_cut(&self) -> bool {
+        match self {
+            SlotFollower::View(_) => false,
+            SlotFollower::Sink(s) => s.is_cut(),
+        }
+    }
 }
 
 /// The log as a check of the followers sees it.
@@ -218,7 +390,8 @@ pub(crate) struct Slot<A: App> {
     /// Its directory on the simulated disk.
     pub(crate) dir: String,
     make: Make<A>,
-    follower: Option<Box<dyn Follower>>,
+    follower: Option<SlotFollower<A>>,
+    lead: Option<SinkLead>,
     /// Whether its last step got further.
     pub(crate) busy: bool,
     /// Whether its last step failed. A sink's files may then end in a line
@@ -249,33 +422,121 @@ impl<A: App> Slot<A> {
         clock: Arc<dyn Clock>,
         reader: Box<dyn LogReader>,
     ) -> Result<(), SimError> {
+        self.open_with_bounds(
+            app,
+            partition,
+            dir,
+            clock,
+            reader,
+            Lsn(1),
+            Lsn::ZERO,
+            0,
+            false,
+            0,
+        )
+    }
+
+    /// Opens the store or sink in `dir` with log bounds `(first, newest)` and
+    /// initial leader state `(is_primary, view, now)`, mirroring production
+    /// `open_sink` for `SinkMode::LeaderOnly` and `SinkEvent::ReseedRequired`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_bounds(
+        &mut self,
+        app: &Arc<A>,
+        partition: PartitionId,
+        dir: Arc<dyn Dir>,
+        clock: Arc<dyn Clock>,
+        reader: Box<dyn LogReader>,
+        first: Lsn,
+        newest: Lsn,
+        now: Nanos,
+        is_primary: bool,
+        view: u64,
+    ) -> Result<(), SimError> {
         let failed = |error| SimError::Follower {
             name: self.name.clone(),
             error,
         };
-        let follower: Box<dyn Follower> = match &mut self.make {
+        let (follower, lead): (SlotFollower<A>, Option<SinkLead>) = match &mut self.make {
             Make::View {
                 projection,
                 open,
                 store,
             } => {
-                let opened = open(dir, clock).map_err(|e| failed(EngineError::Store(e)))?;
+                let opened =
+                    (open.borrow_mut())(dir, clock).map_err(|e| failed(EngineError::Store(e)))?;
                 let shared = SharedView::new(opened);
                 *store = Some(shared.clone());
-                Box::new(ViewFollower::new(
-                    app.clone(),
-                    partition,
-                    projection(),
-                    shared,
-                    reader,
-                ))
+                let proj = (projection.borrow_mut())();
+                (
+                    SlotFollower::View(ViewFollower::new(
+                        app.clone(),
+                        partition,
+                        proj,
+                        shared,
+                        reader,
+                    )),
+                    None,
+                )
             }
-            Make::Sink { open, .. } => {
-                let sink = open(dir).map_err(|e| failed(EngineError::Sink(e.to_string())))?;
-                Box::new(SinkFollower::new(partition, sink, reader))
+            Make::Sink {
+                mode, poll, open, ..
+            } => {
+                let mut sink = (open.borrow_mut())(dir)
+                    .map_err(|e| failed(EngineError::Sink(e.to_string())))?;
+                let lead = (*mode == SinkMode::LeaderOnly).then(|| {
+                    let lead = SinkLead::new();
+                    lead.set_now(now);
+                    if is_primary {
+                        lead.set_view(view);
+                    }
+                    lead
+                });
+                let follower = match sink.position(partition) {
+                    Ok(at) if at.next() < first => {
+                        if let Some(h) = &lead {
+                            SinkFollower::new(partition, sink, reader)
+                                .starting_at(at)
+                                .with_snapshot(newest)
+                                .leader_only(h.clone(), *poll)
+                        } else {
+                            let event = SinkEvent::ReseedRequired {
+                                partition,
+                                held: at,
+                                first,
+                                snapshot: newest,
+                            };
+                            if let Err(e) = sink.event(&event) {
+                                return Err(failed(EngineError::Sink(e.to_string())));
+                            }
+                            SinkFollower::new(partition, sink, reader)
+                                .starting_at(at)
+                                .with_snapshot(newest)
+                                .awaiting_reseed(newest)
+                        }
+                    }
+                    Ok(at) => {
+                        let f = SinkFollower::new(partition, sink, reader)
+                            .starting_at(at)
+                            .with_snapshot(newest);
+                        match &lead {
+                            Some(h) => f.leader_only(h.clone(), *poll),
+                            None => f,
+                        }
+                    }
+                    Err(_) => {
+                        let f = SinkFollower::new(partition, sink, reader).with_snapshot(newest);
+                        match &lead {
+                            Some(h) => f.leader_only(h.clone(), *poll),
+                            None => f,
+                        }
+                    }
+                };
+                (SlotFollower::Sink(follower), lead)
             }
         };
         self.follower = Some(follower);
+        self.lead = lead;
         self.busy = false;
         self.failed = false;
         Ok(())
@@ -294,6 +555,7 @@ impl<A: App> Slot<A> {
                 });
             }
         }
+        self.lead = None;
         if let Make::View { store, .. } = &mut self.make {
             *store = None;
         }
@@ -301,9 +563,59 @@ impl<A: App> Slot<A> {
         self.failed = false;
     }
 
+    /// Updates a `LeaderOnly` sink's [`SinkLead`] when its host replica changes role or view.
+    pub(crate) fn on_role(&mut self, is_primary: bool, view: u64, now: Nanos) {
+        if let Some(lead) = &self.lead {
+            lead.set_now(now);
+            lead.set_view(if is_primary { view } else { 0 });
+        }
+    }
+
+    /// Advances a `LeaderOnly` sink's clock without changing its view.
+    pub(crate) fn set_now(&mut self, now: Nanos) {
+        if let Some(lead) = &self.lead {
+            lead.set_now(now);
+        }
+    }
+
+    /// Updates the newest durable snapshot LSN seen by a sink follower.
+    pub(crate) fn set_snapshot(&mut self, newest: Lsn) {
+        if let Some(f) = self.follower.as_mut() {
+            f.set_snapshot(newest);
+        }
+    }
+
     /// Whether this slot holds a view rather than a sink.
     pub(crate) fn is_view(&self) -> bool {
         matches!(self.make, Make::View { .. })
+    }
+
+    /// Whether this slot holds a sink rather than a view.
+    pub(crate) fn is_sink(&self) -> bool {
+        matches!(self.make, Make::Sink { .. })
+    }
+
+    /// Whether this slot is a `SinkMode::LeaderOnly` sink.
+    pub(crate) fn is_leader_only(&self) -> bool {
+        matches!(
+            self.make,
+            Make::Sink {
+                mode: SinkMode::LeaderOnly,
+                ..
+            }
+        )
+    }
+
+    /// Whether this slot's follower is cut from pinning log release.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.follower.as_ref().is_some_and(SlotFollower::is_cut)
+    }
+
+    /// Furthest position settled by this slot over its lifetime.
+    pub(crate) fn settled(&self) -> Lsn {
+        self.follower
+            .as_ref()
+            .map_or(self.settled, |f| self.settled.max(f.settled()))
     }
 
     /// The view's store, if this is a view and it runs.
@@ -380,6 +692,24 @@ impl<A: App> Slot<A> {
         media_damage: bool,
         bad: &mut Vec<(Rule, String)>,
     ) -> SlotCheck {
+        self.check_with_options(app, partition, dir, log, media_damage, false, bad)
+    }
+
+    /// Like [`Slot::check`], optionally allowing identical already-committed
+    /// redeliveries across stale-primary partition overlap on a shared
+    /// `LeaderOnly` sink while still rejecting gaps, reordering of new records,
+    /// and divergent or uncommitted records.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_with_options(
+        &mut self,
+        app: &A,
+        partition: PartitionId,
+        dir: Arc<dyn Dir>,
+        log: &Held<'_>,
+        media_damage: bool,
+        allow_leader_redelivery: bool,
+        bad: &mut Vec<(Rule, String)>,
+    ) -> SlotCheck {
         let Held {
             written,
             first,
@@ -429,10 +759,11 @@ impl<A: App> Slot<A> {
                     ));
                 }
                 needs(Rule::View, name, checkpoint, first, last, bad);
+                let mut proj = (projection.borrow_mut())();
                 let want = replay(
                     app,
                     partition,
-                    projection().as_mut(),
+                    proj.as_mut(),
                     written,
                     checkpoint,
                     name,
@@ -457,7 +788,7 @@ impl<A: App> Slot<A> {
                 if self.failed {
                     return SlotCheck::Skipped;
                 }
-                let held = match read(&*dir) {
+                let held = match (read.borrow_mut())(&*dir) {
                     Ok(held) => held,
                     Err(e) => {
                         bad.push((
@@ -469,11 +800,16 @@ impl<A: App> Slot<A> {
                 };
                 let mut at = Lsn::ZERO;
                 for record in &held {
-                    if let Some(wrong) = compare(record, at, partition, written, last) {
+                    let wrong = if allow_leader_redelivery {
+                        compare_leader_only(record, at, partition, written, last)
+                    } else {
+                        compare(record, at, partition, written, last)
+                    };
+                    if let Some(wrong) = wrong {
                         bad.push((Rule::Sink, format!("{name} {wrong}")));
                         return SlotCheck::Checked;
                     }
-                    at = record.lsn;
+                    at = at.max(record.lsn);
                 }
                 if at < settled {
                     bad.push((
@@ -611,6 +947,55 @@ fn difference(got: &BTreeMap<Vec<u8>, Vec<u8>>, want: &BTreeMap<Vec<u8>, Vec<u8>
         }
         (None, Some(_)) => format!("it does not hold {key_text}"),
         _ => format!("it holds another value for {key_text}"),
+    }
+}
+
+/// Checks one record held by a shared `LeaderOnly` sink: tolerates identical
+/// already-committed redeliveries (`1 <= lsn <= high`) across stale-primary
+/// partition overlap, while rejecting any gap or reorder of new records
+/// (`lsn > high.next()`), wrong partition, uncommitted position, or divergent
+/// payload.
+pub(crate) fn compare_leader_only(
+    record: &Delivered,
+    high: Lsn,
+    partition: PartitionId,
+    written: &[Vec<u8>],
+    last: Lsn,
+) -> Option<String> {
+    let lsn = record.lsn;
+    if lsn == Lsn::ZERO || lsn > high.next() {
+        return Some(format!(
+            "holds position {lsn} after high-water {high}, where at most {} was due",
+            high.next()
+        ));
+    }
+    if record.partition != partition {
+        return Some(format!(
+            "holds a record of partition {} at position {lsn}",
+            record.partition
+        ));
+    }
+    if lsn > last {
+        return Some(format!(
+            "holds position {lsn}, past the end of the log at {last}"
+        ));
+    }
+    let Some(payload) = lsn.0.checked_sub(1).and_then(|i| written.get(i as usize)) else {
+        return Some(format!(
+            "holds position {lsn}, and no record was written there"
+        ));
+    };
+    let same = zr_wal::parse_enveloped_record_view(payload).is_ok_and(|(_, view)| {
+        view.at == record.at
+            && view.key == record.key
+            && view.facts().eq(record.facts.iter().map(Vec::as_slice))
+    });
+    if same {
+        None
+    } else {
+        Some(format!(
+            "holds a record at position {lsn} that is not the one written there"
+        ))
     }
 }
 

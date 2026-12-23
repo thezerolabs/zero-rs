@@ -127,6 +127,10 @@ fn loopback_pair(listener: &TcpListener) -> (TcpStream, TcpStream) {
 #[test]
 fn dropped_rings_never_take_bytes_into_freed_memory() {
     if !probe_multishot_recv_support().is_supported() {
+        assert!(
+            std::env::var_os("ZR_EXPECT_URING").is_none(),
+            "ZR_EXPECT_URING is set, but io_uring multishot recv is unavailable"
+        );
         return;
     }
     const ROUNDS: usize = 16;

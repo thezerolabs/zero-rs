@@ -248,8 +248,9 @@ pub use group::{
     ActiveBoot, BootedStore, GroupPartitionMetrics, GroupStandby, MemberDiskSink, MemberDriver,
     MemberStepSink, ReplicaDiskPending, ReplicaDiskQueue, ReplicaDiskStep, ReplicaDiskTrace,
     ReplicaDiskWorker, ReplicaLogStore, SnapshotNote, StandbyCopied, StandbyCopyOutcome,
-    boot_partition_store, boot_scan_replica_records, format_partition_with_area,
-    record_to_placement_entry, retired_refusal_with_gossip, send_retired_peer_notice,
+    boot_partition_store, boot_scan_replica_records, format_partition_with_area, read_learner_move,
+    record_to_placement_entry, remove_learner_move, retired_refusal_with_gossip,
+    send_retired_peer_notice, write_learner_move,
 };
 pub use group::{DEFAULT_MAX_MOVES, GroupConfig, GroupTimeNote};
 pub use ingress::{

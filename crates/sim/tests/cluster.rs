@@ -33,12 +33,11 @@ const SETTLE: Nanos = 30_000 * MS;
 
 /// The seeds of each chaos scenario unless `ZR_SIM_SEEDS` says otherwise.
 const SEEDS_OF_THREE: u64 = 24;
-const SEEDS_OF_FIVE: u64 = 12;
-/// The group of five reading under leases meets a start checked against a
-/// cut, a count every run requires, in about one seed in eight on either
-/// store (85 and 76 of 720 seeds, on segments and on batches). Twelve seeds
-/// would miss it in about one fresh draw of five, and on segments its first
-/// twelve do; forty-eight miss it in about one in four hundred.
+/// Groups of five meet a start checked against a cut, a count every run
+/// requires, in about one seed in eight on either store (85 and 76 of 720
+/// seeds, on segments and on batches). Twelve seeds would miss it in about
+/// one fresh draw of five; forty-eight miss it in about one in four hundred.
+const SEEDS_OF_FIVE: u64 = 48;
 const SEEDS_OF_FIVE_UNDER_LEASES: u64 = 48;
 /// How far each clock may run fast or slow, in millionths, when reads go
 /// under leases: within the bound of the default lease, which allows a

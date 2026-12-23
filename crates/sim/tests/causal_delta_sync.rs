@@ -1030,13 +1030,86 @@ fn wire_version_n_minus_2_n_minus_1_n_matrix_and_refusal_below_min_supported() {
         assert_eq!(hub_commits.len(), 1);
     }
 
-    // Advance Hub's min_supported_ver to N-1 (v2) via RollingUpgradeState:
-    // an N-2 (v1) edge must now be cleanly refused with RefusalCode::Unsupported.
-    let min_action = upgrade
+    // Advancing VSR `min_supported_ver` does not alter `delta_caps()`, and
+    // advancing `delta_caps()` does not alter VSR `local_caps()`.
+    let delta_before = upgrade.delta_caps();
+    let vsr_before = upgrade.local_caps();
+    let _vsr_action = upgrade
         .advance_min_supported(DELTA_WIRE_VER_PREV)
         .unwrap()
-        .expect("min_supported_ver bump action");
-    upgrade.confirm_superblock_persisted(min_action.next);
+        .expect("vsr min_supported_ver bump action");
+    assert_eq!(upgrade.delta_caps(), delta_before);
+
+    upgrade
+        .advance_delta_min_supported(DELTA_WIRE_VER_PREV)
+        .unwrap();
+    assert_eq!(upgrade.local_caps(), vsr_before);
+    assert_eq!(
+        upgrade.delta_caps(),
+        PeerWireCaps::delta_with_min(DELTA_WIRE_VER_PREV).unwrap()
+    );
+
+    // Confirm a real `Replica::rolling_upgrade()` (whose VSR max_supported_ver
+    // is 2 under Versions::RELEASED = 2..=2) still negotiates delta v3 between
+    // two peers and accepts a v1 delta peer.
+    let mut cfg = ClusterConfig::new(0x0410_CAFE, 3);
+    cfg.net = NetFaults::none();
+    cfg.snapshot_every = u64::MAX;
+    cfg.versions = |_| Versions::RELEASED;
+    let mut real_cluster = ClusterWorld::new(cfg);
+    real_cluster.settle(SETTLE).unwrap();
+    let real_upgrade = real_cluster.replica(0).unwrap().rolling_upgrade();
+    assert_eq!(real_upgrade.local_caps().max_supported_ver, 2);
+    assert_eq!(real_upgrade.delta_caps(), PeerWireCaps::DELTA_DEFAULT);
+
+    let mut real_hub = DeltaSyncSession::new(DeltaSyncConfig::from_rolling_upgrade(
+        NodeId::new(201),
+        real_upgrade,
+        DeltaScopeFilter::scoped(ns, ks),
+    ));
+    let mut real_peer = DeltaSyncSession::new(DeltaSyncConfig::from_rolling_upgrade(
+        NodeId::new(202),
+        real_upgrade,
+        DeltaScopeFilter::scoped(ns, ks),
+    ));
+    let peer_hello = real_peer
+        .connect_peer(NodeId::new(201), 3_000_000)
+        .into_iter()
+        .find_map(|o| match o {
+            DeltaSyncOutput::Send { msg, .. } => Some(msg),
+            _ => None,
+        })
+        .expect("real peer hello");
+    let _ = real_hub.on_message(peer_hello, 3_001_000);
+    assert_eq!(
+        real_hub
+            .peer(NodeId::new(202))
+            .unwrap()
+            .negotiated_wire_ver(),
+        Some(DELTA_WIRE_VER_CURRENT)
+    );
+
+    let mut v1_peer = DeltaSyncSession::new(DeltaSyncConfig::new(
+        NodeId::new(203),
+        PeerWireCaps::new(DELTA_WIRE_VER_MIN, DELTA_WIRE_VER_MIN, DELTA_WIRE_VER_MIN).unwrap(),
+        DeltaScopeFilter::scoped(ns, ks),
+    ));
+    let v1_hello = v1_peer
+        .connect_peer(NodeId::new(201), 3_002_000)
+        .into_iter()
+        .find_map(|o| match o {
+            DeltaSyncOutput::Send { msg, .. } => Some(msg),
+            _ => None,
+        })
+        .expect("v1 peer hello");
+    let _ = real_hub.on_message(v1_hello, 3_003_000);
+    assert_eq!(
+        real_hub
+            .peer(NodeId::new(203))
+            .unwrap()
+            .negotiated_wire_ver(),
+        Some(DELTA_WIRE_VER_MIN)
+    );
 
     let mut strict_hub = DeltaSyncSession::new(DeltaSyncConfig::from_rolling_upgrade(
         hub_id,

@@ -49,7 +49,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use aws_lc_rs::{aead, hkdf, hmac};
+use aws_lc_rs::{aead, constant_time, hkdf, hmac};
 use zr_base::wipe::Wiped;
 use zr_base::{Entropy, EntropyError, KeyScopeId, NamespaceId, OsEntropy, crc32c};
 use zr_core::{
@@ -254,55 +254,58 @@ fn erased_marker_v2_mac_input(
     msg
 }
 
-fn record_scope_mac_input(
+fn sign_record_scope_mac(
+    key: &hmac::Key,
     aad: &[u8],
     nonce: &[u8; RECORD_NONCE_LEN],
     ciphertext: &[u8],
     aead_tag: &[u8],
-) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(
-        DOMAIN_RECORD_MAC_BODY_V1.len()
-            + 8
-            + aad.len()
-            + RECORD_NONCE_LEN
-            + ciphertext.len()
-            + aead_tag.len(),
-    );
-    msg.extend_from_slice(DOMAIN_RECORD_MAC_BODY_V1);
-    msg.extend_from_slice(&(aad.len() as u64).to_be_bytes());
-    msg.extend_from_slice(aad);
-    msg.extend_from_slice(nonce);
-    msg.extend_from_slice(ciphertext);
-    msg.extend_from_slice(aead_tag);
-    msg
+) -> hmac::Tag {
+    let mut ctx = hmac::Context::with_key(key);
+    ctx.update(DOMAIN_RECORD_MAC_BODY_V1);
+    ctx.update(&(aad.len() as u64).to_be_bytes());
+    ctx.update(aad);
+    ctx.update(nonce);
+    ctx.update(ciphertext);
+    ctx.update(aead_tag);
+    ctx.sign()
 }
 
-/// Derives a per-record symmetric AEAD subkey via HKDF-SHA256 over `scope_key` with
+/// Derives the per-record HKDF-SHA256 pseudorandom key bound to
+/// `(namespace_id, key_scope)` once on key insertion.
+fn derive_record_prk(
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+    scope_key: &[u8; MULTI_SCOPE_KEY_LEN],
+) -> hkdf::Prk {
+    let mut salt_buf = [0u8; 14 + 16 + 16];
+    salt_buf[0..14].copy_from_slice(HKDF_SALT_RECORD_V1);
+    salt_buf[14..30].copy_from_slice(&namespace_id.to_be_bytes());
+    salt_buf[30..46].copy_from_slice(&key_scope.to_be_bytes());
+    let hkdf_salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt_buf);
+    hkdf_salt.extract(scope_key)
+}
+
+/// Derives a per-record symmetric AEAD subkey from the cached `record_prk` with
 /// `info = key_gen || record_id || salt_mode || sub_salt || nonce` (57 bytes total,
 /// fitting entirely on the stack with zero heap allocation).
 fn derive_record_aead_key(
-    header: &SealedFrameHeader,
-    scope_key: &[u8; MULTI_SCOPE_KEY_LEN],
+    alg_id: u16,
+    key_gen: u32,
+    record_prk: &hkdf::Prk,
     record_id: u64,
     sub_salt: Option<&[u8; SUB_SALT_LEN]>,
     nonce: &[u8; RECORD_NONCE_LEN],
 ) -> Result<aead::LessSafeKey, SealOpenError> {
-    let alg = aead_algorithm(header.alg_id).map_err(|_| SealOpenError::Authentication)?;
-    let mut salt_buf = [0u8; 14 + 16 + 16];
-    salt_buf[0..14].copy_from_slice(HKDF_SALT_RECORD_V1);
-    salt_buf[14..30].copy_from_slice(&header.namespace_id.to_be_bytes());
-    salt_buf[30..46].copy_from_slice(&header.key_scope.to_be_bytes());
-    let hkdf_salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt_buf);
-    let prk = hkdf_salt.extract(scope_key);
-
-    let kg = header.key_gen.to_be_bytes();
+    let alg = aead_algorithm(alg_id).map_err(|_| SealOpenError::Authentication)?;
+    let kg = key_gen.to_be_bytes();
     let rid = record_id.to_be_bytes();
     let (mode, salt_bytes): ([u8; 1], &[u8; SUB_SALT_LEN]) = match sub_salt {
         Some(s) => ([1u8], s),
         None => ([0u8], &[0u8; SUB_SALT_LEN]),
     };
     let info: [&[u8]; 5] = [&kg, &rid, &mode, salt_bytes, nonce];
-    let okm = prk
+    let okm = record_prk
         .expand(&info, KeyLen(MULTI_SCOPE_KEY_LEN))
         .map_err(|_| SealOpenError::Authentication)?;
     let mut derived = Wiped::new([0u8; MULTI_SCOPE_KEY_LEN]);
@@ -311,6 +314,27 @@ fn derive_record_aead_key(
     let unbound = aead::UnboundKey::new(alg, derived.as_slice())
         .map_err(|_| SealOpenError::Authentication)?;
     Ok(aead::LessSafeKey::new(unbound))
+}
+
+const STACK_RECORD_AAD_CAP: usize = 512;
+
+#[allow(clippy::large_enum_variant)]
+enum RecordAad {
+    Stack {
+        buf: [u8; STACK_RECORD_AAD_CAP],
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl RecordAad {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            RecordAad::Stack { buf, len } => &buf[..*len],
+            RecordAad::Heap(v) => v.as_slice(),
+        }
+    }
 }
 
 /// Result of resolving a per-record erasure salt in a [`SaltResolver`].
@@ -1418,8 +1442,8 @@ pub fn is_erased_marker(bytes: &[u8]) -> bool {
 
 struct ScopeKeyEntry {
     alg_id: u16,
-    raw_key: Box<Wiped<[u8; MULTI_SCOPE_KEY_LEN]>>,
     block_aead: Arc<aead::LessSafeKey>,
+    record_prk: hkdf::Prk,
     record_mac_key: hmac::Key,
     block_seals: AtomicU64,
 }
@@ -1574,14 +1598,15 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
             alg_id,
             &raw_key,
         )?);
+        let record_prk = derive_record_prk(namespace_id, key_scope, &raw_key);
         let record_mac_key =
             derive_record_mac_key(namespace_id, key_scope, key_gen, alg_id, &raw_key)?;
         bucket.keys.insert(
             key_gen,
             ScopeKeyEntry {
                 alg_id,
-                raw_key,
                 block_aead,
+                record_prk,
                 record_mac_key,
                 block_seals: AtomicU64::new(0),
             },
@@ -1901,14 +1926,53 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
         record_id: u64,
         flags: u8,
         extra_aad: &[u8],
-    ) -> Result<Vec<u8>, SealOpenError> {
-        let mut ctx = Vec::with_capacity(9 + extra_aad.len());
-        ctx.extend_from_slice(&record_id.to_be_bytes());
-        ctx.push(flags);
-        ctx.extend_from_slice(extra_aad);
-        header
-            .aad(DOMAIN_RECORD_V1, &ctx)
-            .map_err(|_| SealOpenError::TooLong)
+    ) -> Result<RecordAad, SealOpenError> {
+        let ctx_len = 9usize
+            .checked_add(extra_aad.len())
+            .ok_or(SealOpenError::TooLong)?;
+        let ctx_len_u32 = u32::try_from(ctx_len).map_err(|_| SealOpenError::TooLong)?;
+        let domain_len_u32 =
+            u32::try_from(DOMAIN_RECORD_V1.len()).map_err(|_| SealOpenError::TooLong)?;
+        let total = SealedFrameHeader::FRAMED_LEN
+            .checked_add(4)
+            .and_then(|n| n.checked_add(DOMAIN_RECORD_V1.len()))
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(ctx_len))
+            .ok_or(SealOpenError::TooLong)?;
+        let framed = header.encode_framed();
+        let domain_len_bytes = domain_len_u32.to_be_bytes();
+        let ctx_len_bytes = ctx_len_u32.to_be_bytes();
+        let rid_bytes = record_id.to_be_bytes();
+
+        if total <= STACK_RECORD_AAD_CAP {
+            let mut buf = [0u8; STACK_RECORD_AAD_CAP];
+            let mut pos = 0usize;
+            buf[pos..pos + SealedFrameHeader::FRAMED_LEN].copy_from_slice(&framed);
+            pos += SealedFrameHeader::FRAMED_LEN;
+            buf[pos..pos + 4].copy_from_slice(&domain_len_bytes);
+            pos += 4;
+            buf[pos..pos + DOMAIN_RECORD_V1.len()].copy_from_slice(DOMAIN_RECORD_V1);
+            pos += DOMAIN_RECORD_V1.len();
+            buf[pos..pos + 4].copy_from_slice(&ctx_len_bytes);
+            pos += 4;
+            buf[pos..pos + 8].copy_from_slice(&rid_bytes);
+            pos += 8;
+            buf[pos] = flags;
+            pos += 1;
+            buf[pos..pos + extra_aad.len()].copy_from_slice(extra_aad);
+            pos += extra_aad.len();
+            Ok(RecordAad::Stack { buf, len: pos })
+        } else {
+            let mut v = Vec::with_capacity(total);
+            v.extend_from_slice(&framed);
+            v.extend_from_slice(&domain_len_bytes);
+            v.extend_from_slice(DOMAIN_RECORD_V1);
+            v.extend_from_slice(&ctx_len_bytes);
+            v.extend_from_slice(&rid_bytes);
+            v.push(flags);
+            v.extend_from_slice(extra_aad);
+            Ok(RecordAad::Heap(v))
+        }
     }
 
     /// Inspects the unauthenticated header of a Layer-2 sealed record or compact
@@ -2009,6 +2073,33 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
         plaintext: &[u8],
         salts: &(impl SaltResolver + ?Sized),
     ) -> Result<Vec<u8>, SealOpenError> {
+        let mut out = Vec::with_capacity(RECORD_OVERHEAD + RECORD_SCOPE_MAC_LEN + plaintext.len());
+        self.seal_record_into(
+            namespace_id,
+            key_scope,
+            record_id,
+            extra_aad,
+            plaintext,
+            salts,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// Seals `plaintext` as a Layer-2 per-record encrypted frame directly into
+    /// `out` without allocating when `out` has spare capacity and `extra_aad`
+    /// fits in the stack AAD buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_record_into(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        record_id: u64,
+        extra_aad: &[u8],
+        plaintext: &[u8],
+        salts: &(impl SaltResolver + ?Sized),
+        out: &mut Vec<u8>,
+    ) -> Result<(), SealOpenError> {
         let (key_gen, entry) = self.resolve_active_for_record(namespace_id, key_scope)?;
         let (salt_flag, sub_salt) = match salts.resolve_salt(namespace_id, key_scope, record_id) {
             SaltLookup::Present(s) => (FLAG_HAS_SUB_SALT, Some(s)),
@@ -2028,34 +2119,45 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
             .fill_bytes(&mut nonce)
             .map_err(SealOpenError::Entropy)?;
         let subkey = derive_record_aead_key(
-            &header,
-            &entry.raw_key,
+            entry.alg_id,
+            key_gen,
+            &entry.record_prk,
             record_id,
             sub_salt.as_ref(),
             &nonce,
         )?;
         let aad = Self::encode_record_aad(&header, record_id, flags, extra_aad)?;
 
-        let mut out = Vec::with_capacity(RECORD_OVERHEAD + RECORD_SCOPE_MAC_LEN + plaintext.len());
-        header.write_framed(&mut out);
+        let start = out.len();
+        out.reserve(RECORD_OVERHEAD + RECORD_SCOPE_MAC_LEN + plaintext.len());
+        header.write_framed(out);
         out.extend_from_slice(&record_id.to_be_bytes());
         out.push(flags);
         out.extend_from_slice(&nonce);
         let ct_start = out.len();
         out.extend_from_slice(plaintext);
-        let tag = subkey
-            .seal_in_place_separate_tag(
-                aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(aad.as_slice()),
-                &mut out[ct_start..],
-            )
-            .map_err(|_| SealOpenError::TooLong)?;
+        let tag = match subkey.seal_in_place_separate_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(aad.as_slice()),
+            &mut out[ct_start..],
+        ) {
+            Ok(tag) => tag,
+            Err(_) => {
+                out.truncate(start);
+                return Err(SealOpenError::TooLong);
+            }
+        };
         let ct_end = out.len();
         out.extend_from_slice(tag.as_ref());
-        let mac_msg = record_scope_mac_input(&aad, &nonce, &out[ct_start..ct_end], tag.as_ref());
-        let scope_mac = hmac::sign(&entry.record_mac_key, &mac_msg);
+        let scope_mac = sign_record_scope_mac(
+            &entry.record_mac_key,
+            aad.as_slice(),
+            &nonce,
+            &out[ct_start..ct_end],
+            tag.as_ref(),
+        );
         out.extend_from_slice(scope_mac.as_ref());
-        Ok(out)
+        Ok(())
     }
 
     /// Opens a Layer-2 sealed record (or recognizes an authenticated v2
@@ -2262,8 +2364,15 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
                         actual: header.alg_id,
                     });
                 }
-                let mac_msg = record_scope_mac_input(&aad, &nonce, ciphertext, tag);
-                if hmac::verify(&entry.record_mac_key, &mac_msg, scope_mac).is_err() {
+                let expected_mac = sign_record_scope_mac(
+                    &entry.record_mac_key,
+                    aad.as_slice(),
+                    &nonce,
+                    ciphertext,
+                    tag,
+                );
+                if constant_time::verify_slices_are_equal(expected_mac.as_ref(), scope_mac).is_err()
+                {
                     return Err(SealOpenError::Authentication);
                 }
                 if bucket.withheld {
@@ -2328,8 +2437,9 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
         };
 
         let subkey = derive_record_aead_key(
-            &header,
-            &entry.raw_key,
+            header.alg_id,
+            header.key_gen,
+            &entry.record_prk,
             record_id,
             sub_salt.as_ref(),
             &nonce,
@@ -3965,5 +4075,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ring.block_seal_count(ns, sc, 2), Some(1));
+    }
+
+    #[test]
+    fn stack_record_aad_matches_canonical_sealed_aad_for_small_and_large_extra_aad() {
+        let ns = NamespaceId::new(10);
+        let sc = KeyScopeId::new(20);
+        let header = SealedFrameHeader::aes_256_gcm(ns, sc, 3);
+        let record_id: u64 = 0x0102_0304_0506_0708;
+        let flags = FLAG_HAS_SUB_SALT | FLAG_HAS_SCOPE_MAC;
+
+        let empty: [u8; 0] = [];
+        let medium = [0x5a; 64];
+        let large = vec![0xa5; 600];
+
+        for extra in [&empty[..], &medium[..], &large[..]] {
+            let mut ctx = Vec::with_capacity(9 + extra.len());
+            ctx.extend_from_slice(&record_id.to_be_bytes());
+            ctx.push(flags);
+            ctx.extend_from_slice(extra);
+            let canonical = header.aad(DOMAIN_RECORD_V1, &ctx).unwrap();
+
+            let encoded =
+                MultiScopeKeyRing::<OsEntropy>::encode_record_aad(&header, record_id, flags, extra)
+                    .unwrap();
+            if extra.len() <= 64 {
+                assert!(matches!(encoded, RecordAad::Stack { .. }));
+            } else {
+                assert!(matches!(encoded, RecordAad::Heap(_)));
+            }
+            assert_eq!(encoded.as_slice(), canonical.as_slice());
+        }
     }
 }

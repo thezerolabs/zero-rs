@@ -3178,6 +3178,18 @@ impl<A: App> Runtime<A> {
         out
     }
 
+    /// Returns `(view, view_changes, pre_votes)` for active group `partition`,
+    /// or `None` when not held or not a group runtime.
+    #[doc(hidden)]
+    pub fn election_stats(&self, partition: PartitionId) -> Option<(u64, u64, u64)> {
+        self.shared
+            .parts
+            .get(partition as usize)?
+            .group
+            .get()
+            .map(|inbox| inbox.election_stats())
+    }
+
     /// Command latency merged across every partition's histogram, read without
     /// locking or asking the partitions.
     pub fn latency(&self) -> Histogram {
@@ -5548,6 +5560,18 @@ impl<A: App> Handle<A> {
             }
         }
         out
+    }
+
+    /// Returns `(view, view_changes, pre_votes)` for active group `partition`,
+    /// or `None` when not held or not a group runtime.
+    #[doc(hidden)]
+    pub fn election_stats(&self, partition: PartitionId) -> Option<(u64, u64, u64)> {
+        self.shared
+            .parts
+            .get(partition as usize)?
+            .group
+            .get()
+            .map(|inbox| inbox.election_stats())
     }
 
     /// Acquires a release hold preventing log segments and replica batch files

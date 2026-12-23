@@ -1457,6 +1457,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// the requests set aside. `None` for one with none, which pays one
     /// branch for it.
     tables: Option<Box<Tables<A, T>>>,
+    /// Test-only hook: drop produced facts for unkeyed commands and take the
+    /// no-record acceptance path.
+    drop_unkeyed_facts: bool,
 }
 
 impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
@@ -1703,6 +1706,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             lagging: Vec::new(),
             stats: EngineStats::default(),
             cfg,
+            drop_unkeyed_facts: false,
         })
     }
 
@@ -2364,6 +2368,17 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
 
     // ---- input
 
+    /// Test-only hook that drops facts emitted by unkeyed commands so they
+    /// take the no-record acceptance fast path.
+    #[doc(hidden)]
+    pub fn set_drop_unkeyed_facts(&mut self, drop: bool) {
+        self.check();
+        if self.stopped.is_some() || self.is_poisoned() {
+            return;
+        }
+        self.drop_unkeyed_facts = drop;
+    }
+
     /// Gives the engine the time. Time never goes backwards: an earlier time
     /// than the last is ignored, so the times on records only increase.
     pub fn set_time(&mut self, now: Timestamp) {
@@ -2694,6 +2709,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             self.stats.limit_breaches += 1;
             self.refuse_held(token, Refusal::new(RefusalCode::TooLarge, breach.detail()));
             return None;
+        }
+        if self.drop_unkeyed_facts && idem.is_none() && !self.facts.is_empty() {
+            self.facts.clear();
         }
         if self.facts.is_empty() && idem.is_none() {
             // Nothing to record. The reply may still rest on facts that are

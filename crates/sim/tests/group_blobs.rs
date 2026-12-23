@@ -20,7 +20,7 @@ use zr_base::Rng;
 use zr_blob::verify_blobs;
 use zr_core::{
     BlobRef, Committed, IdemKey, Lsn, Nanos, PartitionId, Refusal, RefusalCode, Sink, SinkError,
-    SinkMode, Timestamp,
+    SinkEvent, SinkMode, Timestamp,
 };
 use zr_engine::Outcome;
 use zr_testkit::inbox::Command;
@@ -199,6 +199,77 @@ impl Sink for SharedSink {
             }
         }
         Ok(())
+    }
+
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        match event {
+            SinkEvent::ReseedRequired { .. } => Ok(()),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct EveryNodeSinkState {
+    records: BTreeMap<Lsn, (Vec<u8>, Vec<Vec<u8>>)>,
+    high: Lsn,
+    reseeded: bool,
+}
+
+struct EveryNodeSink {
+    state: Arc<Mutex<EveryNodeSinkState>>,
+}
+
+impl Sink for EveryNodeSink {
+    fn name(&self) -> &str {
+        "every-node-outbox"
+    }
+
+    fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+        let s = self.state.lock().unwrap();
+        Ok(if s.reseeded { Lsn::ZERO } else { s.high })
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        let mut s = self.state.lock().unwrap();
+        for rec in batch {
+            if !s.reseeded {
+                assert_eq!(
+                    rec.lsn,
+                    s.high.next(),
+                    "every-node sink saw out-of-order/gap lsn {} after {}",
+                    rec.lsn,
+                    s.high
+                );
+            }
+            let entry = (
+                rec.key.to_vec(),
+                rec.facts.iter().map(|f| f.to_vec()).collect::<Vec<_>>(),
+            );
+            if let Some(prev) = s.records.get(&rec.lsn) {
+                assert_eq!(
+                    prev, &entry,
+                    "every-node sink saw conflicting record at {}",
+                    rec.lsn
+                );
+            } else {
+                s.records.insert(rec.lsn, entry);
+            }
+            if rec.lsn > s.high {
+                s.high = rec.lsn;
+            }
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        match event {
+            SinkEvent::ReseedRequired { .. } => {
+                self.state.lock().unwrap().reseeded = true;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -883,6 +954,27 @@ fn run_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
         ..BlobWorldConfig::default()
     };
     let mut world = ClusterWorld::served_blobs(cfg, bcfg);
+    let leader_sink_state = Arc::new(Mutex::new(SharedSinkState::default()));
+    let every_sink_states: Vec<Arc<Mutex<EveryNodeSinkState>>> = (0..n)
+        .map(|_| Arc::new(Mutex::new(EveryNodeSinkState::default())))
+        .collect();
+    {
+        let ls = leader_sink_state.clone();
+        world.attach_blob_sink(SinkMode::LeaderOnly, move |node| {
+            Box::new(SharedSink {
+                node,
+                state: ls.clone(),
+            })
+        });
+    }
+    {
+        let es = every_sink_states.clone();
+        world.attach_blob_sink(SinkMode::Every, move |node| {
+            Box::new(EveryNodeSink {
+                state: es[node].clone(),
+            })
+        });
+    }
     world.damage_blob_chunks((1, 25), BlobChunkDamage::Mixed);
     let f = world.faults();
     let damaged = world.mark_damaged(f);
@@ -1118,6 +1210,46 @@ fn run_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
         .settle_blobs(30_000 * MS)
         .map_err(|v| format!("seed {seed}: {v}"))?;
     world.check().map_err(|f| format!("{f}"))?;
+    let head = (0..n)
+        .filter_map(|i| world.replica(i).map(zr_cluster::Replica::head))
+        .max()
+        .unwrap_or(Lsn::ZERO);
+    let drain_deadline = world.now() + 2_000 * MS;
+    while leader_sink_state.lock().unwrap().position < head && world.now() < drain_deadline {
+        world.advance(5 * MS);
+    }
+    {
+        let ls = leader_sink_state.lock().unwrap();
+        for lsn in 1..=head.0 {
+            if !ls.records.contains_key(&Lsn(lsn)) {
+                return Err(format!(
+                    "seed {seed}: leader-only sink missing settled record {lsn} (head {head})"
+                ));
+            }
+        }
+        for (i, state) in every_sink_states.iter().enumerate() {
+            let es = state.lock().unwrap();
+            for (&lsn, entry) in &es.records {
+                match ls.records.get(&lsn) {
+                    Some(expected) if expected == entry => {}
+                    other => {
+                        return Err(format!(
+                            "seed {seed} replica {i}: every-node sink record at {lsn} differs from leader-only sink (expected {other:?}, got {entry:?})"
+                        ));
+                    }
+                }
+            }
+            if !es.reseeded {
+                for lsn in 1..=es.high.0 {
+                    if !es.records.contains_key(&Lsn(lsn)) {
+                        return Err(format!(
+                            "seed {seed} replica {i}: every-node sink missing record {lsn}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
     for i in 0..n {
         let report = verify_blobs(world.disk(i).dir(CLUSTER_BLOB_DIR).as_ref(), false)
             .map_err(|e| format!("seed {seed} replica {i}: verify_blobs error: {e}"))?;

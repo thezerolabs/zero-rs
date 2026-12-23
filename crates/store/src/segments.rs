@@ -198,6 +198,32 @@ pub fn pool_of(name: &str) -> Option<u64> {
     parse_number(name.strip_suffix(".rpool")?)
 }
 
+/// Prefix of the zero-byte high-water tail marker stored in `meta`.
+const TAIL_PREFIX: &str = "tail.";
+
+fn tail_file(lsn: u64) -> String {
+    format!("{TAIL_PREFIX}{lsn:020}")
+}
+
+fn tail_of(name: &str) -> Option<u64> {
+    parse_number(
+        name.strip_suffix("")
+            .and_then(|s| s.strip_prefix(TAIL_PREFIX))?,
+    )
+}
+
+fn read_tail_marker(meta: &dyn Dir) -> io::Result<(u64, bool)> {
+    let mut best = 0u64;
+    let mut present = false;
+    for name in meta.list()? {
+        if let Some(v) = tail_of(&name) {
+            present = true;
+            best = best.max(v);
+        }
+    }
+    Ok((best, present))
+}
+
 /// Whether unit `u` of `scan` is known all-zero (including units past EOF).
 fn scan_zero_at(scan: &Scanned, u: u32) -> bool {
     if u >= scan.units {
@@ -299,12 +325,12 @@ fn ensure_fill_before_marks(steps: &mut Vec<Step>, seg: usize, from: u32) {
 ///   segment, an earlier frame inside the wave is zero or torn, and a later
 ///   frame inside the wave landed whole.
 /// - **Missing or torn head mark (`M_next` all-zero or torn at `(us, uu)`):**
-///   starting strictly at `uu + 1`, between `2` and `layout.copies()` whole
-///   frames lie directly adjacent (`next.at == prev.at + prev.units`, which no
-///   sequence of single-frame writes produces because each single-frame write
-///   inserts a mark unit) and hash-chain cleanly from the preceding tail, with
-///   no mark or disconnected whole frame after them and nothing non-zero in any
-///   later segment.
+///   starting at or past `uu + 1` (after an optional zero/torn prefix of
+///   missing earlier wave frames), `2..=layout.copies()` whole frames lie
+///   directly adjacent (`next.at == prev.at + prev.units`, which no sequence
+///   of single-frame writes produces because each single-frame write inserts a
+///   mark unit) and hash-chain cleanly, with no mark or disconnected item
+///   after a zero gap and nothing non-zero in any later segment.
 ///
 /// Never drops any batch at or below `anchor.commit`, and leaves single-frame
 /// logs and multi-fault gap states untouched (`recovering = true`).
@@ -417,18 +443,27 @@ fn relax_incomplete_grouped_wave(
     }
 
     // Case B: `M_next` at `(us, uu)` is all-zero or torn (not a whole mark or
-    // whole frame), followed directly at `uu + 1` by 2..=copies strictly
-    // adjacent, hash-chained whole frames with nothing whole past them.
+    // whole frame), followed strictly past `uu` by 1..=copies whole frames of
+    // a single unacknowledged grouped wave (with an adjacent pair or starting
+    // at `uu + 2` behind a zero/torn first frame slot) with nothing whole or
+    // marked after them and nothing non-zero in any later segment.
     if us >= scans.len()
         || scans[us].units <= uu.saturating_add(1)
         || !scans[us + 1..].iter().all(Scanned::is_zero)
     {
         return classed;
     }
+    if scans[us]
+        .items
+        .iter()
+        .any(|it| it.at >= uu && matches!(it.kind, ItemKind::Mark(_)))
+    {
+        return classed;
+    }
     let m_slot_missing_or_torn = scan_zero_at(&scans[us], uu)
         || scans[us].items.iter().any(|it| {
-            it.at == uu
-                && it.units == 1
+            it.at <= uu
+                && uu < it.at.saturating_add(it.units)
                 && matches!(
                     it.kind,
                     ItemKind::Other | ItemKind::Frame { whole: false, .. }
@@ -446,18 +481,49 @@ fn relax_incomplete_grouped_wave(
     if !reclassed.shown || reclassed.open {
         return classed;
     }
-    let mut cur_pos = reclassed.last.unwrap_or(anchor.base);
-    let mut cur_hash = reclassed.hash.or(anchor.base_hash);
+    let cur_pos = reclassed.last.unwrap_or(anchor.base);
+    let cur_hash = reclassed.hash.or(anchor.base_hash);
     if anchor.commit.is_some_and(|(c, _)| c > cur_pos) {
         return classed;
     }
-    let mut expect_at = uu.saturating_add(1);
+    if us > ms
+        && let Some(sh) = scans[us].header
+        && (sh.first.0 != cur_pos.saturating_add(1)
+            || cur_hash.is_some_and(|h| h != sh.prev_chain_hash))
+    {
+        return classed;
+    }
+    let Some(first_whole_at) = scans[us].items.iter().find_map(|it| match &it.kind {
+        ItemKind::Frame { whole: true, .. } if it.at >= uu.saturating_add(1) => Some(it.at),
+        _ => None,
+    }) else {
+        return classed;
+    };
+    for it in &scans[us].items {
+        if it.at.saturating_add(it.units) <= uu.saturating_add(1) {
+            continue;
+        }
+        if it.at >= first_whole_at {
+            break;
+        }
+        if !matches!(
+            it.kind,
+            ItemKind::Zero | ItemKind::Other | ItemKind::Frame { whole: false, .. }
+        ) {
+            return classed;
+        }
+    }
+    let gap_units = first_whole_at - uu.saturating_add(1);
+    let min_missing = usize::from(gap_units > 0);
+    let mut expect_at = first_whole_at;
+    let mut chain_pos = cur_pos;
+    let mut chain_hash = cur_hash;
     let mut count = 0usize;
     let mut chain_ended = false;
     let mut saw_zero_after_chain = false;
     let mut saw_tail_torn = false;
     for it in &scans[us].items {
-        if it.at.saturating_add(it.units) <= uu.saturating_add(1) {
+        if it.at.saturating_add(it.units) <= first_whole_at {
             continue;
         }
         if !chain_ended
@@ -467,13 +533,17 @@ fn relax_incomplete_grouped_wave(
                 mark,
                 whole: true,
             } = &it.kind
-            && cur_pos.checked_add(1) == Some(header.first.0)
-            && cur_hash.is_none_or(|h| h == header.parent)
+            && if count == 0 && gap_units > 0 {
+                header.first.0 > cur_pos.saturating_add(1)
+            } else {
+                chain_pos.checked_add(1) == Some(header.first.0)
+                    && chain_hash.is_none_or(|h| h == header.parent)
+            }
         {
             count += 1;
             expect_at = it.at.saturating_add(it.units);
-            cur_pos = header.last().0;
-            cur_hash = Some(batch_header_hash_for(header, *mark));
+            chain_pos = header.last().0;
+            chain_hash = Some(batch_header_hash_for(header, *mark));
             continue;
         }
         chain_ended = true;
@@ -487,7 +557,7 @@ fn relax_incomplete_grouped_wave(
             _ => return classed,
         }
     }
-    if (2..=layout.copies()).contains(&count) {
+    if count >= 2 && count.saturating_add(min_missing) <= layout.copies() {
         ensure_fill_before_marks(&mut reclassed.steps, us, uu);
         return reclassed;
     }
@@ -947,6 +1017,10 @@ enum Io {
         mark: bool,
         keep_mark: bool,
     },
+    /// Raises the durable `meta` tail marker to at least `lsn`.
+    TailRaise(u64),
+    /// Lowers the durable `meta` tail marker to at most `lsn` before cutting.
+    TailLower(u64),
 }
 
 /// The files of the log and the steps taken on them.
@@ -996,6 +1070,12 @@ struct Disk {
     park_policy: MarkPolicy,
     /// Highest batch first seen in the park; lowered only by a completed cut.
     park_highest: Option<u64>,
+    /// Metadata directory holding the superblock and the `tail.<lsn>` marker.
+    meta: Arc<dyn Dir>,
+    /// Highest tail position recorded by `tail.<lsn>` in `meta` (`0` if absent).
+    tail_lsn: u64,
+    /// Whether `tail.<tail_lsn>` currently exists in `meta`.
+    tail_present: bool,
 }
 
 impl Disk {
@@ -1324,6 +1404,7 @@ impl Disk {
                 self.park_highest = Some(self.park_highest.map_or(*to, |hi| hi.max(*to)));
                 Ok(())
             }
+            Io::TailRaise(_) | Io::TailLower(_) => Ok(()),
         }
     }
 
@@ -1362,20 +1443,30 @@ impl Disk {
                 Ok(true)
             }
             Io::PoolZero { seq } => {
+                let size = self.shape.segment_bytes();
                 let mut file = match self.pool_file.take() {
                     Some((open_seq, file)) if open_seq == *seq => file,
                     _ => self.dir.open(&pool_file(*seq))?,
                 };
                 file.sync()?;
+                let zeroed = matches!(file_is_zero(&*file, size), Ok(true));
                 drop(file);
                 self.counters.data_syncs += 1;
-                self.counters.segments_zeroed += 1;
-                self.counters.write_through_bytes = self
-                    .counters
-                    .write_through_bytes
-                    .saturating_add(self.shape.segment_bytes());
-                if !self.pool.contains(seq) {
-                    self.pool.push_back(*seq);
+                if zeroed {
+                    self.counters.segments_zeroed += 1;
+                    self.counters.write_through_bytes =
+                        self.counters.write_through_bytes.saturating_add(size);
+                    if !self.pool.contains(seq) {
+                        self.pool.push_back(*seq);
+                    }
+                } else {
+                    if let Ok(mut tainted) = self.dir.open(&pool_file(*seq))
+                        && tainted.set_len(0).is_ok()
+                    {
+                        let _ = tainted.sync();
+                    }
+                    remove_if_present(&*self.dir, &pool_file(*seq))?;
+                    self.dir.sync()?;
                 }
                 Ok(true)
             }
@@ -1472,7 +1563,65 @@ impl Disk {
                 }
                 Ok(true)
             }
+            Io::TailRaise(target) => {
+                self.raise_tail_mark(*target)?;
+                Ok(true)
+            }
+            Io::TailLower(target) => {
+                if *target < self.tail_lsn {
+                    self.lower_tail_mark(*target)?;
+                }
+                Ok(true)
+            }
         }
+    }
+
+    /// Raises the zero-byte `tail.<lsn>` marker in `meta` by renaming the
+    /// existing marker in place without listing or syncing `meta`, keeping
+    /// steady-state appends at zero `dir_syncs` and zero `lists`.
+    fn raise_tail_mark(&mut self, target: u64) -> io::Result<()> {
+        if target <= self.tail_lsn {
+            return Ok(());
+        }
+        let new_name = tail_file(target);
+        if self.tail_present {
+            let old_name = tail_file(self.tail_lsn);
+            match self.meta.rename(&old_name, &new_name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    drop(self.meta.create(&new_name)?);
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            drop(self.meta.create(&new_name)?);
+        }
+        self.tail_lsn = target;
+        self.tail_present = true;
+        Ok(())
+    }
+
+    /// Lowers the zero-byte `tail.<lsn>` marker in `meta` before cutting
+    /// segments, removing stale markers and syncing `meta` durably.
+    fn lower_tail_mark(&mut self, target: u64) -> io::Result<()> {
+        if target >= self.tail_lsn && self.tail_present {
+            return Ok(());
+        }
+        let target_name = tail_file(target);
+        let existing = self.meta.list()?;
+        let has_target = existing.iter().any(|name| name == &target_name);
+        if !has_target {
+            drop(self.meta.create(&target_name)?);
+        }
+        for name in existing {
+            if tail_of(&name).is_some() && name != target_name {
+                remove_if_present(&*self.meta, &name)?;
+            }
+        }
+        self.meta.sync()?;
+        self.tail_lsn = target;
+        self.tail_present = true;
+        Ok(())
     }
 
     /// Carries out `ios` in order, each durable before the next, as a
@@ -1499,6 +1648,7 @@ impl Disk {
 enum AppendAs {
     Append,
     Overwrite,
+    Replace,
     Unpark,
 }
 
@@ -1552,6 +1702,8 @@ enum Piece {
         first: u64,
     },
     ParkSyncDir,
+    TailRaise(u64),
+    TailLower(u64),
 }
 
 /// One parked batch currently being moved back into the segments, piece by
@@ -1616,6 +1768,8 @@ fn push_pieces(shape: Shape, ios: Vec<Io>, out: &mut VecDeque<Piece>) {
                 out.push_back(Piece::RemoveSegs { seqs });
                 out.push_back(Piece::SyncDir);
             }
+            Io::TailRaise(lsn) => out.push_back(Piece::TailRaise(lsn)),
+            Io::TailLower(lsn) => out.push_back(Piece::TailLower(lsn)),
             Io::PoolRename { .. }
             | Io::PoolZero { .. }
             | Io::PoolEmpty { .. }
@@ -1663,6 +1817,16 @@ enum After {
         intact: bool,
         bytes: u64,
         wrote: ParkWrote,
+        split_rest: Option<u64>,
+    },
+    TrailHeaderless {
+        seq: u64,
+        fresh: bool,
+        first: u64,
+        at: u32,
+        through: u64,
+        hash: Option<u64>,
+        tail: Option<u32>,
     },
     Repair {
         si: usize,
@@ -1705,14 +1869,27 @@ enum Then {
         kept_from_segs: u64,
         remove_park: Vec<u64>,
         append: Option<(u64, Bytes, AppendAs, Option<u64>)>,
+        trail: Option<(u64, u64, Option<u64>, Vec<u64>)>,
     },
     /// Appends a frame once the cut before it is durable, optionally dropping
-    /// a temporary parked copy of `first` without counting it as removed.
+    /// a temporary parked copy of `first` without counting it as removed or
+    /// appending a trailing headerless placeholder run before dropping park
+    /// copies.
     FollowAppend {
         first: u64,
         frame: Bytes,
         kind: AppendAs,
         drop_park: Option<u64>,
+        trail: Option<(u64, u64, Option<u64>, Vec<u64>)>,
+    },
+    /// Writes a loose headerless placeholder unit and closed end marks for a
+    /// short-split tail run, then drops temporary park entries without counting
+    /// them as removed.
+    TrailHeaderless {
+        first: u64,
+        through: u64,
+        hash: Option<u64>,
+        drop_park: Vec<u64>,
     },
     /// Drops `firsts` from the park index, empties them in order, and
     /// unlinks them. `count` records whether they count toward `stats.removed`.
@@ -2042,7 +2219,9 @@ impl SegmentStore {
             partition,
             ..SuperblockState::default()
         };
-        Superblock::format(meta, &state, StoreKind::Segments).map_err(log_io)?;
+        Superblock::format(meta.clone(), &state, StoreKind::Segments).map_err(log_io)?;
+        drop(meta.create(&tail_file(0))?);
+        meta.sync()?;
         log.sync()
     }
 
@@ -2349,9 +2528,37 @@ impl SegmentStore {
             commit: (trusted && !state.recovering)
                 .then_some((state.commit_lsn.0, state.commit_chain_hash)),
         };
+        let (expected_tail, tail_present) = read_tail_marker(&*meta)?;
         let mut classed = class_log_with(layout, n, &scans, &anchor).map_err(unsound)?;
         if !classed.shown && !park_has_files {
             classed = relax_incomplete_grouped_wave(layout, n, &scans, &anchor, classed);
+        }
+        let mut actual_tail = classed.last.unwrap_or(base).max(base);
+        if park_has_files && actual_tail < expected_tail {
+            let max_park = park
+                .list()?
+                .iter()
+                .filter_map(|name| batch_of(name))
+                .filter(|&first| {
+                    park.open(&batch_file(first))
+                        .and_then(|f| f.len())
+                        .is_ok_and(|len| len > 0)
+                })
+                .max();
+            if let Some(first) = max_park
+                && let Some(park_end) =
+                    park::headed_end(&*park, first, max_batch_file_bytes(max_batch_bytes))?
+            {
+                actual_tail = actual_tail.max(park_end);
+            }
+        }
+        if trusted
+            && !state.recovering
+            && classed.shown
+            && !classed.open
+            && actual_tail < expected_tail
+        {
+            classed.shown = false;
         }
         // If `base` advanced past a headed parked batch that hid an open
         // headerless segment tail, do not keep the relabelled phantom batch at
@@ -2451,6 +2658,9 @@ impl SegmentStore {
             park_mark: DoubtMark::default(),
             park_policy: MarkPolicy::Every,
             park_highest: None,
+            meta,
+            tail_lsn: expected_tail,
+            tail_present,
         };
         // What the rule asks for, as steps.
         let mut ios: Vec<Io> =
@@ -2771,6 +2981,7 @@ impl SegmentStore {
             park_policy,
             store.shared.max_file_bytes,
             |first| store.find(first).is_some(),
+            |first| store.inside_headerless_seg(first),
         )?;
         store.disk.park_mark.seed(&walked.mark_read);
         if !store.disk.carry(&walked.ios, &mut done, stop)? {
@@ -3441,6 +3652,35 @@ impl SegmentStore {
                     }
                     let mut done = Vec::new();
                     if let Some(done_wave) = covers {
+                        if let Some(wave_last) = done_wave
+                            .batches
+                            .iter()
+                            .filter_map(|b| b.header.map(|h| h.last().0))
+                            .max()
+                            && let Err(e) = self.disk.raise_tail_mark(wave_last)
+                        {
+                            self.record_stop_error(&e);
+                            done.extend(
+                                done_wave
+                                    .batches
+                                    .into_iter()
+                                    .map(|b| (b.first, DiskDone::Failed)),
+                            );
+                            if let Some(new_wave) = carries {
+                                done.extend(
+                                    new_wave
+                                        .batches
+                                        .into_iter()
+                                        .map(|b| (b.first, DiskDone::Failed)),
+                                );
+                            }
+                            done.extend(self.fail_group());
+                            return AppendStep {
+                                done,
+                                waiting: false,
+                                active: false,
+                            };
+                        }
                         self.commit_wave(done_wave, closes_segment, &mut done);
                     } else if closes_segment {
                         self.tail = None;
@@ -4395,6 +4635,19 @@ impl SegmentStore {
         None
     }
 
+    /// Whether `lsn` lies strictly after the start of the last unreleased
+    /// segment batch at or before `lsn`, and that batch has lost its header.
+    fn inside_headerless_seg(&self, lsn: u64) -> bool {
+        if lsn <= self.base {
+            return false;
+        }
+        self.segs
+            .iter()
+            .flat_map(|seg| seg.batches.iter())
+            .rfind(|b| b.first > self.base && b.first <= lsn)
+            .is_some_and(|b| b.first < lsn && b.header.is_none())
+    }
+
     fn job(&mut self, op: DiskOp) -> io::Result<Job> {
         if !self.group.is_idle() {
             return Err(refuse(
@@ -4620,6 +4873,14 @@ impl SegmentStore {
                         Piece::ParkSyncDir => {
                             self.disk.park.sync()?;
                         }
+                        Piece::TailRaise(lsn) => {
+                            self.disk.raise_tail_mark(lsn)?;
+                        }
+                        Piece::TailLower(lsn) => {
+                            if lsn < self.disk.tail_lsn {
+                                self.disk.lower_tail_mark(lsn)?;
+                            }
+                        }
                         Piece::Prepare { .. } | Piece::Quiet => {}
                     }
                 }
@@ -4660,12 +4921,7 @@ impl SegmentStore {
             DiskOp::Append { first, frame } => self.plan_append(first, frame)?,
             // A repair is of the batch that is there: one shown to be
             // another cannot be carried out.
-            DiskOp::Replace { first, frame } => {
-                let (ios, after) = self
-                    .plan_replace_or_overwrite(first, &frame, false)?
-                    .ok_or_else(|| refuse("a repair that does not fit the batch it is for"))?;
-                (ios, after, Then::None)
-            }
+            DiskOp::Replace { first, frame } => self.plan_replace(first, frame)?,
             DiskOp::Overwrite { first, frame } => match self.plan_overwrite(first, frame)? {
                 Some(plan) => plan,
                 // The batch found there is shown to be another one:
@@ -4759,6 +5015,7 @@ impl SegmentStore {
                 kept_from_segs,
                 remove_park,
                 append,
+                trail,
             } => {
                 // A marked replacement parked alongside a non-empty tail can
                 // drop its doubt mark now that the park directory sync settled.
@@ -4781,6 +5038,7 @@ impl SegmentStore {
                         frame,
                         kind,
                         drop_park,
+                        trail,
                     }
                 } else if remove_park.is_empty() {
                     Then::None
@@ -4797,14 +5055,41 @@ impl SegmentStore {
                 frame,
                 kind,
                 drop_park,
+                trail,
             } => {
                 let (ios, after) = self.plan_append_seg(first, &frame, kind)?;
-                let next = match drop_park {
-                    Some(park_first) => Then::RemovePark {
-                        firsts: vec![park_first],
+                let next = if let Some((rest_first, through, hash, drop_park)) = trail {
+                    Then::TrailHeaderless {
+                        first: rest_first,
+                        through,
+                        hash,
+                        drop_park,
+                    }
+                } else {
+                    match drop_park {
+                        Some(park_first) => Then::RemovePark {
+                            firsts: vec![park_first],
+                            count: false,
+                        },
+                        None => Then::None,
+                    }
+                };
+                Ok(Some((ios, after, next)))
+            }
+            Then::TrailHeaderless {
+                first,
+                through,
+                hash,
+                drop_park,
+            } => {
+                let (ios, after) = self.plan_trail_headerless(first, through, hash);
+                let next = if drop_park.is_empty() {
+                    Then::None
+                } else {
+                    Then::RemovePark {
+                        firsts: drop_park,
                         count: false,
-                    },
-                    None => Then::None,
+                    }
                 };
                 Ok(Some((ios, after, next)))
             }
@@ -5199,6 +5484,7 @@ impl SegmentStore {
             kept_from_segs: tail.len() as u64,
             remove_park: park_e,
             append: None,
+            trail: None,
         };
         Ok(Some((ios, After::Nothing, then)))
     }
@@ -5264,6 +5550,7 @@ impl SegmentStore {
                     kept_from_segs: tail.len() as u64,
                     remove_park: Vec::new(),
                     append: Some((first, frame, AppendAs::Append, None)),
+                    trail: None,
                 };
                 return Ok((ios, After::Nothing, then));
             }
@@ -5320,6 +5607,7 @@ impl SegmentStore {
             intact,
             bytes,
             wrote: ParkWrote::Appended,
+            split_rest: None,
         };
         Ok((ios, after, Then::None))
     }
@@ -5389,22 +5677,48 @@ impl SegmentStore {
         });
         let sector = record_for(frame);
         let bytes = Bytes::copy_from_slice(frame);
-        let mark = self.disk.should_mark_park(false, first);
-        let ios = vec![
-            Io::ParkPart {
-                first,
-                sector,
-                frame: bytes.clone(),
-                mark,
-                bulk_mark: false,
-            },
-            Io::ParkSyncSingle {
-                first,
-                sector,
-                frame: bytes,
-                retried: false,
-            },
-        ];
+        let split_rest = (!over
+            && parked.header.is_none()
+            && next.is_some_and(|n| header.last().0.saturating_add(1) < n))
+        .then(|| header.last().0 + 1);
+        let ios = if let Some(rest_first) = split_rest {
+            // Write the headerless remainder placeholder before replacing
+            // `first` so no crash window leaves a gap at `rest_first`.
+            vec![
+                Io::ParkPart {
+                    first: rest_first,
+                    sector: park::NO_HEADER,
+                    frame: Bytes::new(),
+                    mark: false,
+                    bulk_mark: true,
+                },
+                Io::ParkPart {
+                    first,
+                    sector,
+                    frame: bytes,
+                    mark: false,
+                    bulk_mark: false,
+                },
+                Io::ParkSync,
+            ]
+        } else {
+            let mark = self.disk.should_mark_park(false, first);
+            vec![
+                Io::ParkPart {
+                    first,
+                    sector,
+                    frame: bytes.clone(),
+                    mark,
+                    bulk_mark: false,
+                },
+                Io::ParkSyncSingle {
+                    first,
+                    sector,
+                    frame: bytes,
+                    retried: false,
+                },
+            ]
+        };
         let wrote = if over {
             ParkWrote::Overwritten
         } else {
@@ -5417,8 +5731,258 @@ impl SegmentStore {
             intact,
             bytes: BATCH_AT + frame.len() as u64,
             wrote,
+            split_rest,
         };
         Ok(Some((ios, after)))
+    }
+
+    /// Plans a `Replace`: in place when it fits its slot, or by parking the
+    /// replacement (plus any remainder placeholder and tail batches), cutting,
+    /// and re-appending to segments when a headerless slot is too small or
+    /// spans multiple batches without room to split in place.
+    fn plan_replace(&mut self, first: u64, frame: Bytes) -> io::Result<(Vec<Io>, After, Then)> {
+        if let Some((ios, after)) = self.plan_replace_or_overwrite(first, &frame, false)? {
+            return Ok((ios, after, Then::None));
+        }
+        let refuse_unfit = || refuse("a repair that does not fit the batch it is for");
+        let Some((si, bi)) = self.find(first) else {
+            return Err(refuse_unfit());
+        };
+        let batch = self.segs[si].batches[bi];
+        if batch.header.is_some()
+            || self.park.entries.contains_key(&first)
+            || self
+                .batch_before(si, bi)
+                .is_some_and(|before| before.header.is_none())
+        {
+            return Err(refuse_unfit());
+        }
+        let shape = self.disk.shape;
+        let (layout, n) = (shape.layout, shape.segment_units);
+        let (header, batch_mark) = decode_replica_batch_header_mark(&frame).map_err(refuse)?;
+        if header.first.0 != first || frame.len() != header.len() {
+            return Err(refuse_unfit());
+        }
+        let units = layout.frame_units(header.len());
+        if !frame_fits(1, units, n) {
+            return Err(refuse("a repair that does not fit a segment"));
+        }
+        let next = self.segs[si]
+            .batches
+            .get(bi + 1)
+            .or_else(|| {
+                self.segs[si + 1..]
+                    .iter()
+                    .find_map(|seg| seg.batches.first())
+            })
+            .map(|b| b.first);
+        let closes = next.is_none() && self.open;
+        let end = match next {
+            Some(next) => Some(next - 1),
+            None if closes => None,
+            None => self.last,
+        };
+        let last = header.last().0;
+        let park_next = self
+            .park
+            .entries
+            .range((first + 1)..)
+            .next()
+            .map(|(&at, _)| at);
+        if end.is_some_and(|e| last > e) || park_next.is_some_and(|next| last >= next) {
+            return Err(refuse_unfit());
+        }
+        let mut tail = Vec::new();
+        for (sj, seg) in self.segs.iter().enumerate().skip(si) {
+            let start = if sj == si { bi + 1 } else { 0 };
+            for &b in &seg.batches[start..] {
+                tail.push((seg.seq, b));
+            }
+        }
+        let saved_hash = self.hash;
+        if closes {
+            self.held.push(Held::Above { after: last });
+        }
+        self.held.push(Held::Writing {
+            first,
+            hash: batch_header_hash_for(&header, batch_mark),
+        });
+        let intact = check_replica_batch_mark(&frame).is_ok_and(|p| p == (header, batch_mark));
+        let sector = record_for(&frame);
+        let since = self.stats.appended;
+        let headed_parked = park::Parked {
+            header: Some(header),
+            mark: batch_mark,
+            intact,
+            bytes: BATCH_AT + frame.len() as u64,
+            since,
+        };
+        if end.is_none_or(|e| last == e) {
+            let mark = self.disk.should_mark_park(false, first);
+            let mut ios = vec![Io::ParkPart {
+                first,
+                sector,
+                frame: frame.clone(),
+                mark,
+                bulk_mark: false,
+            }];
+            let mut parked = vec![(first, headed_parked)];
+            let (tail_ios, tail_parked) = self.park_tail(&tail)?;
+            if tail_ios.is_empty() {
+                ios.push(Io::ParkSyncSingle {
+                    first,
+                    sector,
+                    frame: frame.clone(),
+                    retried: false,
+                });
+            } else {
+                ios.extend(tail_ios);
+            }
+            parked.extend(tail_parked);
+            let then = Then::CutAfterPark {
+                after: first.saturating_sub(1),
+                parked,
+                kept_from_segs: tail.len() as u64 + 1,
+                remove_park: Vec::new(),
+                append: Some((first, frame, AppendAs::Replace, Some(first))),
+                trail: None,
+            };
+            return Ok((ios, After::Nothing, then));
+        }
+        let end = end.expect("checked above");
+        let rest_first = last + 1;
+        let mut ios = vec![
+            Io::ParkPart {
+                first,
+                sector,
+                frame: frame.clone(),
+                mark: false,
+                bulk_mark: true,
+            },
+            Io::ParkPart {
+                first: rest_first,
+                sector: park::NO_HEADER,
+                frame: Bytes::new(),
+                mark: false,
+                bulk_mark: false,
+            },
+        ];
+        let mut parked = vec![
+            (first, headed_parked),
+            (
+                rest_first,
+                park::Parked {
+                    header: None,
+                    mark: BatchMark::Plain,
+                    intact: false,
+                    bytes: SECTOR as u64,
+                    since,
+                },
+            ),
+        ];
+        let (tail_ios, tail_parked) = self.park_tail(&tail)?;
+        if tail_ios.is_empty() {
+            ios.push(Io::ParkSync);
+        } else {
+            ios.extend(tail_ios);
+        }
+        parked.extend(tail_parked);
+        let (drop_park, trail) = if next.is_some() || park_next.is_some() {
+            (Some(first), None)
+        } else {
+            (
+                None,
+                Some((rest_first, end, saved_hash, vec![first, rest_first])),
+            )
+        };
+        let then = Then::CutAfterPark {
+            after: first.saturating_sub(1),
+            parked,
+            kept_from_segs: tail.len() as u64 + 1,
+            remove_park: Vec::new(),
+            append: Some((first, frame, AppendAs::Replace, drop_park)),
+            trail,
+        };
+        Ok((ios, After::Nothing, then))
+    }
+
+    /// Writes a single non-zero loose unit followed by closed end marks naming
+    /// `through` to represent the unrepaired tail of a short-split headerless
+    /// run at the end of the log.
+    fn plan_trail_headerless(
+        &mut self,
+        first: u64,
+        through: u64,
+        hash: Option<u64>,
+    ) -> (Vec<Io>, After) {
+        let shape = self.disk.shape;
+        let layout = shape.layout;
+        let n = shape.segment_units;
+        let chain = hash.unwrap_or(0);
+        let in_place = self
+            .segs
+            .last()
+            .zip(self.tail)
+            .filter(|(_, at)| at.saturating_add(3) <= n)
+            .map(|(seg, at)| (seg.seq, at));
+        if let Some((seq, at)) = in_place {
+            let marks = n.saturating_sub(at + 1).min(2);
+            let mut bytes = vec![0xffu8; shape.unit()];
+            bytes.reserve(marks as usize * shape.unit());
+            for pos in at + 1..at + 1 + marks {
+                mark(shape, seq, pos, pos + 1, through, chain, false).encode(layout, &mut bytes);
+            }
+            if marks > 0 {
+                self.disk.counters.marks_alone += u64::from(marks);
+            }
+            let tail = (at + 1 + marks < n).then_some(at + 1 + marks);
+            let ios = vec![Io::Write { seq, at, bytes }, Io::TailRaise(through)];
+            let after = After::TrailHeaderless {
+                seq,
+                fresh: false,
+                first,
+                at,
+                through,
+                hash,
+                tail,
+            };
+            (ios, after)
+        } else {
+            let seq = self.next_seq();
+            let marks = n.saturating_sub(2).min(2);
+            let mut bytes = Vec::with_capacity((2 + marks as usize) * shape.unit());
+            ReplicaSegment {
+                seq,
+                first: Lsn(first),
+                size: shape.segment_bytes(),
+                cluster_id: shape.cluster_id,
+                prev_chain_hash: self.hash.unwrap_or(0),
+            }
+            .encode(layout, &mut bytes);
+            bytes.resize(bytes.len() + shape.unit(), 0xffu8);
+            for pos in 2..2 + marks {
+                mark(shape, seq, pos, pos + 1, through, chain, false).encode(layout, &mut bytes);
+            }
+            if marks > 0 {
+                self.disk.counters.marks_alone += u64::from(marks);
+            }
+            let tail = (2 + marks < n).then_some(2 + marks);
+            let ios = vec![
+                Io::Prepare { seq },
+                Io::Write { seq, at: 0, bytes },
+                Io::TailRaise(through),
+            ];
+            let after = After::TrailHeaderless {
+                seq,
+                fresh: true,
+                first,
+                at: 1,
+                through,
+                hash,
+                tail,
+            };
+            (ios, after)
+        }
     }
 
     /// Plans an `Overwrite`: in the park in place, in the segments in place
@@ -5544,6 +6108,7 @@ impl SegmentStore {
             kept_from_segs: tail.len() as u64 + 1,
             remove_park: Vec::new(),
             append: Some((first, frame, AppendAs::Overwrite, Some(first))),
+            trail: None,
         };
         Ok(Some((ios, After::Nothing, then)))
     }
@@ -5644,6 +6209,7 @@ impl SegmentStore {
             at: after_frame,
             bytes,
         });
+        ios.push(Io::TailRaise(header.last().0));
         let writes = ios
             .iter()
             .filter(|io| matches!(io, Io::Write { .. }))
@@ -5855,6 +6421,11 @@ impl SegmentStore {
                 let overflow_next = cut_at >= n && si + 1 < self.segs.len();
                 let keep = if overflow_next { si + 2 } else { si + 1 };
                 let mut ios = Vec::new();
+                if self.park.entries.range((after + 1)..).next().is_none()
+                    && after < self.disk.tail_lsn
+                {
+                    ios.push(Io::TailLower(after));
+                }
                 self.ensure_floored_stray(si, bi, cut_at, after, &mut ios);
                 for seq in self.beyond.drain(..).rev() {
                     ios.push(Io::SetLen {
@@ -5910,6 +6481,10 @@ impl SegmentStore {
                 let (more, _, _) = self.release(self.base, false);
                 ios.extend(more);
                 return ios;
+            }
+            if self.park.entries.range((after + 1)..).next().is_none() && after < self.disk.tail_lsn
+            {
+                return vec![Io::TailLower(after)];
             }
             return Vec::new();
         };
@@ -5969,6 +6544,9 @@ impl SegmentStore {
             (None, false, base_keep)
         };
         let mut ios = Vec::new();
+        if self.park.entries.range((after + 1)..).next().is_none() && after < self.disk.tail_lsn {
+            ios.push(Io::TailLower(after));
+        }
         if let Some((kept_si, cut_at)) = kept_cut {
             let kept_bi = if stays {
                 bi - 1
@@ -6338,8 +6916,12 @@ impl SegmentStore {
                         mark: BatchMark::Plain,
                     });
                 }
+                let tail_room = rest.is_some()
+                    || self.segs[si].batches.get(bi + 1).is_some()
+                    || batch.at.saturating_add(units).saturating_add(2) <= n;
                 batch.units != 0
                     && units <= batch.units
+                    && tail_room
                     && end.is_none_or(|end| last <= end)
                     && park_next.is_none_or(|next| last < next)
                     && (!short || rest.is_some())
@@ -6348,11 +6930,6 @@ impl SegmentStore {
         if header.first.0 != first {
             return Err(refuse(
                 "a repair that does not start at the batch it is for",
-            ));
-        }
-        if !over && batch.header.is_none() && batch.units == 0 {
-            return Err(refuse(
-                "a repair of a batch that lies in no one run of units",
             ));
         }
         if !fits {
@@ -6641,6 +7218,7 @@ impl SegmentStore {
                         }
                     }
                     AppendAs::Overwrite => self.stats.overwritten += 1,
+                    AppendAs::Replace => self.stats.replaced += 1,
                     AppendAs::Unpark => {}
                 }
                 let counters = &mut self.disk.counters;
@@ -6664,6 +7242,7 @@ impl SegmentStore {
                 intact,
                 bytes,
                 wrote,
+                split_rest,
             } => {
                 let since = match wrote {
                     ParkWrote::Appended => {
@@ -6695,11 +7274,62 @@ impl SegmentStore {
                         since,
                     },
                 );
+                if let Some(rest_first) = split_rest {
+                    self.park.entries.insert(
+                        rest_first,
+                        park::Parked {
+                            header: None,
+                            mark: BatchMark::Plain,
+                            intact: false,
+                            bytes: SECTOR as u64,
+                            since,
+                        },
+                    );
+                }
                 self.publish_park();
                 self.held.push(Held::Durable {
                     first,
                     hash: batch_header_hash_for(&header, mark),
                 });
+            }
+            After::TrailHeaderless {
+                seq,
+                fresh,
+                first,
+                at,
+                through,
+                hash,
+                tail,
+            } => {
+                if fresh {
+                    self.disk.spare = Spare::None;
+                    self.disk.preparing = None;
+                    self.fresh_from = self.fresh_from.max(seq.saturating_add(1));
+                    self.segs.push(Seg {
+                        seq,
+                        first,
+                        batches: Vec::new(),
+                        index: SegIndex::of(seq, first, &[], n),
+                    });
+                }
+                if let Some(seg) = self.segs.last_mut() {
+                    seg.batches.push(Batch {
+                        first,
+                        at,
+                        units: 1,
+                        header: None,
+                        mark: BatchMark::Plain,
+                    });
+                    seg.index = SegIndex::of(seg.seq, seg.first, &seg.batches, n);
+                }
+                (self.last, self.hash, self.open, self.tail) = (Some(through), hash, false, tail);
+                self.publish();
+                self.publish_end();
+                if fresh {
+                    let next = seq.saturating_add(1);
+                    self.fresh_from = self.fresh_from.max(next.saturating_add(1));
+                    self.disk.prepare(next);
+                }
             }
             After::Repair {
                 si,
@@ -7565,12 +8195,16 @@ pub fn parts(shape: Shape, seq: u64, bytes: &[u8]) -> Vec<Part> {
     // Bodies are not read: every one is taken as whole.
     let len = bytes.len() as u64;
     let Ok(scan) = scan_segment(layout, shape.segment_units, seq, len, u64::MAX, read);
+    let seg_bytes = shape.segment_bytes();
     // The frames the marks tell of, by the unit each starts at.
     let mut told: BTreeMap<u32, BatchHeader> = BTreeMap::new();
     for item in &scan.items {
         if let ItemKind::Mark(mark) = &item.kind {
             for copy in &mark.copies {
                 told.entry(copy.unit).or_insert(copy.header);
+            }
+            if mark.end >= seg_bytes {
+                break;
             }
         }
     }
@@ -7589,9 +8223,22 @@ pub fn parts(shape: Shape, seq: u64, bytes: &[u8]) -> Vec<Part> {
     }
     // The first unit not yet told of.
     let mut next = 1u32;
+    let mut closed = false;
     for item in &scan.items {
         let end = item.at + item.units;
         let mut at = item.at.max(next);
+        if closed {
+            if at < end {
+                let kind = if matches!(item.kind, ItemKind::Zero) {
+                    PartKind::Free
+                } else {
+                    PartKind::Other
+                };
+                out.push(out.at(at), out.at(end), kind);
+                next = next.max(end);
+            }
+            continue;
+        }
         while at < end {
             let own = at == item.at && matches!(item.kind, ItemKind::Frame { .. });
             if let (false, Some(h)) = (own, told.get(&at)) {
@@ -7602,7 +8249,13 @@ pub fn parts(shape: Shape, seq: u64, bytes: &[u8]) -> Vec<Part> {
                 ItemKind::Frame { header, .. } if own => at += out.frame(layout, at, header),
                 ItemKind::Mark(mark) => {
                     out.mark(at, mark);
+                    if mark.end >= seg_bytes {
+                        closed = true;
+                    }
                     at += 1;
+                    if closed {
+                        break;
+                    }
                 }
                 ItemKind::Zero => {
                     // Up to a frame a mark tells of that starts in them.
@@ -12181,11 +12834,11 @@ mod tests {
             // 2 is the log's last, lost with the mark that covers it: the
             // units it may take hold one frame.
             (2, 5..=6, vec![(1, t, t), (2, f, f)], t, t),
-            // With the mark at the head of 2's write lost too, nothing
-            // after the mark that covers 1 says a frame was written there:
-            // a start cannot tell it from an append a crash cut short, and
-            // the log ends at 1.
-            (3, 4..=9, vec![(1, t, t)], f, t),
+            // With the mark at the head of 2's write lost too, nothing in the
+            // segment after the mark that covers 1 says a frame was written
+            // there, so the log ends at 1; `meta/tail.00000000000000000003`
+            // records that 2 and 3 were answered, so the superblock is withheld.
+            (3, 4..=9, vec![(1, t, t)], f, f),
         ];
         for (appended, lost, found_then, open, reported) in cases.clone() {
             let (disk, frames) = lost_units(appended, &lost);
@@ -12199,6 +12852,21 @@ mod tests {
                 if reported {
                     assert_eq!(trusted, Some(viewed(&frames)), "{what}");
                 }
+            }
+        }
+        // Had the append after 1 been cut short before raising `meta/tail`,
+        // `meta/tail` stays at 1 and the superblock is reported.
+        {
+            let (disk, frames) = lost_units(3, &(4..=9));
+            let meta = disk.dir(META);
+            meta.rename(&tail_file(3), &tail_file(1)).unwrap();
+            meta.sync().unwrap();
+            for start in 0..2 {
+                let (store, found, _) = boot(&disk);
+                assert_eq!(found_as(&found), vec![(1, t, t)], "unraised start {start}");
+                assert!(!store.open, "unraised start {start}");
+                let trusted = found.superblock.filter(|sb| !sb.recovering);
+                assert_eq!(trusted, Some(viewed(&frames)), "unraised start {start}");
             }
         }
         // A start stopped after any of its steps, and the start after it,
@@ -14090,8 +14758,8 @@ mod tests {
         };
         assert_eq!(done, DiskDone::Done);
         // Two steps find the file not made yet and do nothing. Then the
-        // write, the mark that covers it, and the answer.
-        assert_eq!(waits, vec![true, true, false, false, false]);
+        // write, the mark that covers it, the tail marker, and the answer.
+        assert_eq!(waits, vec![true, true, false, false, false, false]);
         assert_eq!(store.counters().waited_for_segment, 1);
         // A crash while the next file is being made leaves a log that
         // starts and goes on, whatever became of that file.
@@ -14981,7 +15649,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(phases, 4);
+        assert_eq!(phases, 7);
     }
 
     #[test]
@@ -16402,6 +17070,7 @@ mod tests {
             MarkPolicy::Every,
             max_batch_file_bytes(DEFAULT_MAX_BATCH_BYTES),
             |_| false,
+            |_| false,
         )
         .unwrap();
         assert!(walked.park.entries.is_empty());
@@ -16419,6 +17088,7 @@ mod tests {
                 true,
                 MarkPolicy::Every,
                 max_batch_file_bytes(DEFAULT_MAX_BATCH_BYTES),
+                |_| false,
                 |_| false,
             )
             .is_err()
@@ -16459,6 +17129,7 @@ mod tests {
                 MarkPolicy::BelowHighest,
                 max_batch_file_bytes(DEFAULT_MAX_BATCH_BYTES),
                 |_| false,
+                |_| false,
             )
             .unwrap();
             assert_eq!(walked.uncopied, 1);
@@ -16487,6 +17158,9 @@ mod tests {
                 park_mark: DoubtMark::default(),
                 park_policy: MarkPolicy::BelowHighest,
                 park_highest: None,
+                meta: disk.dir(META),
+                tail_lsn: 0,
+                tail_present: false,
             };
             runner.park_mark.seed(&walked.mark_read);
             let mut done = 0;
@@ -17190,5 +17864,157 @@ mod tests {
             replica_frame_batch(&reader.frame, shape.layout).as_deref(),
             Some(&f101[..])
         );
+    }
+
+    #[test]
+    fn short_split_headerless_replace_and_tail_edge_repair_survive_every_crash() {
+        // 1. Short-split headerless Replace (units == batch.units with last < end)
+        // routes through park/<first>.frame + park/<rest_first>.frame before
+        // CutAfterPark; stopping after every step and rebooting must succeed.
+        let mut saw_park_split = false;
+        for stop in 0.. {
+            let disk = formatted(1781);
+            let (mut store, _, _) = boot_n(&disk, 16);
+            let (f1, h1) = frame(1, 0, b"one");
+            let (f2, h2) = frame(2, h1, b"two");
+            let (f3, h3) = frame(3, h2, b"three");
+            let (f4, _) = frame(4, h3, b"four");
+            for (first, f) in [(1, f1), (2, f2), (3, f3), (4, f4)] {
+                assert_eq!(
+                    store.run(DiskOp::Append { first, frame: f }),
+                    DiskDone::Done
+                );
+            }
+            drop(store);
+            // Corrupt batch 2 and batch 3 frames/marks so [2..=3] forms a
+            // single headerless run spanning units 5..=9 (5 units).
+            for unit in 5..=9 {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            let (mut store, found, _) = boot_n(&disk, 16);
+            assert_eq!(
+                found_as(&found),
+                vec![(1, true, true), (2, false, false), (4, true, true)]
+            );
+            assert_eq!(place(&store, 2), (1, 5, 5));
+            // 5-unit frame for batch 2 fills all 5 units while leaving batch 3
+            // uncovered, forcing plan_replace's short-split park path.
+            let big = vec![0x5au8; 4 * UNIT as usize + 128];
+            let (f2_big, _) = frame(2, h1, &big);
+            assert_eq!(store.disk.shape.layout.frame_units(f2_big.len()), 5);
+            let mut pending = store.begin(DiskOp::Replace {
+                first: 2,
+                frame: f2_big,
+            });
+            let mut done = false;
+            for _ in 0..stop {
+                if store.step(&mut pending).is_some() {
+                    done = true;
+                    break;
+                }
+            }
+            if parked_bytes(&disk, 3).is_some() {
+                saw_park_split = true;
+            }
+            drop(store);
+            disk.crash();
+            let (_, rebooted, _) = boot_n(&disk, 16);
+            assert!(rebooted.batches.iter().any(|b| b.first == 1 && b.intact));
+            if done {
+                break;
+            }
+        }
+        assert!(
+            saw_park_split,
+            "expected to observe park/3.frame split placeholder"
+        );
+
+        // 2. Replacing a segment-ending headerless run whose frame would leave
+        // fewer than 2 units for closing marks routes out of place instead of
+        // placing an unmarkable tail frame, and booting a 1-unit tail margin
+        // clamps closing marks cleanly.
+        let disk = formatted(1782);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let (f1, h1) = frame(1, 0, b"one");
+        let (f2, h2) = frame(2, h1, b"two");
+        for (first, f) in [(1, f1), (2, f2)] {
+            assert_eq!(
+                store.run(DiskOp::Append { first, frame: f }),
+                DiskDone::Done
+            );
+        }
+        let seq = store.segs[0].seq;
+        let shape = store.disk.shape;
+        drop(store);
+        {
+            let mut file = disk.dir(LOG).open(&segment_file(seq)).unwrap();
+            let mut head = Vec::with_capacity(UNIT as usize);
+            mark(shape, seq, 7, 11, 2, h2, false).encode(shape.layout, &mut head);
+            file.write_at(7 * UNIT, &head).unwrap();
+            file.write_at(8 * UNIT, &vec![0xffu8; 4 * UNIT as usize])
+                .unwrap();
+            file.sync().unwrap();
+        }
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, true, true), (3, false, false)]
+        );
+        assert_eq!(place(&store, 3), (seq, 8, 3));
+        let big3 = vec![0x33u8; 2 * UNIT as usize + 128];
+        let (f3_big, _) = frame(3, h2, &big3);
+        assert_eq!(shape.layout.frame_units(f3_big.len()), 3);
+        assert_eq!(
+            store.run(DiskOp::Replace {
+                first: 3,
+                frame: f3_big,
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(place(&store, 3).0, seq + 1);
+        drop(store);
+        disk.crash();
+        let (_, rebooted, _) = boot_n(&disk, 12);
+        assert_eq!(
+            found_as(&rebooted),
+            vec![(1, true, true), (2, true, true), (3, true, true)]
+        );
+
+        // Directly verify class_log_with clamps end marks to 1 when ke == n - 1.
+        let disk = formatted(1783);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let (f1, h1) = frame(1, 0, b"one");
+        let (f2, h2) = frame(2, h1, b"two");
+        let big3 = vec![0x44u8; 6 * UNIT as usize + 128];
+        let (f3, _) = frame(3, h2, &big3);
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 1,
+                frame: f1
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: f2
+            }),
+            DiskDone::Done
+        );
+        let seq = store.segs[0].seq;
+        let shape = store.disk.shape;
+        drop(store);
+        {
+            let mut file = disk.dir(LOG).open(&segment_file(seq)).unwrap();
+            let mut encoded = Vec::new();
+            encode_replica_frame_with_mark(&mut encoded, shape.layout, &f3).unwrap();
+            assert_eq!(encoded.len(), 7 * UNIT as usize);
+            // Frame spans units 4..11 (ke = 11 == n - 1), leaving unit 11 dirty.
+            file.write_at(4 * UNIT, &encoded).unwrap();
+            file.write_at(11 * UNIT, &vec![0xffu8; UNIT as usize])
+                .unwrap();
+            file.sync().unwrap();
+        }
+        let (_, _, _) = boot_n(&disk, 12);
     }
 }

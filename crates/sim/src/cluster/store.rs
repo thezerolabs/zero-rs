@@ -22,8 +22,10 @@ use zr_store::segments::{
     segment_of,
 };
 use zr_wal::batch::decode_replica_batch_header_mark;
-use zr_wal::segments::replica_frame_batch;
-use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState, SuperblockWireVersions};
+use zr_wal::segments::{Anchor, Scanned, class_log_with, replica_frame_batch, scan_segment_lossy};
+use zr_wal::{
+    LogSecret, StoreKind, Superblock, SuperblockState, SuperblockWireVersions, verify_superblock,
+};
 
 use super::SIM_CLUSTER;
 
@@ -1158,6 +1160,69 @@ pub(crate) fn frames_on(disk: &SimDisk, shape: Shape) -> Vec<FrameAt> {
                 f.copy = Some(at);
             }
         }
+    }
+    let seqs = segment_files(disk);
+    let mut scans = Vec::with_capacity(seqs.len());
+    for &seq in &seqs {
+        let bytes = disk
+            .read_file(CLUSTER_LOG_DIR, &segment_file(seq))
+            .unwrap_or_default();
+        let scan = scan_segment_lossy(
+            shape.layout(),
+            shape.segment_units(),
+            seq,
+            bytes.len() as u64,
+            u64::MAX,
+            |at, buf| -> Result<(), std::convert::Infallible> {
+                let from = usize::try_from(at).unwrap_or(usize::MAX).min(bytes.len());
+                let to = from.saturating_add(buf.len()).min(bytes.len());
+                buf[..to - from].copy_from_slice(&bytes[from..to]);
+                buf[to - from..].fill(0);
+                Ok(())
+            },
+        );
+        scans.push(scan);
+    }
+    let empty = scans.iter().take_while(|s| s.units == 0).count();
+    scans.drain(..empty);
+    let is_blank = |s: &Scanned| s.units == 0 || s.is_zero();
+    if let Some(first_live) = scans.iter().position(|s| !is_blank(s)) {
+        if let Some(gap) = (0..first_live)
+            .rev()
+            .find(|&i| scans[i].seq.checked_add(1) != Some(scans[i + 1].seq))
+        {
+            scans.drain(..=gap);
+        }
+        if let Some(last_live) = scans.iter().rposition(|s| !is_blank(s))
+            && let Some(gap) = (last_live..scans.len().saturating_sub(1))
+                .find(|&i| scans[i].seq.checked_add(1) != Some(scans[i + 1].seq))
+        {
+            scans.drain((gap + 1)..);
+        }
+    } else if scans
+        .windows(2)
+        .any(|w| w[0].seq.checked_add(1) != Some(w[1].seq))
+    {
+        scans.clear();
+    }
+    let anchor = disk
+        .undisturbed(|| verify_superblock(&*disk.dir(CLUSTER_META_DIR)))
+        .ok()
+        .and_then(|sbr| sbr.active)
+        .filter(|&(_, generation, state, _)| generation > 0 && state.cluster_id == SIM_CLUSTER)
+        .map_or_else(Anchor::default, |(_, _, state, _)| Anchor {
+            base: state.base.0,
+            base_hash: Some(state.base_chain_hash),
+            commit: (!state.recovering).then_some((state.commit_lsn.0, state.commit_chain_hash)),
+        });
+    if let Ok(classed) = class_log_with(shape.layout(), shape.segment_units(), &scans, &anchor) {
+        let unit = shape.unit() as u64;
+        let live: BTreeSet<(u64, u64, u64)> = classed
+            .batches
+            .iter()
+            .map(|b| (scans[b.seg].seq, u64::from(b.at) * unit, b.first))
+            .collect();
+        frames.retain(|f| f.first <= anchor.base || live.contains(&(f.seq, f.at, f.first)));
     }
     frames
 }

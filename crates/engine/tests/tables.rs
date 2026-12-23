@@ -3233,6 +3233,92 @@ fn a_timer_whose_command_breaks_a_limit_fires_once() {
     }
 }
 
+/// A breaking timer firing inside the 60s overlay breach window takes back
+/// only the state (`Wait::State`, not `Wait::Rebuild`), keeps warmed keys
+/// resident, holds timers due behind it until the state copy arrives, and
+/// leaves every timer applied once across settle and reopen.
+#[test]
+fn a_timer_whose_command_breaks_a_limit_inside_the_window_copies_only_state_and_releases_timers_behind_it()
+ {
+    let mut rig = Rig::new(patient(), Mode::Cold);
+    rig.at(1);
+    let warm_put = rig.send(b"a", Cmd::Put(b"a".to_vec(), b"1".to_vec()));
+    rig.settle();
+    assert!(rig.accepted(warm_put));
+    set_timer(&mut rig, 1, 10, breaking_timer(1));
+    set_timer(&mut rig, 2, 10, point(7));
+    set_timer(&mut rig, 3, 11, point(8));
+
+    // Open the 60s overlay breach window with an ordinary breaking command.
+    let first_break = rig.send(b"b", breaking(0));
+    rig.settle();
+    too_large(&mut rig, first_break, "entries", limits::RECORD_ENTRIES + 1);
+    let s = rig.e.stats();
+    assert_eq!((s.limit_breaches, s.limit_rebuilds), (1, 1), "{s:?}");
+    let fill_runs_before = rig.app.runs("fill");
+
+    // Re-warm key `a` after the initial rebuild.
+    assert_eq!(rig.value(R, b"a"), Some(b"1".to_vec()));
+
+    // Fire breaking timer 1 and due timer 2 together inside the 60s window.
+    rig.at(10);
+    for _ in 0..1_000 {
+        rig.e.tick();
+        rig.drain();
+        if rig.e.wants_state().is_some() {
+            break;
+        }
+    }
+    assert!(rig.e.wants_state().is_some(), "{:?}", rig.e.stats());
+    let s = rig.e.stats();
+    assert_eq!(
+        s.limit_rebuilds, 1,
+        "expected Wait::State, not Wait::Rebuild: {s:?}"
+    );
+    assert_eq!(s.limit_breaches, 2, "{s:?}");
+    assert_eq!(s.timers_dropped, 1, "{s:?}");
+    assert_eq!(s.timers, 2, "timers 2 and 3 must still be held: {s:?}");
+
+    // Settle through t=10 (timer 2) and t=11 (timer 3); key `a` stays warm.
+    let loads_before = rig.e.stats().loads;
+    rig.settle();
+    assert_eq!(rig.value(R, b"a"), Some(b"1".to_vec()));
+    assert_eq!(
+        rig.e.stats().loads,
+        loads_before,
+        "Wait::State must keep warmed table entries resident"
+    );
+    rig.at(11);
+    rig.settle();
+
+    let s = rig.e.stats();
+    assert_eq!(s.limit_rebuilds, 1, "{s:?}");
+    assert_eq!(s.limit_breaches, 2, "{s:?}");
+    assert_eq!(s.timers_dropped, 1, "{s:?}");
+    assert_eq!(s.timers, 0, "{s:?}");
+    assert_eq!(
+        rig.app.runs("fill") - fill_runs_before,
+        1,
+        "breaking timer 1 must fire once"
+    );
+    assert_eq!(rig.value(P, &point(3_010_000)), None);
+    assert_eq!(rig.value(R, &point(7)), Some(vec![9]));
+    assert_eq!(rig.value(R, &point(8)), Some(vec![9]));
+    rig.same_state();
+
+    // Reopen from the log: timer 1 does not replay and timers 2 and 3 stay applied once.
+    rig.reopen();
+    rig.at(12);
+    rig.settle();
+    let s = rig.e.stats();
+    assert_eq!(s.timers, 0, "{s:?}");
+    assert_eq!(s.limit_breaches, 0, "{s:?}");
+    assert_eq!(rig.value(P, &point(3_010_000)), None);
+    assert_eq!(rig.value(R, &point(7)), Some(vec![9]));
+    assert_eq!(rig.value(R, &point(8)), Some(vec![9]));
+    rig.same_state();
+}
+
 // ---- subscribes set aside
 
 /// Where a subscribe waits in its key's chain.

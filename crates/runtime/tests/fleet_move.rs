@@ -2732,7 +2732,14 @@ fn formatted_runtime_reads_fleet_block_persists_and_reloads_hints_and_empty_node
                     .iter()
                     .all(|e| e.primary.is_some() && e.source == Source::Sent)
             });
-            learned && dirs[3].join(FLEET_HINTS_NAME).exists()
+            let persisted = std::fs::read(dirs[3].join(FLEET_HINTS_NAME))
+                .ok()
+                .and_then(|raw| decode_fleet_hints(&raw).ok())
+                .is_some_and(|(c, t)| {
+                    c == cluster_id
+                        && t.get(0).and_then(|e| e.entry().leader()) == Some(p0_primary_id)
+                });
+            learned && persisted
         },
     );
 

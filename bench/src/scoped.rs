@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use zr_archive::{ArchiveConfig, CutPolicy, MemSecondCopy};
 use zr_base::alloc::Counting;
-use zr_base::{DrrConfig, Histogram};
+use zr_base::{DrrConfig, Histogram, KeyScopeId, NamespaceId};
 use zr_client::{Client, Reply};
 use zr_core::{
     Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, LogError, LogReader,
@@ -50,7 +50,10 @@ use zr_runtime::{
     ArchiveFollowerConfig, ArchiveRole, DirStorage, ObserverConfig, Origin, PartitionArchive,
     Runtime,
 };
-use zr_seal::{Algorithm, KeyRing, Sealed};
+use zr_seal::{
+    Algorithm, InMemorySaltStore, KeyRing, MULTI_SCOPE_KEY_LEN, MultiScopeKeyRing, NoSaltResolver,
+    SealOpenError, Sealed,
+};
 use zr_server::{Protocol, Server};
 use zr_testkit::ledger::Command as LedgerCommand;
 use zr_testkit::{Ledger, MemLog};
@@ -91,7 +94,7 @@ pub const DEFAULT_STORM_TIMERS: usize = 50_000;
 /// Usage text printed for `zr-bench scoped --help`.
 pub const USAGE: &str = "\
 usage: zr-bench scoped [OPTIONS]
-  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers | observer | drr | timer-storm
+  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers | observer | drr | timer-storm | seal
                      (default all)
   --seconds N        measured duration per timed case in seconds (default 1.0, 0.05..=60.0)
   --partitions N     partition count for partition-rule comparison (default 4, 1..=64)
@@ -122,6 +125,8 @@ pub enum ScopedCase {
     Drr,
     /// `Runtime` live OLTP command `p50`/`p99` during a 50,000-timer simultaneous `t_0` storm.
     TimerStorm,
+    /// Two-layer `MultiScopeKeyRing::seal_record_into` / `open_record` and 10-scope withholding ratio.
+    Seal,
 }
 
 impl ScopedCase {
@@ -138,8 +143,9 @@ impl ScopedCase {
             "observer" => Ok(ScopedCase::Observer),
             "drr" => Ok(ScopedCase::Drr),
             "timer-storm" => Ok(ScopedCase::TimerStorm),
+            "seal" => Ok(ScopedCase::Seal),
             other => Err(format!(
-                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers|observer|drr|timer-storm"
+                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers|observer|drr|timer-storm|seal"
             )),
         }
     }
@@ -280,6 +286,7 @@ where
             println!("{}", bench_observer(duration));
             println!("{}", bench_drr(duration));
             println!("{}", bench_timer_storm(DEFAULT_STORM_TIMERS));
+            println!("{}", bench_seal(duration, alloc));
         }
         ScopedCase::Partition => println!("{}", bench_partition(duration, opts.partitions)),
         ScopedCase::Publish => println!("{}", bench_publish(duration, alloc)),
@@ -296,6 +303,7 @@ where
         ScopedCase::Observer => println!("{}", bench_observer(duration)),
         ScopedCase::Drr => println!("{}", bench_drr(duration)),
         ScopedCase::TimerStorm => println!("{}", bench_timer_storm(DEFAULT_STORM_TIMERS)),
+        ScopedCase::Seal => println!("{}", bench_seal(duration, alloc)),
     }
     0
 }
@@ -3033,6 +3041,227 @@ pub fn bench_timer_storm(total_timers: usize) -> TimerStormReport {
     }
 }
 
+// ---------------------------------------------------------------------------
+// [11] Multi-scope sealing (PRK cache, zero-alloc seal_record_into, withholding)
+// ---------------------------------------------------------------------------
+
+/// One row of [`SealBenchReport`].
+#[derive(Clone, Debug)]
+pub struct SealBenchRow {
+    /// Human-readable label describing the operation and payload size.
+    pub label: &'static str,
+    /// Total operations executed.
+    pub ops: u64,
+    /// Elapsed wall-clock duration.
+    pub elapsed: Duration,
+    /// Average heap allocations per op when a global [`Counting`] allocator is attached.
+    pub allocs_per_op: Option<f64>,
+}
+
+impl SealBenchRow {
+    /// Throughput in operations per second.
+    pub fn ops_per_sec(&self) -> f64 {
+        self.ops as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// Mean latency per operation in nanoseconds.
+    pub fn ns_per_op(&self) -> f64 {
+        self.elapsed.as_nanos() as f64 / self.ops.max(1) as f64
+    }
+}
+
+/// Summary report for `zr-bench scoped --case seal`.
+#[derive(Clone, Debug)]
+pub struct SealBenchReport {
+    /// Per-operation `seal_record_into` and `open_record` rows.
+    pub rows: Vec<SealBenchRow>,
+    /// Healthy-scope `ops/s` across 9 scopes with all 10 scopes active.
+    pub baseline_healthy_ops_s: f64,
+    /// Healthy-scope `ops/s` across 9 scopes with scope 10 withheld.
+    pub withheld_healthy_ops_s: f64,
+}
+
+impl SealBenchReport {
+    /// Ratio of healthy-scope throughput with 1 withheld scope to the 10-scope baseline.
+    pub fn withheld_ratio(&self) -> f64 {
+        self.withheld_healthy_ops_s / self.baseline_healthy_ops_s.max(1e-9)
+    }
+}
+
+impl fmt::Display for SealBenchReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "[11] seal: MultiScopeKeyRing seal_record_into / open_record and 10-scope withholding ratio"
+        )?;
+        for row in &self.rows {
+            let alloc_str = match row.allocs_per_op {
+                Some(a) => format!("{a:.2} allocs/op"),
+                None => "n/a".to_owned(),
+            };
+            writeln!(
+                f,
+                "  {:<30} {:>8.1} ns/op  {:>10.0} ops/s  {}",
+                row.label,
+                row.ns_per_op(),
+                row.ops_per_sec(),
+                alloc_str
+            )?;
+        }
+        writeln!(
+            f,
+            "  10-scope healthy ratio: baseline {:>10.0} ops/s  withheld {:>10.0} ops/s  ratio {:.3}x",
+            self.baseline_healthy_ops_s,
+            self.withheld_healthy_ops_s,
+            self.withheld_ratio()
+        )
+    }
+}
+
+/// Benchmarks `MultiScopeKeyRing::seal_record_into` (64B and 256B payloads,
+/// `NoSaltResolver` and `InMemorySaltStore`, reporting `allocs/op`),
+/// `open_record`, and the 10-scope withheld-vs-baseline `ops/s` ratio.
+pub fn bench_seal(duration: Duration, alloc: Option<&'static Counting>) -> SealBenchReport {
+    let ns = NamespaceId::new(1);
+    let sc = KeyScopeId::new(100);
+    let mut ring = MultiScopeKeyRing::new();
+    ring.insert_aes256_key(ns, sc, 1, &[0x42; MULTI_SCOPE_KEY_LEN])
+        .unwrap();
+
+    let mut salts = InMemorySaltStore::new();
+    salts.insert(ns, sc, 7, [0x77; 32]);
+    let aad = b"partition:0/key:00001";
+
+    let slice_dur = (duration / 4).max(Duration::from_millis(20));
+    let mut rows = Vec::with_capacity(8);
+    let mut out = Vec::with_capacity(1024);
+
+    for (size, plain) in [(64usize, vec![0xAB; 64]), (256usize, vec![0xCD; 256])] {
+        for use_salt in [false, true] {
+            let label: &'static str = match (size, use_salt) {
+                (64, false) => "seal_into 64B no-salt",
+                (64, true) => "seal_into 64B mem-salt",
+                (256, false) => "seal_into 256B no-salt",
+                _ => "seal_into 256B mem-salt",
+            };
+            // Warm up buffer and key schedules.
+            for _ in 0..64 {
+                out.clear();
+                if use_salt {
+                    ring.seal_record_into(ns, sc, 7, aad, &plain, &salts, &mut out)
+                        .unwrap();
+                } else {
+                    ring.seal_record_into(ns, sc, 7, aad, &plain, &NoSaltResolver, &mut out)
+                        .unwrap();
+                }
+            }
+            let started = Instant::now();
+            let scope = AllocScope::start(alloc);
+            let mut ops = 0u64;
+            while ops < 128 || started.elapsed() < slice_dur {
+                out.clear();
+                if use_salt {
+                    ring.seal_record_into(ns, sc, 7, aad, &plain, &salts, &mut out)
+                        .unwrap();
+                } else {
+                    ring.seal_record_into(ns, sc, 7, aad, &plain, &NoSaltResolver, &mut out)
+                        .unwrap();
+                }
+                black_box(out.as_slice());
+                ops += 1;
+            }
+            let allocs = scope.finish();
+            let elapsed = started.elapsed();
+            rows.push(SealBenchRow {
+                label,
+                ops,
+                elapsed,
+                allocs_per_op: allocs.map(|n| n as f64 / ops.max(1) as f64),
+            });
+
+            let sealed_sample = out.clone();
+            let open_label: &'static str = match (size, use_salt) {
+                (64, false) => "open 64B no-salt",
+                (64, true) => "open 64B mem-salt",
+                (256, false) => "open 256B no-salt",
+                _ => "open 256B mem-salt",
+            };
+            let o_started = Instant::now();
+            let o_scope = AllocScope::start(alloc);
+            let mut o_ops = 0u64;
+            while o_ops < 128 || o_started.elapsed() < slice_dur {
+                let pt = if use_salt {
+                    ring.open_record(Some(7), aad, &sealed_sample, &salts)
+                        .unwrap()
+                } else {
+                    ring.open_record(Some(7), aad, &sealed_sample, &NoSaltResolver)
+                        .unwrap()
+                };
+                black_box(pt);
+                o_ops += 1;
+            }
+            let o_allocs = o_scope.finish();
+            rows.push(SealBenchRow {
+                label: open_label,
+                ops: o_ops,
+                elapsed: o_started.elapsed(),
+                allocs_per_op: o_allocs.map(|n| n as f64 / o_ops.max(1) as f64),
+            });
+        }
+    }
+
+    let measure_ten_scope = |withhold: bool| -> f64 {
+        let mut r = MultiScopeKeyRing::new();
+        let scopes: Vec<KeyScopeId> = (0..10u128).map(|i| KeyScopeId::new(200 + i)).collect();
+        for (i, &s) in scopes.iter().enumerate() {
+            r.insert_aes256_key(ns, s, 1, &[i as u8 + 1; MULTI_SCOPE_KEY_LEN])
+                .unwrap();
+        }
+        if withhold {
+            r.revoke_or_withhold(ns, scopes[9]);
+        }
+        let plain = [0x55u8; 64];
+        let mut buf = Vec::with_capacity(512);
+        let started = Instant::now();
+        let mut healthy_ops = 0u64;
+        let mut iter = 0u64;
+        while healthy_ops < 256 || started.elapsed() < slice_dur {
+            let idx = (iter % 10) as usize;
+            buf.clear();
+            match r.seal_record_into(
+                ns,
+                scopes[idx],
+                iter,
+                aad,
+                &plain,
+                &NoSaltResolver,
+                &mut buf,
+            ) {
+                Ok(()) => {
+                    if idx < 9 {
+                        healthy_ops += 1;
+                    }
+                    black_box(buf.as_slice());
+                }
+                Err(SealOpenError::KeyWithheld { .. }) => {
+                    assert_eq!(idx, 9);
+                }
+                Err(other) => panic!("unexpected seal error: {other}"),
+            }
+            iter += 1;
+        }
+        healthy_ops as f64 / started.elapsed().as_secs_f64().max(1e-9)
+    };
+
+    let baseline_healthy_ops_s = measure_ten_scope(false);
+    let withheld_healthy_ops_s = measure_ten_scope(true);
+    SealBenchReport {
+        rows,
+        baseline_healthy_ops_s,
+        withheld_healthy_ops_s,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3140,5 +3369,14 @@ mod tests {
         assert_eq!(storm.fired_timers, 2_000);
         assert_eq!(storm.duplicate_fires, 0);
         assert!(storm.oltp_ops > 0);
+
+        let seal = bench_seal(short, None);
+        assert_eq!(seal.rows.len(), 8);
+        assert!(
+            seal.rows
+                .iter()
+                .all(|r| r.ops >= 128 && r.ops_per_sec() > 0.0)
+        );
+        assert!(seal.baseline_healthy_ops_s > 0.0 && seal.withheld_healthy_ops_s > 0.0);
     }
 }

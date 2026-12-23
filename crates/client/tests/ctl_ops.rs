@@ -97,6 +97,18 @@ struct MockRetired {
     stint: u64,
     epoch: u32,
     forgotten: bool,
+    stale_epoch: Option<u32>,
+    stale_members: Option<Vec<(u16, u64)>>,
+}
+
+#[derive(Clone, Debug)]
+struct PromoteAction {
+    skip: usize,
+    old_node: u16,
+    old_stint: u64,
+    new_node: u16,
+    new_stint: u64,
+    new_leader: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +130,7 @@ struct MockPartition {
     retired: BTreeMap<u16, MockRetired>,
     open_entry: Option<MockOpenEntry>,
     open_entry_polls_on_change: usize,
+    leader_on_commit: Option<u16>,
     transient_change_refusals: Vec<&'static str>,
     settling_polls_left: usize,
     durable_view_polls_left: usize,
@@ -140,6 +153,8 @@ struct FleetState {
     initial_needs_views: BTreeMap<u32, BTreeSet<String>>,
     members_reply_delay: BTreeMap<(u16, u32), (usize, Duration)>,
     members_drop_conn: BTreeMap<(u16, u32), usize>,
+    promote_on_members_get: BTreeMap<(u16, u32), PromoteAction>,
+    promote_on_join_post: BTreeMap<(u16, u32), PromoteAction>,
 }
 
 impl FleetState {
@@ -167,6 +182,8 @@ impl FleetState {
             initial_needs_views: BTreeMap::new(),
             members_reply_delay: BTreeMap::new(),
             members_drop_conn: BTreeMap::new(),
+            promote_on_members_get: BTreeMap::new(),
+            promote_on_join_post: BTreeMap::new(),
         }
     }
 
@@ -185,6 +202,7 @@ impl FleetState {
                 retired: BTreeMap::new(),
                 open_entry: None,
                 open_entry_polls_on_change: 0,
+                leader_on_commit: None,
                 transient_change_refusals: Vec::new(),
                 settling_polls_left: 0,
                 durable_view_polls_left: 0,
@@ -261,7 +279,55 @@ impl FleetState {
         )
     }
 
+    fn member_record_json_override(&self, epoch: u32, members: &[(u16, u64)]) -> String {
+        let ms = self.members_list_json(members);
+        format!("{{\"epoch\":{epoch},\"q\":0,\"hash\":0,\"first_view\":0,\"members\":{ms}}}")
+    }
+
+    fn apply_promote(&mut self, pid: u32, action: &PromoteAction) {
+        let Some(p) = self.partitions.get_mut(&pid) else {
+            return;
+        };
+        if let Some(pos) = p
+            .members
+            .iter()
+            .position(|&(n, s)| n == action.old_node && s == action.old_stint)
+        {
+            p.members[pos] = (action.new_node, action.new_stint);
+            p.epoch += 1;
+            p.leader = action.new_leader;
+            p.learners.remove(&action.new_node);
+            p.retired.insert(
+                action.old_node,
+                MockRetired {
+                    stint: action.old_stint,
+                    epoch: p.epoch,
+                    forgotten: false,
+                    stale_epoch: None,
+                    stale_members: None,
+                },
+            );
+            let new_ep = p.epoch;
+            for &(m, _) in &p.members {
+                p.durable_epoch.insert(m, new_ep);
+            }
+        }
+    }
+
     fn render_members(&mut self, node: u16, pid: u32) -> (u16, String) {
+        let promote = if let Some(action) = self.promote_on_members_get.get_mut(&(node, pid)) {
+            if action.skip > 0 {
+                action.skip -= 1;
+                None
+            } else {
+                self.promote_on_members_get.remove(&(node, pid))
+            }
+        } else {
+            None
+        };
+        if let Some(action) = promote {
+            self.apply_promote(pid, &action);
+        }
         let Some(p) = self.partitions.get_mut(&pid) else {
             return (
                 404,
@@ -294,20 +360,34 @@ impl FleetState {
         {
             if *rem == 0 {
                 let committed = p.open_entry.take().unwrap();
+                let old_members = p.members.clone();
+                let old_epoch = p.epoch;
                 p.members = committed.proposed;
                 p.epoch += 1;
+                if let Some(next_leader) = p.leader_on_commit.take() {
+                    p.leader = next_leader;
+                }
                 if let Some((new_node, _)) = committed.new_member {
                     p.learners.remove(&new_node);
                 }
                 if let Some((old_node, old_stint)) = committed.old_member {
+                    let stale = p.retired.get(&old_node).and_then(|r| r.stale_epoch);
+                    let stale_members = p
+                        .retired
+                        .get(&old_node)
+                        .and_then(|r| r.stale_members.clone())
+                        .or_else(|| stale.map(|_| old_members));
                     p.retired.insert(
                         old_node,
                         MockRetired {
                             stint: old_stint,
                             epoch: p.epoch,
                             forgotten: false,
+                            stale_epoch: stale.or(None),
+                            stale_members,
                         },
                     );
+                    let _ = old_epoch;
                 }
                 let new_ep = p.epoch;
                 for &(m, _) in &p.members {
@@ -424,11 +504,16 @@ impl FleetState {
             return (200, body);
         }
         if let Some(ret) = p_clone.retired.get(&node) {
+            let ret_epoch = ret.stale_epoch.unwrap_or(ret.epoch);
+            let ret_rec = match &ret.stale_members {
+                Some(members) => self.member_record_json_override(ret_epoch, members),
+                None => rec_json,
+            };
             let body = format!(
                 "{{\"partition\":{pid},\"cluster\":{},\"node\":{node},\"state\":\"retired\",\
-                 \"role\":\"retired\",\"stint\":{},\"epoch\":{},\"durable_epoch\":{},\
-                 \"forgotten\":{},\"survives\":{survives},\"record\":{rec_json}}}",
-                self.cluster_id, ret.stint, ret.epoch, ret.epoch, ret.forgotten
+                 \"role\":\"retired\",\"stint\":{},\"epoch\":{ret_epoch},\"durable_epoch\":{ret_epoch},\
+                 \"forgotten\":{},\"survives\":{survives},\"record\":{ret_rec}}}",
+                self.cluster_id, ret.stint, ret.forgotten
             );
             return (200, body);
         }
@@ -552,6 +637,9 @@ impl FleetState {
                 let Some(pid) = find_u64(body, "partition").map(|v| v as u32) else {
                     return (400, "{\"detail\":\"missing partition\"}".to_string());
                 };
+                if let Some(action) = self.promote_on_join_post.remove(&(node, pid)) {
+                    self.apply_promote(pid, &action);
+                }
                 let replace = extract_replace_pair(body);
                 let peer = self
                     .peer_addrs
@@ -570,6 +658,12 @@ impl FleetState {
                             .to_string(),
                     );
                 };
+                if p.members.iter().any(|&(n, _)| n == node) {
+                    return self.record_async_cmd(
+                        "{\"status\":\"refused\",\"reason\":\"already_member\",\"detail\":\"node is already a member\"}"
+                            .to_string(),
+                    );
+                }
                 let (stint, already) = if let Some(existing) = p.learners.get(&node) {
                     if existing.replace != replace {
                         return self.record_async_cmd(
@@ -683,6 +777,8 @@ impl FleetState {
                         stint: old_stint,
                         epoch: p.epoch,
                         forgotten: false,
+                        stale_epoch: None,
+                        stale_members: None,
                     },
                 );
                 let new_ep = p.epoch;
@@ -977,11 +1073,12 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
     let fleet = MockFleet::start(701, 3);
     fleet.state.lock().unwrap().add_partition(0, &[0, 1, 2], 0);
 
-    // Bind and immediately drop a TCP port so we have a guaranteed unreachable address.
-    let dead_addr = {
+    // Bind and immediately drop a TCP port so we have an unreachable address.
+    let fresh_dead_addr = || {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().to_string()
     };
+    let dead_addr = fresh_dead_addr();
 
     let tmp = TempDir::new("format");
     let members_spec = "0,peer=127.0.0.1:17100;1,peer=127.0.0.1:17101;2,peer=127.0.0.1:17102";
@@ -1089,6 +1186,7 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
     );
 
     // 2. Unreachable peer WITHOUT --confirm-unreachable -> warns naming peer and refuses.
+    let dead_addr = fresh_dead_addr();
     let dir_unreach = tmp.sub("unreachable-refused");
     let (code, _, stderr) = err_ctl(&[
         "format",
@@ -1122,6 +1220,7 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
     );
 
     // 3. Unreachable peer WITH --confirm-unreachable -> warns and cleanly formats.
+    let dead_addr = fresh_dead_addr();
     let dir_clean = tmp.sub("clean-format");
     let (stdout, stderr) = ok_ctl(&[
         "format",
@@ -3205,6 +3304,8 @@ fn pending_202_timeout_and_http_404_503_exit_3_with_outcome_unknown() {
                     stint: 0,
                     epoch: 2,
                     forgotten: false,
+                    stale_epoch: None,
+                    stale_members: None,
                 },
             );
             st.admin_addrs.insert(0, bad_src);
@@ -3315,4 +3416,174 @@ fn move_and_rebalance_report_forget_pending_for_missing_or_unreachable_source() 
     assert!(reb_json.contains("\"forget_pending\":[{"), "{reb_json}");
     assert!(reb_json.contains("\"node\":0"), "{reb_json}");
     assert!(reb_json.contains("\"partition\":"), "{reb_json}");
+}
+
+#[test]
+fn ctl_replace_rotates_past_retired_and_stalled_nodes_within_per_poll_timeout() {
+    let fleet = MockFleet::start(811, 4);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        st.add_partition(0, &[0, 1, 2], 0);
+        let p0 = st.partitions.get_mut(&0).unwrap();
+        p0.open_entry_polls_on_change = 1;
+        p0.leader_on_commit = Some(1);
+        // Pre-seed node 0's retired record so once committed it reports stale epoch 0.
+        p0.retired.insert(
+            0,
+            MockRetired {
+                stint: 0,
+                epoch: 0,
+                forgotten: false,
+                stale_epoch: Some(0),
+                stale_members: Some(vec![(0, 0), (1, 0), (2, 0)]),
+            },
+        );
+        // cmd_replace starts wait polling at node 1: let poll 1 discover
+        // [1, 0, 2] and leave open_entry at 0 polls remaining, then hang 12 s
+        // on node 1 (past the 5 s per-poll and 9 s overall timeouts). Rotation
+        // visits node 0 (commits and reports retired at stale epoch 0), then
+        // node 2 succeeds.
+        st.members_reply_delay
+            .insert((1, 0), (1, Duration::from_secs(12)));
+    }
+    let addr0 = fleet.addr(0).to_string();
+    let addr3 = fleet.addr(3).to_string();
+    let started = std::time::Instant::now();
+    let (stdout, stderr) = ok_ctl(&[
+        "--addr",
+        &addr0,
+        "--timeout",
+        "9s",
+        "replace",
+        "0",
+        "0",
+        "3",
+        "--at",
+        &addr3,
+    ]);
+    assert!(
+        started.elapsed() < Duration::from_secs(9),
+        "replace took {:?}: stdout={stdout} stderr={stderr}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn ctl_replace_timeout_preserves_last_snapshot_alongside_subsequent_poll_error() {
+    let fleet = MockFleet::start(812, 4);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        st.add_partition(0, &[0, 1, 2], 0);
+        let p0 = st.partitions.get_mut(&0).unwrap();
+        p0.open_entry_polls_on_change = 1000;
+        // cmd_replace reads node 0 once during resolve_primary and starts wait
+        // polling at node 1: let node 1 return one snapshot, then drop all
+        // subsequent GET /admin/members/0 connections across nodes 0, 1, and 2.
+        st.members_drop_conn.insert((0, 0), 1);
+        st.members_drop_conn.insert((1, 0), 1);
+        st.members_drop_conn.insert((2, 0), 0);
+    }
+    let addr0 = fleet.addr(0).to_string();
+    let addr3 = fleet.addr(3).to_string();
+    let (code, _stdout, stderr) = err_ctl(&[
+        "--addr",
+        &addr0,
+        "--timeout",
+        "900ms",
+        "replace",
+        "0",
+        "0",
+        "3",
+        "--at",
+        &addr3,
+    ]);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("last snapshot from"),
+        "timeout diagnostic lost last snapshot: {stderr}"
+    );
+    assert!(
+        stderr.contains("last error from"),
+        "timeout diagnostic lost subsequent poll error: {stderr}"
+    );
+}
+
+#[test]
+fn ctl_move_advances_to_newer_target_epoch_on_concurrent_promotion_without_rejoining() {
+    let fleet = MockFleet::start(813, 4);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        st.add_partition(0, &[0, 1, 2], 0);
+        st.promote_on_members_get.insert(
+            (3, 0),
+            PromoteAction {
+                skip: 0,
+                old_node: 0,
+                old_stint: 0,
+                new_node: 3,
+                new_stint: 150,
+                new_leader: 1,
+            },
+        );
+    }
+    let addr0 = fleet.addr(0).to_string();
+    let addr3 = fleet.addr(3).to_string();
+    let (stdout, stderr) = ok_ctl(&["--addr", &addr0, "move", "0", "0", "3", "--at", &addr3]);
+    assert!(
+        stdout.contains("complete"),
+        "expected move completion: stdout={stdout} stderr={stderr}"
+    );
+    let st = fleet.state.lock().unwrap();
+    let joins = st
+        .post_log
+        .iter()
+        .filter(|(_, path, _)| path == "/admin/members/join")
+        .count();
+    let changes = st
+        .post_log
+        .iter()
+        .filter(|(_, path, _)| path == "/admin/members/change")
+        .count();
+    assert_eq!(joins, 0, "unexpected join POSTs: {:?}", st.post_log);
+    assert_eq!(changes, 0, "unexpected change POSTs: {:?}", st.post_log);
+}
+
+#[test]
+fn ctl_move_retries_cleanly_when_join_races_concurrent_promotion_with_already_member() {
+    let fleet = MockFleet::start(814, 4);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        st.add_partition(0, &[0, 1, 2], 0);
+        st.promote_on_join_post.insert(
+            (3, 0),
+            PromoteAction {
+                skip: 0,
+                old_node: 0,
+                old_stint: 0,
+                new_node: 3,
+                new_stint: 151,
+                new_leader: 1,
+            },
+        );
+    }
+    let addr0 = fleet.addr(0).to_string();
+    let addr3 = fleet.addr(3).to_string();
+    let (stdout, stderr) = ok_ctl(&["--addr", &addr0, "move", "0", "0", "3", "--at", &addr3]);
+    assert!(
+        stdout.contains("complete"),
+        "expected move completion: stdout={stdout} stderr={stderr}"
+    );
+    let st = fleet.state.lock().unwrap();
+    let joins = st
+        .post_log
+        .iter()
+        .filter(|(_, path, _)| path == "/admin/members/join")
+        .count();
+    let changes = st
+        .post_log
+        .iter()
+        .filter(|(_, path, _)| path == "/admin/members/change")
+        .count();
+    assert_eq!(joins, 1, "expected exactly 1 join POST: {:?}", st.post_log);
+    assert_eq!(changes, 0, "unexpected change POSTs: {:?}", st.post_log);
 }

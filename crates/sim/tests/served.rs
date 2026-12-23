@@ -15,14 +15,24 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use common::{each, one_seed, soak_seeds, soak_steps, total};
 use zero_rs_sim::{
     ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterWorld,
-    NetFaults, Rule, ServedCounts, run_served,
+    Delivered, Followers, NetFaults, Rule, ServedCounts, run_served,
 };
+use zr_base::crc::crc32c;
 use zr_cluster::QueryMode;
-use zr_core::{Lsn, Nanos};
-use zr_io::Faults;
+use zr_core::{
+    Committed, Lsn, Nanos, PartitionId, Projection, Sink, SinkError, SinkEvent, SinkMode,
+    Timestamp, ViewBatch,
+};
+use zr_io::{Dir, Faults};
+use zr_store::{FileViewStore, ViewConfig};
+use zr_testkit::Ledger;
+use zr_testkit::ledger::Fact;
 
 const MS: Nanos = 1_000_000;
 /// How long a group may take to settle in a scenario written by hand.
@@ -153,6 +163,324 @@ fn under_leases(seed: u64, replicas: u16) -> ClusterConfig {
     cfg
 }
 
+/// Runs a served group with a view, an `EveryNode` sink, and a `LeaderOnly`
+/// shared sink attached, checking every cluster and follower rule at settle.
+fn run_served_with_followers(
+    cfg: ClusterConfig,
+    plan: &ClusterPlan,
+) -> Result<ClusterReport, Box<ClusterFailure>> {
+    let leader_state = Arc::new(Mutex::new(ClusterLeaderState::default()));
+    let followers = make_served_followers(leader_state.clone());
+    let report = zero_rs_sim::run_served_with_followers(cfg, plan, followers)?;
+    if report.served.records > 0 && report.served.accepted > 0 {
+        let s = leader_state.lock().unwrap();
+        assert!(
+            !s.records.is_empty(),
+            "leader-only sink delivered no records across {} accepted commands",
+            report.served.accepted
+        );
+    }
+    Ok(report)
+}
+
+struct ServedAccounts;
+
+impl Projection<Ledger> for ServedAccounts {
+    fn name(&self) -> &str {
+        "accounts"
+    }
+
+    fn project(&mut self, lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        let account = String::from_utf8_lossy(key);
+        match fact {
+            Fact::Deposited(n) => out.put(format!("last/{account}"), format!("{lsn} +{n}")),
+            Fact::Withdrawn(n) => out.put(format!("last/{account}"), format!("{lsn} -{n}")),
+            Fact::ReminderSet { id, due, note } => out.put(
+                format!("reminder/{id:06}"),
+                format!("{account} {due} {}", String::from_utf8_lossy(note)),
+            ),
+            Fact::ReminderForgotten { id } => out.delete(format!("reminder/{id:06}")),
+            Fact::Reminded { id, note } => {
+                out.delete(format!("reminder/{id:06}"));
+                out.put(
+                    format!("reminded/{account}"),
+                    format!("{lsn} {id} {}", String::from_utf8_lossy(note)),
+                );
+            }
+            Fact::Padded(bytes) => out.put(
+                format!("padded/{account}"),
+                format!("{lsn} {}", bytes.len()),
+            ),
+        }
+    }
+}
+
+const SINK_LOG_FILE: &str = "delivered.log";
+
+fn encode_delivered(rec: &Delivered, out: &mut Vec<u8>) {
+    let mut body = Vec::new();
+    body.extend_from_slice(&rec.partition.to_le_bytes());
+    body.extend_from_slice(&rec.lsn.0.to_le_bytes());
+    body.extend_from_slice(&rec.at.0.to_le_bytes());
+    body.extend_from_slice(&(rec.key.len() as u32).to_le_bytes());
+    body.extend_from_slice(&rec.key);
+    body.extend_from_slice(&(rec.facts.len() as u32).to_le_bytes());
+    for f in &rec.facts {
+        body.extend_from_slice(&(f.len() as u32).to_le_bytes());
+        body.extend_from_slice(f);
+    }
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&crc32c(&body).to_le_bytes());
+    out.extend_from_slice(&body);
+}
+
+fn read_delivered_log_with_end(dir: &dyn Dir) -> Result<(Vec<Delivered>, u64), String> {
+    if !dir.exists(SINK_LOG_FILE).map_err(|e| e.to_string())? {
+        return Ok((Vec::new(), 0));
+    }
+    let file = dir.open(SINK_LOG_FILE).map_err(|e| e.to_string())?;
+    let len = file.len().map_err(|e| e.to_string())? as usize;
+    let mut buf = vec![0u8; len];
+    let mut at = 0;
+    while at < len {
+        let n = file
+            .read_at(at as u64, &mut buf[at..])
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        at += n;
+    }
+    let buf = &buf[..at];
+    let mut pos = 0;
+    let mut out = Vec::new();
+    while pos + 8 <= buf.len() {
+        let entry_start = pos;
+        let entry_len =
+            u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let want_crc = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+        pos += 8;
+        if pos + entry_len > buf.len() {
+            // Torn or unsynced trailing entry at EOF: stop cleanly at last valid record.
+            pos = entry_start;
+            break;
+        }
+        let b = &buf[pos..pos + entry_len];
+        if crc32c(b) != want_crc {
+            // Torn tail write from crash: stop cleanly at last valid record.
+            pos = entry_start;
+            break;
+        }
+        pos += entry_len;
+        let mut c = 0usize;
+        let partition = u32::from_le_bytes([b[c], b[c + 1], b[c + 2], b[c + 3]]);
+        c += 4;
+        let lsn = Lsn(u64::from_le_bytes(b[c..c + 8].try_into().unwrap()));
+        c += 8;
+        let at_ts = Timestamp(u64::from_le_bytes(b[c..c + 8].try_into().unwrap()));
+        c += 8;
+        let klen = u32::from_le_bytes(b[c..c + 4].try_into().unwrap()) as usize;
+        c += 4;
+        let key = b[c..c + klen].to_vec();
+        c += klen;
+        let fcount = u32::from_le_bytes(b[c..c + 4].try_into().unwrap()) as usize;
+        c += 4;
+        let mut facts = Vec::with_capacity(fcount);
+        for _ in 0..fcount {
+            let flen = u32::from_le_bytes(b[c..c + 4].try_into().unwrap()) as usize;
+            c += 4;
+            facts.push(b[c..c + flen].to_vec());
+            c += flen;
+        }
+        out.push(Delivered {
+            partition,
+            lsn,
+            at: at_ts,
+            key,
+            facts,
+        });
+    }
+    Ok((out, pos as u64))
+}
+
+fn read_delivered_log(dir: &dyn Dir) -> Result<Vec<Delivered>, String> {
+    read_delivered_log_with_end(dir).map(|(recs, _)| recs)
+}
+
+struct DiskEveryNodeSink {
+    dir: Arc<dyn Dir>,
+    reseeded: bool,
+}
+
+impl Sink for DiskEveryNodeSink {
+    fn name(&self) -> &str {
+        "disk-every-node"
+    }
+
+    fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+        if self.reseeded {
+            return Ok(Lsn::ZERO);
+        }
+        let recs = read_delivered_log(&*self.dir).map_err(SinkError)?;
+        Ok(recs.last().map_or(Lsn::ZERO, |r| r.lsn))
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        if self.reseeded {
+            if self
+                .dir
+                .exists(SINK_LOG_FILE)
+                .map_err(|e| SinkError(e.to_string()))?
+            {
+                self.dir
+                    .remove(SINK_LOG_FILE)
+                    .map_err(|e| SinkError(e.to_string()))?;
+            }
+            self.dir.sync().map_err(|e| SinkError(e.to_string()))?;
+            self.reseeded = false;
+        }
+        if !self
+            .dir
+            .exists(SINK_LOG_FILE)
+            .map_err(|e| SinkError(e.to_string()))?
+        {
+            let file = self
+                .dir
+                .create(SINK_LOG_FILE)
+                .map_err(|e| SinkError(e.to_string()))?;
+            drop(file);
+            self.dir.sync().map_err(|e| SinkError(e.to_string()))?;
+        }
+        let (existing, valid_end) = read_delivered_log_with_end(&*self.dir).map_err(SinkError)?;
+        let last_lsn = existing.last().map_or(Lsn::ZERO, |r| r.lsn);
+        let mut new_bytes = Vec::new();
+        for rec in batch {
+            if rec.lsn <= last_lsn {
+                continue;
+            }
+            encode_delivered(
+                &Delivered {
+                    partition: rec.partition,
+                    lsn: rec.lsn,
+                    at: rec.at,
+                    key: rec.key.to_vec(),
+                    facts: rec.facts.iter().map(|f| f.to_vec()).collect(),
+                },
+                &mut new_bytes,
+            );
+        }
+        let mut file = self
+            .dir
+            .open(SINK_LOG_FILE)
+            .map_err(|e| SinkError(e.to_string()))?;
+        let file_len = file.len().map_err(|e| SinkError(e.to_string()))?;
+        if file_len != valid_end {
+            file.set_len(valid_end)
+                .map_err(|e| SinkError(e.to_string()))?;
+        }
+        if !new_bytes.is_empty() {
+            file.write_at(valid_end, &new_bytes)
+                .map_err(|e| SinkError(e.to_string()))?;
+        }
+        if file_len != valid_end || !new_bytes.is_empty() {
+            file.sync().map_err(|e| SinkError(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        match event {
+            SinkEvent::ReseedRequired { .. } => {
+                self.reseeded = true;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClusterLeaderState {
+    position: Lsn,
+    records: Vec<Delivered>,
+}
+
+struct ClusterLeaderSink {
+    state: Arc<Mutex<ClusterLeaderState>>,
+}
+
+impl Sink for ClusterLeaderSink {
+    fn name(&self) -> &str {
+        "cluster-leader-sink"
+    }
+
+    fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+        Ok(self.state.lock().unwrap().position)
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        let mut s = self.state.lock().unwrap();
+        for rec in batch {
+            if rec.lsn > s.position {
+                s.position = rec.lsn;
+            }
+            s.records.push(Delivered {
+                partition: rec.partition,
+                lsn: rec.lsn,
+                at: rec.at,
+                key: rec.key.to_vec(),
+                facts: rec.facts.iter().map(|f| f.to_vec()).collect(),
+            });
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        match event {
+            SinkEvent::ReseedRequired { .. } => Ok(()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn make_served_followers(leader_state: Arc<Mutex<ClusterLeaderState>>) -> Followers<Ledger> {
+    let view_cfg = ViewConfig {
+        compact_min_bytes: 600,
+        compact_ratio: 1,
+        ..ViewConfig::default()
+    };
+    Followers::new()
+        .view(
+            || Box::new(ServedAccounts),
+            move |dir| Ok(Box::new(FileViewStore::open(dir, view_cfg.clone())?)),
+        )
+        .sink(
+            |dir| {
+                Ok(Box::new(DiskEveryNodeSink {
+                    dir,
+                    reseeded: false,
+                }))
+            },
+            read_delivered_log,
+        )
+        .sink_with_mode(
+            SinkMode::LeaderOnly,
+            Duration::from_millis(20),
+            {
+                let open_state = leader_state.clone();
+                move |_dir| {
+                    Ok(Box::new(ClusterLeaderSink {
+                        state: open_state.clone(),
+                    }))
+                }
+            },
+            {
+                let read_state = leader_state;
+                move |_dir| Ok(read_state.lock().unwrap().records.clone())
+            },
+        )
+}
+
 /// Runs the chaos scenario for served groups of `replicas`, set up by
 /// `group`, says what it met over all its seeds, and checks that it met
 /// every kind of event, and queries under a lease exactly when the group
@@ -166,7 +494,10 @@ fn chaos(replicas: u16, base: u64, seeds: u64, group: fn(u64, u16) -> ClusterCon
     let count = seeds.len();
     let mode = group(base, replicas).replica(0).query_mode;
     let runs = each(seeds, |seed| {
-        counts(&held(run_served(group(seed, replicas), &plan)))
+        counts(&held(run_served_with_followers(
+            group(seed, replicas),
+            &plan,
+        )))
     });
     let sum = total(&runs);
     let met: Vec<String> = COUNTS
@@ -430,6 +761,29 @@ fn a_served_cluster_catches_early_promote_reply_mismatch() {
                 .any(|v| v.rule == ClusterRule::Engine(Rule::Answers)
                     && v.detail.contains("reply")),
             "expected Engine(Answers) reply mismatch, got: {failure}"
+        ),
+    }
+}
+
+#[test]
+fn a_served_cluster_whose_backup_sink_reads_head_breaks_sink() {
+    let mut world = ClusterWorld::served(cfg(239_002, 3));
+    let leader_state = Arc::new(Mutex::new(ClusterLeaderState::default()));
+    world.attach_followers(make_served_followers(leader_state));
+    world.set_plant_backup_sink_reads_head(true);
+    let plan = ClusterPlan {
+        steps: 600,
+        ..ClusterPlan::default()
+    };
+    world.drive(&plan);
+    let _ = world.settle(SETTLE);
+    world.answer_all();
+    let _ = world.settle(SETTLE);
+    match world.check() {
+        Ok(report) => panic!("planted backup sink reading head went undetected: {report:?}"),
+        Err(failure) => assert!(
+            failure.breaks(ClusterRule::Engine(Rule::Sink)),
+            "expected Engine(Sink), got: {failure}"
         ),
     }
 }

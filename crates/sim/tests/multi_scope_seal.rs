@@ -284,7 +284,11 @@ fn key_gen_rotation_under_live_load_compaction_and_raise_floor_retirement() {
 }
 
 #[test]
-fn sub_salt_wipe_returns_record_erased_across_wal_replay_and_compaction_preserving_sorted_scans() {
+fn wal_replay_and_compaction_across_rotation_and_crypto_shred_remain_crash_safe() {
+    use zr_core::{Log, Lsn, Records};
+    use zr_io::Faults;
+    use zr_wal::{Wal, WalConfig};
+
     let master_rng = SimRng::new(0x0310_E4A5);
     let key_rng = master_rng.fork();
     let salt_rng = master_rng.fork();
@@ -298,11 +302,72 @@ fn sub_salt_wipe_returns_record_erased_across_wal_replay_and_compaction_preservi
     let mut salts = InMemorySaltStore::new();
     let settings = test_settings();
 
+    let clock = SimClock::new(1_700_000_000_000_000_000);
+    let disk = SimDisk::new(0x0415_CAFE, clock.clone());
+    let wal_cfg = WalConfig {
+        segment_size: 16 * 1024,
+        ..WalConfig::default()
+    };
+
+    let encode_wal_entry = |record_id: u64, aad: &[u8], sealed: &[u8]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(16 + aad.len() + sealed.len());
+        buf.extend_from_slice(&record_id.to_le_bytes());
+        buf.extend_from_slice(&(aad.len() as u32).to_le_bytes());
+        buf.extend_from_slice(aad);
+        buf.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+        buf.extend_from_slice(sealed);
+        buf
+    };
+    let decode_wal_entry = |raw: &[u8]| -> (u64, Vec<u8>, Vec<u8>) {
+        let rid = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let alen = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let aad = raw[12..12 + alen].to_vec();
+        let slen = u32::from_le_bytes(raw[12 + alen..16 + alen].try_into().unwrap()) as usize;
+        let sealed = raw[16 + alen..16 + alen + slen].to_vec();
+        assert_eq!(16 + alen + slen, raw.len());
+        (rid, aad, sealed)
+    };
+    let append_durable = |wal: &mut Wal, clk: &SimClock, payload: &[u8]| -> Lsn {
+        let mut batch = Records::new();
+        batch.push(payload);
+        wal.begin_append(&batch).unwrap();
+        loop {
+            if let Some(res) = wal.poll_append() {
+                return res.unwrap();
+            }
+            clk.advance(25_000);
+        }
+    };
+    let scan_wal_segs = |dir_name: &str, forbidden: &[&[u8]]| -> usize {
+        let dir = disk.dir(dir_name);
+        let segs: Vec<String> = dir
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.ends_with(".seg"))
+            .collect();
+        for name in &segs {
+            let f = dir.open(name).unwrap();
+            let len = f.len().unwrap() as usize;
+            let mut bytes = vec![0u8; len];
+            if len > 0 {
+                f.read_at(0, &mut bytes).unwrap();
+            }
+            for &needle in forbidden {
+                assert!(
+                    !contains_subslice(&bytes, needle),
+                    "plaintext {:?} leaked in {dir_name}/{name}",
+                    String::from_utf8_lossy(needle)
+                );
+            }
+        }
+        segs.len()
+    };
+
     let k1 = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
     ring.insert_aes256_key(ns, scope_id, 1, &k1).unwrap();
 
-    // Record both a simulated WAL stream and two sorted zr-state runs across two key generations.
-    let mut wal_storage: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut wal = Wal::open(disk.dir("wal"), wal_cfg.clone()).unwrap();
 
     let id1 = FileId::new(1, 0, 0).unwrap();
     let mut b1 = RunBuilder::with_capacity(run_spec(id1, 0, 1, 20, Vec::new()), &settings, 32768);
@@ -310,16 +375,17 @@ fn sub_salt_wipe_returns_record_erased_across_wal_replay_and_compaction_preservi
         let record_id = 1 + i;
         let k = table_key(&format!("user/{i:04}"));
         salts.provision(ns, scope_id, record_id, &salt_rng).unwrap();
-        let plain = format!("user-payload-{i:04}");
+        let plain = format!("user-payload-{i:04}-{}", "U".repeat(900));
         let sealed_val = ring
             .seal_record(ns, scope_id, record_id, &k, plain.as_bytes(), &salts)
             .unwrap();
-        wal_storage.push((record_id, k.clone(), sealed_val.clone()));
+        let framed = encode_wal_entry(record_id, &k, &sealed_val);
+        assert_eq!(append_durable(&mut wal, &clock, &framed), Lsn(record_id));
         b1.add(Op::Put, &k, &sealed_val).unwrap();
     }
     let run1 = b1.finish_sealed(scope, &ring).unwrap();
 
-    // Rotate to generation 2 for the second run.
+    // Rotate to generation 2 for the second run and continue appending to the same WAL.
     let k2 = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
     assert_eq!(
         ring.rotate_key(ns, scope_id, ALG_AES_256_GCM, &k2).unwrap(),
@@ -331,19 +397,57 @@ fn sub_salt_wipe_returns_record_erased_across_wal_replay_and_compaction_preservi
         let record_id = 21 + i;
         let k = table_key(&format!("order/{i:04}"));
         salts.provision(ns, scope_id, record_id, &salt_rng).unwrap();
-        let plain = format!("order-payload-{i:04}");
+        let plain = format!("order-payload-{i:04}-{}", "O".repeat(900));
         let sealed_val = ring
             .seal_record(ns, scope_id, record_id, &k, plain.as_bytes(), &salts)
             .unwrap();
-        wal_storage.push((record_id, k.clone(), sealed_val.clone()));
+        let framed = encode_wal_entry(record_id, &k, &sealed_val);
+        assert_eq!(append_durable(&mut wal, &clock, &framed), Lsn(record_id));
         b2.add(Op::Put, &k, &sealed_val).unwrap();
     }
     let run2 = b2.finish_sealed(scope, &ring).unwrap();
 
-    // Verify encrypted runs leak zero plaintext keys or values on disk.
+    // Verify encrypted runs and rotated 16 KiB WAL `.seg` files leak zero plaintext.
     assert!(!contains_subslice(&run1.bytes, b"user/0000"));
     assert!(!contains_subslice(&run1.bytes, b"user-payload-0000"));
     assert!(!contains_subslice(&run2.bytes, b"order/0000"));
+    // `encode_wal_entry` carries `extra_aad` (the record key) alongside the
+    // sealed payload so replay can reconstruct `WalSealedEntry`; verify no
+    // plaintext payload leaks into rotated 16 KiB WAL `.seg` files.
+    let forbidden: &[&[u8]] = &[b"user-payload-", b"order-payload-"];
+    let seg_count = scan_wal_segs("wal", forbidden);
+    assert!(
+        seg_count >= 2,
+        "expected rotated WAL segments, got {seg_count}"
+    );
+
+    // Crash with a torn tail write on record 41.
+    disk.set_faults(Faults {
+        crash_keep: (0, 1),
+        crash_tear: (1, 1),
+        latency: (100_000, 300_000),
+        ..Faults::default()
+    });
+    let torn_payload = vec![0xEE; 8 * 1024];
+    let mut torn_batch = Records::new();
+    torn_batch.push(&torn_payload);
+    wal.begin_append(&torn_batch).unwrap();
+    drop(wal);
+    disk.crash();
+    disk.set_faults(Faults::default());
+
+    // Reopen WAL: torn tail is cut off and records 1..=40 replay intact.
+    let mut reopened = Wal::open(disk.dir("wal"), wal_cfg.clone()).unwrap();
+    assert_eq!(reopened.last(), Lsn(40));
+    let mut wal_storage: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
+    reopened
+        .replay(Lsn(1), &mut |_lsn, raw| {
+            wal_storage.push(decode_wal_entry(raw));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(wal_storage.len(), 40);
+    drop(reopened);
 
     // Wipe sub_salt for 10 records (every 4th record id: 4, 8, 12, ..., 40).
     let is_wiped = |rid: u64| rid.is_multiple_of(4);
@@ -395,6 +499,49 @@ fn sub_salt_wipe_returns_record_erased_across_wal_replay_and_compaction_preservi
     assert!(wal_report.set_aside.is_empty());
     assert!(wal_report.erased.iter().all(SealOpenError::is_erased));
 
+    // Compacted WAL rewrite with authenticated ZRE1 v2 erased markers + second crash reopen.
+    let mut compacted_wal = Wal::open(disk.dir("wal-compacted"), wal_cfg.clone()).unwrap();
+    for (seq, (rid, aad, sealed)) in wal_storage.iter().enumerate() {
+        let replacement = if is_wiped(*rid) {
+            ring.seal_erased_marker(ns, scope_id, *rid, aad, &salts)
+                .unwrap()
+        } else {
+            sealed.clone()
+        };
+        let framed = encode_wal_entry(*rid, aad, &replacement);
+        assert_eq!(
+            append_durable(&mut compacted_wal, &clock, &framed),
+            Lsn(seq as u64 + 1)
+        );
+    }
+    drop(compacted_wal);
+    let _ = disk.dir("wal-compacted").remove("closed");
+    disk.dir("wal-compacted").sync().unwrap();
+    disk.crash();
+
+    assert!(scan_wal_segs("wal-compacted", forbidden) >= 2);
+    let mut reopened_compacted = Wal::open(disk.dir("wal-compacted"), wal_cfg).unwrap();
+    assert_eq!(reopened_compacted.last(), Lsn(40));
+    let mut compacted_entries = Vec::new();
+    reopened_compacted
+        .replay(Lsn(1), &mut |_lsn, raw| {
+            compacted_entries.push(decode_wal_entry(raw));
+            Ok(())
+        })
+        .unwrap();
+    let compacted_refs: Vec<WalSealedEntry<'_>> = compacted_entries
+        .iter()
+        .map(|(rid, aad, sealed)| WalSealedEntry {
+            record_id: *rid,
+            extra_aad: aad,
+            sealed,
+        })
+        .collect();
+    let compacted_report = ring.replay_wal_batch(&compacted_refs, &salts).unwrap();
+    assert_eq!(compacted_report.decrypted.len(), 30);
+    assert_eq!(compacted_report.erased.len(), 10);
+    assert!(compacted_report.set_aside.is_empty());
+
     // 2. Genuine corruption on a live record is still strictly distinguished from erasure.
     let mut tampered = wal_storage[0].2.clone();
     let last_idx = tampered.len() - 1;
@@ -441,7 +588,6 @@ fn sub_salt_wipe_returns_record_erased_across_wal_replay_and_compaction_preservi
         let expected_key = table_key(&format!("user/{idx:04}"));
         assert_eq!(entry.key, expected_key);
 
-        // Verify point binary search locates the exact same entry.
         assert_eq!(
             opened.get(None, &expected_key).unwrap(),
             Found::Entry {
@@ -461,10 +607,8 @@ fn sub_salt_wipe_returns_record_erased_across_wal_replay_and_compaction_preservi
                 })
             );
         } else {
-            assert_eq!(
-                opened_val.unwrap(),
-                format!("user-payload-{idx:04}").as_bytes()
-            );
+            let expected = format!("user-payload-{idx:04}-{}", "U".repeat(900));
+            assert_eq!(opened_val.unwrap(), expected.as_bytes());
         }
     }
 
@@ -485,12 +629,497 @@ fn sub_salt_wipe_returns_record_erased_across_wal_replay_and_compaction_preservi
                 })
             );
         } else {
-            assert_eq!(
-                opened_val.unwrap(),
-                format!("order-payload-{idx:04}").as_bytes()
-            );
+            let expected = format!("order-payload-{idx:04}-{}", "O".repeat(900));
+            assert_eq!(opened_val.unwrap(), expected.as_bytes());
         }
     }
+}
+
+#[test]
+fn key_rotation_under_live_load_in_sim_world() {
+    use std::sync::{Arc, RwLock};
+    use zero_rs_sim::{LOG_DIR, SimConfig, World};
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+    };
+    use zr_engine::Outcome;
+    use zr_seal::SealedFrameHeader;
+
+    #[derive(Clone)]
+    struct WorldSealApp {
+        ns: NamespaceId,
+        scope: KeyScopeId,
+        keys: Arc<RwLock<MultiScopeKeyRing<SimRng>>>,
+        salts: Arc<RwLock<InMemorySaltStore>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct SealCmd {
+        rid: u64,
+        payload: Vec<u8>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct SealFact {
+        rid: u64,
+        sealed: Vec<u8>,
+    }
+
+    impl App for WorldSealApp {
+        type Command = SealCmd;
+        type Query = ();
+        type Fact = SealFact;
+        type Reply = u32;
+        type Answer = Vec<(u64, u32, Vec<u8>)>;
+        type Rejection = String;
+        type State = Vec<(u64, u32, Vec<u8>)>;
+
+        fn init(&self, _partition: PartitionId) -> Self::State {
+            Vec::new()
+        }
+
+        fn decide(
+            &self,
+            _state: &Self::State,
+            cmd: &Self::Command,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<Self::Fact>,
+        ) -> Result<u32, String> {
+            let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            let salts = self.salts.read().unwrap_or_else(|e| e.into_inner());
+            let sealed = ring
+                .seal_record(
+                    self.ns,
+                    self.scope,
+                    cmd.rid,
+                    b"world-rot",
+                    &cmd.payload,
+                    &*salts,
+                )
+                .map_err(|e| e.to_string())?;
+            let (hdr, _) = SealedFrameHeader::decode_framed(&sealed).unwrap();
+            facts.push(SealFact {
+                rid: cmd.rid,
+                sealed,
+            });
+            Ok(hdr.key_gen)
+        }
+
+        fn apply(&self, state: &mut Self::State, fact: &Self::Fact, _ctx: &mut ApplyCtx<'_>) {
+            let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            let salts = self.salts.read().unwrap_or_else(|e| e.into_inner());
+            let opened = ring
+                .open_record_with_header(Some(fact.rid), b"world-rot", &fact.sealed, &*salts)
+                .expect("decrypt fact during apply/replay");
+            state.push((fact.rid, opened.header.key_gen, opened.plaintext));
+        }
+
+        fn query(&self, state: &Self::State, _query: &(), _ctx: &QueryCtx<'_>) -> Self::Answer {
+            state.clone()
+        }
+
+        fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&fact.rid.to_le_bytes());
+            out.extend_from_slice(&(fact.sealed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&fact.sealed);
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+            if bytes.len() < 12 {
+                return Err(CodecError::new("short fact"));
+            }
+            let rid = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let slen = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            if bytes.len() != 12 + slen {
+                return Err(CodecError::new("len mismatch"));
+            }
+            Ok(DecodeOutcome::Value(SealFact {
+                rid,
+                sealed: bytes[12..].to_vec(),
+            }))
+        }
+
+        fn encode_reply(&self, reply: &u32, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&reply.to_le_bytes());
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u32>, CodecError> {
+            Ok(DecodeOutcome::Value(u32::from_le_bytes(
+                bytes.try_into().map_err(|_| CodecError::new("reply len"))?,
+            )))
+        }
+    }
+
+    let master = SimRng::new(0x0415_0002);
+    let key_rng = master.fork();
+    let salt_rng = master.fork();
+    let ns = NamespaceId::generate(&key_rng).unwrap();
+    let scope = KeyScopeId::generate(&key_rng).unwrap();
+    let mut ring = MultiScopeKeyRing::with_entropy(master.fork());
+    ring.insert_aes256_key(
+        ns,
+        scope,
+        1,
+        &key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap(),
+    )
+    .unwrap();
+    let keys = Arc::new(RwLock::new(ring));
+    let salts = Arc::new(RwLock::new(InMemorySaltStore::new()));
+    let app = WorldSealApp {
+        ns,
+        scope,
+        keys: Arc::clone(&keys),
+        salts: Arc::clone(&salts),
+    };
+
+    let mut world = World::new(
+        app,
+        SimConfig {
+            seed: 0x0415_0002,
+            segment_size: 16 * 1024,
+            ..SimConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mut expected = Vec::new();
+    let mut rid = 1u64;
+    for key_gen in 1..=3u32 {
+        if key_gen > 1 {
+            let new_key = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
+            let got_gen = keys
+                .write()
+                .unwrap()
+                .rotate_key(ns, scope, ALG_AES_256_GCM, &new_key)
+                .unwrap();
+            assert_eq!(got_gen, key_gen);
+        }
+        // Pipeline 15 writes per generation before settling.
+        let mut tokens = Vec::new();
+        for i in 0..15u64 {
+            let plain = format!("live-rot-g{key_gen}-{i:02}").into_bytes();
+            salts
+                .write()
+                .unwrap()
+                .provision(ns, scope, rid, &salt_rng)
+                .unwrap();
+            let tok = world.command(
+                format!("k/{rid:03}").as_bytes(),
+                None,
+                SealCmd {
+                    rid,
+                    payload: plain.clone(),
+                },
+            );
+            tokens.push((tok, rid, key_gen, plain));
+            expected.push((
+                rid,
+                key_gen,
+                format!("live-rot-g{key_gen}-{i:02}").into_bytes(),
+            ));
+            rid += 1;
+        }
+        let outcomes = world.settle();
+        for (tok, _, exp_gen, _) in tokens {
+            let found = outcomes.iter().find(|(t, _)| *t == tok).unwrap();
+            assert!(matches!(
+                found.1,
+                Outcome::Accepted { reply, .. } if reply == exp_gen
+            ));
+        }
+    }
+
+    // Zero plaintext in WAL segments before crash recovery.
+    let log_dir = world.disk().dir(LOG_DIR);
+    for name in log_dir.list().unwrap() {
+        if name.ends_with(".seg") {
+            let f = log_dir.open(&name).unwrap();
+            let len = f.len().unwrap() as usize;
+            let mut bytes = vec![0u8; len];
+            if len > 0 {
+                f.read_at(0, &mut bytes).unwrap();
+            }
+            assert!(!contains_subslice(&bytes, b"live-rot-g"));
+        }
+    }
+
+    // Crash and replay all 45 records across generations 1..=3.
+    world.crash().unwrap();
+    world.check().unwrap();
+    let qtok = world.query(b"k/001", None, ());
+    let recovered = world
+        .settle()
+        .into_iter()
+        .find_map(|(t, o)| match o {
+            Outcome::Answer { answer, .. } if t == qtok => Some(answer),
+            _ => None,
+        })
+        .expect("query answer after crash");
+    assert_eq!(recovered, expected);
+}
+
+#[test]
+fn ten_scope_withheld_key_maintains_healthy_scope_throughput() {
+    use std::sync::{Arc, Mutex, RwLock};
+    use zero_rs_sim::{SimConfig, World};
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+    };
+    use zr_engine::Outcome;
+    use zr_io::Clock;
+
+    #[derive(Clone)]
+    struct TenScopeApp {
+        ns: NamespaceId,
+        scopes: Arc<[KeyScopeId; 10]>,
+        keys: Arc<RwLock<MultiScopeKeyRing<SimRng>>>,
+        set_aside: Arc<Mutex<Vec<SetAside>>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct TenCmd {
+        scope_idx: usize,
+        rid: u64,
+        payload: Vec<u8>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct TenFact {
+        scope_idx: usize,
+        rid: u64,
+        sealed: Vec<u8>,
+    }
+
+    impl App for TenScopeApp {
+        type Command = TenCmd;
+        type Query = ();
+        type Fact = TenFact;
+        type Reply = usize;
+        type Answer = u64;
+        type Rejection = String;
+        type State = u64;
+
+        fn init(&self, _partition: PartitionId) -> u64 {
+            0
+        }
+
+        fn decide(
+            &self,
+            _state: &u64,
+            cmd: &TenCmd,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<TenFact>,
+        ) -> Result<usize, String> {
+            let scope = self.scopes[cmd.scope_idx];
+            let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            match ring.seal_record(
+                self.ns,
+                scope,
+                cmd.rid,
+                b"ten",
+                &cmd.payload,
+                &NoSaltResolver,
+            ) {
+                Ok(sealed) => {
+                    facts.push(TenFact {
+                        scope_idx: cmd.scope_idx,
+                        rid: cmd.rid,
+                        sealed,
+                    });
+                    Ok(cmd.scope_idx)
+                }
+                Err(err) => {
+                    if let Some(aside) = err.as_set_aside() {
+                        self.set_aside
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(aside);
+                    }
+                    Err(err.to_string())
+                }
+            }
+        }
+
+        fn apply(&self, state: &mut u64, fact: &TenFact, _ctx: &mut ApplyCtx<'_>) {
+            let scope = self.scopes[fact.scope_idx];
+            let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            let plain = ring
+                .open_record(Some(fact.rid), b"ten", &fact.sealed, &NoSaltResolver)
+                .expect("healthy scope decrypts cleanly");
+            assert_eq!(plain.len(), 64);
+            let _ = scope;
+            *state += 1;
+        }
+
+        fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
+            *state
+        }
+
+        fn encode_fact(&self, fact: &TenFact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.push(fact.scope_idx as u8);
+            out.extend_from_slice(&fact.rid.to_le_bytes());
+            out.extend_from_slice(&(fact.sealed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&fact.sealed);
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<TenFact>, CodecError> {
+            if bytes.len() < 13 {
+                return Err(CodecError::new("short fact"));
+            }
+            let scope_idx = usize::from(bytes[0]);
+            let rid = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+            let slen = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+            if bytes.len() != 13 + slen {
+                return Err(CodecError::new("len mismatch"));
+            }
+            Ok(DecodeOutcome::Value(TenFact {
+                scope_idx,
+                rid,
+                sealed: bytes[13..].to_vec(),
+            }))
+        }
+
+        fn encode_reply(&self, reply: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&(*reply as u64).to_le_bytes());
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<usize>, CodecError> {
+            let n = u64::from_le_bytes(bytes.try_into().map_err(|_| CodecError::new("reply len"))?);
+            Ok(DecodeOutcome::Value(n as usize))
+        }
+    }
+
+    let run_scenario = |withhold_tenth: bool| -> (u64, u64, u64, usize) {
+        let master = SimRng::new(0x0415_0010);
+        let key_rng = master.fork();
+        let ns = NamespaceId::generate(&key_rng).unwrap();
+        let mut ring = MultiScopeKeyRing::with_entropy(master.fork());
+        let mut scope_arr = [KeyScopeId::new(1); 10];
+        for (idx, slot) in scope_arr.iter_mut().enumerate() {
+            let sc = KeyScopeId::new(1000 + idx as u128);
+            let key = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
+            ring.insert_aes256_key(ns, sc, 1, &key).unwrap();
+            *slot = sc;
+        }
+        if withhold_tenth {
+            ring.revoke_or_withhold(ns, scope_arr[9]);
+        }
+        let keys = Arc::new(RwLock::new(ring));
+        let set_aside = Arc::new(Mutex::new(Vec::new()));
+        let app = TenScopeApp {
+            ns,
+            scopes: Arc::new(scope_arr),
+            keys: Arc::clone(&keys),
+            set_aside: Arc::clone(&set_aside),
+        };
+        let mut world = World::new(
+            app,
+            SimConfig {
+                seed: 0x0415_0010,
+                segment_size: 64 * 1024,
+                ..SimConfig::default()
+            },
+        )
+        .unwrap();
+
+        let start_ns = world.clock().now();
+        let budget_ns = 10_000_000u64;
+        let mut healthy_ok = 0u64;
+        let mut tenth_ok = 0u64;
+        let mut tenth_refused = 0u64;
+        let mut rid = 1u64;
+
+        while world.clock().now().saturating_sub(start_ns) < budget_ns {
+            let mut batch_tokens = Vec::with_capacity(10);
+            for scope_idx in 0..10usize {
+                let tok = world.command(
+                    format!("s{scope_idx}").as_bytes(),
+                    None,
+                    TenCmd {
+                        scope_idx,
+                        rid,
+                        payload: vec![scope_idx as u8; 64],
+                    },
+                );
+                batch_tokens.push((tok, scope_idx));
+                rid += 1;
+            }
+            let outs = world.settle();
+            for (tok, scope_idx) in batch_tokens {
+                let out = outs.iter().find(|(t, _)| *t == tok).unwrap();
+                if scope_idx < 9 {
+                    assert!(
+                        matches!(out.1, Outcome::Accepted { .. }),
+                        "healthy scope {scope_idx} failed: {:?}",
+                        out.1
+                    );
+                    healthy_ok += 1;
+                } else if withhold_tenth {
+                    assert!(
+                        matches!(out.1, Outcome::Rejected(_)),
+                        "withheld scope 9 must be refused, got {:?}",
+                        out.1
+                    );
+                    tenth_refused += 1;
+                } else {
+                    assert!(matches!(out.1, Outcome::Accepted { .. }));
+                    tenth_ok += 1;
+                }
+            }
+        }
+
+        let asides = set_aside.lock().unwrap().len();
+        if withhold_tenth {
+            assert_eq!(tenth_refused as usize, asides);
+            assert!(keys.write().unwrap().restore_scope(ns, scope_arr[9]));
+            let tok = world.command(
+                b"s9",
+                None,
+                TenCmd {
+                    scope_idx: 9,
+                    rid,
+                    payload: vec![9; 64],
+                },
+            );
+            let outs = world.settle();
+            assert!(
+                outs.iter()
+                    .any(|(t, o)| *t == tok && matches!(o, Outcome::Accepted { .. }))
+            );
+        } else {
+            assert_eq!(asides, 0);
+            assert!(tenth_ok > 0);
+        }
+        (healthy_ok, tenth_ok, tenth_refused, asides)
+    };
+
+    let (healthy_base, tenth_base, _, base_asides) = run_scenario(false);
+    let (healthy_withheld, _, tenth_refused, withheld_asides) = run_scenario(true);
+    assert_eq!(base_asides, 0);
+    assert!(tenth_base > 0);
+    assert!(tenth_refused > 0);
+    assert_eq!(tenth_refused as usize, withheld_asides);
+    assert!(healthy_base > 0);
+    assert!(
+        healthy_withheld >= (healthy_base * 85) / 100,
+        "healthy throughput dropped: withheld={healthy_withheld}, baseline={healthy_base}"
+    );
 }
 
 #[test]

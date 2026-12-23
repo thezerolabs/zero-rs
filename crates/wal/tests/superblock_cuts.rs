@@ -138,7 +138,7 @@ fn a_write_of_the_views_goes_to_both_copies_in_turn_each_synced_before_it_return
         row([&[mark()], &made(SUPERBLOCK_NAME), &[unmark()]])
     );
     // From generation 0: the twin is made by the first half, generation 1,
-    // as the first file was.
+    // as the first file was; the first file is written in place.
     assert_eq!(sb.write(&state(2)).unwrap(), 2);
     assert_eq!(
         cut.calls(),
@@ -168,7 +168,7 @@ fn a_write_of_the_views_goes_to_both_copies_in_turn_each_synced_before_it_return
     );
     // A commit point alone: generation 5, into the older copy only.
     assert_eq!(sb.write(&committed(vote, 77)).unwrap(), 5);
-    assert_eq!(cut.calls(), [mark(), write(TWIN), sync(TWIN), unmark()]);
+    assert_eq!(cut.calls(), row([&[mark()], &made(TWIN), &[unmark()]]));
     // A log view, a base and a mark: both, the older first.
     for (g, next) in [
         (7, SuperblockState { view: 41, ..vote }),
@@ -201,7 +201,7 @@ fn a_write_of_the_views_goes_to_both_copies_in_turn_each_synced_before_it_return
                 sync(older),
                 write(newer),
                 sync(newer),
-                unmark()
+                unmark(),
             ],
             "generation {g}"
         );
@@ -220,8 +220,7 @@ fn an_open_syncs_the_directory_before_its_first_write_and_writes_nothing_at_gene
     let rows = [
         // The other whole, holding every field relied on: nothing written.
         (Other::Whole, 5, syncs.clone()),
-        // The other damaged: the next generation written over it in place,
-        // under a mark of its own, made in place of the empty file.
+        // The other damaged: written in place under a mark of its own.
         (
             Other::Damaged,
             6,
@@ -289,7 +288,7 @@ fn an_open_syncs_the_directory_before_its_first_write_and_writes_nothing_at_gene
                 sync(first),
                 write(TWIN),
                 sync(TWIN),
-                unmark()
+                unmark(),
             ]
         )
     );
@@ -642,11 +641,10 @@ fn each_row_of_the_crash_table_of_a_pair_and_of_a_single_write_takes_a_state_the
                 }
             }
         }
-        // Each copy damaged at rest between the halves, and after the write:
-        // after the mark and the first half's write and sync, and after the
-        // whole write, its mark removed.
+        // Each copy damaged at rest between the halves, and after the write.
         for copy in [SUPERBLOCK_NAME, TWIN] {
-            for calls in [3, 6] {
+            let calls_list = if kind == "a pair" { [3, 6] } else { [6, 7] };
+            for calls in calls_list {
                 let what = format!("{kind}, {copy} damaged after {calls} calls");
                 let disk = sim(9);
                 let cut = Cut::new(&disk);

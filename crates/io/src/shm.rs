@@ -406,8 +406,13 @@ fn copy_from_slice_wrap(ring: &[u8], pos: u64, dst: &mut [u8]) {
     }
 }
 
-/// Decodes every complete frame from a single untrusted ring snapshot using the
-/// exact same index, `closed`-flag, wrap-around, and length checks as live reads.
+/// Pure single-snapshot oracle that decodes every complete frame from a byte
+/// slice using the same index, `closed`-flag, and frame-length validators as
+/// live reads.
+///
+/// Unlike [`ShmReceiver::try_read`], this operates on a static caller-owned
+/// slice and does not exercise cross-read `head`/`tail`/`closed` monotonicity
+/// checks or `RawMap::read_ring_wrap`.
 ///
 /// Accepts any power-of-two `ring.len()` in `FRAME_HEADER_LEN..=MAX_RING_CAP`
 /// so fuzz targets can exercise small wrap-around rings as well as full pages.
@@ -535,20 +540,46 @@ pub fn decode_ring_from_bytes(bytes: &[u8]) -> Result<DecodedRings, ShmError> {
     Ok(DecodedRings { header, c2s, s2c })
 }
 
-/// Owned `MAP_SHARED` memory region, unmapped automatically on drop.
+/// Backing allocation kind for [`RawMap`].
+enum MapBacking {
+    Mmap,
+    Heap(std::alloc::Layout),
+}
+
+/// Owned `MAP_SHARED` or page-aligned heap memory region, released automatically on drop.
 struct RawMap {
     base: NonNull<u8>,
     len: usize,
+    backing: MapBacking,
 }
 
-// SAFETY: `RawMap` owns a valid `MAP_SHARED` region `[base, base + len)` until
-// the final `Arc<RawMap>` drops. It never exposes `&[u8]` or `&mut [u8]` into
-// the mapped memory; every access performs bounds-checked atomic operations.
+// SAFETY: `RawMap` owns a valid `MAP_SHARED` or heap region `[base, base + len)`
+// until the final `Arc<RawMap>` drops. It never exposes `&[u8]` or `&mut [u8]`
+// into the backing memory; every access performs bounds-checked atomic operations.
 unsafe impl Send for RawMap {}
 // SAFETY: same invariant as `Send` above.
 unsafe impl Sync for RawMap {}
 
 impl RawMap {
+    fn new_heap(len: usize) -> io::Result<RawMap> {
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot allocate zero-byte shm buffer",
+            ));
+        }
+        let layout = std::alloc::Layout::from_size_align(len, HEADER_SIZE)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shm heap layout"))?;
+        // SAFETY: `len >= 1` and `HEADER_SIZE` (4096) is a non-zero power of two.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let base = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Ok(RawMap {
+            base,
+            len,
+            backing: MapBacking::Heap(layout),
+        })
+    }
+
     fn map_fd(fd: BorrowedFd<'_>, len: usize) -> io::Result<RawMap> {
         if len == 0 {
             return Err(io::Error::new(
@@ -575,7 +606,11 @@ impl RawMap {
         }
         let base =
             NonNull::new(ptr.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))?;
-        Ok(RawMap { base, len })
+        Ok(RawMap {
+            base,
+            len,
+            backing: MapBacking::Mmap,
+        })
     }
 
     /// Loads an 8-byte aligned atomic word at `offset`.
@@ -682,9 +717,224 @@ impl RawMap {
 
 impl Drop for RawMap {
     fn drop(&mut self) {
-        // SAFETY: `self.base` and `self.len` were returned together by `mmap`
-        // and no references into the mapping can outlive `self`.
-        let _ = unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
+        match self.backing {
+            MapBacking::Mmap => {
+                // SAFETY: `self.base` and `self.len` were returned together by `mmap`
+                // and no references into the mapping can outlive `self`.
+                let _ = unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
+            }
+            MapBacking::Heap(layout) => {
+                // SAFETY: `self.base` was returned by `alloc_zeroed(layout)` and
+                // no references into the heap buffer can outlive `self`.
+                unsafe { std::alloc::dealloc(self.base.as_ptr(), layout) };
+            }
+        }
+    }
+}
+
+/// Heap-backed shared-memory handle for Miri and fuzz tests that drive the
+/// live [`ShmSender`] and [`ShmReceiver`] paths without `mmap` or syscalls.
+#[doc(hidden)]
+pub struct HeapShm {
+    map: Arc<RawMap>,
+    cap: usize,
+    max_frame: usize,
+}
+
+impl HeapShm {
+    /// Creates a zero-initialized heap-backed mapping and a connected
+    /// `(sender, receiver)` pair over the `c2s` ring starting at index `0`.
+    ///
+    /// Accepts any power-of-two `cap` in `16..=MAX_RING_CAP` and `max_frame` in
+    /// `1..=cap - FRAME_HEADER_LEN`.
+    #[doc(hidden)]
+    pub fn pair(
+        cap: usize,
+        max_frame: usize,
+    ) -> Result<(HeapShm, ShmSender, ShmReceiver), ShmError> {
+        HeapShm::pair_at(cap, max_frame, 0)
+    }
+
+    /// Creates a heap-backed mapping and connected `(sender, receiver)` pair
+    /// over the `c2s` ring starting at `initial_index`.
+    #[doc(hidden)]
+    pub fn pair_at(
+        cap: usize,
+        max_frame: usize,
+        initial_index: u64,
+    ) -> Result<(HeapShm, ShmSender, ShmReceiver), ShmError> {
+        if !(16..=MAX_RING_CAP).contains(&cap) || !cap.is_power_of_two() {
+            return Err(ShmError::Protocol("heap ring capacity out of bounds"));
+        }
+        let ceiling = cap.saturating_sub(FRAME_HEADER_LEN);
+        if max_frame == 0 || max_frame > ceiling || u32::try_from(max_frame).is_err() {
+            return Err(ShmError::Protocol("invalid max_frame"));
+        }
+        let total = cap
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(HEADER_SIZE))
+            .ok_or(ShmError::Protocol("mapping size overflow"))?;
+        let map = Arc::new(RawMap::new_heap(total)?);
+        let mut meta = [0u8; META_SIZE];
+        meta[0..8].copy_from_slice(&MAGIC);
+        meta[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        meta[12..16].copy_from_slice(&0u32.to_le_bytes());
+        meta[16..24].copy_from_slice(&(cap as u64).to_le_bytes());
+        meta[24..32].copy_from_slice(&(max_frame as u64).to_le_bytes());
+        // SAFETY: `total >= HEADER_SIZE > META_SIZE`, and all header index
+        // offsets are 64-byte-aligned constants inside `HEADER_SIZE`.
+        unsafe {
+            map.write_bytes(0, &meta);
+            map.store_u64(OFFSET_C2S_TAIL, initial_index, Ordering::Relaxed);
+            map.store_u64(OFFSET_C2S_HEAD, initial_index, Ordering::Relaxed);
+            map.store_u64(OFFSET_C2S_CLOSED, 0, Ordering::Relaxed);
+            map.store_u64(OFFSET_S2C_TAIL, 0, Ordering::Relaxed);
+            map.store_u64(OFFSET_S2C_HEAD, 0, Ordering::Relaxed);
+            map.store_u64(OFFSET_S2C_CLOSED, 0, Ordering::Relaxed);
+        }
+        let layout = RingLayout::c2s(cap, max_frame);
+        let tx = ShmSender {
+            map: Arc::clone(&map),
+            layout,
+            local_tail: initial_index,
+            last_seen_head: initial_index,
+            closed_local: false,
+            faulted: false,
+        };
+        let rx = ShmReceiver {
+            map: Arc::clone(&map),
+            layout,
+            local_head: initial_index,
+            last_seen_tail: initial_index,
+            closed_seen: false,
+            faulted: false,
+        };
+        Ok((
+            HeapShm {
+                map,
+                cap,
+                max_frame,
+            },
+            tx,
+            rx,
+        ))
+    }
+
+    /// Creates a fresh [`ShmReceiver`] over the `c2s` ring initialized with
+    /// `local_head = head` and `last_seen_tail = head` for raw-poked fuzzing.
+    #[doc(hidden)]
+    pub fn receiver_at(&self, head: u64) -> ShmReceiver {
+        ShmReceiver {
+            map: Arc::clone(&self.map),
+            layout: RingLayout::c2s(self.cap, self.max_frame),
+            local_head: head,
+            last_seen_tail: head,
+            closed_seen: false,
+            faulted: false,
+        }
+    }
+
+    /// Total byte length of the backing buffer (`HEADER_SIZE + 2 * cap`).
+    #[doc(hidden)]
+    pub fn len(&self) -> usize {
+        self.map.len
+    }
+
+    /// Returns `true` if the backing buffer is empty (always `false`).
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.map.len == 0
+    }
+
+    /// Configured ring capacity in bytes.
+    #[doc(hidden)]
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Configured maximum payload size in bytes.
+    #[doc(hidden)]
+    pub fn max_frame(&self) -> usize {
+        self.max_frame
+    }
+
+    /// Byte offset of the `c2s` consumer `head` word.
+    #[doc(hidden)]
+    pub fn head_offset(&self) -> usize {
+        OFFSET_C2S_HEAD
+    }
+
+    /// Byte offset of the `c2s` producer `tail` word.
+    #[doc(hidden)]
+    pub fn tail_offset(&self) -> usize {
+        OFFSET_C2S_TAIL
+    }
+
+    /// Byte offset of the `c2s` `closed` word.
+    #[doc(hidden)]
+    pub fn closed_offset(&self) -> usize {
+        OFFSET_C2S_CLOSED
+    }
+
+    /// Byte offset of the `c2s` ring data region.
+    #[doc(hidden)]
+    pub fn ring_offset(&self) -> usize {
+        HEADER_SIZE
+    }
+
+    /// Reads one byte at `offset` via relaxed atomic load.
+    #[doc(hidden)]
+    pub fn peek(&self, offset: usize) -> u8 {
+        assert!(offset < self.map.len, "peek offset out of bounds");
+        let mut byte = [0u8; 1];
+        // SAFETY: asserted `offset < self.map.len`.
+        unsafe { self.map.read_bytes(offset, &mut byte) };
+        byte[0]
+    }
+
+    /// Writes one byte at `offset` via relaxed atomic store.
+    #[doc(hidden)]
+    pub fn poke(&self, offset: usize, value: u8) {
+        assert!(offset < self.map.len, "poke offset out of bounds");
+        // SAFETY: asserted `offset < self.map.len`.
+        unsafe { self.map.write_bytes(offset, &[value]) };
+    }
+
+    /// Writes `bytes` starting at `offset` via per-byte relaxed atomic stores.
+    #[doc(hidden)]
+    pub fn poke_slice(&self, offset: usize, bytes: &[u8]) {
+        assert!(
+            offset
+                .checked_add(bytes.len())
+                .is_some_and(|end| end <= self.map.len),
+            "poke_slice range out of bounds"
+        );
+        // SAFETY: asserted `offset + bytes.len() <= self.map.len`.
+        unsafe { self.map.write_bytes(offset, bytes) };
+    }
+
+    /// Reads an 8-byte-aligned `u64` at `offset` via acquire atomic load.
+    #[doc(hidden)]
+    pub fn peek_u64(&self, offset: usize) -> u64 {
+        assert!(
+            offset.is_multiple_of(8)
+                && offset.checked_add(8).is_some_and(|end| end <= self.map.len),
+            "peek_u64 offset invalid or out of bounds"
+        );
+        // SAFETY: asserted 8-byte alignment and bounds.
+        unsafe { self.map.load_u64(offset, Ordering::Acquire) }
+    }
+
+    /// Writes an 8-byte-aligned `u64` at `offset` via release atomic store.
+    #[doc(hidden)]
+    pub fn poke_u64(&self, offset: usize, value: u64) {
+        assert!(
+            offset.is_multiple_of(8)
+                && offset.checked_add(8).is_some_and(|end| end <= self.map.len),
+            "poke_u64 offset invalid or out of bounds"
+        );
+        // SAFETY: asserted 8-byte alignment and bounds.
+        unsafe { self.map.store_u64(offset, value, Ordering::Release) };
     }
 }
 
@@ -3888,5 +4138,153 @@ mod tests {
         assert!(matches!(hs.step(), Err(ShmError::Protocol(_))));
         drop(hs);
         assert!(cli_handle.join().unwrap().is_err());
+    }
+}
+
+#[cfg(test)]
+mod miri_tests {
+    use super::*;
+
+    #[test]
+    fn duplex_wrap_around_and_buffer_too_small() {
+        // Start near the ring edge so the 4-byte header splits 2+2 across wrap.
+        let (shm, mut tx, mut rx) = HeapShm::pair_at(32, 20, 30).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(rx.try_read(&mut out).unwrap(), ReadStatus::Empty);
+
+        // Oversized payload is rejected cleanly without mutating the ring.
+        assert!(matches!(
+            tx.try_write(&[0xaa; 21]),
+            Err(ShmError::FrameTooLarge { len: 21, max: 20 })
+        ));
+        assert_eq!(rx.try_read(&mut out).unwrap(), ReadStatus::Empty);
+
+        // First frame splits both header (2+2) and payload across offset 32.
+        assert!(tx.try_write(b"wrap-payload!").unwrap());
+        // Ring has 32 - (4 + 13) = 15 bytes free; 12-byte payload needs 16 -> backpressure.
+        assert!(!tx.try_write(&[7u8; 12]).unwrap());
+        // 11-byte payload needs 15 -> fits exactly to full capacity.
+        assert!(tx.try_write(&[9u8; 11]).unwrap());
+        assert!(!tx.try_write(b"x").unwrap());
+
+        // Drain verifies `out` is cleared and payloads match FIFO.
+        out.extend_from_slice(b"stale");
+        assert_eq!(rx.try_read(&mut out).unwrap(), ReadStatus::Frame);
+        assert_eq!(out, b"wrap-payload!");
+
+        // Now ring is partially free; push an empty frame and close.
+        assert!(tx.try_write(b"").unwrap());
+        tx.close();
+        assert!(matches!(tx.try_write(b"nope"), Err(ShmError::Closed)));
+
+        assert_eq!(rx.try_read(&mut out).unwrap(), ReadStatus::Frame);
+        assert_eq!(out, [9u8; 11]);
+        assert_eq!(rx.try_read(&mut out).unwrap(), ReadStatus::Frame);
+        assert!(out.is_empty());
+        assert_eq!(rx.try_read(&mut out).unwrap(), ReadStatus::Closed);
+        assert_eq!(shm.peek_u64(shm.closed_offset()), 1);
+    }
+
+    #[test]
+    fn corrupted_header_and_ring_bytes_never_cause_ub() {
+        let mut out = Vec::new();
+
+        // Bad closed flag.
+        let (shm, mut tx, mut rx) = HeapShm::pair(32, 20).unwrap();
+        shm.poke_u64(shm.closed_offset(), 2);
+        assert!(matches!(tx.try_write(b"a"), Err(ShmError::Protocol(_))));
+        assert!(tx.is_faulted());
+        assert!(matches!(rx.try_read(&mut out), Err(ShmError::Protocol(_))));
+        assert!(rx.is_faulted());
+
+        // tail < head.
+        let (shm, _tx, mut rx) = HeapShm::pair_at(32, 20, 10).unwrap();
+        shm.poke_u64(shm.tail_offset(), 9);
+        assert!(matches!(rx.try_read(&mut out), Err(ShmError::Protocol(_))));
+        assert!(rx.is_faulted());
+
+        // tail - head > cap.
+        let (shm, _tx, mut rx) = HeapShm::pair(32, 20).unwrap();
+        shm.poke_u64(shm.tail_offset(), 33);
+        assert!(matches!(rx.try_read(&mut out), Err(ShmError::Protocol(_))));
+        assert!(rx.is_faulted());
+
+        // Tampered consumer head.
+        let (shm, _tx, mut rx) = HeapShm::pair(32, 20).unwrap();
+        shm.poke_u64(shm.head_offset(), 1);
+        assert!(matches!(rx.try_read(&mut out), Err(ShmError::Protocol(_))));
+        assert!(rx.is_faulted());
+
+        // Truncated frame header.
+        let (shm, _tx, mut rx) = HeapShm::pair(32, 20).unwrap();
+        shm.poke_u64(shm.tail_offset(), 2);
+        assert!(matches!(rx.try_read(&mut out), Err(ShmError::Protocol(_))));
+        assert!(rx.is_faulted());
+
+        // u32::MAX frame length.
+        let (shm, _tx, mut rx) = HeapShm::pair(32, 20).unwrap();
+        shm.poke_slice(shm.ring_offset(), &u32::MAX.to_le_bytes());
+        shm.poke_u64(shm.tail_offset(), 8);
+        assert!(matches!(rx.try_read(&mut out), Err(ShmError::Protocol(_))));
+        assert!(rx.is_faulted());
+
+        // Frame length exceeds unread bytes.
+        let (shm, _tx, mut rx) = HeapShm::pair(32, 20).unwrap();
+        shm.poke_slice(shm.ring_offset(), &8u32.to_le_bytes());
+        shm.poke_u64(shm.tail_offset(), 6);
+        assert!(matches!(rx.try_read(&mut out), Err(ShmError::Protocol(_))));
+        assert!(rx.is_faulted());
+
+        // Closed flag cleared after being observed.
+        let (shm, mut tx, mut rx) = HeapShm::pair(32, 20).unwrap();
+        tx.close();
+        assert_eq!(rx.try_read(&mut out).unwrap(), ReadStatus::Closed);
+        shm.poke_u64(shm.closed_offset(), 0);
+        assert!(matches!(rx.try_read(&mut out), Err(ShmError::Protocol(_))));
+        assert!(rx.is_faulted());
+
+        // Tail advanced after close.
+        let (shm, mut tx, mut rx) = HeapShm::pair(32, 20).unwrap();
+        tx.close();
+        assert_eq!(rx.try_read(&mut out).unwrap(), ReadStatus::Closed);
+        shm.poke_u64(shm.tail_offset(), 4);
+        assert!(matches!(rx.try_read(&mut out), Err(ShmError::Protocol(_))));
+        assert!(rx.is_faulted());
+    }
+
+    #[test]
+    fn concurrent_spsc_sender_and_receiver_threads() {
+        const FRAMES: usize = 64;
+        let (_shm, mut tx, mut rx) = HeapShm::pair(64, 32).unwrap();
+        let expected: Vec<Vec<u8>> = (0..FRAMES)
+            .map(|i| {
+                let len = i % 24;
+                (0..len)
+                    .map(|j| (i.wrapping_mul(37).wrapping_add(j)) as u8)
+                    .collect()
+            })
+            .collect();
+        let to_send = expected.clone();
+
+        let producer = std::thread::spawn(move || {
+            for frame in &to_send {
+                while !tx.try_write(frame).unwrap() {
+                    std::thread::yield_now();
+                }
+            }
+            tx.close();
+        });
+
+        let mut got = Vec::with_capacity(FRAMES);
+        let mut buf = Vec::new();
+        loop {
+            match rx.try_read(&mut buf).unwrap() {
+                ReadStatus::Frame => got.push(buf.clone()),
+                ReadStatus::Empty => std::thread::yield_now(),
+                ReadStatus::Closed => break,
+            }
+        }
+        producer.join().unwrap();
+        assert_eq!(got, expected);
     }
 }

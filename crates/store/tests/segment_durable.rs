@@ -2358,6 +2358,10 @@ fn incomplete_grouped_wave_with_zero_or_torn_head_mark_or_torn_first_frame_recov
         }
         f.sync().unwrap();
         drop(f);
+        // Reset the durable tail marker to wave 1 to match an unacknowledged wave 2 crash.
+        meta.remove("tail.00000000000000000003").unwrap();
+        drop(meta.create("tail.00000000000000000001").unwrap());
+        meta.sync().unwrap();
 
         let (mut reopened, boot, bstats) =
             SegmentStore::boot_with_config(log.clone(), meta.clone(), shape, cfg).unwrap();

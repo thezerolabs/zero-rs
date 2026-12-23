@@ -4,7 +4,8 @@
 #   2. the CRC-32C tests through the SSE4.2 path;
 #   3. the same tests through the AArch64 path;
 #   4. the tests of zero-rs-io that Miri can run: the aligned buffer, the bell up to the
-#      point where it would poll, the system's page size, and, on Linux, a set of processors
+#      point where it would poll, the system's page size, the heap-backed shm ring tests, and,
+#      on Linux, a set of processors
 #      turned into the system's and back, and the RDMA binding's tests that call no foreign
 #      function: its buffers and drain over a fake device, the loading of a fake library, the
 #      layouts, the posts through a fake provider that reads each request through the pointers
@@ -46,5 +47,6 @@ cargo "+$nightly" miri test -p zero-rs-io --lib -- \
   bell::tests::a_bell_rung_before_the_wait_ends_it_at_once \
   unit::tests::the_page_size_is_a_power_of_two_of_at_least_4_kib_on_this_machine \
   thread::tests::a_set_of_processors_goes_to_the_system_and_back_unchanged \
+  shm::miri_tests:: \
   $rdma
 MIRIFLAGS="$MIRIFLAGS -Zmiri-tree-borrows" cargo "+$nightly" miri test -p zero-rs-io --lib -- $rdma

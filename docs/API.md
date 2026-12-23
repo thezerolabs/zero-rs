@@ -9,7 +9,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3197 |
+| Externally visible public items | 3198 |
 | Public `enum` types | 397 |
 | Public `struct` types with public fields | 655 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 211 |
@@ -2003,7 +2003,7 @@ Source root: `crates/sim/src/lib.rs` (69 public items).
 | `CLUSTER_META_DIR` | const | — | constant |
 | `CLUSTER_SNAP_DIR` | const | — | constant |
 | `Checked` | struct | frozen | fixed value struct (7 pub fields) |
-| `ClusterConfig` | struct | frozen | config/options struct (20 pub fields); construct via `Default`/`new` |
+| `ClusterConfig` | struct | frozen | config/options struct (21 pub fields); construct via `Default`/`new` |
 | `ClusterFailure` | struct | frozen | fixed value struct (4 pub fields) |
 | `ClusterPlan` | struct | frozen | fixed value struct (28 pub fields) |
 | `ClusterReport` | struct | frozen | stats/report struct (73 pub fields); read via field access |
@@ -2063,6 +2063,7 @@ Source root: `crates/sim/src/lib.rs` (69 public items).
 | `run` | fn | — | function |
 | `run_cluster` | fn | — | function |
 | `run_served` | fn | — | function |
+| `run_served_with_followers` | fn | — | function |
 | `run_shipped_blobs` | fn | — | function |
 | `run_shipped_cluster` | fn | — | function |
 

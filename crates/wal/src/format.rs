@@ -2407,6 +2407,7 @@ fn scan_segment_inner<E>(
                 // must be parsed at boot, and silent bit-rot in one must report
                 // `whole = false` (faulty, repairable) rather than `whole = true`
                 // with an unparseable body.
+                let mut read_units = 0usize;
                 let whole = if header.first.0 < bodies_from && !mark.is_incarnation() {
                     true
                 } else if taken == 1 {
@@ -2423,23 +2424,40 @@ fn scan_segment_inner<E>(
                                 ok = false;
                                 break;
                             }
+                            read_units = u + 1;
                         }
                         ok && check_replica_frame_with_mark(&frame, layout).is_some()
                     } else {
                         read_unit(&mut read, len, offset + unit as u64, &mut frame[unit..])?;
+                        read_units = taken as usize;
                         check_replica_frame_with_mark(&frame, layout).is_some()
                     }
                 };
-                items.push(Item {
-                    at,
-                    units: taken,
-                    kind: ItemKind::Frame {
-                        header,
-                        mark,
-                        whole,
-                    },
-                });
-                taken
+                let hides_mark = !whole
+                    && taken > 1
+                    && (1..read_units).any(|u| {
+                        let u_off = offset + (u * unit) as u64;
+                        Mark::decode(&frame[u * unit..(u + 1) * unit], layout, seq, u_off).is_some()
+                    });
+                if hides_mark {
+                    items.push(Item {
+                        at,
+                        units: 1,
+                        kind: ItemKind::Other,
+                    });
+                    1
+                } else {
+                    items.push(Item {
+                        at,
+                        units: taken,
+                        kind: ItemKind::Frame {
+                            header,
+                            mark,
+                            whole,
+                        },
+                    });
+                    taken
+                }
             }
             _ => {
                 items.push(Item {
@@ -2728,24 +2746,24 @@ impl Walk {
         mark: batch::BatchMark,
         whole: bool,
     ) -> Result<(), Unsound> {
+        if self.closed {
+            return Ok(());
+        }
         let first = header.first.0;
-        // A whole mark says where the next write starts. A frame right
-        // after it that does not start there lies where another batch
-        // does: its units are loose. Positions at or below the
-        // floor need not be held.
-        if self.marked
-            && !self.open
-            && let Some(pos) = self.pos
-            && (first <= pos || first > pos.max(self.floor).saturating_add(1))
+        // A whole mark says where the next write starts; any frame whose
+        // position regresses or skips past a marked or gapless boundary is
+        // loose (for example from a misdirected write or lost fill).
+        if let Some(pos) = self.pos
+            && (first <= pos
+                || (!self.open
+                    && (self.marked || self.loose.is_none())
+                    && first > pos.max(self.floor).saturating_add(1)))
         {
             self.pass(seg, item.at, item.units, true);
             return Ok(());
         }
         self.marked = false;
         self.floor(first);
-        if self.pos.is_some_and(|pos| first <= pos) {
-            return Err(Unsound("a frame lies after one of a later position"));
-        }
         self.lost(first - 1)?;
         self.batches.push(Kept {
             first,
@@ -2766,6 +2784,9 @@ impl Walk {
 
     /// Takes what a whole mark says of the log before it.
     fn mark(&mut self, mark: &Mark) -> Result<(), Unsound> {
+        if self.closed {
+            return Ok(());
+        }
         self.floor(mark.through.saturating_add(1));
         match self.pos {
             Some(pos) if mark.open => {
@@ -2912,7 +2933,27 @@ fn with_copies(scan: &Scanned, layout: Layout) -> Vec<Item> {
     let mut done = 1u32;
     for item in &scan.items {
         let end = item.at + item.units;
+        if end <= done {
+            continue;
+        }
         if !matches!(item.kind, ItemKind::Zero | ItemKind::Other) {
+            if let ItemKind::Frame { header, mark, .. } = &item.kind
+                && let Some(&(ch, cm)) = copies.get(&item.at)
+                && (ch, cm) != (*header, *mark)
+            {
+                let units = layout.frame_units(ch.len());
+                out.push(Item {
+                    at: item.at,
+                    units,
+                    kind: ItemKind::Frame {
+                        header: ch,
+                        mark: cm,
+                        whole: false,
+                    },
+                });
+                done = done.max(item.at + units);
+                continue;
+            }
             out.push(item.clone());
             done = done.max(end);
             continue;
@@ -3126,6 +3167,8 @@ pub fn class_log_with(
     if segs.iter().any(|s| s.len > size) {
         return Err(Unsound("a file is longer than a segment"));
     }
+    let sanitized = sanitize_misplaced_frames(segs, size);
+    let segs = sanitized.as_slice();
     // A file without a byte is what a removal left behind.
     let mut removed: Vec<usize> = (0..segs.len()).filter(|i| segs[*i].units == 0).collect();
     let live = |i: usize| segs[i].units > 0;
@@ -3187,7 +3230,8 @@ pub fn class_log_with(
             });
         }
         let copies = copies_of(&walk.batches[covered..], short);
-        let need = 2 - end_marks(&items, end, unit, &walk);
+        let target = (segment_units.saturating_sub(end) as usize).min(2);
+        let need = target.saturating_sub(end_marks(&items, end, unit, &walk));
         let marks = if need > 0 {
             start_marks(layout, segs[short].seq, end, need, &walk, &copies)
         } else {
@@ -3436,8 +3480,9 @@ pub fn class_log_with(
             shown,
         });
     }
+    let target = (segment_units.saturating_sub(ke) as usize).min(2);
     let need = match (clear, uncovered) {
-        (true, _) => 2 - end_marks(&segs[ks].items, ke, unit, &walk),
+        (true, _) => target.saturating_sub(end_marks(&segs[ks].items, ke, unit, &walk)),
         (false, true) => 1,
         (false, false) => 0,
     };
@@ -3479,6 +3524,116 @@ pub fn class_log_with(
         beyond: Vec::new(),
         shown,
     })
+}
+
+/// Downgrades position-independent frames contradicted by later
+/// position-bound marks, segment headers, or `HeaderCopy` owners to
+/// [`ItemKind::Other`].
+fn sanitize_misplaced_frames(segs: &[Scanned], size: u64) -> Vec<Scanned> {
+    let mut out = segs.to_vec();
+    let active_end = (0..out.len())
+        .find(|&i| out[i].units > 0 && out[i].len < size)
+        .map_or(out.len(), |short| short + 1);
+    let mut ceilings = vec![u32::MAX; active_end];
+    for (seg, scan) in out.iter().enumerate().take(active_end) {
+        if scan.units == 0 {
+            ceilings[seg] = 0;
+            continue;
+        }
+        let mut ceiling = u32::MAX;
+        if seg + 1 == active_end && scan.len < size {
+            ceiling = scan
+                .items
+                .iter()
+                .rev()
+                .find(|i| matches!(i.kind, ItemKind::Frame { .. } | ItemKind::Mark(_)))
+                .map_or(0, |i| i.at + i.units);
+        }
+        if let Some(m_at) = scan.items.iter().find_map(|i| match &i.kind {
+            ItemKind::Mark(m) if i.at < ceiling && m.end >= size => Some(i.at),
+            _ => None,
+        }) {
+            ceiling = ceiling.min(m_at + 1);
+        }
+        ceilings[seg] = ceiling;
+    }
+    let mut owners = Vec::new();
+    for (seg, scan) in out.iter().enumerate().take(active_end) {
+        if scan.units == 0 {
+            continue;
+        }
+        let ceiling = ceilings[seg];
+        for item in scan.items.iter().filter(|i| i.at < ceiling) {
+            if let ItemKind::Mark(m) = &item.kind {
+                for c in &m.copies {
+                    owners.push((seg, c.unit, c.header.first.0, c.header.last().0));
+                }
+            }
+        }
+    }
+    let mut upper_bound: Option<u64> = None;
+    let tighten = |ub: &mut Option<u64>, cap: u64| {
+        *ub = Some(ub.map_or(cap, |b| b.min(cap)));
+    };
+    for seg in (0..active_end).rev() {
+        if out[seg].units == 0 {
+            continue;
+        }
+        let ceiling = ceilings[seg];
+        let mut seg_copies: Vec<(u32, u64)> = out[seg]
+            .items
+            .iter()
+            .filter(|i| i.at < ceiling)
+            .filter_map(|i| match &i.kind {
+                ItemKind::Mark(m) => Some(&m.copies),
+                _ => None,
+            })
+            .flatten()
+            .map(|c| (c.unit, c.header.first.0))
+            .collect();
+        seg_copies.sort_unstable_by_key(|&(u, _)| u);
+        for item in out[seg].items.iter_mut().rev() {
+            if item.at >= ceiling {
+                continue;
+            }
+            while let Some(&(_, cf)) = seg_copies
+                .last()
+                .filter(|&&(cu, _)| cu >= item.at + item.units)
+            {
+                tighten(&mut upper_bound, cf.saturating_sub(1));
+                seg_copies.pop();
+            }
+            match &item.kind {
+                ItemKind::Mark(m) if !m.open => {
+                    tighten(&mut upper_bound, m.through);
+                }
+                ItemKind::Frame { header, .. } => {
+                    let over_bound = upper_bound.is_some_and(|b| header.last().0 > b);
+                    let stolen_copy = upper_bound.is_some()
+                        && owners.iter().any(|&(cs, cu, cf, cl)| {
+                            (cs, cu) != (seg, item.at)
+                                && header.first.0 <= cl
+                                && cf <= header.last().0
+                        });
+                    if over_bound || stolen_copy {
+                        item.kind = ItemKind::Other;
+                    }
+                }
+                _ => {}
+            }
+            while let Some(&(_, cf)) = seg_copies.last().filter(|&&(cu, _)| cu >= item.at) {
+                tighten(&mut upper_bound, cf.saturating_sub(1));
+                seg_copies.pop();
+            }
+        }
+        for (_, cf) in seg_copies {
+            tighten(&mut upper_bound, cf.saturating_sub(1));
+        }
+        if let Some(sh) = &out[seg].header {
+            tighten(&mut upper_bound, sh.first.0.saturating_sub(1));
+        }
+    }
+    out
 }
 
 /// Where the walk took its position from a trusted floor, the file's lost

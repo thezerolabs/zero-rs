@@ -1048,14 +1048,23 @@ impl DeltaSyncConfig {
         }
     }
 
-    /// Constructs a [`DeltaSyncConfig`] whose wire capabilities are sourced
-    /// directly from a [`RollingUpgradeState`].
+    /// Constructs a [`DeltaSyncConfig`] using [`PeerWireCaps::DELTA_DEFAULT`].
+    pub fn with_default_caps(
+        local_node: NodeId,
+        scope_filter: DeltaScopeFilter,
+    ) -> DeltaSyncConfig {
+        Self::new(local_node, PeerWireCaps::DELTA_DEFAULT, scope_filter)
+    }
+
+    /// Constructs a [`DeltaSyncConfig`] whose delta wire capabilities are
+    /// sourced from [`RollingUpgradeState::delta_caps`], decoupled from VSR
+    /// superblock wire versions.
     pub fn from_rolling_upgrade(
         local_node: NodeId,
         upgrade: &RollingUpgradeState,
         scope_filter: DeltaScopeFilter,
     ) -> DeltaSyncConfig {
-        Self::new(local_node, upgrade.local_caps(), scope_filter)
+        Self::new(local_node, upgrade.delta_caps(), scope_filter)
     }
 
     /// Attaches a pre-upload [`DeltaCompactor`] hook invoked before delta
@@ -1681,9 +1690,10 @@ impl DeltaSyncSession {
         self.config.wire_caps = wire_caps;
     }
 
-    /// Adopts current [`PeerWireCaps`] from a [`RollingUpgradeState`].
+    /// Adopts current delta-streaming [`PeerWireCaps`] from
+    /// [`RollingUpgradeState::delta_caps`].
     pub fn sync_from_rolling_upgrade(&mut self, upgrade: &RollingUpgradeState) {
-        self.config.wire_caps = upgrade.local_caps();
+        self.config.wire_caps = upgrade.delta_caps();
     }
 
     /// Installs or replaces the pre-upload [`DeltaCompactor`] hook.

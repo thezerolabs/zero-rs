@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use zero_rs_sim::{CLUSTER_META_DIR, ClusterConfig, ClusterWorld, NetFaults, SimConfig, World};
-use zr_base::{HlcClock, HlcTimestamp, NamespaceId, NodeId, SimRng};
+use zr_base::{HlcClock, HlcDriftError, HlcTimestamp, NamespaceId, NodeId, SimRng};
 use zr_cluster::{PeerWireCaps, RollingUpgradeState, UpgradePhase, Versions, WireVersionRefusal};
 use zr_core::{
     App, CodecCtx, DecodeOutcome, KeyRange, Log, Lsn, Nanos, Position, Promise, Records,
@@ -76,6 +76,8 @@ fn hlc_monotonic_over_100k_burst_within_1ms_with_backward_skew_and_torn_wal_enve
     // frequent backward clock skew jumps and remote HLC observations.
     let base_us: u64 = 1_700_000_000_000;
     let mut prev = clock.tick(base_us);
+    let mut skewed_in_window = 0usize;
+    let mut skewed_out_of_window = 0usize;
     for i in 0..120_000u64 {
         let wall_us = if i % 5 == 0 {
             // Backward jump up to 60 seconds behind the current physical clock.
@@ -84,7 +86,31 @@ fn hlc_monotonic_over_100k_burst_within_1ms_with_backward_skew_and_torn_wal_enve
             // Stay strictly within 1 ms [base_us, base_us + 999].
             base_us + (i % 1_000)
         };
-        let ts = if i % 10_000 == 5_001 {
+        let ts = if i % 10_000 == 5_000 {
+            let remote = HlcTimestamp::new(base_us + 250, 99, 99);
+            if i == 55_000 {
+                assert_eq!(wall_us, base_us - 55_500);
+            }
+            if i <= 45_000 {
+                let merged = clock.observe(wall_us, remote).unwrap();
+                assert_eq!(merged.physical_us, prev.physical_us);
+                assert_eq!(merged.logical, prev.logical + 1);
+                skewed_in_window += 1;
+                merged
+            } else {
+                assert_eq!(
+                    clock.observe(wall_us, remote),
+                    Err(HlcDriftError {
+                        remote_us: base_us + 250,
+                        local_us: wall_us,
+                        max_drift_us: 50_000,
+                    })
+                );
+                assert_eq!(clock.last(), prev);
+                skewed_out_of_window += 1;
+                continue;
+            }
+        } else if i % 10_000 == 5_001 {
             let remote = HlcTimestamp::new(base_us + 250, 99, 99);
             clock.observe(wall_us, remote).unwrap()
         } else {
@@ -101,6 +127,8 @@ fn hlc_monotonic_over_100k_burst_within_1ms_with_backward_skew_and_torn_wal_enve
         assert_eq!(HlcTimestamp::from_slice(&ts.to_be_bytes()), Some(ts));
         prev = ts;
     }
+    assert_eq!(skewed_in_window, 5);
+    assert_eq!(skewed_out_of_window, 7);
     // Excessive forward remote drift is rejected cleanly.
     let far_future = HlcTimestamp::new(base_us + 500_000, 0, 99);
     assert!(clock.observe(base_us, far_future).is_err());

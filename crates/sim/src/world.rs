@@ -705,6 +705,16 @@ where
         self.readers.as_ref().map(ReaderStepsOf::stats)
     }
 
+    /// Test-only hook that drops facts emitted by unkeyed commands so the
+    /// engine accepts them without writing a record.
+    #[doc(hidden)]
+    pub fn plant_drop_unkeyed_record(&mut self) {
+        self.engine
+            .as_mut()
+            .expect(DOWN)
+            .set_drop_unkeyed_facts(true);
+    }
+
     /// Whether the seed may empty the engine's table of an application with
     /// tables, so that its keys miss again; it may unless told otherwise.
     /// Keys still miss when they were never read, when a range is read and
@@ -925,7 +935,7 @@ where
         let token = self
             .history
             .asked(kind, engine.assigned(), engine.is_stopped());
-        if let (Some(oracle), Some(idem)) = (self.oracle.as_mut(), idem) {
+        if let Some(oracle) = self.oracle.as_mut() {
             oracle.asked(token, key, idem, &command, engine.assigned());
         }
         self.transcript.push(format!(

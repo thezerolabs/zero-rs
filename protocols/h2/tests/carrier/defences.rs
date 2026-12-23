@@ -1334,3 +1334,65 @@ fn request_heads_past_the_memory_budget_are_refused() {
     assert!(budget.used() <= 4 * 54_000);
     s.expect_alive();
 }
+
+#[test]
+fn a_request_head_of_many_small_fields_is_charged_as_head_bytes_counts_it() {
+    let mut fields: Vec<(&str, &str)> = POST.to_vec();
+    fields.extend(std::iter::repeat_n(("a", ""), 400));
+
+    let send_many = |s: &mut Session, stream: u32, end: bool| {
+        let block = s.block(&fields);
+        let mut pieces = block.chunks(wire::MAX_FRAME);
+        let first = pieces.next().unwrap();
+        let mut rest = pieces.peekable();
+        let mut bytes = if rest.peek().is_none() {
+            wire::headers(stream, first, end)
+        } else {
+            wire::headers_start(stream, first, end)
+        };
+        while let Some(piece) = rest.next() {
+            bytes.extend(wire::continuation(stream, piece, rest.peek().is_none()));
+        }
+        s.send(&bytes);
+    };
+
+    // Measure exact `HttpRequest::head_bytes()` produced by the carrier.
+    let mut measure = Session::open_held();
+    send_many(&mut measure, 1, true);
+    let expected = measure.script().requests[0].1.head_bytes();
+    assert!(
+        expected >= 400 * std::mem::size_of::<(Bytes, Bytes)>(),
+        "expected {expected} to count 400 field slots"
+    );
+
+    // A single held head is charged exactly `req.head_bytes()`.
+    let solo_budget = Budget::new(64 << 20);
+    let mut solo = Session::open_held();
+    solo.gateway.budget = solo_budget.clone();
+    send_many(&mut solo, 1, false);
+    solo.expect_alive();
+    assert_eq!(solo_budget.used(), expected);
+    solo.send(&wire::rst_stream(1, code::CANCEL));
+    assert_eq!(solo_budget.used(), 0);
+
+    // At budget boundary `4 * expected + expected / 2`, 4 hold and 4 get 503.
+    let limit = 4 * expected + expected / 2;
+    let budget = Budget::new(limit);
+    let mut sessions: Vec<Session> = (0..8).map(|_| Session::open_held()).collect();
+    let mut held = 0;
+    let mut refused = 0;
+    for s in &mut sessions {
+        s.gateway.budget = budget.clone();
+        send_many(s, 1, false);
+        let got = s.exchange(1);
+        if got.is_empty() {
+            held += 1;
+        } else {
+            assert_eq!(got.status(), 503, "{got:?}");
+            refused += 1;
+        }
+        s.expect_alive();
+    }
+    assert_eq!((held, refused), (4, 4));
+    assert_eq!(budget.used(), 4 * expected);
+}

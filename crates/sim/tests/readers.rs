@@ -75,8 +75,13 @@ fn w0(seed: u64, steps: u64) -> ReaderSteps {
     for step in 0..steps {
         for _ in 0..world.rng().range(1, 4) {
             let (key, command) = pick(world.rng());
-            idem += 1;
-            world.command(&key, Some(IdemKey(idem)), command);
+            let key_opt = if world.rng().chance(1, 3) {
+                None
+            } else {
+                idem += 1;
+                Some(IdemKey(idem))
+            };
+            world.command(&key, key_opt, command);
         }
         let nanos = world.rng().range(10_000, 200_000);
         world.advance(nanos);
