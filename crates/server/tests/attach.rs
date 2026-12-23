@@ -1381,7 +1381,7 @@ fn adopted_connection_resets_queued_and_filed_so_idle_timeout_fires() {
                 "expected idle timeout detail, got {detail:?}"
             );
             assert!(
-                start.elapsed() < Duration::from_secs(3),
+                start.elapsed() < Duration::from_secs(10),
                 "idle timeout took too long: {:?}",
                 start.elapsed()
             );

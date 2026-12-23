@@ -763,7 +763,9 @@ average during a run, 1.60 at most in any second, and each run waited for
 a one-minute load of 4 or less. On the Mac other processes kept 0.92 to
 2.89 cores busy on average during a run, 4.93 at most.
 The tables come from each run's own output, which is not reproduced here.
-D490 to D496 set the figures against the roadmap's criteria.
+D490 to D496 set the figures against the roadmap's criteria (see D888 and
+`TODO.md` for the latency and NVMe parts of D491–D494 that remain open
+pending dedicated hardware).
 
 ### Allocations per command
 

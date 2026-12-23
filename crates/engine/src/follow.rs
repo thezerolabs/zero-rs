@@ -13,7 +13,6 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -23,6 +22,7 @@ use zr_core::{
     PartitionId, Position, Projection, Refusal, Sink, SinkEvent, SnapshotStore, StoreError,
     Submitted, ViewBatch, ViewRead, ViewReader, ViewStore,
 };
+use zr_io::Dir;
 
 use crate::error::EngineError;
 use crate::part::Core;
@@ -238,7 +238,7 @@ pub struct Replica<A: App> {
     discarded_snapshots: u64,
     /// Optional companion directory and spill threshold for persisting
     /// `pending_erasures.bin` beside each saved snapshot.
-    pending_dir: Option<(PathBuf, usize)>,
+    pending_dir: Option<(Arc<dyn Dir>, usize)>,
     /// When `true`, `pending_erasures.bin` is only written once at least one
     /// pending erasure exists or an existing companion file must be updated.
     lazy_pending_dir: bool,
@@ -284,9 +284,13 @@ impl<A: App> Replica<A> {
     /// Configures a directory and spill threshold for atomically persisting
     /// `pending_erasures.bin` beside every checkpoint saved by [`Replica::save`]
     /// and reloading it on [`Replica::rebuild`].
-    pub fn with_pending_dir(mut self, dir: PathBuf, spill_threshold_bytes: usize) -> Replica<A> {
+    pub fn with_pending_dir(
+        mut self,
+        dir: Arc<dyn Dir>,
+        spill_threshold_bytes: usize,
+    ) -> Replica<A> {
         self.core
-            .set_pending_dir(dir.clone(), spill_threshold_bytes);
+            .set_pending_dir(Arc::clone(&dir), spill_threshold_bytes);
         self.pending_dir = Some((dir, spill_threshold_bytes));
         self.lazy_pending_dir = false;
         self
@@ -298,11 +302,11 @@ impl<A: App> Replica<A> {
     #[doc(hidden)]
     pub fn with_lazy_pending_dir(
         mut self,
-        dir: PathBuf,
+        dir: Arc<dyn Dir>,
         spill_threshold_bytes: usize,
     ) -> Replica<A> {
         self.core
-            .set_pending_dir(dir.clone(), spill_threshold_bytes);
+            .set_pending_dir(Arc::clone(&dir), spill_threshold_bytes);
         self.pending_dir = Some((dir, spill_threshold_bytes));
         self.lazy_pending_dir = true;
         self
@@ -428,10 +432,16 @@ impl<A: App> Replica<A> {
             Some((lsn, bytes)) => self.core.restored(lsn, &bytes)?,
             None => self.core.emptied(),
         };
-        if let Some((dir, threshold)) = &self.pending_dir
-            && (!self.lazy_pending_dir || dir.join(crate::erasure::PENDING_ERASURES_FILE).exists())
-        {
-            core.load_pending_erasures(dir, *threshold)?;
+        if let Some((dir, threshold)) = &self.pending_dir {
+            let should_load = !self.lazy_pending_dir
+                || dir
+                    .exists(crate::erasure::PENDING_ERASURES_FILE)
+                    .map_err(|e| EngineError::Store(StoreError::Io(e)))?;
+            if should_load {
+                core.load_pending_erasures(Arc::clone(dir), *threshold)?;
+            } else {
+                core.set_pending_dir(Arc::clone(dir), *threshold);
+            }
         }
         self.core = core;
         if self.watching {
@@ -490,13 +500,26 @@ impl<A: App> Replica<A> {
                 return Err(err.into());
             }
         };
-        let should_persist_pending = self.pending_dir.as_ref().is_some_and(|(dir, _)| {
-            !self.lazy_pending_dir
-                || !self.core.pending_erasures().is_empty()
-                || dir.join(crate::erasure::PENDING_ERASURES_FILE).exists()
-        });
+        let should_persist_pending = match &self.pending_dir {
+            Some((dir, _)) => {
+                if !self.lazy_pending_dir || !self.core.pending_erasures().is_empty() {
+                    true
+                } else {
+                    match dir.exists(crate::erasure::PENDING_ERASURES_FILE) {
+                        Ok(exists) => exists,
+                        Err(err) => {
+                            if self.buf.capacity() > KEEP_BUF {
+                                self.buf = Vec::new();
+                            }
+                            return Err(EngineError::Store(StoreError::Io(err)));
+                        }
+                    }
+                }
+            }
+            None => false,
+        };
         let staged_count = if should_persist_pending && let Some((dir, _)) = &self.pending_dir {
-            match self.core.stage_pending_erasures(dir) {
+            match self.core.stage_pending_erasures(&**dir) {
                 Ok(count) => Some(count),
                 Err(err) => {
                     if self.buf.capacity() > KEEP_BUF {
@@ -514,12 +537,12 @@ impl<A: App> Replica<A> {
         }
         if let Err(err) = saved {
             if should_persist_pending && let Some((dir, _)) = &self.pending_dir {
-                crate::erasure::PendingErasures::discard_staged_companion(dir);
+                crate::erasure::PendingErasures::discard_staged_companion(&**dir);
             }
             return Err(err.into());
         }
         if let (Some((dir, _)), Some(count)) = (&self.pending_dir, staged_count) {
-            self.core.commit_pending_erasures(dir, count)?;
+            self.core.commit_pending_erasures(&**dir, count)?;
         }
         // Only now, with the new snapshot durable, does the log's start
         // move: until then the one at `older` is still the one to fall back

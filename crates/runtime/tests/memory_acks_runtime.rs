@@ -1120,6 +1120,8 @@ fn standby_snapshot_past_incarnation_boundary_is_discarded_and_rebuilt_on_live_r
         let mut snap_bytes = Vec::new();
         assert!(core.snapshot(&mut snap_bytes));
         let snap_dir = disks[2].dir("node/p0000/replica/snap");
+        core.save_pending_erasures(&*snap_dir)
+            .expect("plant companion pending erasures for stale snapshot");
         let mut store = FileSnapshotStore::open(snap_dir, 4).expect("open node 2 snap store");
         store
             .save(stale_lsn, &snap_bytes)

@@ -2,7 +2,8 @@
 
 zero-rs is built in layers. Each layer is a crate, and depends only on the
 layers below it. Every decision named here as `Dn` is in
-[DECISIONS.md](DECISIONS.md), with its reason.
+[DECISIONS.md](DECISIONS.md), with its reason (and delegated workstream
+`DXn` decisions are in [DX_DECISIONS.md](DX_DECISIONS.md)).
 
 ```
    clients: HTTP/1.1, HTTP/2, HTTP/3, HTTPS, WebSocket, SSE, MQTT, SMTP, native
@@ -364,9 +365,10 @@ ext/        auth tenancy seal sinks
 bench/      zero-rs-bench: benchmarks and sample server/cluster runner
 fuzz/       zero-rs-fuzz: 40 fuzz targets, in a workspace of its own
 docs/       ARCHITECTURE.md (this file), API.md, ARCHIVE.md, BENCHMARKS.md,
-            COMPARISON.md, DECISIONS.md, ERASURE.md, FORMATS.md, GUARANTEES.md,
-            OPERATIONS.md, PLACEMENT.md, PROTOCOLS.md, RELEASING.md, SIZING.md,
-            STATE_STORE.md, TUNING.md, WIRE.md, and api-baseline-v0.3.1.json
+            COMPARISON.md, DECISIONS.md, DX_DECISIONS.md, ERASURE.md,
+            FORMATS.md, GUARANTEES.md, OPERATIONS.md, PLACEMENT.md,
+            PROTOCOLS.md, RELEASING.md, SIZING.md, STATE_STORE.md, TUNING.md,
+            WIRE.md, and api-baseline-v0.3.1.json
 ```
 
 Published library packages are named `zero-rs-<name>` (plus the facade crate

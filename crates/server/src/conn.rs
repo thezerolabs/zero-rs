@@ -434,6 +434,7 @@ const FLAG_QUEUED: u16 = 1 << 10;
 const FLAG_CLOSING: u16 = 1 << 11;
 const FLAG_TRACKED_UNPOOLED: u16 = 1 << 12;
 const FLAG_LINK_WRITE_BLOCKED: u16 = 1 << 13;
+const FLAG_AWAITING_FIRST_BYTES: u16 = 1 << 14;
 
 /// One TCP connection.
 pub(crate) struct Conn {
@@ -464,8 +465,8 @@ pub(crate) struct Conn {
     /// Packed connection state bits (`read_eof`, `write_shut`, `read_waiting`,
     /// `write_waiting`, `read_closed`, `budget_writable`, `budget_readable`,
     /// `write_queued`, `readable`, `writable`, `queued`, `closing`,
-    /// `tracked_unpooled`, `link_write_blocked`) so `Conn` stays within its
-    /// measured table entry size.
+    /// `tracked_unpooled`, `link_write_blocked`, `awaiting_first_bytes`) so
+    /// `Conn` stays within its measured table entry size.
     flags: u16,
     /// Optional single-block pool staging buffer for pooled TLS links.
     out: PooledOut,
@@ -559,6 +560,30 @@ impl Conn {
 
     pub(crate) fn set_closing(&mut self, on: bool) {
         self.set_flag(FLAG_CLOSING, on);
+        if on {
+            self.flags &= !FLAG_AWAITING_FIRST_BYTES;
+        }
+    }
+
+    /// Marks whether this running connection is still waiting for its client's
+    /// first bytes under `handshake_timeout`.
+    pub(crate) fn set_awaiting_first_bytes(&mut self, on: bool) {
+        self.set_flag(FLAG_AWAITING_FIRST_BYTES, on);
+    }
+
+    /// Clears the first-byte wait flag and, when still running without an
+    /// active close or STARTTLS upgrade, clears `hard_deadline`.
+    pub(crate) fn note_first_bytes(&mut self) {
+        if self.flags & FLAG_AWAITING_FIRST_BYTES == 0 {
+            return;
+        }
+        self.flags &= !FLAG_AWAITING_FIRST_BYTES;
+        if !self.closing()
+            && !matches!(self.upgrade, Upgrade::Asked(_))
+            && matches!(self.phase, Phase::Running(_))
+        {
+            self.hard_deadline = None;
+        }
     }
 
     /// Whether `tracked_link_bytes` is currently counted in `unpooled_link_bytes`.
@@ -779,6 +804,9 @@ impl Conn {
                     }
                 }
             }
+            if total > 0 {
+                self.note_first_bytes();
+            }
             return total;
         }
 
@@ -979,6 +1007,9 @@ impl Conn {
                     self.link.fail(&e.to_string());
                 }
             }
+        }
+        if total > 0 {
+            self.note_first_bytes();
         }
         total
     }
@@ -1234,6 +1265,7 @@ impl Conn {
         if !matches!(self.phase, Phase::Running(_)) {
             return false;
         }
+        self.flags &= !FLAG_AWAITING_FIRST_BYTES;
         self.hard_deadline.get_or_insert(deadline);
         if self.closing() || self.link.wants_shutdown() || !self.flushed() {
             return false;
@@ -1404,6 +1436,7 @@ impl Conn {
         if data.is_empty() || self.read_eof() {
             return;
         }
+        self.note_first_bytes();
         match &mut self.phase {
             Phase::Sniff(sniffed) => sniffed.extend_from_slice(data),
             _ => {

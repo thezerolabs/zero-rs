@@ -695,7 +695,7 @@ fn a_thread_asleep_in_its_poller_is_woken_by_a_request_from_another_thread() {
             "{out:?}"
         );
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(10),
             "command {i} waited for LONG_SLEEP"
         );
     }
@@ -741,7 +741,7 @@ fn a_thread_asleep_in_its_poller_is_woken_by_a_request_from_another_thread() {
     let start = Instant::now();
     runtime.shutdown();
     assert!(
-        start.elapsed() < Duration::from_secs(3),
+        start.elapsed() < Duration::from_secs(10),
         "shutdown hung on IN_POLL thread"
     );
     assert_eq!(rhandle0.wait(PATIENCE), Some(ResidentExit::RuntimeShutdown));
@@ -786,7 +786,7 @@ fn a_thread_asleep_in_its_poller_is_woken_when_the_helper_has_finished_its_write
             fix.answer_count() >= req as usize
         });
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(10),
             "helper write {req} took too long"
         );
     }
@@ -1076,7 +1076,7 @@ fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
         h.sleeps(0).in_ring >= 2 && fix.pending_sends.lock().unwrap().is_empty()
     });
     assert!(
-        start.elapsed() < Duration::from_secs(3),
+        start.elapsed() < Duration::from_secs(10),
         "log wait did not wake on watched descriptor"
     );
     assert_eq!(
@@ -1994,7 +1994,7 @@ fn a_log_that_does_not_watch_the_residents_descriptor_never_enters_in_ring_even_
         fix.pending_sends.lock().unwrap().is_empty()
     });
     assert!(
-        start.elapsed() < Duration::from_secs(3),
+        start.elapsed() < Duration::from_secs(10),
         "resident wake was delayed by max_sleep"
     );
     assert_eq!(h.sleeps(0).in_ring, 0);

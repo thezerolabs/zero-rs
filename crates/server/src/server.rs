@@ -70,11 +70,12 @@ pub(crate) struct Shared {
     /// one kind that ask the same of their clients share one.
     pub(crate) tls: Box<[Option<Arc<rustls::ServerConfig>>]>,
     /// The HTTP bindings of each listener, by its place in the
-    /// configuration, in the order they are asked: `/healthz`, then
-    /// `/metrics` for the listeners in [`ServerConfig::metrics_listeners`],
-    /// then the operator's path for those in
-    /// [`ServerConfig::admin_listeners`], then the application's and the
-    /// plain binding. Listeners that serve the same paths share one.
+    /// configuration, in the order they are asked: `/healthz` (where mounted
+    /// by [`ServerConfig::health_listeners`]), then `/metrics` for the
+    /// listeners in [`ServerConfig::metrics_listeners`], then the operator's
+    /// path for those in [`ServerConfig::admin_listeners`], then the
+    /// application's and the plain binding. Listeners that serve the same
+    /// paths share one.
     pub(crate) routers: Box<[Arc<Router>]>,
     /// What each edge last published of its counters, by edge.
     pub(crate) edge_stats: Arc<[CachePadded<EdgeBlock>]>,
@@ -876,12 +877,47 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
-    /// Adds a listener that also serves the operator's admin paths
-    /// (`/admin/node`, `/admin/reload-tls`, `/admin/rotate-token-keys`,
-    /// `/admin/retire-token-keys`, `/admin/revoke-token`, and
-    /// `/admin/unrevoke-token`). It must speak HTTP: [`Protocol::Http`],
-    /// [`Protocol::Https`] or [`Protocol::Http3`], and must bind to a loopback
-    /// address or speak HTTPS with [`TlsSettings::with_admin_roots`]. See
+    /// Restricts `GET /healthz` to the listener indices in `listeners` (served
+    /// with full detail). Pass an empty iterator to disable `GET /healthz`
+    /// on every listener. See [`ServerConfig::health_listeners`].
+    pub fn health_listeners(mut self, listeners: impl IntoIterator<Item = usize>) -> Self {
+        self.config.health_listeners = Some(listeners.into_iter().collect());
+        self
+    }
+
+    /// Adds a listener that serves full-detail `GET /healthz` and opts other
+    /// listeners out unless also added via [`ServerBuilder::health_listeners`]
+    /// or [`ServerBuilder::listen_with_health`]. It must speak HTTP:
+    /// [`Protocol::Http`], [`Protocol::Https`] or [`Protocol::Http3`]. See
+    /// [`ServerConfig::health_listeners`].
+    pub fn listen_with_health(mut self, protocol: Protocol, addr: SocketAddr) -> Self {
+        let at = self.config.listeners.len();
+        self.config.listeners.push(Listener { protocol, addr });
+        self.config
+            .health_listeners
+            .get_or_insert_with(Vec::new)
+            .push(at);
+        self
+    }
+
+    /// Adds a listener that also serves the operator's admin paths:
+    ///
+    /// * Read-only: `/admin/node`, `/admin/placement`,
+    ///   `/admin/members/<partition>`, `/admin/commands/<id>`.
+    /// * TLS and token administration: `/admin/reload-tls`,
+    ///   `/admin/rotate-token-keys`, `/admin/retire-token-keys`,
+    ///   `/admin/revoke-token`, `/admin/unrevoke-token`.
+    /// * Membership, view-rebuild, fencing, and loss-waiver mutations
+    ///   (destructive and cluster-state-changing operations):
+    ///   `/admin/members/join`, `/admin/members/change`,
+    ///   `/admin/members/drop-change`, `/admin/members/drop-partition`,
+    ///   `/admin/members/forget`, `/admin/members/new-group`,
+    ///   `/admin/members/transfer-leadership`, `/admin/views/rebuild`,
+    ///   `/admin/fence`, `/admin/unfence`, and `/admin/accept-loss`.
+    ///
+    /// It must speak HTTP: [`Protocol::Http`], [`Protocol::Https`] or
+    /// [`Protocol::Http3`], and must bind to a loopback address or speak HTTPS
+    /// with [`TlsSettings::with_admin_roots`]. See
     /// [`ServerConfig::admin_listeners`].
     pub fn listen_with_admin(mut self, protocol: Protocol, addr: SocketAddr) -> Self {
         let at = self.config.listeners.len();
@@ -1220,6 +1256,35 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     )));
                 }
                 Some(_) => {}
+            }
+        }
+        if let Some(health_listeners) = &config.health_listeners {
+            for (i, &at) in health_listeners.iter().enumerate() {
+                match config.listeners.get(at) {
+                    None => {
+                        return Err(ServerError::Config(format!(
+                            "health_listeners names listener {at}, but there are only {}",
+                            config.listeners.len()
+                        )));
+                    }
+                    Some(listener)
+                        if !matches!(
+                            listener.protocol,
+                            Protocol::Http | Protocol::Https | Protocol::Http3
+                        ) =>
+                    {
+                        return Err(ServerError::Config(format!(
+                            "listener {at} speaks {:?}, which cannot answer GET /healthz",
+                            listener.protocol
+                        )));
+                    }
+                    Some(_) if health_listeners[..i].contains(&at) => {
+                        return Err(ServerError::Config(format!(
+                            "health_listeners names listener {at} more than once"
+                        )));
+                    }
+                    Some(_) => {}
+                }
             }
         }
         let policies = origin_policies(&config)?;
@@ -1567,12 +1632,21 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             Vec::new().into()
         };
         let handle = self.runtime.handle();
-        let health: Arc<dyn HttpBinding> = Arc::new(HealthBinding::new(
+        let handle_full = handle.clone();
+        let health_public: Arc<dyn HttpBinding> = Arc::new(HealthBinding::new(
             move || handle.health(),
             edge_health.clone(),
             resident_health.clone(),
+            false,
+        ));
+        let health_full: Arc<dyn HttpBinding> = Arc::new(HealthBinding::new(
+            move || handle_full.health(),
+            edge_health.clone(),
+            resident_health.clone(),
+            true,
         ));
         let plain: Arc<dyn HttpBinding> = Arc::new(PlainBinding::new(config.plain.clone()));
+        let plain_no_health: Arc<dyn HttpBinding> = Arc::new(NoHealthBinding(plain.clone()));
         let least_share = config.share().min(config.memory_budget);
         let bindings: Vec<Arc<dyn HttpBinding>> = self
             .bindings
@@ -1583,16 +1657,22 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     .unwrap_or_else(|| binding.clone())
             })
             .collect();
-        let router_with = |metrics: Option<&Arc<dyn HttpBinding>>,
+        let router_with = |health: Option<&Arc<dyn HttpBinding>>,
+                           metrics: Option<&Arc<dyn HttpBinding>>,
                            admin: Option<&Arc<dyn HttpBinding>>| {
-            let mut router = Router::new().mount(health.clone());
-            for binding in metrics.into_iter().chain(admin) {
+            let mut router = Router::new();
+            for binding in health.into_iter().chain(metrics).chain(admin) {
                 router = router.mount(binding.clone());
             }
             for binding in &bindings {
                 router = router.mount(binding.clone());
             }
-            Arc::new(router.mount(plain.clone()))
+            let tail = if health.is_some() {
+                plain.clone()
+            } else {
+                plain_no_health.clone()
+            };
+            Arc::new(router.mount(tail))
         };
         // Where no listener serves `/metrics`, no binding for it is made.
         let metrics = (!config.metrics_listeners.is_empty()).then(|| {
@@ -1744,9 +1824,19 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         } else {
             None
         };
-        let mut made: [Option<Arc<Router>>; 6] = Default::default();
+        let mut made: [Option<Arc<Router>>; 18] = Default::default();
         let routers = (0..config.listeners.len())
             .map(|at| {
+                let (health_mode, health) = match &config.health_listeners {
+                    Some(list) if !list.contains(&at) => (0usize, None),
+                    Some(_) => (2usize, Some(&health_full)),
+                    None if config.metrics_listeners.contains(&at)
+                        || config.admin_listeners.contains(&at) =>
+                    {
+                        (2usize, Some(&health_full))
+                    }
+                    None => (1usize, Some(&health_public)),
+                };
                 let metrics = metrics
                     .as_ref()
                     .filter(|_| config.metrics_listeners.contains(&at));
@@ -1759,9 +1849,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 } else {
                     (0usize, None)
                 };
-                let which = usize::from(metrics.is_some()) + admin_mode * 2;
+                let which = usize::from(metrics.is_some()) + admin_mode * 2 + health_mode * 6;
                 made[which]
-                    .get_or_insert_with(|| router_with(metrics, admin))
+                    .get_or_insert_with(|| router_with(health, metrics, admin))
                     .clone()
             })
             .collect();
@@ -2788,6 +2878,88 @@ impl Server {
         {
             let _ = thread.join();
         }
+    }
+}
+
+/// Wraps [`PlainBinding`] on listeners where `health_listeners` disables
+/// `/healthz`, so the plain binding's built-in `200 ok` fallback does not
+/// answer `/healthz` while user-mounted bindings ahead of it still may.
+struct NoHealthBinding(Arc<dyn HttpBinding>);
+
+impl HttpBinding for NoHealthBinding {
+    fn matches(&self, head: &zr_http::HttpRequest) -> bool {
+        head.path.as_ref() != b"/healthz" && self.0.matches(head)
+    }
+
+    fn body_limit(&self, head: &zr_http::HttpRequest) -> Option<usize> {
+        self.0.body_limit(head)
+    }
+
+    fn head(
+        &self,
+        head: &zr_http::HttpRequest,
+        conn: &zr_gateway::ConnInfo,
+    ) -> Result<Option<zr_gateway::Message>, zr_http::HttpResponse> {
+        self.0.head(head, conn)
+    }
+
+    fn head_caller(
+        &self,
+        head: &zr_http::HttpRequest,
+        conn: &zr_gateway::ConnInfo,
+    ) -> Option<zr_gateway::Message> {
+        self.0.head_caller(head, conn)
+    }
+
+    fn too_large(&self, head: &zr_http::HttpRequest) -> Option<zr_gateway::Message> {
+        self.0.too_large(head)
+    }
+
+    fn refused(
+        &self,
+        head: &zr_http::HttpRequest,
+        refusal: &Refusal,
+    ) -> Option<zr_http::HttpResponse> {
+        self.0.refused(head, refusal)
+    }
+
+    fn with_share(&self, share: usize) -> Option<Arc<dyn HttpBinding>> {
+        self.0
+            .with_share(share)
+            .map(|b| Arc::new(NoHealthBinding(b)) as Arc<dyn HttpBinding>)
+    }
+
+    fn over_share(&self, head: &zr_http::HttpRequest) -> Option<zr_http::HttpResponse> {
+        self.0.over_share(head)
+    }
+
+    fn start(&self, request: zr_http::HttpRequest, conn: &zr_gateway::ConnInfo) -> zr_http::Step {
+        self.0.start(request, conn)
+    }
+
+    fn start_in(
+        &self,
+        request: zr_http::HttpRequest,
+        conn: &zr_gateway::ConnInfo,
+        share: Option<usize>,
+    ) -> zr_http::Step {
+        self.0.start_in(request, conn, share)
+    }
+
+    fn resume(&self, state: zr_http::State, reply: zr_gateway::Reply) -> zr_http::Step {
+        self.0.resume(state, reply)
+    }
+
+    fn resume_over_share(&self, state: zr_http::State, refusal: Refusal) -> zr_http::Step {
+        self.0.resume_over_share(state, refusal)
+    }
+
+    fn held(&self, state: &zr_http::State) -> usize {
+        self.0.held(state)
+    }
+
+    fn blob_key(&self, state: &zr_http::State) -> bytes::Bytes {
+        self.0.blob_key(state)
     }
 }
 

@@ -20,11 +20,12 @@ does; the gate passes it through and never sets it. A machine that runs the gate
 1 GiB of free memory beyond what the build uses: the engine's `record_limit` test takes about
 512 MiB and the core's test of a fact that is too long about 256 MiB.
 
-This directory holds a definition for each of two runners. Each only calls those two scripts.
-**The build server is the runner this project uses.** Nothing in the repository turns itself on:
-the runs start when the crontab is installed on the server as described below. The definition
-for a hosted runner is kept for a copy of the repository that has no such server, and is not
-turned on.
+This directory holds definitions for both runners. Each only calls those two scripts.
+**The build server runs the full `io_uring` gate and nightly.** `.github/workflows/gate.yml`
+(copied from `hosted/gate.yml`) runs the fast, bounded-disk gate steps (`lock`, `fmt`, `readme`,
+`api`, `clippy`, `doc`, `fuzz`, `deny`, and `loom`) on every push to `develop`, every
+`v*` tag, and every pull request so every commit and release tag carries a public status check.
+`hosted/nightly.yml` stays inactive unless copied to `.github/workflows/`.
 
 ## The build server (`build-server/`)
 
@@ -46,9 +47,11 @@ To turn it on, on the server, as the user that builds:
    Python 3, and Node (with built-in `http2`, `WebSocket`, and `fetch`).
 2. Clone the repository into a directory that nothing else uses, for example `/srv/ci/zero-rs`.
    The clone's `origin` must be reachable without a password.
-3. Copy `build-server/crontab`, set `ZR_CI_REPO` and `ZR_CI_BRANCHES` in the copy, and set
-   `MAILTO`, or `ZR_CI_NOTIFY` to a command that sends a failed run's line where it will be
-   seen. Without either, a failure is only a line in the results file.
+3. Copy `build-server/crontab`, set `ZR_CI_REPO` and `ZR_CI_BRANCHES` (defaults to `develop`;
+   `run.sh gate` also checks new `v*` tags) in the copy, and set `MAILTO`, `ZR_CI_NOTIFY`, or
+   `ZR_CI_GITHUB_REPO` + `ZR_CI_GITHUB_TOKEN_FILE` to publish `build-server/gate` and
+   `build-server/nightly` commit statuses back to GitHub. Without notification settings, a failure
+   is only a line in the results file.
 4. Install the copy with `crontab <the copy>`. This replaces the user's crontab: add the lines
    to it by hand with `crontab -e` if it has others.
 
@@ -56,12 +59,13 @@ To turn it off, remove the lines from the user's crontab.
 
 ## A hosted runner (`hosted/`)
 
-`gate.yml` and `nightly.yml` are GitHub Actions workflows. The first runs the gate for every
-push and pull request. The second runs the long checks once a night and when asked to, and keeps
-the fuzz corpus from one night to the next in the runner's cache.
-
-To turn it on, copy both files to `.github/workflows/` and push. To turn it off, delete them
-there.
+`gate.yml` and `nightly.yml` are GitHub Actions workflows. `gate.yml` is active at
+`.github/workflows/gate.yml` and runs the fast, bounded-disk gate steps on every push to
+`develop`, every `v*` tag, and every pull request (leaving `test`, `msrv`, and `interop` — whose
+debug test binaries exceed hosted-runner free disk and whose `zr-ledger` open-files demand exceeds
+`ubuntu-latest`'s 65,536 hard limit — to the build server). `nightly.yml` runs the
+long checks once a night and when asked to, and keeps the fuzz corpus from one night to the next
+in the runner's cache; copy it to `.github/workflows/` to enable it.
 
 A hosted runner gives no promise that the kernel allows io_uring. Where it does, add
 `ZR_EXPECT_URING: "1"` to the `env` of `gate.yml`, so that a run in which the log fell back to

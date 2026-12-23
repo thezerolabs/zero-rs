@@ -56,7 +56,7 @@ use zr_engine::{
     Follower, Outcome, PENDING_ERASURES_FILE, Replica, SharedBlobStore,
     validate_pending_erasures_file,
 };
-use zr_io::{Faults, SimClock, SimDisk};
+use zr_io::{Dir, Faults, SimClock, SimDisk, StdDir, StdOptions};
 use zr_seal::envelope::{
     AadContext, open_snapshot_with_context, open_with_context, seal_snapshot_v2, seal_v2_with_key,
 };
@@ -2256,6 +2256,8 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
     append_memlog_records(&mut replay_log, &records);
 
     let pending_dir = TempDir::new(&format!("pending-{seed}"));
+    let pending_zr: Arc<dyn Dir> =
+        StdDir::open(pending_dir.path(), StdOptions::default()).expect("open pending dir");
     let snaps = MemSnapshotStore::new();
     snaps
         .clone()
@@ -2277,11 +2279,11 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
         Box::new(snaps),
         1, // checkpoint every single record (including between victim_write_lsn and q_lsn!)
     )
-    .with_pending_dir(pending_dir.path().to_path_buf(), 1 << 20);
+    .with_pending_dir(Arc::clone(&pending_zr), 1 << 20);
     while rep.step().expect("replica step") {}
     assert_eq!(rep.newest(), tip_lsn);
     assert_eq!(
-        validate_pending_erasures_file(&pending_dir.path().join(PENDING_ERASURES_FILE), tip_lsn)
+        validate_pending_erasures_file(&*pending_zr, PENDING_ERASURES_FILE, tip_lsn)
             .expect("validate pending erasures"),
         0
     );
@@ -2778,6 +2780,8 @@ fn run_stage_c_cluster_and_archive(
         seed,
     ));
     let offline_dir = TempDir::new(&format!("offline-{seed}"));
+    let offline_zr: Arc<dyn Dir> =
+        StdDir::open(offline_dir.path(), StdOptions::default()).expect("open offline dir");
     let offline_snaps = MemSnapshotStore::new();
     let core_offline =
         Core::new(Arc::clone(&app_restore), PART, 64, 1 << 20).with_partition_rule(rule);
@@ -2787,15 +2791,12 @@ fn run_stage_c_cluster_and_archive(
         Box::new(offline_snaps),
         1,
     )
-    .with_pending_dir(offline_dir.path().to_path_buf(), 1 << 20);
+    .with_pending_dir(Arc::clone(&offline_zr), 1 << 20);
     while offline_rep.step().expect("offline replica step") {}
     assert_eq!(offline_rep.newest(), stage_b.tip_lsn);
     assert_eq!(
-        validate_pending_erasures_file(
-            &offline_dir.path().join(PENDING_ERASURES_FILE),
-            stage_b.tip_lsn
-        )
-        .expect("validate offline pending_erasures.bin"),
+        validate_pending_erasures_file(&*offline_zr, PENDING_ERASURES_FILE, stage_b.tip_lsn)
+            .expect("validate offline pending_erasures.bin"),
         0
     );
     let mut snap_offline = Vec::new();

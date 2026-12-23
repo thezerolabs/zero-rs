@@ -23,11 +23,11 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
+use aws_lc_rs::{aead, hkdf};
 use zr_base::wipe::Wiped;
 use zr_io::rdma::buffers::FRAGMENT;
 use zr_io::rdma::frame::{self, AAD_LEN, EPOCH_FRAGMENTS, Refused, Seal, TAG_LEN};
 use zr_runtime::rdma::{Direction, KeyParams, RdmaKeys};
-use zr_transport::aws_lc_rs::{aead, hkdf};
 use zr_transport::rustls::{self, ProtocolVersion};
 
 /// RFC 5705 §4 unregistered experimental label passed to TLS 1.3

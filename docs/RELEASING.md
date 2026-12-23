@@ -14,14 +14,20 @@ on that exact commit.
    `version` in `[workspace.dependencies]` to the new version, give
    `CHANGELOG.md` a `## <version> — <date>` section, and update the README
    (see "The README" below). `Cargo.lock` follows (`cargo metadata`).
+   For reproducible release builds that always compile the vendored AWS-LC
+   instead of auto-linking a host system copy, set `AWS_LC_SYS_USE_SYSTEM=0`
+   (see `README.md` "Build requirements").
 2. **Gate.** `./scripts/gate.sh` passes with every step on the version
    commit.
 3. **Nightly on the exact commit.** `./scripts/nightly.sh` (fuzz, soak,
-   Miri, loom and the long simulator runs) passes on the version commit,
-   and the run's id (CI run URL or the host and start time of a local run)
-   is written in the release's checklist entry in its pull request (issue
-   #316). A feature is never released in a nightly-free window after it
-   first compiled.
+   Miri, loom, minimal-versions, and the long simulator runs) passes on the
+   version commit, and the run's id (CI run URL or the host and start time
+   of a local run) is written in the release's checklist entry in its pull
+   request (issue #316). A feature is never released in a nightly-free
+   window after it first compiled. Run `scripts/record-soak.sh` on the
+   release commit (or commit its `scripts/soak-result.txt` before any
+   further engine/storage/runtime/sim source change) so the 20,000-seed
+   release soak is recorded in the repository (issue #386).
 4. **Conformance on the release's own history.** Run
    `CONFORMANCE_REQUIRE=all scripts/conformance/run.sh` on the version
    commit and commit its `scripts/conformance/results/*.txt` with the
@@ -30,11 +36,15 @@ on that exact commit.
    `crates/transport/src` after it (issue #242). A missing conformance tool
    fails the run under `CONFORMANCE_REQUIRE=all`.
 5. **Offline release check.** `scripts/release-check.sh <version>` passes:
-   workspace and sibling versions, the CHANGELOG section, and the
+   workspace and sibling versions, the CHANGELOG section, the README
+   release line and dependency snippets, `LICENSE-MIT` in every published
+   crate directory, the recorded 20,000-seed soak result, and the
    conformance ancestry above.
 6. **Advisories at the tag.** `cargo deny check` (and
    `cargo deny --manifest-path fuzz/Cargo.toml check`) passes online, with
-   a freshly downloaded advisory database, on the version commit.
+   a freshly downloaded advisory database, on the version commit, confirming
+   zero advisories, zero yanked crates in either lockfile, and no `ring`
+   dependency on native targets (issues #385, #388).
 7. **Signed tag.** `git tag -s v<version> -m "zero-rs <version>"` on the
    version commit, then `git tag -v v<version>` verifies and
    `scripts/release-check.sh <version> v<version>` passes, which also checks

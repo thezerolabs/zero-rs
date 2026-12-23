@@ -1976,7 +1976,7 @@ Source root: `crates/server/src/lib.rs` (30 public items).
 | `ResidentStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (13 pub fields) |
 | `Server` | struct | opaque | opaque struct (private fields) |
 | `ServerBuilder` | struct | opaque | opaque struct (private fields) |
-| `ServerConfig` | struct | frozen | config/options struct (54 pub fields); construct via `Default`/`new` |
+| `ServerConfig` | struct | frozen | config/options struct (55 pub fields); construct via `Default`/`new` |
 | `ServerError` | enum | frozen | error enum (4 variants) |
 | `ServerHealth` | struct | frozen | fixed value struct (4 pub fields) |
 | `TcpKeepalive` | struct | frozen | fixed value struct (3 pub fields) |

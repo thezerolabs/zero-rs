@@ -1,13 +1,22 @@
-//! What an operator can change in a running server: its certificates and its
-//! token keys and revocations, by calls on [`Server`](crate::Server) or through
-//! the operator's paths served only on the listeners named in
+//! What an operator can change in a running server: its certificates, its
+//! token keys and revocations, and runtime cluster state, by calls on
+//! [`Server`](crate::Server) or through the operator's paths served only on
+//! the listeners named in
 //! [`ServerConfig::admin_listeners`](crate::ServerConfig::admin_listeners):
 //!
+//! Read-only:
 //! * `/admin/node`: report this node's number, cluster identity, and held
-//!   partitions with their roles from last-published runtime state (read-only,
-//!   never blocks an edge thread).
+//!   partitions with their roles from last-published runtime state (never
+//!   blocks an edge thread).
+//! * `/admin/placement`: report cluster placement metadata and entries.
+//! * `/admin/members/<partition>`: report per-partition membership state.
+//! * `/admin/commands/<id>`: poll asynchronous membership, view, fencing, and
+//!   loss-waiver command outcomes.
+//!
+//! TLS and token administration:
 //! * `/admin/reload-tls`: re-read TLS certificates, roots, and revocation lists
-//!   from their configured files.
+//!   from their configured files (with optional `?client-crls=<path>`,
+//!   `?peer-crls=<path>`, and `?admin-crls=<path>`).
 //! * `/admin/rotate-token-keys`: re-read token signing keys through the loader
 //!   configured with [`ServerBuilder::token_keys_loader`](crate::ServerBuilder::token_keys_loader)
 //!   (carries no body, so raw key material never crosses HTTP).
@@ -16,13 +25,31 @@
 //!   nanoseconds.
 //! * `/admin/unrevoke-token`: clear an active token revocation.
 //!
+//! Membership, view-rebuild, fencing, and loss-waiver mutations (destructive
+//! and cluster-state-changing operations):
+//! * `/admin/members/join`: join a partition group.
+//! * `/admin/members/change`: add, remove, replace, or re-address a member.
+//! * `/admin/members/drop-change`: abandon a pending membership change.
+//! * `/admin/members/drop-partition`: drop a held partition copy.
+//! * `/admin/members/forget`: delete retired partition data and leave a
+//!   tombstone.
+//! * `/admin/members/new-group`: initialize a new replication group.
+//! * `/admin/members/transfer-leadership`: transfer leadership to another node.
+//! * `/admin/views/rebuild`: trigger a materialized view rebuild.
+//! * `/admin/fence`: inspect (`GET`/`HEAD`) or raise (`POST`) a read-only
+//!   fencing epoch.
+//! * `/admin/unfence`: lift fencing at a strictly higher epoch.
+//! * `/admin/accept-loss`: arm an operator loss waiver under `MemoryAcks::On`.
+//!
 //! File reading, parsing, key loading, and log writes run on the calling thread
 //! or on the server's admin thread, `zr-admin`, never on an edge thread. The
-//! binding validates input on the edge thread, queues the job to `zr-admin`,
-//! and answers `202 Accepted` at once with the reload or job number; a `GET` of
-//! the same path reports its outcome (with `?id=N` for an individual token
-//! job). Every request needs a credential: the operator's token, or a client
-//! certificate chaining to the admin roots.
+//! binding validates input on the edge thread, queues the job to `zr-admin` or
+//! the runtime admin queue, and answers `202 Accepted` at once with the reload,
+//! job, or command number; a `GET` of the same path reports its outcome (with
+//! `?id=N` for an individual token job, or via `/admin/commands/<id>` for
+//! runtime commands). Every `/admin/*` request (`GET`, `HEAD`, and `POST`)
+//! requires a credential: the operator's token (accepted only on loopback
+//! admin listeners), or a client certificate chaining to the admin roots.
 //!
 //! A reload that replaces what client certificates are checked against
 //! raises a count every edge reads once a turn, and wakes the edges: each
@@ -798,8 +825,11 @@ pub(crate) struct Certificates {
     /// The wakers of the edges, to wake them once it is raised. Set once
     /// the edges' polls are made.
     wakers: OnceLock<Arc<[Arc<Waker>]>>,
-    /// What is in use now. Held while a reload reads, checks and swaps, so
-    /// reloads take turns; the edges never take it.
+    /// Serializes file-based reloads outside `now` so in-memory reloads do
+    /// not block behind disk reads.
+    file_reload: Mutex<()>,
+    /// What is in use now. Held only for validation, snapshotting, and
+    /// swapping; never held across disk I/O. The edges never take it.
     now: Mutex<Now>,
     /// What was noted of the last connections closed because their
     /// client's certificate was no longer trusted, oldest first.
@@ -809,6 +839,7 @@ pub(crate) struct Certificates {
 /// The settings in use now, as last given or read.
 struct Now {
     tls: Option<TlsSettings>,
+    generation: u64,
 }
 
 /// What a reload built and checked, to be swapped in together once every
@@ -846,7 +877,8 @@ impl Certificates {
             peer,
             trusted: AtomicU64::new(0),
             wakers: OnceLock::new(),
-            now: Mutex::new(Now { tls }),
+            file_reload: Mutex::new(()),
+            now: Mutex::new(Now { tls, generation: 0 }),
             untrusted: Mutex::new(VecDeque::new()),
         }
     }
@@ -911,7 +943,7 @@ impl Certificates {
     /// [`Server::reload_tls`](crate::Server::reload_tls).
     pub(crate) fn reload_tls(&self, tls: TlsSettings) -> Result<bool, ServerError> {
         let mut now = self.now();
-        let built = self.build_public(&now, tls)?;
+        let built = self.build_public(now.tls.as_ref(), tls)?;
         Ok(self.swap(&mut now, built))
     }
 
@@ -961,64 +993,92 @@ impl Certificates {
         peer_crls: Option<&Path>,
         admin_crls: Option<&Path>,
     ) -> Result<bool, ServerError> {
-        let mut now = self.now();
-        let mut built = match (&now.tls, client_crls, admin_crls) {
-            (Some(tls), _, _) => {
-                let mut tls = tls.clone();
-                if let Some(crls) = client_crls {
-                    tls.set_client_crls_file(crls)?;
-                }
-                if let Some(crls) = admin_crls {
-                    if self.admin.is_none() || !tls.has_admin_roots() {
+        let _file_guard = self
+            .file_reload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let (snap_gen, snap_tls, snap_peer) = {
+                let now = self.now();
+                match (&now.tls, client_crls, admin_crls) {
+                    (Some(tls), _, Some(_)) if self.admin.is_none() || !tls.has_admin_roots() => {
                         return Err(ServerError::Config(
                             "the server has no admin roots, so it has no admin revocation lists \
                              to read: give them with_admin_roots()"
                                 .into(),
                         ));
                     }
+                    (None, Some(_), _) => {
+                        return Err(ServerError::Config(
+                            "the server was started without a certificate, so it has no client \
+                             revocation lists to read"
+                                .into(),
+                        ));
+                    }
+                    (None, None, Some(_)) => {
+                        return Err(ServerError::Config(
+                            "the server was started without a certificate, so it has no admin \
+                             revocation lists to read"
+                                .into(),
+                        ));
+                    }
+                    _ => {}
+                }
+                let snap_peer = match (&self.peer, peer_crls) {
+                    (Some(_), _) => Some(self.linked_peer()?.snapshot()),
+                    (None, Some(_)) => {
+                        return Err(ServerError::Config(
+                            "the server was started without the links' TLS, so it has no revocation \
+                             lists of theirs to read: give it with peer_tls()"
+                                .into(),
+                        ));
+                    }
+                    (None, None) => None,
+                };
+                (now.generation, now.tls.clone(), snap_peer)
+            };
+
+            let mut built = if let Some(ref current) = snap_tls {
+                let mut tls = current.clone();
+                if let Some(crls) = client_crls {
+                    tls.set_client_crls_file(crls)?;
+                }
+                if let Some(crls) = admin_crls {
                     tls.set_admin_crls_file(crls)?;
                 }
                 if tls.has_files() {
                     let again = tls.read_again()?;
-                    self.build_public(&now, again)?
+                    self.build_public(Some(current), again)?
                 } else {
                     Built::default()
                 }
+            } else {
+                Built::default()
+            };
+            if let Some(ref peer_snap) = snap_peer {
+                built.peer = self.linked_peer()?.read_again_from(peer_snap, peer_crls)?;
             }
-            (None, Some(_), _) => {
-                return Err(ServerError::Config(
-                    "the server was started without a certificate, so it has no client \
-                     revocation lists to read"
-                        .into(),
-                ));
+
+            let mut now = self.now();
+            let peer_unchanged = match (&self.peer, &snap_peer) {
+                (Some(peer), Some(snap)) => Arc::ptr_eq(&peer.snapshot(), snap),
+                (None, None) => true,
+                _ => false,
+            };
+            if now.generation == snap_gen && peer_unchanged {
+                return Ok(self.swap(&mut now, built));
             }
-            (None, None, Some(_)) => {
-                return Err(ServerError::Config(
-                    "the server was started without a certificate, so it has no admin \
-                     revocation lists to read"
-                        .into(),
-                ));
-            }
-            (None, None, None) => Built::default(),
-        };
-        match (&self.peer, peer_crls) {
-            (Some(_), _) => built.peer = self.linked_peer()?.read_again(peer_crls)?,
-            (None, Some(_)) => {
-                return Err(ServerError::Config(
-                    "the server was started without the links' TLS, so it has no revocation \
-                     lists of theirs to read: give it with peer_tls()"
-                        .into(),
-                ));
-            }
-            (None, None) => {}
         }
-        Ok(self.swap(&mut now, built))
     }
 
     /// The table and roots of `tls`, built and checked where they differ
     /// from those in use, with `tls` itself.
-    fn build_public(&self, now: &Now, tls: TlsSettings) -> Result<Built, ServerError> {
-        let Some(current) = &now.tls else {
+    fn build_public(
+        &self,
+        current: Option<&TlsSettings>,
+        tls: TlsSettings,
+    ) -> Result<Built, ServerError> {
+        let Some(current) = current else {
             return Err(ServerError::Config(
                 "the server was started without a certificate, so it has none to reload: \
                  give it one with tls()"
@@ -1079,6 +1139,7 @@ impl Certificates {
             peer.install(state);
             changed |= differs;
         }
+        now.generation = now.generation.wrapping_add(1);
         if trust {
             // Once the new roots are in place: an edge that sees the new
             // count checks against them.

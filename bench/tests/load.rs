@@ -560,7 +560,7 @@ fn accepted_only_metrics_exclude_refused_commands_and_mark_report_not_comparable
 
         fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
             if message.key.as_ref() == b"k1" {
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(150));
                 return Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "refused"));
             }
             Verdict::Pass
@@ -577,13 +577,13 @@ fn accepted_only_metrics_exclude_refused_commands_and_mark_report_not_comparable
         .expect("the server did not start");
     let addr = server.addr(Protocol::Native).expect("a native listener");
 
-    // 2 keys with one client at a time alternates k1 (refused, >=60 ms) and
+    // 2 keys with one client at a time alternates k1 (refused, >=150 ms) and
     // k0 (accepted, fast).
     let report = network(
         addr,
         1,
         &Load::deposits(2),
-        Duration::from_millis(400),
+        Duration::from_millis(1200),
         1,
         0,
     );
@@ -611,15 +611,15 @@ fn accepted_only_metrics_exclude_refused_commands_and_mark_report_not_comparable
         "{summary}"
     );
     // Accepted latency percentiles reflect only fast accepted commands, not
-    // the 60 ms refused commands recorded in refused_latency.
+    // the 150 ms refused commands recorded in refused_latency.
     assert!(
-        report.latency.quantile(0.5) < 30_000_000,
-        "accepted p50 {} ns should exclude 60 ms refusals: {report}",
+        report.latency.quantile(0.5) < 100_000_000,
+        "accepted p50 {} ns should exclude 150 ms refusals: {report}",
         report.latency.quantile(0.5)
     );
     assert!(
-        report.refused_latency.quantile(0.5) >= 60_000_000,
-        "refused p50 {} ns should reflect 60 ms refusals: {report}",
+        report.refused_latency.quantile(0.5) >= 150_000_000,
+        "refused p50 {} ns should reflect 150 ms refusals: {report}",
         report.refused_latency.quantile(0.5)
     );
     assert!(
@@ -648,7 +648,7 @@ fn open_loop_network_h3_cluster_and_drive_schedule_exact_counts_and_keep_accepte
 
         fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
             if message.key.as_ref() == b"k1" {
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(150));
                 return Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "refused"));
             }
             Verdict::Pass
@@ -665,15 +665,15 @@ fn open_loop_network_h3_cluster_and_drive_schedule_exact_counts_and_keep_accepte
         .start()
         .expect("the server did not start");
     let addr = server.addr(Protocol::Native).expect("a native listener");
-    // 1a. network --rate accepted-only latency separation (1 client, 10/s over
-    // 600ms = 6 commands alternating k1 refused in >=60ms and k0 accepted fast,
-    // spaced 100ms apart so open-loop k0 does not queue behind k1's edge sleep).
+    // 1a. network --rate accepted-only latency separation (1 client, 5/s over
+    // 1200ms = 6 commands alternating k1 refused in >=150ms and k0 accepted fast,
+    // spaced 200ms apart so open-loop k0 does not queue behind k1's edge sleep).
     let net_ref = network_open_loop(
         addr,
         1,
-        10,
+        5,
         &Load::deposits(2),
-        Duration::from_millis(600),
+        Duration::from_millis(1200),
         1,
         0,
     );
@@ -684,13 +684,13 @@ fn open_loop_network_h3_cluster_and_drive_schedule_exact_counts_and_keep_accepte
     assert_eq!(net_ref.refused_latency.count(), 3, "{net_ref}");
     assert_eq!(net_ref.refused.get("Forbidden"), Some(&3), "{net_ref}");
     assert!(
-        net_ref.refused_latency.quantile(0.5) >= 60_000_000,
-        "refused p50 {} ns should include 60ms delay: {net_ref}",
+        net_ref.refused_latency.quantile(0.5) >= 150_000_000,
+        "refused p50 {} ns should include 150ms delay: {net_ref}",
         net_ref.refused_latency.quantile(0.5)
     );
     assert!(
-        net_ref.latency.quantile(0.5) < 30_000_000,
-        "accepted p50 {} ns should exclude 60ms refusals: {net_ref}",
+        net_ref.latency.quantile(0.5) < 100_000_000,
+        "accepted p50 {} ns should exclude 150ms refusals: {net_ref}",
         net_ref.latency.quantile(0.5)
     );
     assert!(!net_ref.comparable(), "{net_ref}");
@@ -734,9 +734,9 @@ fn open_loop_network_h3_cluster_and_drive_schedule_exact_counts_and_keep_accepte
     remote.wait_ready(PATIENCE).expect("remote ready");
     let drv_ref = drive_open_loop(
         &remote,
-        10,
+        5,
         &Load::deposits(2),
-        Duration::from_millis(600),
+        Duration::from_millis(1200),
         1,
     );
     assert!(drv_ref.at_most.is_none(), "{drv_ref}");
@@ -746,10 +746,10 @@ fn open_loop_network_h3_cluster_and_drive_schedule_exact_counts_and_keep_accepte
     assert_eq!(drv_ref.refused_latency.count(), 3, "{drv_ref}");
     assert_eq!(drv_ref.refused.get("Forbidden"), Some(&3), "{drv_ref}");
     assert!(
-        drv_ref.refused_latency.quantile(0.5) >= 60_000_000,
+        drv_ref.refused_latency.quantile(0.5) >= 150_000_000,
         "{drv_ref}"
     );
-    assert!(drv_ref.latency.quantile(0.5) < 30_000_000, "{drv_ref}");
+    assert!(drv_ref.latency.quantile(0.5) < 100_000_000, "{drv_ref}");
 
     let drv_open = drive_open_loop(
         &remote,

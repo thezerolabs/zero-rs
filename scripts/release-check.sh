@@ -11,6 +11,12 @@
 #   version     [workspace.package] version and every sibling requirement in
 #               [workspace.dependencies] name <version>
 #   changelog   CHANGELOG.md has a "## <version>" section
+#   readme      README.md names "Version <version> is the current release." and uses
+#               "<major>.<minor>" in zero-rs dependency snippets (issue #383)
+#   licenses    every published crate directory tracks LICENSE-MIT (issue #393)
+#   soak        scripts/soak-result.txt records a passing >= 20,000-seed soak on an
+#               ancestor commit with no engine/storage/runtime/sim source changes after it
+#               (issue #386)
 #   conformance every scripts/conformance/results/*.txt names a commit that is an ancestor of the
 #               release commit, and no carrier, edge or TLS source (protocols/*/src,
 #               crates/server/src, crates/transport/src) changed after it
@@ -69,6 +75,73 @@ if git show "$ref:CHANGELOG.md" | grep -q "^## $version\( \|$\)"; then
   ok changelog
 else
   fail changelog "CHANGELOG.md has no '## $version' section"
+fi
+
+# readme: README.md matches the workspace version and <major>.<minor> snippets.
+minor="$(printf '%s' "$version" | awk -F. '{ print $1 "." $2 }')"
+readme_text="$(git show "$ref:README.md")"
+readme_bad=""
+if ! printf '%s\n' "$readme_text" | grep -qF "Version $version is the current release."; then
+  readme_bad="$readme_bad missing 'Version $version is the current release.'"
+fi
+bad_dep="$(printf '%s\n' "$readme_text" | grep -E 'zero-rs[[:space:]]*=[[:space:]]*\{[[:space:]]*version[[:space:]]*=' | grep -vF "version = \"$minor\"" || true)"
+if [ -n "$bad_dep" ]; then
+  readme_bad="$readme_bad mismatched zero-rs dependency snippet: $bad_dep"
+fi
+if [ -n "$readme_bad" ]; then
+  fail readme "$readme_bad"
+else
+  ok readme
+fi
+
+# licenses: every published crate directory tracks LICENSE-MIT.
+lic_missing=""
+for m in $(git ls-tree --name-only "$ref" crates protocols ext | while read -r top; do
+  git ls-tree --name-only "$ref" "$top/" | while read -r sub; do
+    git cat-file -e "$ref:$sub/Cargo.toml" 2> /dev/null && printf '%s\n' "$sub"
+  done
+done); do
+  if git show "$ref:$m/Cargo.toml" | grep -qE '^publish[[:space:]]*=[[:space:]]*false'; then
+    continue
+  fi
+  if ! git cat-file -e "$ref:$m/LICENSE-MIT" 2> /dev/null; then
+    lic_missing="$lic_missing $m"
+  fi
+done
+if [ -n "$lic_missing" ]; then
+  fail licenses "published crates missing LICENSE-MIT:$lic_missing"
+else
+  ok licenses
+fi
+
+# soak: a recorded >= 20,000-seed soak pass on the release's own history.
+if ! git cat-file -e "$ref:scripts/soak-result.txt" 2> /dev/null; then
+  fail soak "scripts/soak-result.txt is missing (run scripts/record-soak.sh at the release commit)"
+else
+  soak_text="$(git show "$ref:scripts/soak-result.txt")"
+  soak_commit="$(printf '%s\n' "$soak_text" | sed -n 's/^commit: *//p' | head -n 1)"
+  soak_seeds="$(printf '%s\n' "$soak_text" | sed -n 's/^seeds: *//p' | head -n 1)"
+  soak_steps="$(printf '%s\n' "$soak_text" | sed -n 's/^steps: *//p' | head -n 1)"
+  soak_result="$(printf '%s\n' "$soak_text" | sed -n 's/^result: *//p' | head -n 1)"
+  if [ -z "$soak_commit" ] || [ "$soak_result" != ok ]; then
+    fail soak "scripts/soak-result.txt does not record commit and 'result: ok'"
+  elif [ "${soak_seeds:-0}" -lt 20000 ] || [ "${soak_steps:-0}" -lt 600 ]; then
+    fail soak "scripts/soak-result.txt seeds/steps ($soak_seeds/$soak_steps) are below 20000/600"
+  elif ! soak_full="$(git rev-parse --verify --quiet "$soak_commit^{commit}")"; then
+    fail soak "scripts/soak-result.txt commit $soak_commit is not in this repository"
+  elif ! git merge-base --is-ancestor "$soak_full" "$ref"; then
+    fail soak "scripts/soak-result.txt commit $soak_commit is not an ancestor of the release commit"
+  else
+    soak_changed="$(git diff --name-only "$soak_full" "$ref" -- \
+      crates/base/src crates/core/src crates/io/src crates/wal/src \
+      crates/store/src crates/state/src crates/blob/src crates/archive/src \
+      crates/cluster/src crates/engine/src crates/runtime/src crates/sim/src | head -n 5)"
+    if [ -n "$soak_changed" ]; then
+      fail soak "storage/engine/runtime/sim sources changed after $soak_commit: $soak_changed"
+    else
+      ok soak
+    fi
+  fi
 fi
 
 # conformance: results measured on the release's own history, with no carrier change after.

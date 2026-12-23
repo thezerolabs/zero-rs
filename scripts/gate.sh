@@ -184,6 +184,7 @@ step_loom() {
 }
 
 step_interop() {
+  raise_open_files
   limited scripts/interop.sh
 }
 

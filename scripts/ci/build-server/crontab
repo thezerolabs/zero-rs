@@ -3,7 +3,7 @@
 #
 # The clone that the runs work in, kept for them alone, and the branches they watch.
 ZR_CI_REPO=/srv/ci/zero-rs
-ZR_CI_BRANCHES=main
+ZR_CI_BRANCHES=develop
 # This machine allows io_uring, so a run in which the log fell back from it must fail.
 ZR_EXPECT_URING=1
 # Where a failed run's line and the end of its output are mailed. Leave empty for no mail.

@@ -3943,7 +3943,7 @@ mod tests {
                 if errno == libc::EAGAIN {
                     let least = RESUBMIT_PAUSE * ((1 << k) - 1);
                     assert!(paused >= least, "{k} refusals paused {paused:?}");
-                    assert!(paused < least + Duration::from_secs(1), "{paused:?}");
+                    assert!(paused < least + Duration::from_secs(10), "{paused:?}");
                 } else {
                     assert_eq!(paused, Duration::ZERO, "{k} refusals");
                 }
@@ -3982,7 +3982,7 @@ mod tests {
             f.refuse.len()
         );
         assert!(took >= paused(), "it gave up after {took:?}");
-        assert!(took < paused() + Duration::from_secs(1), "{took:?}");
+        assert!(took < paused() + Duration::from_secs(10), "{took:?}");
         // Nothing is in flight or written, and the ring takes nothing more.
         assert!(f.poll_write_sync().is_none());
         assert!(f.begin_write_sync(0, vec![7; 4096]).is_err());

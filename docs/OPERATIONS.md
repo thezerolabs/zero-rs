@@ -17,7 +17,7 @@ Everything on this page describes what the code does. Numeric decision labels
 | Surface | Where served | Authentication | Blocking behavior |
 |---|---|---|---|
 | Application listeners: commands, queries, subscriptions, signals, blobs | Every listener given to `ServerBuilder::listen` and its variants (HTTP, HTTPS, HTTP/3, native, MQTT, SMTP, SMTPS, shared memory) | None unless checks are installed with `ServerBuilder::checks` (for example `TokenAuth`); `Server::builder` starts with an empty lineup that admits every caller | Non-blocking on the edge; commands and queries are queued to their partition |
-| `GET /healthz` | Every HTTP, HTTPS, and HTTP/3 listener | None (redacts blob names, worker panic strings, and peer addresses) | Non-blocking; reads last-published runtime and edge health |
+| `GET /healthz` | Configured by `ServerConfig::health_listeners` (default `None`: every HTTP, HTTPS, and HTTP/3 listener, redacted on public listeners and full on `metrics_listeners`/`admin_listeners`; `Some(vec![])` disables everywhere; `Some(indices)` mounts only there with full detail) | None (public listeners redact free-form error, warning, panic, follower, and log-damage strings) | Non-blocking; reads last-published runtime and edge health |
 | `GET /metrics` | Only `ServerConfig::metrics_listeners` (none by default; D454) | None by default; bind to a private listener | Non-blocking; reads last-published atomics and snapshots each latency histogram once per scrape |
 | `/admin/*` | Only `ServerConfig::admin_listeners` (none by default) | `ServerConfig::admin_token` (`Authorization: Bearer`) or HTTPS client cert chaining to `admin_roots`; `POST` also requires `x-zr-admin` | Validates on edge, queues async job to `zr-admin`, returns `202 Accepted` at once |
 | `zr-ctl` | Standalone CLI (`zero-rs-client`, features `tls` and `dir` enabled by default) | `--token-file` or `--tls --roots ... --cert ... --key ...` for `/admin/*` | HTTP/1.1 with `--timeout` (default `5 s`), or local filesystem streaming in 64 KiB buffers |
@@ -70,6 +70,15 @@ operational event logging:
 
 `GET /healthz` (and `HEAD /healthz`; other methods return `405` with
 `allow: GET, HEAD`) returns `application/json` with `cache-control: no-store`.
+Use `ServerConfig::health_listeners` (`ServerBuilder::health_listeners` or
+`ServerBuilder::listen_with_health`) to restrict or disable `/healthz`: when
+`None` (default), public HTTP/HTTPS/HTTP/3 listeners keep the top-level JSON
+schema while redacting free-form strings (`stopped`, `followers`,
+`log_retention_warnings`, `scrub.log`, `udp`, and `dead_edges` omit string
+fields; `sweep_error` and `watch_error` report `"redacted"` when non-null), and
+listeners in `metrics_listeners` or `admin_listeners` return full detail.
+`Some(vec![])` unmounts `/healthz` everywhere (`404`); `Some(indices)` mounts
+full-detail `/healthz` only on those listeners.
 The top-level `status` value and HTTP status code follow two rules:
 
 - **`ok` (HTTP `200`)**: `Health::is_ok()` and `ServerHealth::is_ok()` are both
@@ -795,7 +804,7 @@ admin listener cannot also appear in `client_auth`.
 | `/admin/fence` | `GET`/`HEAD` (no query) or `POST` `{"epoch":<u64>,"partition":<u32>\|null}` (`partition` optional; fences all partitions when omitted) | `16,384` B | `{"fenced":<bool>,"partitions":[{"partition":<u32>,"fenced":<bool>,"current_epoch":<u64>,"fenced_epoch":<u64\|null>,"blocked_client_commands":<u64>,"blocked_namespace_mutations":<u64>,"blocked_timer_commits":<u64>}]}` (poll `/admin/commands/<id>` on `POST`) |
 | `/admin/unfence` | `POST` only; `{"epoch":<u64>,"partition":<u32>\|null}` (requires strictly higher `epoch > current_epoch`; stale epochs return `reason: "stale_epoch"`) | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/accept-loss` | `POST` only; `{"partition":<u32>}` (arms volatile operator `accept_loss` waiver on a voting member out of normal status for `>= 4 * election_timeout` under `MemoryAcks::On`; returns `durable_head`, `commit`, `incarnation`, and optional `decided` `IncarnationChange`) | `16,384` B | — (poll `/admin/commands/<id>`) |
-| `/admin/reload-tls` | Optional `?client-crls=<path>&peer-crls=<path>` (paths on server host); empty body | `0` B | `{"asked":N,"begun":N,"done":N,"result":"none\|reloaded\|unchanged\|refused","detail":"..."}` |
+| `/admin/reload-tls` | Optional `?client-crls=<path>&peer-crls=<path>&admin-crls=<path>` (regular files on server host, at most 16 MiB each for CRLs); empty body | `0` B | `{"asked":N,"begun":N,"done":N,"result":"none\|reloaded\|unchanged\|refused","detail":"..."}` |
 | `/admin/rotate-token-keys` | No query; empty body (invokes `ServerBuilder::token_keys_loader`) | `0` B | Optional `?id=N`; `result` is `none`, `pending`, `applied` (`edges`, `checks`, `dead`), or `refused` (`reason`, optional `refusal_code`, `leader`, `unwritten_keys`, `detail`) |
 | `/admin/retire-token-keys` | No query; `{"keys":[<u32>,...]}` (1–256 ids) | `4,096` B | Same token job report schema (with optional `?id=N`) |
 | `/admin/revoke-token` | No query; `{"id":"<32 hex>","until_ns":<u64>}` | `512` B | Same token job report schema (with optional `?id=N`) |
@@ -1422,7 +1431,11 @@ sealing key files as well so other local users cannot read them.
    present, and negotiate ALPN `zr-peer`.
 4. To reload existing files, run `zr-ctl reload-tls`. To attach or switch CRL
    files on the server's filesystem without restarting (even if the server
-   started without CRLs), pass `--client-crls` and/or `--peer-crls`:
+   started without CRLs), pass `--client-crls` and/or `--peer-crls` (or
+   `?admin-crls=<path>` directly on `POST /admin/reload-tls` when `admin_roots`
+   is configured). Each CRL file must be a regular file (opened with
+   `O_NONBLOCK`, rejecting FIFOs, directories, sockets, and devices without
+   blocking; symlinks to regular files are followed) and at most 16 MiB:
    ```sh
    zr-ctl --addr 127.0.0.1:9090 --token-file /etc/zero-rs/admin.token \
      --client-crls /etc/zero-rs/client.crl.pem \

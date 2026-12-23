@@ -879,7 +879,6 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 priority_background_gate,
                 erase_key_store,
                 observer_decryptor,
-                storage_root_path,
                 fleet_block,
                 fleet_hints_dir,
                 disk_timer_wheel,
@@ -1418,27 +1417,20 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     core.set_idem_legacy_max_records(
                         cfg.engine.effective_idem_legacy_max_records(),
                     );
+                    let snap_dir = open_single_node_snap_dir(aux_root_dir.as_ref(), partition);
                     if snapshot.is_some()
-                        && let Some(ref root) = storage_root_path
+                        && let Some(ref dir) = snap_dir
                     {
-                        let snap_path = root.join(format!("p{partition:04}")).join("snap");
-                        if snap_path.exists() {
-                            core.load_pending_erasures(
-                                &snap_path,
-                                zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
-                            )
-                            .map_err(failed)?;
-                        }
+                        core.load_pending_erasures(
+                            Arc::clone(dir),
+                            zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
+                        )
+                        .map_err(failed)?;
                     }
                     let mut standby = Replica::new(core, reader()?, store, cfg.snapshot_every);
-                    if let Some(ref root) = storage_root_path {
-                        let snap_path = root.join(format!("p{partition:04}")).join("snap");
-                        if snap_path.exists() {
-                            standby = standby.with_pending_dir(
-                                snap_path,
-                                zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
-                            );
-                        }
+                    if let Some(dir) = snap_dir {
+                        standby =
+                            standby.with_pending_dir(dir, zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES);
                     }
                     part.replica = Some(standby);
                 }
@@ -1859,6 +1851,15 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         note_refused(&runtime, &settle_memory(&shared.cfg));
         Ok(runtime)
     }
+}
+
+fn open_single_node_snap_dir(
+    root: Option<&Arc<dyn Dir>>,
+    partition: PartitionId,
+) -> Option<Arc<dyn Dir>> {
+    let root = root?;
+    let pdir = root.open_subdir(&format!("p{partition:04}")).ok()??;
+    pdir.open_subdir("snap").ok()?
 }
 
 /// Settings that were refused at a start, each named, with why.
@@ -2499,15 +2500,8 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     }
     let damage = kept.map(|damage| damage.damage().clone());
     let partition_hooks = make_hooks();
-    let pending_dir = storage
-        .filesystem_path()
-        .map(|root| {
-            (
-                root.join(format!("p{partition:04}")).join("snap"),
-                zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
-            )
-        })
-        .filter(|(dir, _)| dir.exists());
+    let pending_dir = open_single_node_snap_dir(storage.root_dir().as_ref(), partition)
+        .map(|dir| (dir, zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES));
     let mut engine: Engine<A, Stamped<A>, H> = if timer_factory.is_some() || idem_factory.is_some()
     {
         let mut core = match snapshot.as_ref() {
@@ -2541,10 +2535,10 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         core.set_partition_rule(engine_cfg.partition_rule);
         core.set_idem_legacy_max_records(engine_cfg.effective_idem_legacy_max_records());
         if let Some((dir, spill_threshold_bytes)) = pending_dir {
-            if snapshot.is_some() && dir.exists() {
-                core.load_pending_erasures(&dir, spill_threshold_bytes)
+            if snapshot.is_some() {
+                core.load_pending_erasures(dir, spill_threshold_bytes)
                     .map_err(failed)?;
-            } else if dir.exists() {
+            } else {
                 core.set_pending_dir(dir, spill_threshold_bytes);
             }
         }

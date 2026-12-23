@@ -1352,6 +1352,7 @@ dependencies = [
 name = "zero-rs-server"
 version = "0.4.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "mio",
  "quinn-proto",

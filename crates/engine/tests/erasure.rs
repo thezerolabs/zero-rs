@@ -17,7 +17,7 @@ use zr_core::{
     Log, Lsn, PartitionId, PartitionRule, Position, Projection, Publish, QueryCtx, Records,
     SnapshotCtx, Timer, Timestamp, ViewBatch,
 };
-use zr_io::{StdDir, StdOptions};
+use zr_io::{Dir, StdDir, StdOptions};
 use zr_seal::envelope::{AadContext, open_with_context, seal_v2_with_key};
 use zr_seal::nonce::{NONCE_LEN, NonceSource};
 use zr_seal::scope::{FactRole, GuardError, KeyChoice, SealMode, choose_fact_key};
@@ -1394,6 +1394,7 @@ fn bogus_erased_without_app_erases_at_q_stops_replica_with_named_error() {
     // Case D: Replica with pending_erasures.bin persisted at checkpoint between p and q
     // still catches missing erasure at q after restart/rebuild.
     let pending_dir = TempDir::new("replica-pending-restart");
+    let pending_zr: Arc<dyn Dir> = StdDir::open(pending_dir.path(), StdOptions::default()).unwrap();
     let snaps = MemSnapshotStore::new();
     let core_r1 = Core::new(Arc::clone(&app_a), PART, 16, 1 << 20).with_partition_rule(rule);
     // Log containing only LSN 1 so checkpoint saves at LSN 1 with (t1, q=2) pending!
@@ -1409,12 +1410,11 @@ fn bogus_erased_without_app_erases_at_q_stops_replica_with_named_error() {
         Box::new(snaps.clone()),
         1,
     )
-    .with_pending_dir(pending_dir.path().to_path_buf(), 1 << 20);
+    .with_pending_dir(Arc::clone(&pending_zr), 1 << 20);
     while r1.step().unwrap() {}
     assert_eq!(r1.newest(), Lsn(1));
     assert_eq!(
-        validate_pending_erasures_file(&pending_dir.path().join(PENDING_ERASURES_FILE), Lsn(1))
-            .unwrap(),
+        validate_pending_erasures_file(&*pending_zr, PENDING_ERASURES_FILE, Lsn(1)).unwrap(),
         1
     );
 
@@ -1430,7 +1430,7 @@ fn bogus_erased_without_app_erases_at_q_stops_replica_with_named_error() {
         Box::new(snaps),
         1,
     )
-    .with_pending_dir(pending_dir.path().to_path_buf(), 1 << 20);
+    .with_pending_dir(Arc::clone(&pending_zr), 1 << 20);
     r2.rebuild().unwrap();
     assert_eq!(r2.core().applied(), Lsn(1));
     let err_r2 = r2
@@ -1445,8 +1445,9 @@ fn bogus_erased_without_app_erases_at_q_stops_replica_with_named_error() {
 #[test]
 fn unbounded_pending_erasures_handles_one_million_entries_in_bounded_ram_and_fails_closed() {
     let dir = TempDir::new("million-pending");
+    let dir_zr: Arc<dyn Dir> = StdDir::open(dir.path(), StdOptions::default()).unwrap();
     let spill_threshold = 4 << 20; // 4 MiB RAM budget forces multiple disk spills.
-    let mut pending = PendingErasures::with_spill_dir(dir.path().to_path_buf(), spill_threshold);
+    let mut pending = PendingErasures::with_spill_dir(Arc::clone(&dir_zr), spill_threshold);
 
     // Insert 1,000,000 distinct pending erasures (2 keys per LSN across 500,000 LSNs).
     const TOTAL: u64 = 1_000_000;
@@ -1467,11 +1468,10 @@ fn unbounded_pending_erasures_handles_one_million_entries_in_bounded_ram_and_fai
     );
 
     // Write atomic sorted companion file `pending_erasures.bin` at checkpoint LSN 10.
-    let written = pending.write_companion(dir.path(), Lsn(10)).unwrap();
+    let written = pending.write_companion(&*dir_zr, Lsn(10)).unwrap();
     assert_eq!(written, TOTAL);
-    let file_path = dir.path().join(PENDING_ERASURES_FILE);
     assert_eq!(
-        validate_pending_erasures_file(&file_path, Lsn(10)).unwrap(),
+        validate_pending_erasures_file(&*dir_zr, PENDING_ERASURES_FILE, Lsn(10)).unwrap(),
         TOTAL
     );
 
@@ -1481,7 +1481,7 @@ fn unbounded_pending_erasures_handles_one_million_entries_in_bounded_ram_and_fai
     fs::write(&tmp_path, b"partial-crash-write").unwrap();
 
     let mut reopened =
-        PendingErasures::open_companion(dir.path(), Lsn(10), spill_threshold).unwrap();
+        PendingErasures::open_companion(Arc::clone(&dir_zr), Lsn(10), spill_threshold).unwrap();
     assert!(!tmp_path.exists());
     assert_eq!(reopened.next_due(), Some(Lsn(11)));
     assert_eq!(reopened.mem_bytes(), 0);
@@ -1506,54 +1506,52 @@ fn unbounded_pending_erasures_handles_one_million_entries_in_bounded_ram_and_fai
 
     // Fail-closed validation checks on a smaller valid companion file.
     let corrupt_dir = TempDir::new("corrupt-pending");
+    let corrupt_zr: Arc<dyn Dir> = StdDir::open(corrupt_dir.path(), StdOptions::default()).unwrap();
     let mut small = PendingErasures::new();
     small.insert(Lsn(20), b"alpha").unwrap();
     small.insert(Lsn(25), b"beta").unwrap();
-    assert_eq!(
-        small.write_companion(corrupt_dir.path(), Lsn(10)).unwrap(),
-        2
-    );
+    assert_eq!(small.write_companion(&*corrupt_zr, Lsn(10)).unwrap(), 2);
     let p = corrupt_dir.path().join(PENDING_ERASURES_FILE);
     let orig = fs::read(&p).unwrap();
 
     // Wrong checkpoint LSN rejected.
-    assert!(validate_pending_erasures_file(&p, Lsn(11)).is_err());
+    assert!(validate_pending_erasures_file(&*corrupt_zr, PENDING_ERASURES_FILE, Lsn(11)).is_err());
 
     // Truncation rejected.
     fs::write(&p, &orig[..orig.len() - 1]).unwrap();
-    assert!(validate_pending_erasures_file(&p, Lsn(10)).is_err());
+    assert!(validate_pending_erasures_file(&*corrupt_zr, PENDING_ERASURES_FILE, Lsn(10)).is_err());
 
     // Trailing byte rejected.
     let mut extra = orig.clone();
     extra.push(0x00);
     fs::write(&p, &extra).unwrap();
-    assert!(validate_pending_erasures_file(&p, Lsn(10)).is_err());
+    assert!(validate_pending_erasures_file(&*corrupt_zr, PENDING_ERASURES_FILE, Lsn(10)).is_err());
 
     // Corrupted header byte rejected.
     let mut bad_hdr = orig.clone();
     bad_hdr[12] ^= 0x01;
     fs::write(&p, &bad_hdr).unwrap();
-    assert!(validate_pending_erasures_file(&p, Lsn(10)).is_err());
+    assert!(validate_pending_erasures_file(&*corrupt_zr, PENDING_ERASURES_FILE, Lsn(10)).is_err());
 
     // Corrupted entry byte rejected.
     let mut bad_entry = orig.clone();
     bad_entry[30] ^= 0x80;
     fs::write(&p, &bad_entry).unwrap();
-    assert!(validate_pending_erasures_file(&p, Lsn(10)).is_err());
+    assert!(validate_pending_erasures_file(&*corrupt_zr, PENDING_ERASURES_FILE, Lsn(10)).is_err());
 
     // Corrupted trailer byte rejected.
     let mut bad_trl = orig.clone();
     let last = bad_trl.len() - 1;
     bad_trl[last] ^= 0xFF;
     fs::write(&p, &bad_trl).unwrap();
-    assert!(validate_pending_erasures_file(&p, Lsn(10)).is_err());
+    assert!(validate_pending_erasures_file(&*corrupt_zr, PENDING_ERASURES_FILE, Lsn(10)).is_err());
 
     // Empty pending file (48 bytes) is valid.
     let mut empty = PendingErasures::new();
+    assert_eq!(empty.write_companion(&*corrupt_zr, Lsn(40)).unwrap(), 0);
+    assert_eq!(fs::metadata(&p).unwrap().len(), 48);
     assert_eq!(
-        empty.write_companion(corrupt_dir.path(), Lsn(40)).unwrap(),
+        validate_pending_erasures_file(&*corrupt_zr, PENDING_ERASURES_FILE, Lsn(40)).unwrap(),
         0
     );
-    assert_eq!(fs::metadata(&p).unwrap().len(), 48);
-    assert_eq!(validate_pending_erasures_file(&p, Lsn(40)).unwrap(), 0);
 }

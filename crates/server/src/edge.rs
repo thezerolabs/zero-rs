@@ -3214,7 +3214,7 @@ impl<A: App> Edge<A> {
         let mut conn = Conn::new(socket, link, phase, i, now.saturating_add(handshake), share);
         conn.label = label;
         if matches!(conn.phase, Phase::Running(_)) {
-            conn.hard_deadline = None;
+            conn.set_awaiting_first_bytes(true);
         }
         // A plain SMTP connection can turn into TLS where the server has
         // a certificate.

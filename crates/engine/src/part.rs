@@ -3,7 +3,6 @@
 //! the same state from the log to take snapshots.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zr_base::crc32c;
@@ -17,6 +16,7 @@ use zr_core::{
     Position, ReadSet, Refusal, RefusalCode, SnapshotCtx, StateStore, StateVersion, StateWrite,
     SubscriptionEnd, TableId, TableSpec, Timer, TimerOps, Timestamp, check_tables, hash64, limits,
 };
+use zr_io::Dir;
 use zr_state::MemStore;
 
 use crate::erasure::PendingErasures;
@@ -428,7 +428,7 @@ impl<A: App> Core<A> {
 
     /// Configures a directory and in-memory byte threshold for spilling
     /// unbounded pending-erasure runs during replay.
-    pub fn set_pending_dir(&mut self, dir: PathBuf, spill_threshold_bytes: usize) {
+    pub fn set_pending_dir(&mut self, dir: Arc<dyn Dir>, spill_threshold_bytes: usize) {
         self.pending_erasures
             .set_spill_dir(dir, spill_threshold_bytes);
     }
@@ -436,13 +436,13 @@ impl<A: App> Core<A> {
     /// Atomically writes `pending_erasures.bin` beside a checkpoint at
     /// [`Core::applied`] in `dir`, returning the number of pending entries
     /// persisted.
-    pub fn save_pending_erasures(&mut self, dir: &Path) -> Result<u64, EngineError> {
+    pub fn save_pending_erasures(&mut self, dir: &dyn Dir) -> Result<u64, EngineError> {
         self.pending_erasures.write_companion(dir, self.applied)
     }
 
     /// Two-phase stage of pending erasures for [`Core::applied`] without
     /// overwriting an existing companion file until the checkpoint commits.
-    pub(crate) fn stage_pending_erasures(&self, dir: &Path) -> Result<u64, EngineError> {
+    pub(crate) fn stage_pending_erasures(&self, dir: &dyn Dir) -> Result<u64, EngineError> {
         self.pending_erasures.stage_companion(dir, self.applied)
     }
 
@@ -450,7 +450,7 @@ impl<A: App> Core<A> {
     /// durability succeeds.
     pub(crate) fn commit_pending_erasures(
         &mut self,
-        dir: &Path,
+        dir: &dyn Dir,
         count: u64,
     ) -> Result<(), EngineError> {
         self.pending_erasures.commit_staged_companion(dir, count)
@@ -460,7 +460,7 @@ impl<A: App> Core<A> {
     /// restored at [`Core::applied`].
     pub fn load_pending_erasures(
         &mut self,
-        dir: &Path,
+        dir: Arc<dyn Dir>,
         spill_threshold_bytes: usize,
     ) -> Result<(), EngineError> {
         self.pending_erasures =

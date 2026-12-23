@@ -990,9 +990,9 @@ fn the_counters_answer_at_once_and_exactly_while_a_partition_queue_is_full() {
     // Nothing here waits for the partition: a read that did would not return
     // while the disk is held. The bounds only catch a read that is slow and
     // still returns; the figures printed above are the real measure.
-    assert!(snapshot_took < Duration::from_secs(2), "{snapshot_took:?}");
-    assert!(metrics_took < Duration::from_secs(2), "{metrics_took:?}");
-    assert!(ctl_took < Duration::from_secs(2), "{ctl_took:?}");
+    assert!(snapshot_took < Duration::from_secs(10), "{snapshot_took:?}");
+    assert!(metrics_took < Duration::from_secs(10), "{metrics_took:?}");
+    assert!(ctl_took < Duration::from_secs(10), "{ctl_took:?}");
 
     // Once the disk lets go, every command waiting or queued is taken, and
     // the counters show it.

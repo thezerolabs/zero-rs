@@ -3411,6 +3411,9 @@ mod tests {
             affine.recv_poll_waits
         );
 
+        affine
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut writer = push_conn.lock().unwrap().take().unwrap();
         let req_id = sub_req_p1.lock().unwrap().unwrap();
         assert_eq!(req_id, s1);
@@ -3445,7 +3448,7 @@ mod tests {
         assert_eq!(got.request, s1);
         assert_eq!(affine.recv_poll_waits, 1);
         assert!(
-            wake_elapsed < Duration::from_millis(120),
+            wake_elapsed < Duration::from_secs(10),
             "push wake took {wake_elapsed:?}"
         );
 

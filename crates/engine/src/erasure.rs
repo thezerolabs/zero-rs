@@ -15,12 +15,12 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::sync::Arc;
 
 use zr_base::crc::{crc32c, crc32c_append};
 use zr_core::{CodecError, Lsn, StoreError};
+use zr_io::{Dir, File};
 
 use crate::error::EngineError;
 
@@ -76,14 +76,111 @@ fn io_err(err: io::Error) -> EngineError {
     EngineError::Store(StoreError::Io(err))
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    let handle = File::open(dir)?;
-    match handle.sync_all() {
-        Ok(()) => Ok(()),
-        // Some filesystems disallow fsync on directory descriptors; ignore EINVAL/EBADF
-        // only when the OS reports the directory handle is non-syncable.
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
-        Err(e) => Err(e),
+fn create_fresh(dir: &dyn Dir, name: &str) -> Result<Box<dyn File>, EngineError> {
+    // `zr_io::Dir::create` fails with `AlreadyExists` if `name` is taken.
+    let _ = dir.remove(name);
+    dir.create(name).map_err(io_err)
+}
+
+/// Buffered positional reader over a [`zr_io::File`].
+struct PosReader {
+    file: Box<dyn File>,
+    offset: u64,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+}
+
+impl PosReader {
+    fn new(file: Box<dyn File>, offset: u64) -> PosReader {
+        PosReader {
+            file,
+            offset,
+            buf: Vec::new(),
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    fn read_exact(&mut self, mut out: &mut [u8]) -> io::Result<()> {
+        while !out.is_empty() {
+            let avail = self.len - self.pos;
+            if avail > 0 {
+                let take = avail.min(out.len());
+                out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                out = &mut out[take..];
+                continue;
+            }
+            if out.len() >= IO_BUF_BYTES {
+                let n = self.file.read_at(self.offset, out)?;
+                if n == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                self.offset += n as u64;
+                out = &mut out[n..];
+                continue;
+            }
+            if self.buf.len() < IO_BUF_BYTES {
+                self.buf.resize(IO_BUF_BYTES, 0);
+            }
+            let n = self.file.read_at(self.offset, &mut self.buf)?;
+            if n == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            self.offset += n as u64;
+            self.pos = 0;
+            self.len = n;
+        }
+        Ok(())
+    }
+}
+
+/// Buffered positional writer over a [`zr_io::File`].
+struct PosWriter {
+    file: Box<dyn File>,
+    offset: u64,
+    buf: Vec<u8>,
+}
+
+impl PosWriter {
+    fn new(file: Box<dyn File>) -> PosWriter {
+        PosWriter {
+            file,
+            offset: 0,
+            buf: Vec::with_capacity(IO_BUF_BYTES),
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if data.len() >= IO_BUF_BYTES {
+            self.flush()?;
+            self.file.write_at(self.offset, data)?;
+            self.offset += data.len() as u64;
+            return Ok(());
+        }
+        if self.buf.len() + data.len() > IO_BUF_BYTES {
+            self.flush()?;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.file.write_at(self.offset, &self.buf)?;
+            self.offset += self.buf.len() as u64;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<Box<dyn File>> {
+        self.flush()?;
+        Ok(self.file)
     }
 }
 
@@ -107,8 +204,8 @@ fn encode_trailer(entry_count: u64, rolling_crc: u32) -> [u8; PENDING_TRAILER_LE
     trl
 }
 
-fn write_entry<W: Write>(
-    writer: &mut W,
+fn write_entry(
+    writer: &mut PosWriter,
     lsn: Lsn,
     key: &[u8],
     scratch: &mut Vec<u8>,
@@ -131,28 +228,30 @@ fn write_entry<W: Write>(
     writer.write_all(scratch).map_err(io_err)
 }
 
-/// Validates a `pending_erasures.bin` file from start to end against
-/// `expected_checkpoint_lsn`, returning the verified entry count.
+/// Validates a `pending_erasures.bin` file `name` inside `dir` from start to
+/// end against `expected_checkpoint_lsn`, returning the verified entry count.
 pub fn validate_pending_erasures_file(
-    path: &Path,
+    dir: &dyn Dir,
+    name: &str,
     expected_checkpoint_lsn: Lsn,
 ) -> Result<u64, EngineError> {
-    validate_pending_erasures_file_inner(path, expected_checkpoint_lsn, false)
+    validate_pending_erasures_file_inner(dir, name, expected_checkpoint_lsn, false)
 }
 
 fn validate_pending_erasures_file_inner(
-    path: &Path,
+    dir: &dyn Dir,
+    name: &str,
     expected_checkpoint_lsn: Lsn,
     allow_newer_checkpoint: bool,
 ) -> Result<u64, EngineError> {
-    let file = File::open(path).map_err(io_err)?;
-    let file_len = file.metadata().map_err(io_err)?.len();
+    let file = dir.open(name).map_err(io_err)?;
+    let file_len = file.len().map_err(io_err)?;
     if file_len < PENDING_MIN_FILE_LEN {
         return Err(corrupt(format!(
             "file truncated: length {file_len} is below minimum {PENDING_MIN_FILE_LEN}"
         )));
     }
-    let mut reader = BufReader::with_capacity(IO_BUF_BYTES, file);
+    let mut reader = PosReader::new(file, 0);
     let mut hdr = [0u8; PENDING_HEADER_LEN];
     reader.read_exact(&mut hdr).map_err(io_err)?;
     if hdr[0..8] != PENDING_HEADER_MAGIC {
@@ -271,28 +370,32 @@ fn validate_pending_erasures_file_inner(
 /// Streaming cursor over a validated sorted `ZRPE0001` file (either the
 /// companion `pending_erasures.bin` or a temporary spill run).
 struct RunCursor {
-    path: PathBuf,
+    dir: Arc<dyn Dir>,
+    name: String,
     /// When `true`, this is a temporary spill file removed on drop/compaction.
     ephemeral: bool,
-    reader: BufReader<File>,
+    reader: PosReader,
     pos: u64,
     entries_end: u64,
     head: Option<(Lsn, Vec<u8>)>,
 }
 
 impl RunCursor {
-    fn open_validated(path: PathBuf, ephemeral: bool) -> Result<RunCursor, EngineError> {
-        let mut file = File::open(&path).map_err(io_err)?;
-        let file_len = file.metadata().map_err(io_err)?.len();
+    fn open_validated(
+        dir: Arc<dyn Dir>,
+        name: String,
+        ephemeral: bool,
+    ) -> Result<RunCursor, EngineError> {
+        let file = dir.open(&name).map_err(io_err)?;
+        let file_len = file.len().map_err(io_err)?;
         if file_len < PENDING_MIN_FILE_LEN {
             return Err(corrupt("run file truncated"));
         }
-        file.seek(SeekFrom::Start(PENDING_HEADER_LEN as u64))
-            .map_err(io_err)?;
         let mut cursor = RunCursor {
-            path,
+            dir,
+            name,
             ephemeral,
-            reader: BufReader::with_capacity(IO_BUF_BYTES, file),
+            reader: PosReader::new(file, PENDING_HEADER_LEN as u64),
             pos: PENDING_HEADER_LEN as u64,
             entries_end: file_len - PENDING_TRAILER_LEN as u64,
             head: None,
@@ -351,13 +454,13 @@ impl RunCursor {
     }
 
     /// Opens an independent read-only cursor positioned at the exact same entry
-    /// as `self`, without mutating `self` or taking ownership of `self.path`.
+    /// as `self`, without mutating `self` or taking ownership of `self.name`.
     fn reopen_from_current(&self) -> Result<RunCursor, EngineError> {
-        let mut file = File::open(&self.path).map_err(io_err)?;
-        file.seek(SeekFrom::Start(self.pos)).map_err(io_err)?;
+        let file = self.dir.open(&self.name).map_err(io_err)?;
         Ok(RunCursor {
-            path: self.path.clone(),
-            reader: BufReader::with_capacity(IO_BUF_BYTES, file),
+            dir: Arc::clone(&self.dir),
+            name: self.name.clone(),
+            reader: PosReader::new(file, self.pos),
             entries_end: self.entries_end,
             pos: self.pos,
             head: self.head.clone(),
@@ -369,7 +472,7 @@ impl RunCursor {
 impl Drop for RunCursor {
     fn drop(&mut self) {
         if self.ephemeral {
-            let _ = fs::remove_file(&self.path);
+            let _ = self.dir.remove(&self.name);
         }
     }
 }
@@ -380,7 +483,7 @@ impl Drop for RunCursor {
 pub struct PendingErasures {
     mem: BTreeSet<(Lsn, Box<[u8]>)>,
     mem_bytes: usize,
-    spill_dir: Option<PathBuf>,
+    spill_dir: Option<Arc<dyn Dir>>,
     spill_threshold_bytes: usize,
     next_spill_id: u64,
     runs: Vec<RunCursor>,
@@ -409,7 +512,7 @@ impl PendingErasures {
 
     /// Creates an empty tracker attached to `dir`, spilling sorted runs to disk
     /// whenever the in-memory buffer reaches `spill_threshold_bytes`.
-    pub fn with_spill_dir(dir: PathBuf, spill_threshold_bytes: usize) -> PendingErasures {
+    pub fn with_spill_dir(dir: Arc<dyn Dir>, spill_threshold_bytes: usize) -> PendingErasures {
         PendingErasures {
             mem: BTreeSet::new(),
             mem_bytes: 0,
@@ -434,26 +537,36 @@ impl PendingErasures {
     /// If `pending_erasures.bin` does not exist in `dir`, returns an empty
     /// tracker attached to `dir`.
     pub fn open_companion(
-        dir: &Path,
+        dir: Arc<dyn Dir>,
         checkpoint_lsn: Lsn,
         spill_threshold_bytes: usize,
     ) -> Result<PendingErasures, EngineError> {
-        cleanup_leftovers(dir)?;
-        let staged_path = dir.join(PENDING_ERASURES_STAGED);
-        let final_path = dir.join(PENDING_ERASURES_FILE);
-        if staged_path.exists() {
-            if validate_pending_erasures_file(&staged_path, checkpoint_lsn).is_ok() {
-                fs::rename(&staged_path, &final_path).map_err(io_err)?;
-                sync_dir(dir).map_err(io_err)?;
+        cleanup_leftovers(&*dir)?;
+        if dir.exists(PENDING_ERASURES_STAGED).map_err(io_err)? {
+            if validate_pending_erasures_file(&*dir, PENDING_ERASURES_STAGED, checkpoint_lsn)
+                .is_ok()
+            {
+                dir.rename(PENDING_ERASURES_STAGED, PENDING_ERASURES_FILE)
+                    .map_err(io_err)?;
+                dir.sync().map_err(io_err)?;
             } else {
-                let _ = fs::remove_file(&staged_path);
+                let _ = dir.remove(PENDING_ERASURES_STAGED);
             }
         }
-        let mut pending = PendingErasures::with_spill_dir(dir.to_path_buf(), spill_threshold_bytes);
-        if final_path.exists() {
-            let count = validate_pending_erasures_file_inner(&final_path, checkpoint_lsn, true)?;
+        let mut pending = PendingErasures::with_spill_dir(Arc::clone(&dir), spill_threshold_bytes);
+        if dir.exists(PENDING_ERASURES_FILE).map_err(io_err)? {
+            let count = validate_pending_erasures_file_inner(
+                &*dir,
+                PENDING_ERASURES_FILE,
+                checkpoint_lsn,
+                true,
+            )?;
             if count > 0 {
-                let cursor = RunCursor::open_validated(final_path, false)?;
+                let cursor = RunCursor::open_validated(
+                    Arc::clone(&dir),
+                    PENDING_ERASURES_FILE.to_string(),
+                    false,
+                )?;
                 pending.runs.push(cursor);
             }
         }
@@ -461,7 +574,7 @@ impl PendingErasures {
     }
 
     /// Attaches a spill directory and threshold to an existing tracker.
-    pub fn set_spill_dir(&mut self, dir: PathBuf, spill_threshold_bytes: usize) {
+    pub fn set_spill_dir(&mut self, dir: Arc<dyn Dir>, spill_threshold_bytes: usize) {
         self.spill_dir = Some(dir);
         self.spill_threshold_bytes = spill_threshold_bytes.max(1);
     }
@@ -618,14 +731,14 @@ impl PendingErasures {
 
     /// Streams all remaining pending erasures (merged and deduplicated across
     /// memory and any active runs) into a durable staged file
-    /// `dir/pending_erasures.bin.staged` for `checkpoint_lsn`, without mutating
-    /// `self` or touching an existing `pending_erasures.bin`.
+    /// `pending_erasures.bin.staged` in `dir` for `checkpoint_lsn`, without
+    /// mutating `self` or touching an existing `pending_erasures.bin`.
     ///
     /// Call [`PendingErasures::commit_staged_companion`] once the companion
     /// checkpoint itself is durably saved, or
     /// [`PendingErasures::discard_staged_companion`] if the checkpoint save
     /// fails.
-    pub fn stage_companion(&self, dir: &Path, checkpoint_lsn: Lsn) -> Result<u64, EngineError> {
+    pub fn stage_companion(&self, dir: &dyn Dir, checkpoint_lsn: Lsn) -> Result<u64, EngineError> {
         if let Some(first) = self.next_due()
             && first <= checkpoint_lsn
         {
@@ -634,18 +747,10 @@ impl PendingErasures {
                 first.0, checkpoint_lsn.0
             )));
         }
-        let tmp_path = dir.join(PENDING_ERASURES_TMP);
-        let staged_path = dir.join(PENDING_ERASURES_STAGED);
-        let _ = fs::remove_file(&tmp_path);
 
         let write_result = (|| -> Result<u64, EngineError> {
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(io_err)?;
-            let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
+            let file = create_fresh(dir, PENDING_ERASURES_TMP)?;
+            let mut writer = PosWriter::new(file);
             writer
                 .write_all(&encode_header(checkpoint_lsn))
                 .map_err(io_err)?;
@@ -704,61 +809,77 @@ impl PendingErasures {
             writer
                 .write_all(&encode_trailer(count, rolling_crc))
                 .map_err(io_err)?;
-            writer.flush().map_err(io_err)?;
-            let file = writer.into_inner().map_err(|e| io_err(e.into_error()))?;
-            file.sync_all().map_err(io_err)?;
+            let mut file = writer.finish().map_err(io_err)?;
+            file.sync().map_err(io_err)?;
             drop(file);
             drop(snap_runs);
 
-            fs::rename(&tmp_path, &staged_path).map_err(io_err)?;
-            sync_dir(dir).map_err(io_err)?;
+            dir.rename(PENDING_ERASURES_TMP, PENDING_ERASURES_STAGED)
+                .map_err(io_err)?;
+            dir.sync().map_err(io_err)?;
             Ok(count)
         })();
 
         if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = dir.remove(PENDING_ERASURES_TMP);
         }
         write_result
     }
 
     /// Atomically promotes a staged companion file written by
-    /// [`PendingErasures::stage_companion`] over `dir/pending_erasures.bin`,
-    /// syncs `dir`, opens the new companion cursor, and only then clears
-    /// in-memory state and unlinks superseded ephemeral spill runs.
-    pub fn commit_staged_companion(&mut self, dir: &Path, count: u64) -> Result<(), EngineError> {
-        let staged_path = dir.join(PENDING_ERASURES_STAGED);
-        let final_path = dir.join(PENDING_ERASURES_FILE);
-        fs::rename(&staged_path, &final_path).map_err(io_err)?;
-        sync_dir(dir).map_err(io_err)?;
+    /// [`PendingErasures::stage_companion`] over `pending_erasures.bin` in
+    /// `dir`, syncs `dir`, opens the new companion cursor (when a spill
+    /// directory is attached), and only then clears in-memory state and
+    /// unlinks superseded ephemeral spill runs.
+    ///
+    /// When no spill directory is attached and `count > 0`, no ephemeral runs
+    /// exist and `self.mem` already holds every entry, so `self.mem` is kept in
+    /// memory instead of opening a disk cursor.
+    pub fn commit_staged_companion(
+        &mut self,
+        dir: &dyn Dir,
+        count: u64,
+    ) -> Result<(), EngineError> {
+        dir.rename(PENDING_ERASURES_STAGED, PENDING_ERASURES_FILE)
+            .map_err(io_err)?;
+        dir.sync().map_err(io_err)?;
 
-        let new_cursor = if count > 0 {
-            Some(RunCursor::open_validated(final_path, false)?)
-        } else {
-            None
+        if count == 0 {
+            self.mem.clear();
+            self.mem_bytes = 0;
+            self.runs.clear();
+            return Ok(());
+        }
+        let Some(spill_dir) = self.spill_dir.clone() else {
+            return Ok(());
         };
+        let new_cursor =
+            RunCursor::open_validated(spill_dir, PENDING_ERASURES_FILE.to_string(), false)?;
 
         // Only mutate in-memory state and drop/unlink old ephemeral runs after
         // the new companion file is durable and open.
         self.mem.clear();
         self.mem_bytes = 0;
         self.runs.clear();
-        if let Some(cursor) = new_cursor {
-            self.runs.push(cursor);
-        }
+        self.runs.push(new_cursor);
         Ok(())
     }
 
     /// Removes an uncommitted two-phase staged companion file after a failed
     /// checkpoint save, leaving any prior `pending_erasures.bin` untouched.
-    pub fn discard_staged_companion(dir: &Path) {
-        let _ = fs::remove_file(dir.join(PENDING_ERASURES_STAGED));
+    pub fn discard_staged_companion(dir: &dyn Dir) {
+        let _ = dir.remove(PENDING_ERASURES_STAGED);
     }
 
     /// Streams all remaining pending erasures (merged and deduplicated across
-    /// memory and any spill runs) atomically into `dir/pending_erasures.bin`
-    /// for `checkpoint_lsn`, syncs the file and parent directory, and compacts
-    /// active spill runs onto the new companion file.
-    pub fn write_companion(&mut self, dir: &Path, checkpoint_lsn: Lsn) -> Result<u64, EngineError> {
+    /// memory and any spill runs) atomically into `pending_erasures.bin` in
+    /// `dir` for `checkpoint_lsn`, syncs the file and parent directory, and
+    /// compacts active spill runs onto the new companion file.
+    pub fn write_companion(
+        &mut self,
+        dir: &dyn Dir,
+        checkpoint_lsn: Lsn,
+    ) -> Result<u64, EngineError> {
         let count = self.stage_companion(dir, checkpoint_lsn)?;
         if let Err(err) = self.commit_staged_companion(dir, count) {
             Self::discard_staged_companion(dir);
@@ -776,20 +897,14 @@ impl PendingErasures {
         }
         let id = self.next_spill_id;
         self.next_spill_id = self.next_spill_id.saturating_add(1);
-        let tmp_path = dir.join(format!("pending_erasures.spill-{id:010}.tmp"));
-        let run_path = dir.join(format!("pending_erasures.spill-{id:010}.bin"));
-        let _ = fs::remove_file(&tmp_path);
+        let tmp_name = format!("pending_erasures.spill-{id:010}.tmp");
+        let run_name = format!("pending_erasures.spill-{id:010}.bin");
 
         // Write from `&self.mem` so any I/O failure leaves `self.mem` and
         // `self.mem_bytes` completely intact.
         let cursor_result = (|| -> Result<RunCursor, EngineError> {
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(io_err)?;
-            let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
+            let file = create_fresh(&*dir, &tmp_name)?;
+            let mut writer = PosWriter::new(file);
             // Spill runs use checkpoint_lsn = 0 in their header since they hold
             // strictly positive LSNs discovered during replay.
             writer
@@ -805,17 +920,17 @@ impl PendingErasures {
             writer
                 .write_all(&encode_trailer(count, rolling_crc))
                 .map_err(io_err)?;
-            writer.flush().map_err(io_err)?;
-            drop(writer);
-            fs::rename(&tmp_path, &run_path).map_err(io_err)?;
-            RunCursor::open_validated(run_path.clone(), true)
+            let file = writer.finish().map_err(io_err)?;
+            drop(file);
+            dir.rename(&tmp_name, &run_name).map_err(io_err)?;
+            RunCursor::open_validated(Arc::clone(&dir), run_name.clone(), true)
         })();
 
         let cursor = match cursor_result {
             Ok(c) => c,
             Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                let _ = fs::remove_file(&run_path);
+                let _ = dir.remove(&tmp_name);
+                let _ = dir.remove(&run_name);
                 return Err(err);
             }
         };
@@ -833,12 +948,11 @@ impl PendingErasures {
     /// Compacts all active sorted runs into a single ephemeral sorted run via
     /// streaming k-way merge so open file descriptors remain bounded at
     /// `<= MAX_OPEN_RUNS`. Leaves `self.runs` untouched on any I/O error.
-    fn compact_runs(&mut self, dir: &Path) -> Result<(), EngineError> {
+    fn compact_runs(&mut self, dir: &Arc<dyn Dir>) -> Result<(), EngineError> {
         let id = self.next_spill_id;
         self.next_spill_id = self.next_spill_id.saturating_add(1);
-        let tmp_path = dir.join(format!("pending_erasures.spill-{id:010}.tmp"));
-        let run_path = dir.join(format!("pending_erasures.spill-{id:010}.bin"));
-        let _ = fs::remove_file(&tmp_path);
+        let tmp_name = format!("pending_erasures.spill-{id:010}.tmp");
+        let run_name = format!("pending_erasures.spill-{id:010}.bin");
 
         let compacted_result = (|| -> Result<Option<RunCursor>, EngineError> {
             let mut snap_runs: Vec<RunCursor> = Vec::with_capacity(self.runs.len());
@@ -850,13 +964,8 @@ impl PendingErasures {
             if snap_runs.is_empty() {
                 return Ok(None);
             }
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(io_err)?;
-            let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
+            let file = create_fresh(&**dir, &tmp_name)?;
+            let mut writer = PosWriter::new(file);
             writer
                 .write_all(&encode_header(Lsn::ZERO))
                 .map_err(io_err)?;
@@ -888,15 +997,19 @@ impl PendingErasures {
             writer
                 .write_all(&encode_trailer(count, rolling_crc))
                 .map_err(io_err)?;
-            writer.flush().map_err(io_err)?;
-            drop(writer);
+            let file = writer.finish().map_err(io_err)?;
+            drop(file);
             drop(snap_runs);
-            fs::rename(&tmp_path, &run_path).map_err(io_err)?;
+            dir.rename(&tmp_name, &run_name).map_err(io_err)?;
             if count == 0 {
-                let _ = fs::remove_file(&run_path);
+                let _ = dir.remove(&run_name);
                 return Ok(None);
             }
-            Ok(Some(RunCursor::open_validated(run_path.clone(), true)?))
+            Ok(Some(RunCursor::open_validated(
+                Arc::clone(dir),
+                run_name.clone(),
+                true,
+            )?))
         })();
 
         match compacted_result {
@@ -908,31 +1021,26 @@ impl PendingErasures {
                 Ok(())
             }
             Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                let _ = fs::remove_file(&run_path);
+                let _ = dir.remove(&tmp_name);
+                let _ = dir.remove(&run_name);
                 Err(err)
             }
         }
     }
 }
 
-fn cleanup_leftovers(dir: &Path) -> Result<(), EngineError> {
-    let entries = match fs::read_dir(dir) {
+fn cleanup_leftovers(dir: &dyn Dir) -> Result<(), EngineError> {
+    let entries = match dir.list() {
         Ok(it) => it,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io_err(e)),
     };
-    for entry in entries {
-        let entry = entry.map_err(io_err)?;
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
+    for name_str in entries {
         if name_str == PENDING_ERASURES_TMP
             || (name_str.starts_with("pending_erasures.spill-")
                 && (name_str.ends_with(".tmp") || name_str.ends_with(".bin")))
         {
-            let _ = fs::remove_file(entry.path());
+            let _ = dir.remove(&name_str);
         }
     }
     Ok(())
@@ -940,36 +1048,45 @@ fn cleanup_leftovers(dir: &Path) -> Result<(), EngineError> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use zr_io::{StdDir, StdOptions};
+
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    fn temp_dir(tag: &str) -> (PathBuf, Arc<dyn Dir>) {
         let dir = std::env::temp_dir().join(format!(
             "zr-pending-erasure-unit-{tag}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        let handle: Arc<dyn Dir> = StdDir::open(&dir, StdOptions::default()).unwrap();
+        (dir, handle)
     }
 
     #[test]
     fn empty_companion_is_48_bytes_and_validates() {
-        let dir = temp_dir("empty");
-        let mut pe = PendingErasures::with_spill_dir(dir.clone(), 4096);
-        assert_eq!(pe.write_companion(&dir, Lsn(5)).unwrap(), 0);
+        let (dir, handle) = temp_dir("empty");
+        let mut pe = PendingErasures::with_spill_dir(Arc::clone(&handle), 4096);
+        assert_eq!(pe.write_companion(&*handle, Lsn(5)).unwrap(), 0);
         let path = dir.join(PENDING_ERASURES_FILE);
         assert_eq!(fs::metadata(&path).unwrap().len(), 48);
-        assert_eq!(validate_pending_erasures_file(&path, Lsn(5)).unwrap(), 0);
+        assert_eq!(
+            validate_pending_erasures_file(&*handle, PENDING_ERASURES_FILE, Lsn(5)).unwrap(),
+            0
+        );
         // Wrong checkpoint_lsn fails closed.
-        assert!(validate_pending_erasures_file(&path, Lsn(6)).is_err());
+        assert!(validate_pending_erasures_file(&*handle, PENDING_ERASURES_FILE, Lsn(6)).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn spill_merge_and_corruption_fail_closed() {
-        let dir = temp_dir("spill");
+        let (dir, handle) = temp_dir("spill");
         // Small threshold forces multiple sorted spill runs.
-        let mut pe = PendingErasures::with_spill_dir(dir.clone(), 128);
+        let mut pe = PendingErasures::with_spill_dir(Arc::clone(&handle), 128);
         for i in (10..60u64).rev() {
             pe.insert(Lsn(i), format!("scope-{i:04}").as_bytes())
                 .unwrap();
@@ -977,11 +1094,12 @@ mod tests {
         // Duplicate insert is deduplicated across runs.
         pe.insert(Lsn(25), b"scope-0025").unwrap();
         assert!(pe.spill_count() >= 2);
-        assert_eq!(pe.write_companion(&dir, Lsn(5)).unwrap(), 50);
+        assert_eq!(pe.write_companion(&*handle, Lsn(5)).unwrap(), 50);
 
         // Leave a bogus .tmp file; open_companion removes it and validates companion.
         fs::write(dir.join(PENDING_ERASURES_TMP), b"partial").unwrap();
-        let mut reopened = PendingErasures::open_companion(&dir, Lsn(5), 128).unwrap();
+        let mut reopened =
+            PendingErasures::open_companion(Arc::clone(&handle), Lsn(5), 128).unwrap();
         assert!(!dir.join(PENDING_ERASURES_TMP).exists());
         assert_eq!(reopened.next_due(), Some(Lsn(10)));
 
@@ -1008,17 +1126,17 @@ mod tests {
             bad[flip] ^= 0x01;
             fs::write(&path, &bad).unwrap();
             assert!(
-                validate_pending_erasures_file(&path, Lsn(5)).is_err(),
+                validate_pending_erasures_file(&*handle, PENDING_ERASURES_FILE, Lsn(5)).is_err(),
                 "flip at offset {flip} must fail"
             );
         }
         // Truncating or appending a byte fails closed.
         fs::write(&path, &good[..good.len() - 1]).unwrap();
-        assert!(validate_pending_erasures_file(&path, Lsn(5)).is_err());
+        assert!(validate_pending_erasures_file(&*handle, PENDING_ERASURES_FILE, Lsn(5)).is_err());
         let mut extra = good;
         extra.push(0);
         fs::write(&path, &extra).unwrap();
-        assert!(validate_pending_erasures_file(&path, Lsn(5)).is_err());
+        assert!(validate_pending_erasures_file(&*handle, PENDING_ERASURES_FILE, Lsn(5)).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

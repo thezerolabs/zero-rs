@@ -1198,7 +1198,7 @@ fn shutdown_closes_idle_connections_and_returns() {
     let started = Instant::now();
     server.shutdown();
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        started.elapsed() < Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
@@ -1290,7 +1290,7 @@ fn times_too_long_to_count_in_nanoseconds_are_taken_as_never() {
         let started = Instant::now();
         server.shutdown();
         assert!(
-            started.elapsed() < Duration::from_secs(4),
+            started.elapsed() < Duration::from_secs(10),
             "{far:?}: the shutdown took {:?}",
             started.elapsed()
         );

@@ -1,8 +1,14 @@
-# The gate on a hosted runner: GitHub Actions runs scripts/gate.sh for every push and every pull
-# request. Nothing here runs until this file is copied to .github/workflows/ (see ../README.md).
+# Fast public gate check on GitHub Actions: runs the bounded-disk steps of scripts/gate.sh for
+# every push to develop, every v* tag, and every pull request. The full io_uring test suite, msrv,
+# and interop (which needs ulimit -n > 200000 for zr-ledger, above ubuntu-latest's 65536 hard
+# limit) run on the dedicated Linux build server (scripts/ci/build-server/).
 name: gate
 on:
   push:
+    branches:
+      - develop
+    tags:
+      - "v*"
   pull_request:
 permissions:
   contents: read
@@ -12,24 +18,29 @@ concurrency:
 env:
   # The stable toolchain the gate is known to pass with. A newer one can bring lints of its own.
   ZR_TOOLCHAIN: "1.100"
+  # Force vendored AWS-LC builds instead of linking a host system AWS-LC library.
+  AWS_LC_SYS_USE_SYSTEM: "0"
 jobs:
   gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install the toolchain
         run: |
           rustup toolchain install "$ZR_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$ZR_TOOLCHAIN"
+      - name: Cache cargo-deny
+        id: cache-deny
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-${{ runner.os }}-0.20.2
       - name: Install cargo-deny, for the deny step
-        run: cargo install --locked cargo-deny
-      - name: Install aioquic, for the interop step
-        run: |
-          python3 -m venv "$HOME/.local/conformance"
-          "$HOME/.local/conformance/bin/pip" install --disable-pip-version-check aioquic
-      - name: Run the gate
-        run: scripts/gate.sh
+        if: steps.cache-deny.outputs.cache-hit != 'true'
+        run: cargo install --locked --version 0.20.2 cargo-deny
+      - name: Run the fast gate steps
+        run: scripts/gate.sh lock fmt readme api clippy doc fuzz deny loom
       - name: Keep the logs of a gate that failed
         if: failure()
         uses: actions/upload-artifact@v4

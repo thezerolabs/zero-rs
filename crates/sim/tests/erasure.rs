@@ -38,7 +38,7 @@ use zr_engine::{
     BlobPinFollower, BlobPins, Caller, Core, Engine, EngineConfig, Follower, Outcome,
     PENDING_ERASURES_FILE, Replica, SharedBlobStore, validate_pending_erasures_file,
 };
-use zr_io::Faults;
+use zr_io::{Dir, Faults, StdDir, StdOptions};
 use zr_store::MemSnapshotStore;
 use zr_testkit::MemLog;
 
@@ -1095,6 +1095,7 @@ fn replay_with_key_without_key_and_archive_restore_converge_byte_for_byte_at_and
     // Archive restore with mid-erasure checkpoint (between p=2 and q=4) persisted via
     // pending_erasures.bin.
     let archive_dir = TempDir::new("archive-restore");
+    let archive_zr: Arc<dyn Dir> = StdDir::open(archive_dir.path(), StdOptions::default()).unwrap();
     let archive_snaps = MemSnapshotStore::new();
     archive_snaps.clone().save(Lsn(1), &ckpt_at_1).unwrap();
     let core_arch_init = Core::restore(
@@ -1113,12 +1114,11 @@ fn replay_with_key_without_key_and_archive_restore_converge_byte_for_byte_at_and
         Box::new(archive_snaps.clone()),
         1, // checkpoint every single record (including LSN 2 & 3 between p and q!)
     )
-    .with_pending_dir(archive_dir.path().to_path_buf(), 1 << 20);
+    .with_pending_dir(Arc::clone(&archive_zr), 1 << 20);
     while archive_rep.step().unwrap() {}
     assert_eq!(archive_rep.newest(), Lsn(5));
     assert_eq!(
-        validate_pending_erasures_file(&archive_dir.path().join(PENDING_ERASURES_FILE), Lsn(5))
-            .unwrap(),
+        validate_pending_erasures_file(&*archive_zr, PENDING_ERASURES_FILE, Lsn(5)).unwrap(),
         0
     );
 

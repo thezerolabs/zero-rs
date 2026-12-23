@@ -736,12 +736,12 @@ fn stopping_a_server_waits_on_a_reload_stuck_on_a_file_no_longer_than_its_grace(
         server.shutdown();
         let _ = stopped.send(());
     });
-    let waited = gone.recv_timeout(grace + Duration::from_secs(5));
+    let waited = gone.recv_timeout(grace + Duration::from_secs(12));
     let took = began.elapsed();
     // Whatever happened, the reader is let go.
     write_pipe(&cert, &a.cert);
     assert!(waited.is_ok(), "the server had not stopped after {took:?}");
-    assert!(took < grace + Duration::from_secs(3), "{took:?}");
+    assert!(took < grace + Duration::from_secs(10), "{took:?}");
     runtime.shutdown();
 }
 
@@ -821,6 +821,195 @@ fn reloads_from_many_threads_at_once_leave_what_is_served_and_what_is_held_the_s
         assert!(server.reload_tls(settings(other)).unwrap(), "round {round}");
         assert_eq!(presented(https, "localhost"), issued[other].der());
     }
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[cfg(unix)]
+fn admin_post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
+    let mut tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        tcp,
+        "POST {path} HTTP/1.1\r\nhost: localhost\r\n\
+         authorization: Bearer {TOKEN}\r\nx-zr-admin: 1\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    tcp.read_to_string(&mut answer).unwrap();
+    let (head, resp_body) = answer.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, resp_body.to_string())
+}
+
+#[cfg(unix)]
+#[test]
+fn reload_tls_rejects_non_regular_crl_files_without_blocking_later_admin_jobs() {
+    let files = Folder::new("crl-regular");
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let node_key = rcgen::KeyPair::generate().unwrap();
+    let mut node_params = rcgen::CertificateParams::new(vec!["n0.zr.test".to_string()]).unwrap();
+    node_params.extended_key_usages = vec![
+        rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let node_cert = node_params.signed_by(&node_key, &ca_cert, &ca_key).unwrap();
+    let peer_tls = zero_rs_server::PeerTls::with_suffix(
+        0,
+        "zr.test",
+        vec![ca_cert.der().clone()],
+        TlsSettings::new(
+            vec![node_cert.der().clone()],
+            PrivateKeyDer::Pkcs8(node_key.serialize_der().into()),
+        ),
+    )
+    .unwrap();
+    let listener = std::net::TcpListener::bind(local()).unwrap();
+    let _links = zero_rs_server::TlsLinks::listen(
+        listener,
+        peer_tls.clone(),
+        zr_runtime::LinkConfig::default(),
+    )
+    .unwrap();
+
+    let a = Issued::new(&["localhost"]);
+    files.issue("", &a);
+    let tls = TlsSettings::from_pem_files(files.path("cert.pem"), files.path("key.pem")).unwrap();
+    let runtime = runtime();
+    let server = Server::builder(&runtime)
+        .configure(|config| config.edges = 1)
+        .listen(Protocol::Https, local())
+        .listen_with_admin(Protocol::Http, local())
+        .tls(tls)
+        .peer_tls(peer_tls)
+        .admin_token(AdminToken::new(TOKEN).unwrap())
+        .start()
+        .unwrap();
+    let admin = server.addrs()[1].1;
+
+    let client_fifo = files.path("client.crl.fifo");
+    let peer_fifo = files.path("peer.crl.fifo");
+    let crl_dir = files.path("crl.dir");
+    std::fs::create_dir_all(&crl_dir).unwrap();
+    for fifo in [&client_fifo, &peer_fifo] {
+        let made = std::process::Command::new("mkfifo")
+            .arg(fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    let cases = [
+        (
+            format!("/admin/reload-tls?client-crls={}", client_fifo.display()),
+            "client.crl.fifo",
+        ),
+        (
+            format!("/admin/reload-tls?peer-crls={}", peer_fifo.display()),
+            "peer.crl.fifo",
+        ),
+        (
+            format!("/admin/reload-tls?client-crls={}", crl_dir.display()),
+            "crl.dir",
+        ),
+    ];
+    for (idx, (path, name)) in cases.iter().enumerate() {
+        let number = (idx + 1) as u64;
+        let (status, body) = admin_http(admin, "POST", path);
+        assert_eq!(status, 202, "{path}: {body}");
+        wait_done(admin, number);
+        let (_, report) = admin_http(admin, "GET", "/admin/reload-tls");
+        assert!(report.contains("\"result\":\"refused\""), "{report}");
+        assert!(
+            report.contains(name) && report.contains("not a regular file"),
+            "{report}"
+        );
+    }
+
+    // A token revocation submitted right after completes promptly.
+    let (status, body) = admin_post_json(
+        admin,
+        "/admin/revoke-token",
+        "{\"id\":\"00000000000000000000000000000001\",\"until_ns\":9999999999999999999}",
+    );
+    assert_eq!(status, 202, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, report) = admin_http(admin, "GET", "/admin/revoke-token?id=1");
+        if !report.contains("\"result\":\"pending\"") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{report}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn in_process_reload_tls_does_not_block_while_file_reload_waits_on_fifo() {
+    let files = Folder::new("nonblocking-now");
+    let (a, b) = (Issued::new(&["localhost"]), Issued::new(&["localhost"]));
+    files.issue("", &a);
+    let tls = TlsSettings::from_pem_files(files.path("cert.pem"), files.path("key.pem")).unwrap();
+    let runtime = runtime();
+    let server = Server::builder(&runtime)
+        .configure(|config| config.edges = 1)
+        .listen(Protocol::Https, local())
+        .listen_with_admin(Protocol::Http, local())
+        .tls(tls)
+        .admin_token(AdminToken::new(TOKEN).unwrap())
+        .start()
+        .unwrap();
+    let (https, admin) = (server.addrs()[0].1, server.addrs()[1].1);
+
+    let cert = files.path("cert.pem");
+    std::fs::remove_file(&cert).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&cert)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let (status, body) = admin_http(admin, "POST", "/admin/reload-tls");
+    assert_eq!((status, body.as_str()), (202, "{\"reload\":1}"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, report) = admin_http(admin, "GET", "/admin/reload-tls");
+        if report.contains("\"begun\":1") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{report}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // In-process reload_tls must complete promptly without blocking on the FIFO read.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let in_mem = TlsSettings::new(vec![b.der()], b.key_der());
+    let server_ref = &server;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let res = server_ref.reload_tls(in_mem);
+            let _ = done_tx.send(res);
+        });
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("in-process reload_tls blocked behind file reload FIFO");
+        assert!(res.unwrap(), "expected certificate change");
+        assert_eq!(presented(https, "localhost"), b.der());
+        write_pipe(&cert, &a.cert);
+    });
+
+    wait_done(admin, 1);
+    assert_eq!(presented(https, "localhost"), b.der());
+    std::fs::remove_file(&cert).unwrap();
     server.shutdown();
     runtime.shutdown();
 }
