@@ -900,6 +900,137 @@ pub fn read_server_thread_cpu() -> Option<ServerThreadCpu> {
     }
 }
 
+/// Process-wide and replica-thread processor time snapshot on Linux, read from
+/// `/proc/self/stat` and `/proc/self/task/*/schedstat` without `unsafe`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessCpu {
+    /// Process-wide user-mode ticks (`10 ms` per tick).
+    pub user_ticks: u64,
+    /// Process-wide kernel-mode ticks (`10 ms` per tick).
+    pub system_ticks: u64,
+    /// Summed `schedstat` CPU execution nanoseconds across all threads in the process.
+    pub process_exec_nanos: Option<u64>,
+    /// Summed `schedstat` CPU execution nanoseconds across replica threads
+    /// (`zr-part-*`, `zr-disk-*`, `zr-link-*`), excluding benchmark caller threads.
+    pub replica_exec_nanos: Option<u64>,
+    /// Summed user + kernel ticks across replica threads.
+    pub replica_ticks: u64,
+}
+
+impl ProcessCpu {
+    /// Returns the processor time accumulated between `before` and `self`.
+    pub fn delta(&self, before: &ProcessCpu) -> ProcessCpu {
+        ProcessCpu {
+            user_ticks: self.user_ticks.saturating_sub(before.user_ticks),
+            system_ticks: self.system_ticks.saturating_sub(before.system_ticks),
+            process_exec_nanos: self
+                .process_exec_nanos
+                .zip(before.process_exec_nanos)
+                .map(|(a, b)| a.saturating_sub(b)),
+            replica_exec_nanos: self
+                .replica_exec_nanos
+                .zip(before.replica_exec_nanos)
+                .map(|(a, b)| a.saturating_sub(b)),
+            replica_ticks: self.replica_ticks.saturating_sub(before.replica_ticks),
+        }
+    }
+
+    /// Whether nanosecond `schedstat` execution counters are populated.
+    pub fn uses_schedstat(&self) -> bool {
+        self.process_exec_nanos.is_some() && self.replica_exec_nanos.is_some()
+    }
+
+    /// Process-wide user CPU time in milliseconds from `stat` ticks.
+    pub fn user_ms(&self) -> u64 {
+        self.user_ticks * PROC_TICK_MS
+    }
+
+    /// Process-wide system CPU time in milliseconds from `stat` ticks.
+    pub fn system_ms(&self) -> u64 {
+        self.system_ticks * PROC_TICK_MS
+    }
+
+    /// Total process-wide CPU time in milliseconds (`schedstat` when available).
+    pub fn process_ms(&self) -> f64 {
+        if let Some(ns) = self.process_exec_nanos {
+            ns as f64 / 1_000_000.0
+        } else {
+            (self.user_ticks + self.system_ticks) as f64 * PROC_TICK_MS as f64
+        }
+    }
+
+    /// Total replica-thread CPU time in milliseconds (`schedstat` when available).
+    pub fn replica_ms(&self) -> f64 {
+        if let Some(ns) = self.replica_exec_nanos {
+            ns as f64 / 1_000_000.0
+        } else {
+            self.replica_ticks as f64 * PROC_TICK_MS as f64
+        }
+    }
+}
+
+/// Reads cumulative process-wide and replica-thread processor time on Linux.
+/// Returns `None` on non-Linux platforms or when `/proc/self` is unreadable.
+pub fn read_process_cpu() -> Option<ProcessCpu> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let (_, user_ticks, system_ticks) = parse_task_stat(&stat)?;
+        let mut cpu = ProcessCpu {
+            user_ticks,
+            system_ticks,
+            ..ProcessCpu::default()
+        };
+        let mut proc_ns = 0u64;
+        let mut rep_ns = 0u64;
+        let mut schedstat_ok = true;
+        let mut any_nonzero = false;
+        if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(tstat) = std::fs::read_to_string(path.join("stat")) else {
+                    continue;
+                };
+                let Some((comm, u, s)) = parse_task_stat(&tstat) else {
+                    continue;
+                };
+                let is_replica = comm.starts_with("zr-part-")
+                    || comm.starts_with("zr-disk-")
+                    || comm.starts_with("zr-link-");
+                if is_replica {
+                    cpu.replica_ticks = cpu.replica_ticks.saturating_add(u.saturating_add(s));
+                }
+                if schedstat_ok {
+                    match std::fs::read_to_string(path.join("schedstat"))
+                        .ok()
+                        .and_then(|t| parse_schedstat_nanos(&t))
+                    {
+                        Some(ns) => {
+                            if ns > 0 {
+                                any_nonzero = true;
+                            }
+                            proc_ns = proc_ns.saturating_add(ns);
+                            if is_replica {
+                                rep_ns = rep_ns.saturating_add(ns);
+                            }
+                        }
+                        None => schedstat_ok = false,
+                    }
+                }
+            }
+        }
+        if schedstat_ok && any_nonzero {
+            cpu.process_exec_nanos = Some(proc_ns);
+            cpu.replica_exec_nanos = Some(rep_ns);
+        }
+        Some(cpu)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Maximum time open-loop benchmark drivers wait past `deadline` for in-flight
 /// requests to finish before counting them as `"unanswered"`.
 pub(crate) const OPEN_LOOP_GRACE: Duration = Duration::from_secs(30);

@@ -11,6 +11,8 @@
 //!          [--profile frugal|latency] [--pin-from N] [--edge-pin-from N]
 //!          [--prefault on|off] [--tls on|off] [--link tcp|shm]
 //!          [--affine on|off] [--spin N] [--idle-seconds S]
+//!          [--writes-in-flight K] [--reuse-segments N]
+//!          [--histograms on|off] [--direct-send on|off]
 //! zr-bench compare --level none|disk|quorum [--payload 100] [--rate 100000]
 //!          [--seconds 1800] [--warmup 60] [--grace 30] [--dir PATH]
 //!          [the options after --dir above] [--bell on|off]
@@ -30,7 +32,7 @@
 //!          [--tls-names NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
 //! zr-bench connections --listen ADDR,ADDR [--kind native|http1|ws|mqtt|sub]
 //!          [--edges 1] [--max-connections N] [--idle-timeout SECONDS]
-//!          [--cert FILE] [--stop-after 600]
+//!          [--cert FILE [--tls-key ecdsa-p256|rsa-2048]] [--stop-after 600]
 //! zr-bench connections --to ADDR,ADDR --count N [--kind native|http1|ws|mqtt|sub]
 //!          [--threads 4] [--exchange BYTES] [--server-pid PID] [--settle 5]
 //!          [--hold 0] [--cert FILE] [--pings ROUNDS] [--busy N]
@@ -55,7 +57,7 @@
 //!          [--max-open-reads 4] [--matrix] [--path DIR]
 //! zr-bench blob-sync [--counts 1000000,10000000] [--names-page 256]
 //! zr-bench blob-pins [--count 1000000] [--batch 1024] [--windows 4] [--dir PATH]
-//! zr-bench scoped [--case all|partition|publish|catchup|archive|erasure|admit|subscribers]
+//! zr-bench scoped [--case all|partition|publish|catchup|archive|erasure|admit|subscribers|observer|drr|timer-storm|seal|hash|router|parity|segment-seek|log-limit]
 //!          [--seconds 1.0] [--partitions 4]
 //! zr-bench archive-manifest [--checkpoints 1000,100000,500000,1000000]
 //!          [--sample-closes 128] [--dir PATH]
@@ -318,7 +320,7 @@ use zero_rs_bench::{
     Args, Caller, Counted, Listeners, Load, LocalGroup, NetworkLink, NetworkRun, NetworkTarget,
     Options, Placement, REPLICAS, ROUTING_SEED, ServerThreadCpu, Wire, closed_loop, group_loop,
     group_open_loop, h3, h3_open_loop, hold_idle_network, localhost_tls, network, network_measured,
-    open_loop, read_server_thread_cpu,
+    open_loop, read_process_cpu, read_server_thread_cpu,
 };
 use zr_base::alloc::Counting;
 use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
@@ -481,6 +483,9 @@ fn main() {
         if options.affine && serves {
             cfg.max_edges = cfg.max_edges.max(edges + partitions as usize);
         }
+        cfg.log_writes_in_flight = options.writes_in_flight;
+        cfg.log_reuse_segments = options.reuse_segments;
+        cfg.latency_histograms = options.histograms;
     });
     let (builder, storage, dir) = match args.get("dir") {
         Some(path) => {
@@ -598,6 +603,7 @@ fn main() {
                             c.edges = options.edges;
                             c.pin_from = placement.edge_pin_from;
                             c.attach_to_partitions = options.affine;
+                            c.latency_histograms = options.histograms;
                             c.wire.idle_timeout = idle_timeout_for(&options, c.wire.idle_timeout);
                         });
                     if options.affine {
@@ -618,6 +624,7 @@ fn main() {
                             c.edges = options.edges;
                             c.pin_from = placement.edge_pin_from;
                             c.attach_to_partitions = options.affine;
+                            c.latency_histograms = options.histograms;
                             c.wire.idle_timeout = idle_timeout_for(&options, c.wire.idle_timeout);
                         });
                     if options.affine {
@@ -699,6 +706,7 @@ fn main() {
                     .configure(|c| {
                         c.edges = options.edges;
                         c.pin_from = placement.edge_pin_from;
+                        c.latency_histograms = options.histograms;
                         c.wire.idle_timeout = idle_timeout_for(&options, c.wire.idle_timeout);
                     })
                     .start()
@@ -997,14 +1005,23 @@ fn cluster(args: &Args, options: &Options) {
     // partitions, so that no two nodes share a processor.
     let placement = Placement::from_args(args);
     let wire = if options.tls { Wire::Tls } else { Wire::Plain };
-    let group = LocalGroup::start_over(wire, partitions, &dirs, |node, cfg| {
-        if !placement.is_default() {
-            placement.configure(cfg, node * partitions as usize, 0);
-        }
-        if let Some(spin) = options.spin {
-            cfg.spin = spin;
-        }
-    })
+    let group = LocalGroup::start_configured_with_links(
+        wire,
+        zero_rs_bench::ClusterStore::from_env().expect("invalid ZR_BENCH_STORE"),
+        partitions,
+        &dirs,
+        options.direct_send,
+        |node, cfg| {
+            if !placement.is_default() {
+                placement.configure(cfg, node * partitions as usize, 0);
+            }
+            if let Some(spin) = options.spin {
+                cfg.spin = spin;
+            }
+            cfg.latency_histograms = options.histograms;
+        },
+        |_, cfg| cfg,
+    )
     .expect("the group did not start");
     println!(
         "zero-rs {}: a group of {REPLICAS} on the loopback interface, {partitions} partitions, links over {}, storage {storage}",
@@ -1063,6 +1080,30 @@ fn cluster(args: &Args, options: &Options) {
     }
     for (node, dir) in dirs.iter().enumerate() {
         print_storage(&format!("storage of node {node}"), dir, "");
+    }
+    if options.idle_seconds > 0.0 {
+        let idle = Duration::from_secs_f64(options.idle_seconds);
+        let before = read_process_cpu();
+        let started = Instant::now();
+        std::thread::sleep(idle);
+        let took = started.elapsed().as_secs_f64().max(1e-9);
+        if let (Some(b), Some(a)) = (before, read_process_cpu()) {
+            let d = a.delta(&b);
+            let src = if d.uses_schedstat() {
+                "schedstat"
+            } else {
+                "proc stat"
+            };
+            println!(
+                "  idle group cpu ({took:.2} s): replica threads {:.2} ms ({:.2} ms/s), whole process {:.2} ms ({:.2} ms/s; {} ms user, {} ms sys) [{src}]",
+                d.replica_ms(),
+                d.replica_ms() / took,
+                d.process_ms(),
+                d.process_ms() / took,
+                d.user_ms(),
+                d.system_ms(),
+            );
+        }
     }
     let s = group.link_stats();
     print_link_stats("links", &s);
@@ -1651,26 +1692,41 @@ fn std_options(args: &Args) -> StdOptions {
         },
         direct_io: args.switch("direct-io", false),
         shared_full_flush: args.switch("shared-flush", false),
-        writes_in_flight: 1,
+        writes_in_flight: {
+            let k: usize = args.num("writes-in-flight", 1);
+            assert!(
+                (1..=16).contains(&k),
+                "--writes-in-flight {k}: must be in 1..=16"
+            );
+            k
+        },
     }
 }
 
 /// The storage at `path` with `options`, as a run's first line names it.
 fn describe(path: &str, options: &StdOptions) -> String {
     format!(
-        "{path}, sync {:?}, io_uring {}, ring {:?}, direct I/O {}, shared full flushes {}",
+        "{path}, sync {:?}, io_uring {}, ring {:?}, direct I/O {}, shared full flushes {}, writes in flight {}",
         options.sync,
         on(options.uring),
         options.ring,
         on(options.direct_io),
         on(options.shared_full_flush),
+        options.writes_in_flight,
     )
 }
 
 /// The options after `--dir` that say how asynchronous writes are made. A
 /// replica of a group makes none: its log is a file for each batch, written
 /// and synced by plain calls of its disk thread, which none of these change.
-const ASYNC_WRITE_OPTIONS: [&str; 4] = ["uring", "ring", "direct-io", "shared-flush"];
+const ASYNC_WRITE_OPTIONS: [&str; 6] = [
+    "uring",
+    "ring",
+    "direct-io",
+    "shared-flush",
+    "writes-in-flight",
+    "reuse-segments",
+];
 
 /// Refuses the options of asynchronous writes to `run`, a run of a group,
 /// before it opens anything.
@@ -2016,9 +2072,11 @@ fn run_network_phase(
         } else {
             "proc stat"
         };
+        let part_us = d.partition_ms() * 1_000.0 / cmds;
+        let edge_us = d.edge_ms() * 1_000.0 / cmds;
         let us_per_cmd = d.total_ms() * 1_000.0 / cmds;
         println!(
-            "  server thread cpu: partitions {:.2} ms ({} ms user, {} ms sys, {} threads), edges {:.2} ms ({} ms user, {} ms sys, {} threads), total {:.2} ms ({us_per_cmd:.2} µs/cmd) [{src}]",
+            "  server thread cpu: partitions {:.2} ms ({} ms user, {} ms sys, {} threads, {part_us:.2} µs/cmd), edges {:.2} ms ({} ms user, {} ms sys, {} threads, {edge_us:.2} µs/cmd), total {:.2} ms ({us_per_cmd:.2} µs/cmd) [{src}]",
             d.partition_ms(),
             d.partition_user_ms(),
             d.partition_system_ms(),

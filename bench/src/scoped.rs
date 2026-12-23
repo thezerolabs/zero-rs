@@ -94,7 +94,7 @@ pub const DEFAULT_STORM_TIMERS: usize = 50_000;
 /// Usage text printed for `zr-bench scoped --help`.
 pub const USAGE: &str = "\
 usage: zr-bench scoped [OPTIONS]
-  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers | observer | drr | timer-storm | seal
+  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers | observer | drr | timer-storm | seal | hash | router | parity | segment-seek | log-limit
                      (default all)
   --seconds N        measured duration per timed case in seconds (default 1.0, 0.05..=60.0)
   --partitions N     partition count for partition-rule comparison (default 4, 1..=64)
@@ -127,6 +127,16 @@ pub enum ScopedCase {
     TimerStorm,
     /// Two-layer `MultiScopeKeyRing::seal_record_into` / `open_record` and 10-scope withholding ratio.
     Seal,
+    /// `hash64` vs `siphash13` vs `siphash24_128` at 16, 64, and 256-byte keys (#354).
+    Hash,
+    /// Default vs exception-holding `App::route_key` routing latency (#452).
+    Router,
+    /// One-pass (`find_damage`) vs two-pass parity verification A/B (#469).
+    Parity,
+    /// `SegmentReader` random seek latency at 1k, 100k, and 1M batches (#466).
+    SegmentSeek,
+    /// 3-node group past `1 << 20` batches (`0` refusals) and restart depth timing (#445).
+    LogLimit,
 }
 
 impl ScopedCase {
@@ -144,8 +154,13 @@ impl ScopedCase {
             "drr" => Ok(ScopedCase::Drr),
             "timer-storm" => Ok(ScopedCase::TimerStorm),
             "seal" => Ok(ScopedCase::Seal),
+            "hash" => Ok(ScopedCase::Hash),
+            "router" => Ok(ScopedCase::Router),
+            "parity" => Ok(ScopedCase::Parity),
+            "segment-seek" => Ok(ScopedCase::SegmentSeek),
+            "log-limit" => Ok(ScopedCase::LogLimit),
             other => Err(format!(
-                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers|observer|drr|timer-storm|seal"
+                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers|observer|drr|timer-storm|seal|hash|router|parity|segment-seek|log-limit"
             )),
         }
     }
@@ -287,6 +302,9 @@ where
             println!("{}", bench_drr(duration));
             println!("{}", bench_timer_storm(DEFAULT_STORM_TIMERS));
             println!("{}", bench_seal(duration, alloc));
+            println!("{}", bench_hash(duration));
+            println!("{}", bench_router(duration, 64));
+            println!("{}", bench_parity());
         }
         ScopedCase::Partition => println!("{}", bench_partition(duration, opts.partitions)),
         ScopedCase::Publish => println!("{}", bench_publish(duration, alloc)),
@@ -304,6 +322,14 @@ where
         ScopedCase::Drr => println!("{}", bench_drr(duration)),
         ScopedCase::TimerStorm => println!("{}", bench_timer_storm(DEFAULT_STORM_TIMERS)),
         ScopedCase::Seal => println!("{}", bench_seal(duration, alloc)),
+        ScopedCase::Hash => println!("{}", bench_hash(duration)),
+        ScopedCase::Router => println!("{}", bench_router(duration, 64)),
+        ScopedCase::Parity => println!("{}", bench_parity()),
+        ScopedCase::SegmentSeek => println!(
+            "{}",
+            bench_segment_seek(&[1_000, 100_000, 1_000_000], 10_000)
+        ),
+        ScopedCase::LogLimit => println!("{}", bench_log_limit(1_100_000, 7)),
     }
     0
 }
@@ -3262,6 +3288,1179 @@ pub fn bench_seal(duration: Duration, alloc: Option<&'static Counting>) -> SealB
     }
 }
 
+// ---------------------------------------------------------------------------
+// Case `hash`: hash64 vs siphash13 vs siphash24_128 (#354)
+// ---------------------------------------------------------------------------
+
+/// Measured cost of one keyed or unkeyed hash function at one key size.
+#[derive(Clone, Debug)]
+pub struct HashBenchRow {
+    /// Function label (`hash64`, `siphash13`, `siphash24_128`).
+    pub name: &'static str,
+    /// Key length in bytes (`16`, `64`, `256`).
+    pub key_bytes: usize,
+    /// Total hash evaluations performed.
+    pub ops: u64,
+    /// Elapsed wall time.
+    pub elapsed: Duration,
+}
+
+impl HashBenchRow {
+    /// Nanoseconds per hash call.
+    pub fn ns_per_op(&self) -> f64 {
+        self.elapsed.as_secs_f64() * 1e9 / self.ops.max(1) as f64
+    }
+
+    /// Millions of hash calls per second.
+    pub fn mops_per_sec(&self) -> f64 {
+        self.ops as f64 / self.elapsed.as_secs_f64().max(1e-9) / 1e6
+    }
+}
+
+/// Report for `zr-bench scoped --case hash`.
+#[derive(Clone, Debug)]
+pub struct HashBenchReport {
+    /// Rows across `(hash64, siphash13, siphash24_128)` x `(16, 64, 256)`.
+    pub rows: Vec<HashBenchRow>,
+}
+
+impl fmt::Display for HashBenchReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "hash micro-benchmark (FNV-1a vs SipHash-1-3 vs SipHash-2-4-128):"
+        )?;
+        writeln!(
+            f,
+            "  {:<15} {:>6} {:>10} {:>12} {:>10}",
+            "hash", "bytes", "ns/key", "Mkeys/s", "ops"
+        )?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:<15} {:>6} {:>10.2} {:>12.2} {:>10}",
+                r.name,
+                r.key_bytes,
+                r.ns_per_op(),
+                r.mops_per_sec(),
+                r.ops,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Benchmarks `zr_core::hash64`, `zr_core::siphash13`, and
+/// `zr_core::siphash24_128` at 16, 64, and 256-byte keys.
+pub fn bench_hash(duration: Duration) -> HashBenchReport {
+    let seed = [0x3Au8; 16];
+    let per_cell = (duration / 9).max(Duration::from_millis(5));
+    let mut rows = Vec::with_capacity(9);
+    for &key_bytes in &[16usize, 64, 256] {
+        let mut key: Vec<u8> = (0..key_bytes)
+            .map(|i| (i.wrapping_mul(37) ^ 0x55) as u8)
+            .collect();
+        for &name in &["hash64", "siphash13", "siphash24_128"] {
+            // Warm up cache lines and branch predictors.
+            let mut acc = 0u64;
+            for i in 0..1_024u64 {
+                key[0] = i as u8;
+                acc ^= match name {
+                    "hash64" => zr_core::hash64(black_box(&key)),
+                    "siphash13" => zr_core::siphash13(black_box(&seed), black_box(&key)),
+                    _ => zr_core::siphash24_128(black_box(&seed), black_box(&key)) as u64,
+                };
+            }
+            black_box(acc);
+            let mut ops = 0u64;
+            let mut sink = 0u64;
+            let start = Instant::now();
+            while start.elapsed() < per_cell || ops < 1_024 {
+                for _ in 0..1_024u32 {
+                    key[0] = key[0].wrapping_add(1);
+                    let k = black_box(key.as_slice());
+                    sink ^= match name {
+                        "hash64" => zr_core::hash64(k),
+                        "siphash13" => zr_core::siphash13(black_box(&seed), k),
+                        _ => zr_core::siphash24_128(black_box(&seed), k) as u64,
+                    };
+                    ops += 1;
+                }
+            }
+            let elapsed = start.elapsed();
+            black_box(sink);
+            rows.push(HashBenchRow {
+                name,
+                key_bytes,
+                ops,
+                elapsed,
+            });
+        }
+    }
+    HashBenchReport { rows }
+}
+
+// ---------------------------------------------------------------------------
+// Case `router`: App::route_key default vs exception hit/miss (#452)
+// ---------------------------------------------------------------------------
+
+struct DefaultRouteApp;
+impl App for DefaultRouteApp {
+    type State = u64;
+    type Command = u64;
+    type Fact = u64;
+    type Reply = u64;
+    type Query = ();
+    type Answer = u64;
+    type Rejection = ();
+    fn init(&self, _: PartitionId) -> u64 {
+        0
+    }
+    fn decide(&self, s: &u64, _: &u64, _: &DecideCtx<'_>, f: &mut Vec<u64>) -> Result<u64, ()> {
+        f.push(*s);
+        Ok(*s)
+    }
+    fn apply(&self, s: &mut u64, f: &u64, _: &mut ApplyCtx<'_>) {
+        *s = *f;
+    }
+    fn query(&self, s: &u64, (): &(), _: &QueryCtx<'_>) -> u64 {
+        *s
+    }
+    fn encode_fact(&self, f: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    fn decode_fact(&self, b: &[u8], _: &CodecCtx<'_>) -> Result<DecodeOutcome<u64>, CodecError> {
+        let arr: [u8; 8] = b.try_into().map_err(|_| CodecError::new("len"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+    }
+    fn encode_reply(&self, r: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    fn decode_reply(&self, b: &[u8], _: &CodecCtx<'_>) -> Result<DecodeOutcome<u64>, CodecError> {
+        let arr: [u8; 8] = b.try_into().map_err(|_| CodecError::new("len"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+    }
+}
+
+struct ExceptionRouteApp {
+    pinned: std::collections::HashMap<Vec<u8>, PartitionId>,
+}
+
+impl ExceptionRouteApp {
+    fn with_32_exceptions(partitions: u32) -> Self {
+        let mut pinned = std::collections::HashMap::with_capacity(32);
+        for i in 0..32u32 {
+            pinned.insert(format!("pin-{i:02}").into_bytes(), i % partitions.max(1));
+        }
+        Self { pinned }
+    }
+}
+
+impl App for ExceptionRouteApp {
+    type State = u64;
+    type Command = u64;
+    type Fact = u64;
+    type Reply = u64;
+    type Query = ();
+    type Answer = u64;
+    type Rejection = ();
+    fn init(&self, _: PartitionId) -> u64 {
+        0
+    }
+    fn decide(&self, s: &u64, _: &u64, _: &DecideCtx<'_>, f: &mut Vec<u64>) -> Result<u64, ()> {
+        f.push(*s);
+        Ok(*s)
+    }
+    fn apply(&self, s: &mut u64, f: &u64, _: &mut ApplyCtx<'_>) {
+        *s = *f;
+    }
+    fn query(&self, s: &u64, (): &(), _: &QueryCtx<'_>) -> u64 {
+        *s
+    }
+    fn encode_fact(&self, f: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    fn decode_fact(&self, b: &[u8], _: &CodecCtx<'_>) -> Result<DecodeOutcome<u64>, CodecError> {
+        let arr: [u8; 8] = b.try_into().map_err(|_| CodecError::new("len"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+    }
+    fn encode_reply(&self, r: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    fn decode_reply(&self, b: &[u8], _: &CodecCtx<'_>) -> Result<DecodeOutcome<u64>, CodecError> {
+        let arr: [u8; 8] = b.try_into().map_err(|_| CodecError::new("len"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+    }
+    #[inline]
+    fn route_key(&self, placement_key: &[u8]) -> Option<PartitionId> {
+        self.pinned.get(placement_key).copied()
+    }
+}
+
+/// Measured row for `zr-bench scoped --case router`.
+#[derive(Clone, Debug)]
+pub struct RouterBenchRow {
+    /// Scenario name.
+    pub label: &'static str,
+    /// Total routing calls.
+    pub ops: u64,
+    /// Elapsed time.
+    pub elapsed: Duration,
+}
+
+impl RouterBenchRow {
+    /// Nanoseconds per routing call.
+    pub fn ns_per_op(&self) -> f64 {
+        self.elapsed.as_secs_f64() * 1e9 / self.ops.max(1) as f64
+    }
+
+    /// Millions of routing calls per second.
+    pub fn mops_per_sec(&self) -> f64 {
+        self.ops as f64 / self.elapsed.as_secs_f64().max(1e-9) / 1e6
+    }
+}
+
+/// Report for `zr-bench scoped --case router`.
+#[derive(Clone, Debug)]
+pub struct RouterBenchReport {
+    /// Partition count used.
+    pub partitions: u32,
+    /// Measured routing rows across rules and exception hit/miss cases.
+    pub rows: Vec<RouterBenchRow>,
+}
+
+impl fmt::Display for RouterBenchReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "router micro-benchmark ({} partitions, 32-entry exception map):",
+            self.partitions
+        )?;
+        writeln!(
+            f,
+            "  {:<32} {:>10} {:>12} {:>10}",
+            "case", "ns/op", "Mops/s", "ops"
+        )?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:<32} {:>10.2} {:>12.2} {:>10}",
+                r.label,
+                r.ns_per_op(),
+                r.mops_per_sec(),
+                r.ops,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Benchmarks `Partitioner::route_for` for default and exception-holding apps
+/// under both `WholeKey` and `Prefix` rules.
+pub fn bench_router(duration: Duration, partitions: u32) -> RouterBenchReport {
+    let seed = zr_core::RoutingSeed::from_bytes([0x42; 16]);
+    let whole_p = zr_core::Partitioner::new(partitions, seed)
+        .with_rule(PartitionRule::WholeKey)
+        .unwrap();
+    let prefix_p = zr_core::Partitioner::new(partitions, seed)
+        .with_rule(PartitionRule::Prefix {
+            separator: b':',
+            fields: 1,
+        })
+        .unwrap();
+    let default_app = DefaultRouteApp;
+    let exc_app = ExceptionRouteApp::with_32_exceptions(partitions);
+    let per_cell = (duration / 6).max(Duration::from_millis(5));
+
+    let hit_whole: Vec<Vec<u8>> = (0..32u32)
+        .map(|i| format!("pin-{i:02}").into_bytes())
+        .collect();
+    let miss_whole: Vec<Vec<u8>> = (0..32u32)
+        .map(|i| format!("std-{i:02}").into_bytes())
+        .collect();
+    let hit_prefix: Vec<Vec<u8>> = (0..32u32)
+        .map(|i| format!("pin-{i:02}:acct-999").into_bytes())
+        .collect();
+    let miss_prefix: Vec<Vec<u8>> = (0..32u32)
+        .map(|i| format!("std-{i:02}:acct-999").into_bytes())
+        .collect();
+
+    let run = |label: &'static str, p: &zr_core::Partitioner, keys: &[Vec<u8>], use_exc: bool| {
+        let mut ops = 0u64;
+        let mut sink = 0u32;
+        let start = Instant::now();
+        while start.elapsed() < per_cell || ops < 1_024 {
+            for _ in 0..32u32 {
+                for key in keys {
+                    let k = black_box(key.as_slice());
+                    let got = if use_exc {
+                        p.route_for(&exc_app, k)
+                    } else {
+                        p.route_for(&default_app, k)
+                    };
+                    sink ^= got.unwrap();
+                    ops += 1;
+                }
+            }
+        }
+        let elapsed = start.elapsed();
+        black_box(sink);
+        RouterBenchRow {
+            label,
+            ops,
+            elapsed,
+        }
+    };
+
+    let rows = vec![
+        run("wholekey/default", &whole_p, &miss_whole, false),
+        run("wholekey/exc-hit (32 pins)", &whole_p, &hit_whole, true),
+        run("wholekey/exc-miss (32 pins)", &whole_p, &miss_whole, true),
+        run("prefix/default", &prefix_p, &miss_prefix, false),
+        run("prefix/exc-hit (32 pins)", &prefix_p, &hit_prefix, true),
+        run("prefix/exc-miss (32 pins)", &prefix_p, &miss_prefix, true),
+    ];
+    RouterBenchReport { partitions, rows }
+}
+
+// ---------------------------------------------------------------------------
+// Case `parity`: one-pass find_damage vs two-pass A/B (#469)
+// ---------------------------------------------------------------------------
+
+/// One interleaved round comparing one-pass vs two-pass parity verification.
+#[derive(Clone, Debug)]
+pub struct ParityBenchRound {
+    /// Zero-based round index.
+    pub round: usize,
+    /// One-pass duration (`ms`).
+    pub one_pass_ms: f64,
+    /// Two-pass duration (`ms`).
+    pub two_pass_ms: f64,
+}
+
+/// Summary for one `(parity_scheme, size_mib)` configuration.
+#[derive(Clone, Debug)]
+pub struct ParityBenchGroup {
+    /// Scheme label (`OneInSixteen` or `FourteenPlusTwo`).
+    pub scheme: &'static str,
+    /// Total image length in bytes.
+    pub image_bytes: usize,
+    /// Interleaved rounds.
+    pub rounds: Vec<ParityBenchRound>,
+}
+
+impl ParityBenchGroup {
+    fn median_ms(&self, one_pass: bool) -> f64 {
+        let mut vals: Vec<f64> = self
+            .rounds
+            .iter()
+            .map(|r| {
+                if one_pass {
+                    r.one_pass_ms
+                } else {
+                    r.two_pass_ms
+                }
+            })
+            .collect();
+        vals.sort_by(f64::total_cmp);
+        vals[vals.len() / 2]
+    }
+
+    fn one_pass_wins(&self) -> usize {
+        self.rounds
+            .iter()
+            .filter(|r| r.one_pass_ms < r.two_pass_ms)
+            .count()
+    }
+}
+
+/// Report for `zr-bench scoped --case parity`.
+#[derive(Clone, Debug)]
+pub struct ParityBenchReport {
+    /// Groups across schemes and sizes.
+    pub groups: Vec<ParityBenchGroup>,
+}
+
+impl fmt::Display for ParityBenchReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "parity verification A/B (one-pass find_damage vs two-pass frame+mismatched, 8 interleaved rounds):"
+        )?;
+        for g in &self.groups {
+            let one = g.median_ms(true);
+            let two = g.median_ms(false);
+            let mib = g.image_bytes as f64 / (1024.0 * 1024.0);
+            let g1 = mib / 1024.0 / (one / 1000.0).max(1e-9);
+            let g2 = mib / 1024.0 / (two / 1000.0).max(1e-9);
+            let delta = (one - two) / two.max(1e-9) * 100.0;
+            writeln!(
+                f,
+                "  {} ({mib:.1} MiB): one-pass med {one:.3} ms ({g1:.2} GiB/s) vs two-pass med {two:.3} ms ({g2:.2} GiB/s), delta {delta:+.2}%, one-pass wins {}/{}",
+                g.scheme,
+                g.one_pass_wins(),
+                g.rounds.len(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn find_damage_two_pass(
+    image: &[u8],
+    layout: &zr_state::parity::Layout,
+    run: zr_state::format::FileId,
+) -> Vec<u32> {
+    let bs = layout.block_size();
+    let content = layout.content();
+    let first_t = layout.trailer_first() as usize * bs;
+    let trailer = zr_state::parity::Trailer::read(
+        &image[first_t..first_t + layout.trailer() as usize * bs],
+        layout,
+        run,
+    )
+    .ok();
+    let mut out = Vec::new();
+    for s in 0..content {
+        let b = &image[s as usize * bs..(s as usize + 1) * bs];
+        if zr_state::block::check(b, run, s).is_err() {
+            out.push(s);
+        }
+    }
+    let bad_groups = zr_state::parity::mismatched(image, layout);
+    let mut parity_crcs = vec![0u32; layout.parity_blocks() as usize];
+    for g in 0..layout.groups() {
+        let (ps, qs) = layout.parity_of(g);
+        let group_bad = bad_groups.contains(&g);
+        for s in std::iter::once(ps).chain(qs) {
+            let b = &image[s as usize * bs..(s as usize + 1) * bs];
+            let crc = zr_state::parity::parity_crc(b);
+            parity_crcs[(s - content) as usize] = crc;
+            if group_bad {
+                out.push(s);
+            }
+        }
+    }
+    if let Some(t) = &trailer {
+        for (i, &crc) in parity_crcs.iter().enumerate() {
+            if t.parity_crcs.get(i).copied() != Some(crc) {
+                out.push(content + i as u32);
+            }
+        }
+    } else {
+        out.extend(layout.trailer_first()..layout.blocks());
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn build_parity_image(
+    content_blocks: u32,
+    parity: zr_state::format::Parity,
+    run: zr_state::format::FileId,
+) -> (Vec<u8>, zr_state::parity::Layout) {
+    let bs = 4096usize;
+    let layout = zr_state::parity::Layout::for_content(content_blocks, bs, parity).unwrap();
+    let mut image = vec![0u8; layout.file_len() as usize];
+    let mut state = 0x1234_5678_9abc_def0u64;
+    for s in 0..content_blocks {
+        let b = &mut image[s as usize * bs..(s as usize + 1) * bs];
+        for chunk in b[zr_state::block::HEADER..bs - zr_state::block::TRAILER].chunks_mut(8) {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let v = state.to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+        let kind = if s + 1 == content_blocks {
+            zr_state::block::BlockKind::Footer
+        } else {
+            zr_state::block::BlockKind::Data
+        };
+        zr_state::block::seal(b, run, s, kind, 1);
+    }
+    zr_state::parity::compute(&mut image, &layout);
+    zr_state::parity::write_trailer(&mut image, &layout, run).unwrap();
+    (image, layout)
+}
+
+/// Benchmarks one-pass `find_damage` vs two-pass frame+`mismatched` across
+/// `OneInSixteen` and `FourteenPlusTwo` at 16 MiB and 64 MiB.
+pub fn bench_parity() -> ParityBenchReport {
+    bench_parity_with(&[3_840, 15_360], 8)
+}
+
+/// Parameterized helper for [`bench_parity`] (used by unit tests with small files).
+pub fn bench_parity_with(content_tiers: &[u32], num_rounds: usize) -> ParityBenchReport {
+    let run = zr_state::format::FileId::new(77, 1, 3).unwrap();
+    let mut groups = Vec::new();
+    for &(scheme, parity) in &[
+        ("OneInSixteen", zr_state::format::Parity::OneInSixteen),
+        ("FourteenPlusTwo", zr_state::format::Parity::FourteenPlusTwo),
+    ] {
+        for &blocks in content_tiers {
+            let (image, layout) = build_parity_image(blocks, parity, run);
+            assert!(zr_state::parity::find_damage(&image, &layout, run).is_empty());
+            assert!(find_damage_two_pass(&image, &layout, run).is_empty());
+            let mut rounds = Vec::with_capacity(num_rounds);
+            for r in 0..num_rounds {
+                let (one_ms, two_ms) = if r % 2 == 0 {
+                    let t0 = Instant::now();
+                    black_box(zr_state::parity::find_damage(&image, &layout, run));
+                    let d1 = t0.elapsed().as_secs_f64() * 1000.0;
+                    let t1 = Instant::now();
+                    black_box(find_damage_two_pass(&image, &layout, run));
+                    let d2 = t1.elapsed().as_secs_f64() * 1000.0;
+                    (d1, d2)
+                } else {
+                    let t1 = Instant::now();
+                    black_box(find_damage_two_pass(&image, &layout, run));
+                    let d2 = t1.elapsed().as_secs_f64() * 1000.0;
+                    let t0 = Instant::now();
+                    black_box(zr_state::parity::find_damage(&image, &layout, run));
+                    let d1 = t0.elapsed().as_secs_f64() * 1000.0;
+                    (d1, d2)
+                };
+                rounds.push(ParityBenchRound {
+                    round: r,
+                    one_pass_ms: one_ms,
+                    two_pass_ms: two_ms,
+                });
+            }
+            groups.push(ParityBenchGroup {
+                scheme,
+                image_bytes: image.len(),
+                rounds,
+            });
+        }
+    }
+    ParityBenchReport { groups }
+}
+
+// ---------------------------------------------------------------------------
+// Case `segment-seek`: SegmentReader random seek cost at 1k / 100k / 1M (#466)
+// ---------------------------------------------------------------------------
+
+struct ListCountDir {
+    inner: Arc<dyn Dir>,
+    lists: Arc<AtomicU64>,
+}
+
+impl Dir for ListCountDir {
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.lists.fetch_add(1, Ordering::Relaxed);
+        self.inner.list()
+    }
+    fn exists(&self, name: &str) -> std::io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+        self.inner.open(name)
+    }
+    fn create(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+        self.inner.create(name)
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> std::io::Result<()> {
+        self.inner.link_into(name, subdir, to)
+    }
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename_from_subdir(subdir, from, to)
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+    fn begin_sync(&self) -> Box<dyn zr_io::Pending> {
+        self.inner.begin_sync()
+    }
+    fn subdir(&self, name: &str) -> std::io::Result<Arc<dyn Dir>> {
+        self.inner.subdir(name)
+    }
+    fn open_subdir(&self, name: &str) -> std::io::Result<Option<Arc<dyn Dir>>> {
+        self.inner.open_subdir(name)
+    }
+    fn remove_empty_subdir(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove_empty_subdir(name)
+    }
+    fn list_subdirs(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list_subdirs()
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+    fn begin_rename(&self, from: &str, to: &str) -> Box<dyn zr_io::Pending> {
+        self.inner.begin_rename(from, to)
+    }
+    fn shares_full_flushes(&self) -> bool {
+        self.inner.shares_full_flushes()
+    }
+    fn free_bytes(&self) -> Option<u64> {
+        self.inner.free_bytes()
+    }
+    fn direct(&self) -> std::io::Result<Arc<dyn Dir>> {
+        self.inner.direct()
+    }
+    fn writes_in_flight(&self, k: usize) -> std::io::Result<Arc<dyn Dir>> {
+        self.inner.writes_in_flight(k)
+    }
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+    fn read_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> std::io::Result<Vec<std::io::Result<usize>>> {
+        self.inner.read_ranges(ranges)
+    }
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> std::io::Result<Vec<std::io::Result<usize>>> {
+        self.inner.read_direct_ranges(ranges)
+    }
+}
+
+/// Measured random seek latency for one segment-log batch count.
+#[derive(Clone, Debug)]
+pub struct SegmentSeekRow {
+    /// Total batches written to the segment store.
+    pub batches: usize,
+    /// Number of `.rseg` segment files on disk.
+    pub segments: usize,
+    /// Random seeks timed.
+    pub seeks: usize,
+    /// Mean seek latency (µs).
+    pub mean_us: f64,
+    /// p50 seek latency (µs).
+    pub p50_us: f64,
+    /// p99 seek latency (µs).
+    pub p99_us: f64,
+    /// Directory listings executed during the timed seeks.
+    pub dir_lists: u64,
+}
+
+/// Report for `zr-bench scoped --case segment-seek`.
+#[derive(Clone, Debug)]
+pub struct SegmentSeekReport {
+    /// Rows across requested batch counts.
+    pub rows: Vec<SegmentSeekRow>,
+}
+
+impl fmt::Display for SegmentSeekReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "segment-reader random seek latency (StdDir, SyncMode::Os fixture):"
+        )?;
+        writeln!(
+            f,
+            "  {:>10} {:>9} {:>8} {:>10} {:>10} {:>10} {:>9}",
+            "batches", "segments", "seeks", "mean µs", "p50 µs", "p99 µs", "dir_lists"
+        )?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:>10} {:>9} {:>8} {:>10.2} {:>10.2} {:>10.2} {:>9}",
+                r.batches, r.segments, r.seeks, r.mean_us, r.p50_us, r.p99_us, r.dir_lists
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn append_batches_grouped(
+    store: &mut zr_store::segments::SegmentStore,
+    from: u64,
+    count: usize,
+    mut parent: u64,
+) -> u64 {
+    let mut next = from;
+    let end = from + count as u64;
+    let mut buf = Vec::with_capacity(256);
+    while next < end {
+        let mut pushed = 0usize;
+        while next < end && pushed < 32 {
+            let mut records = Records::new();
+            let payload = next.to_le_bytes();
+            records.push(&payload);
+            buf.clear();
+            parent = zr_wal::encode_batch(&mut buf, Lsn(next), 1, parent, &records);
+            match store.enqueue_append(next, bytes::Bytes::copy_from_slice(&buf)) {
+                Ok(()) => {
+                    next += 1;
+                    pushed += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("enqueue_append({next}) failed: {e}"),
+            }
+        }
+        while store.has_pending_appends() {
+            let step = store.step_appends();
+            for (_id, d) in step.done {
+                assert_eq!(d, zr_cluster::DiskDone::Done, "grouped append failed");
+            }
+        }
+    }
+    parent
+}
+
+/// Benchmarks random `SegmentReader` seeks across segment logs of each count in `counts`.
+pub fn bench_segment_seek(counts: &[usize], seeks: usize) -> SegmentSeekReport {
+    let mut rows = Vec::with_capacity(counts.len());
+    for &total in counts {
+        let tmp = TempDir::new(&format!("seg-seek-{total}"));
+        let opts = StdOptions {
+            sync: SyncMode::Os,
+            ..StdOptions::default()
+        };
+        let raw_log = StdDir::open(tmp.path().join("log"), opts).unwrap();
+        let meta_dir = StdDir::open(tmp.path().join("meta"), opts).unwrap();
+        let lists = Arc::new(AtomicU64::new(0));
+        let log_dir: Arc<dyn Dir> = Arc::new(ListCountDir {
+            inner: raw_log.clone(),
+            lists: Arc::clone(&lists),
+        });
+        zr_store::segments::SegmentStore::format(&*log_dir, meta_dir.clone(), 91, 0).unwrap();
+        let unit = zr_store::segments::Shape::unit_for(log_dir.write_unit());
+        let shape =
+            zr_store::segments::Shape::new(unit, 1024, zr_wal::LogSecret::new(0x5ee4_0001), 91)
+                .unwrap();
+        let cfg = zr_store::segments::SegmentConfig {
+            max_group_batches: 32,
+            max_in_flight: 32,
+            ..zr_store::segments::SegmentConfig::default()
+        };
+        let (mut store, _, _) = zr_store::segments::SegmentStore::boot_with_config(
+            log_dir.clone(),
+            meta_dir,
+            shape,
+            cfg,
+        )
+        .unwrap();
+        append_batches_grouped(&mut store, 1, total, 0);
+        let segments = raw_log
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| zr_store::segments::segment_of(n).is_some())
+            .count();
+
+        let lists_before = lists.load(Ordering::Relaxed);
+        let mut reader = (store.opener())().expect("open segment reader");
+        let mut hist = Histogram::new();
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..seeks {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let target = 1 + (rng % total as u64);
+            let mut got = 0u64;
+            let t0 = Instant::now();
+            reader
+                .read(Lsn(target), 1, &mut |lsn, body| {
+                    got = lsn.0;
+                    black_box(body);
+                    Ok(())
+                })
+                .expect("segment reader seek");
+            let dt = t0.elapsed().as_nanos() as u64;
+            assert_eq!(got, target);
+            hist.record(dt);
+        }
+        let dir_lists = lists.load(Ordering::Relaxed) - lists_before;
+        assert_eq!(
+            dir_lists, 0,
+            "SegmentReader seeks must perform 0 dir listings"
+        );
+        rows.push(SegmentSeekRow {
+            batches: total,
+            segments,
+            seeks,
+            mean_us: hist.mean() / 1_000.0,
+            p50_us: hist.quantile(0.5) as f64 / 1_000.0,
+            p99_us: hist.quantile(0.99) as f64 / 1_000.0,
+            dir_lists,
+        });
+    }
+    SegmentSeekReport { rows }
+}
+
+// ---------------------------------------------------------------------------
+// Case `log-limit`: 3-node group past 1 << 20 batches & restart timing (#445)
+// ---------------------------------------------------------------------------
+
+/// Report for `zr-bench scoped --case log-limit`.
+#[derive(Clone, Debug)]
+pub struct LogLimitReport {
+    /// Default `max_batches` exercised.
+    pub max_batches: usize,
+    /// Total committed batches across the 3-node group.
+    pub committed_batches: u64,
+    /// Total submission refusals (expected `0`).
+    pub refusals: u64,
+    /// Wall time for the 3-node in-memory run (`s`).
+    pub run_seconds: f64,
+    /// Depth A release point.
+    pub depth_a_batches: u64,
+    /// Depth A cold `SegmentStore::boot` + `Replica::new` median (`ms`).
+    pub depth_a_p50_ms: f64,
+    /// Depth A cold restart p99 (`ms`).
+    pub depth_a_p99_ms: f64,
+    /// Depth B release point (`> 1 << 20`).
+    pub depth_b_batches: u64,
+    /// Depth B cold `SegmentStore::boot` + `Replica::new` median (`ms`).
+    pub depth_b_p50_ms: f64,
+    /// Depth B cold restart p99 (`ms`).
+    pub depth_b_p99_ms: f64,
+}
+
+impl fmt::Display for LogLimitReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "3-node log-limit & replica restart benchmark:")?;
+        writeln!(
+            f,
+            "  3-node default max_batches={}: committed {} batches in {:.2} s, refusals={}",
+            self.max_batches, self.committed_batches, self.run_seconds, self.refusals
+        )?;
+        writeln!(
+            f,
+            "  restart depth A ({} released, 4096 retained): p50 {:.2} ms, p99 {:.2} ms",
+            self.depth_a_batches, self.depth_a_p50_ms, self.depth_a_p99_ms
+        )?;
+        writeln!(
+            f,
+            "  restart depth B ({} released, 4096 retained): p50 {:.2} ms, p99 {:.2} ms",
+            self.depth_b_batches, self.depth_b_p50_ms, self.depth_b_p99_ms
+        )?;
+        Ok(())
+    }
+}
+
+/// Runs a 3-node replica group past `1 << 20` batches with default `max_batches`
+/// and times cold `SegmentStore::boot` + `Replica::new` at two release depths.
+pub fn bench_log_limit(target_batches: u64, restart_rounds: usize) -> LogLimitReport {
+    use std::collections::VecDeque;
+    use zr_cluster::{Boot, Config, DiskDone, DiskOp, Output, Replica, Role};
+
+    #[derive(Default)]
+    struct MemNode {
+        sb: Option<zr_wal::SuperblockState>,
+        batches: BTreeMap<u64, bytes::Bytes>,
+        pending: VecDeque<DiskOp>,
+        newest_snap: u64,
+    }
+
+    let make_cfg = |id: u16| Config::new(707, 0, id, 3, 42 + u64::from(id));
+    let max_batches = make_cfg(0).max_batches;
+    let started = Instant::now();
+    let mut stores: [MemNode; 3] = Default::default();
+    let mut replicas: Vec<Replica> = (0..3u16)
+        .map(|i| {
+            let mut out = Vec::new();
+            let r = Replica::new(
+                make_cfg(i),
+                Boot {
+                    superblock: Some(zr_wal::SuperblockState {
+                        cluster_id: 707,
+                        ..zr_wal::SuperblockState::default()
+                    }),
+                    repairs: true,
+                    ..Boot::default()
+                },
+                0,
+                &mut out,
+            )
+            .unwrap();
+            for o in out {
+                if let Output::Disk(op) = o {
+                    stores[usize::from(i)].pending.push_back(op);
+                }
+            }
+            r
+        })
+        .collect();
+    let mut inbox: [VecDeque<zr_cluster::Message>; 3] = Default::default();
+    let mut out = Vec::new();
+    let mut now = 0u64;
+    let mut refusals = 0u64;
+
+    let pump = |now: u64,
+                replicas: &mut [Replica],
+                stores: &mut [MemNode; 3],
+                inbox: &mut [VecDeque<zr_cluster::Message>; 3],
+                out: &mut Vec<Output>| {
+        loop {
+            let mut progress = false;
+            for i in 0..3 {
+                while let Some(op) = stores[i].pending.pop_front() {
+                    progress = true;
+                    let done = match op {
+                        DiskOp::Append { first, frame } | DiskOp::Replace { first, frame } => {
+                            stores[i].batches.insert(first, frame);
+                            DiskDone::Done
+                        }
+                        DiskOp::Overwrite { first, frame } => {
+                            stores[i].batches.insert(first, frame);
+                            DiskDone::Done
+                        }
+                        DiskOp::Truncate { after } => {
+                            stores[i].batches.split_off(&(after + 1));
+                            DiskDone::Done
+                        }
+                        DiskOp::Remove { first, last } => {
+                            stores[i].batches.retain(|k, _| !(first..=last).contains(k));
+                            DiskDone::Done
+                        }
+                        DiskOp::Read { first } => {
+                            DiskDone::Read(stores[i].batches.get(&first).cloned())
+                        }
+                        DiskOp::Superblock(st) => {
+                            stores[i].sb = Some(st);
+                            DiskDone::Done
+                        }
+                        DiskOp::SuperblockWithArea(st, _) => {
+                            stores[i].sb = Some(st);
+                            DiskDone::Done
+                        }
+                        DiskOp::Release { upto } => {
+                            stores[i].batches = stores[i].batches.split_off(&(upto + 1));
+                            DiskDone::Done
+                        }
+                        _ => DiskDone::Done,
+                    };
+                    out.clear();
+                    replicas[i].disk_done(now, done, out);
+                    for o in out.drain(..) {
+                        match o {
+                            Output::Send { to, message } => {
+                                inbox[usize::from(to)].push_back(message)
+                            }
+                            Output::Disk(op) => stores[i].pending.push_back(op),
+                            _ => {}
+                        }
+                    }
+                }
+                while let Some(msg) = inbox[i].pop_front() {
+                    progress = true;
+                    out.clear();
+                    replicas[i].receive(now, msg, out);
+                    for o in out.drain(..) {
+                        match o {
+                            Output::Send { to, message } => {
+                                inbox[usize::from(to)].push_back(message)
+                            }
+                            Output::Disk(op) => stores[i].pending.push_back(op),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    };
+
+    let mut primary = None;
+    for _ in 0..5_000 {
+        now += 1_000_000;
+        for i in 0..3 {
+            out.clear();
+            replicas[i].tick(now, &mut out);
+            for o in out.drain(..) {
+                match o {
+                    Output::Send { to, message } => inbox[usize::from(to)].push_back(message),
+                    Output::Disk(op) => stores[i].pending.push_back(op),
+                    _ => {}
+                }
+            }
+        }
+        pump(now, &mut replicas, &mut stores, &mut inbox, &mut out);
+        if let Some(p) = (0..3).find(|&i| replicas[i].role() == Role::Primary) {
+            primary = Some(p);
+            break;
+        }
+    }
+    let p = primary.expect("3-node group elects a primary");
+    let mut committed = 0u64;
+    let payload = [0xABu8; 8];
+    let mut rec = Records::new();
+    rec.push(&payload);
+
+    while committed < target_batches {
+        let wave = (target_batches - committed).min(32);
+        for _ in 0..wave {
+            out.clear();
+            match replicas[p].submit(&rec, &mut out) {
+                Ok(_) => {
+                    for o in out.drain(..) {
+                        match o {
+                            Output::Send { to, message } => {
+                                inbox[usize::from(to)].push_back(message)
+                            }
+                            Output::Disk(op) => stores[p].pending.push_back(op),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(_) => refusals += 1,
+            }
+        }
+        pump(now, &mut replicas, &mut stores, &mut inbox, &mut out);
+        committed = replicas[p].commit().0;
+        if committed >= stores[p].newest_snap + 4_096 {
+            let upto = committed;
+            for i in 0..3 {
+                let r_upto = replicas[i].readable().0.min(upto);
+                if r_upto > stores[i].newest_snap {
+                    stores[i].newest_snap = r_upto;
+                    out.clear();
+                    replicas[i].snapshot_saved(Lsn(r_upto));
+                    replicas[i].release(now, Lsn(r_upto), &mut out);
+                    for o in out.drain(..) {
+                        match o {
+                            Output::Send { to, message } => {
+                                inbox[usize::from(to)].push_back(message)
+                            }
+                            Output::Disk(op) => stores[i].pending.push_back(op),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            pump(now, &mut replicas, &mut stores, &mut inbox, &mut out);
+        }
+    }
+    let run_seconds = started.elapsed().as_secs_f64();
+    assert_eq!(refusals, 0, "expected 0 refusals past 1 << 20 batches");
+
+    // Verify cold SegmentStore::boot + Replica::new restart time at two release depths
+    // while retaining the same 4,096-batch tail on disk.
+    let tail = 4_096u64.min(target_batches);
+    let depth_a = 100_000u64.min(target_batches);
+    let depth_b = target_batches;
+    let time_restarts = |base_plus_tail: u64| -> (f64, f64) {
+        let tmp = TempDir::new(&format!("restart-{base_plus_tail}"));
+        let opts = StdOptions {
+            sync: SyncMode::Os,
+            ..StdOptions::default()
+        };
+        let log_dir = StdDir::open(tmp.path().join("log"), opts).unwrap();
+        let meta_dir = StdDir::open(tmp.path().join("meta"), opts).unwrap();
+        zr_store::segments::SegmentStore::format(&*log_dir, meta_dir.clone(), 707, 0).unwrap();
+        let unit = zr_store::segments::Shape::unit_for(log_dir.write_unit());
+        let shape =
+            zr_store::segments::Shape::new(unit, 1024, zr_wal::LogSecret::new(0x5ee4_0707), 707)
+                .unwrap();
+        let cfg = zr_store::segments::SegmentConfig {
+            max_group_batches: 32,
+            max_in_flight: 32,
+            ..zr_store::segments::SegmentConfig::default()
+        };
+        let (mut store, _, _) = zr_store::segments::SegmentStore::boot_with_config(
+            log_dir.clone(),
+            meta_dir.clone(),
+            shape,
+            cfg,
+        )
+        .unwrap();
+        let start_lsn = base_plus_tail.saturating_sub(tail) + 1;
+        let base_lsn = start_lsn - 1;
+        let mut parent = 0u64;
+        let mut next = 1u64;
+        while next <= base_lsn {
+            let chunk = (base_lsn - next + 1).min(65_536) as usize;
+            parent = append_batches_grouped(&mut store, next, chunk, parent);
+            next += chunk as u64;
+            let upto = next - 1;
+            let sb = zr_wal::SuperblockState {
+                cluster_id: 707,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(upto),
+                commit_chain_hash: parent,
+                base: Lsn(upto),
+                base_chain_hash: parent,
+                ..zr_wal::SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+            assert_eq!(store.run(DiskOp::Release { upto }), DiskDone::Done);
+        }
+        let tip_hash = append_batches_grouped(
+            &mut store,
+            start_lsn,
+            tail.min(base_plus_tail) as usize,
+            parent,
+        );
+        let tip_lsn = Lsn(base_plus_tail);
+        let sb = zr_wal::SuperblockState {
+            cluster_id: 707,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: tip_lsn,
+            commit_chain_hash: tip_hash,
+            base: Lsn(base_lsn),
+            base_chain_hash: parent,
+            ..zr_wal::SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+        drop(store);
+
+        let mut samples_ms = Vec::with_capacity(restart_rounds);
+        for _ in 0..restart_rounds {
+            let t0 = Instant::now();
+            let (s, boot, _) = zr_store::segments::SegmentStore::boot_with_config(
+                log_dir.clone(),
+                meta_dir.clone(),
+                shape,
+                cfg,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            let r = Replica::new(make_cfg(0), boot, 0, &mut out).unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(r.commit(), tip_lsn);
+            drop(r);
+            drop(s);
+            samples_ms.push(dt);
+        }
+        samples_ms.sort_by(f64::total_cmp);
+        let p50 = samples_ms[samples_ms.len() / 2];
+        let p99 = samples_ms[((samples_ms.len() - 1) * 99) / 100];
+        (p50, p99)
+    };
+
+    let (depth_a_p50_ms, depth_a_p99_ms) = time_restarts(depth_a);
+    let (depth_b_p50_ms, depth_b_p99_ms) = time_restarts(depth_b);
+    LogLimitReport {
+        max_batches,
+        committed_batches: committed,
+        refusals,
+        run_seconds,
+        depth_a_batches: depth_a,
+        depth_a_p50_ms,
+        depth_a_p99_ms,
+        depth_b_batches: depth_b,
+        depth_b_p50_ms,
+        depth_b_p99_ms,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3378,5 +4577,36 @@ mod tests {
                 .all(|r| r.ops >= 128 && r.ops_per_sec() > 0.0)
         );
         assert!(seal.baseline_healthy_ops_s > 0.0 && seal.withheld_healthy_ops_s > 0.0);
+
+        let hashes = bench_hash(short);
+        assert_eq!(hashes.rows.len(), 9);
+        assert!(
+            hashes
+                .rows
+                .iter()
+                .all(|r| r.ops >= 1_024 && r.ns_per_op() > 0.0)
+        );
+
+        let router = bench_router(short, 16);
+        assert_eq!(router.rows.len(), 6);
+        assert!(
+            router
+                .rows
+                .iter()
+                .all(|r| r.ops >= 1_024 && r.ns_per_op() > 0.0)
+        );
+
+        let parity = bench_parity_with(&[32], 2);
+        assert_eq!(parity.groups.len(), 2);
+        assert!(parity.groups.iter().all(|g| g.rounds.len() == 2));
+
+        let seek = bench_segment_seek(&[64, 256], 64);
+        assert_eq!(seek.rows.len(), 2);
+        assert!(seek.rows.iter().all(|r| r.dir_lists == 0 && r.p50_us > 0.0));
+
+        let ll = bench_log_limit(8_192, 2);
+        assert_eq!(ll.refusals, 0);
+        assert!(ll.committed_batches >= 8_192);
+        assert!(ll.depth_a_p50_ms > 0.0 && ll.depth_b_p50_ms > 0.0);
     }
 }

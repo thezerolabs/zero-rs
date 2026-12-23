@@ -573,6 +573,7 @@ struct PendingWrites {
 enum LatencyTarget<'a> {
     Edge(&'a EdgeBlock),
     Resident(&'a ResidentBlock),
+    Disabled,
 }
 
 impl LatencyTarget<'_> {
@@ -580,6 +581,7 @@ impl LatencyTarget<'_> {
         match self {
             LatencyTarget::Edge(block) => block.record_latency(nanos),
             LatencyTarget::Resident(block) => block.record_latency(nanos),
+            LatencyTarget::Disabled => {}
         }
     }
 }
@@ -589,6 +591,9 @@ fn latency_target<'a>(
     index: usize,
     shared: &'a Shared,
 ) -> LatencyTarget<'a> {
+    if !shared.config.latency_histograms {
+        return LatencyTarget::Disabled;
+    }
     match resident_partition {
         Some(partition) => LatencyTarget::Resident(&shared.resident_stats[partition as usize]),
         None => LatencyTarget::Edge(&shared.edge_stats[index]),
@@ -672,8 +677,10 @@ impl PendingWrites {
                     break;
                 }
                 cw.queue.pop_front();
-                let at = *done.get_or_insert_with(|| clock.now());
-                block.record_latency(at.saturating_sub(started));
+                if !matches!(block, LatencyTarget::Disabled) {
+                    let at = *done.get_or_insert_with(|| clock.now());
+                    block.record_latency(at.saturating_sub(started));
+                }
             }
             if link_empty {
                 let target = cw.written.saturating_add(out_remaining as u64);
@@ -718,10 +725,15 @@ impl PendingWrites {
             self.drop_conn(id);
         } else if state.flushed {
             if !finished.is_empty() || self.has(id) {
-                let done = clock.now();
-                self.record_all(id, done, block);
-                for started in finished.drain(..) {
-                    block.record_latency(done.saturating_sub(started));
+                if matches!(block, LatencyTarget::Disabled) {
+                    finished.clear();
+                    self.drop_conn(id);
+                } else {
+                    let done = clock.now();
+                    self.record_all(id, done, block);
+                    for started in finished.drain(..) {
+                        block.record_latency(done.saturating_sub(started));
+                    }
                 }
             }
         } else {
@@ -5912,12 +5924,17 @@ impl<A: App> Edge<A> {
                     self.pending_stamps.drop_conn(id);
                 } else if !link.has_output() {
                     if !self.finished.is_empty() || self.pending_writes.has(id) {
-                        let done = self.shared.clock.now();
                         let block =
                             latency_target(self.resident_partition, self.index, &self.shared);
-                        self.pending_writes.record_all(id, done, block);
-                        for started in self.finished.drain(..) {
-                            block.record_latency(done.saturating_sub(started));
+                        if matches!(block, LatencyTarget::Disabled) {
+                            self.finished.clear();
+                            self.pending_writes.drop_conn(id);
+                        } else {
+                            let done = self.shared.clock.now();
+                            self.pending_writes.record_all(id, done, block);
+                            for started in self.finished.drain(..) {
+                                block.record_latency(done.saturating_sub(started));
+                            }
                         }
                     }
                     #[cfg(feature = "latency-breakdown")]
@@ -6127,12 +6144,17 @@ impl<A: App> Edge<A> {
                         self.pending_stamps.drop_conn(id);
                     } else if !link.has_output() {
                         if !self.finished.is_empty() || self.pending_writes.has(id) {
-                            let done = self.shared.clock.now();
                             let block =
                                 latency_target(self.resident_partition, self.index, &self.shared);
-                            self.pending_writes.record_all(id, done, block);
-                            for started in self.finished.drain(..) {
-                                block.record_latency(done.saturating_sub(started));
+                            if matches!(block, LatencyTarget::Disabled) {
+                                self.finished.clear();
+                                self.pending_writes.drop_conn(id);
+                            } else {
+                                let done = self.shared.clock.now();
+                                self.pending_writes.record_all(id, done, block);
+                                for started in self.finished.drain(..) {
+                                    block.record_latency(done.saturating_sub(started));
+                                }
                             }
                         }
                         #[cfg(feature = "latency-breakdown")]
@@ -7038,10 +7060,14 @@ impl<A: App> Edge<A> {
                 }
             }
             if side.writable && side.unsent.is_empty() && !self.quic_finished[s].is_empty() {
-                let done = self.shared.clock.now();
                 let block = latency_target(self.resident_partition, self.index, &self.shared);
-                for (_, started) in self.quic_finished[s].drain(..) {
-                    block.record_latency(done.saturating_sub(started));
+                if matches!(block, LatencyTarget::Disabled) {
+                    self.quic_finished[s].clear();
+                } else {
+                    let done = self.shared.clock.now();
+                    for (_, started) in self.quic_finished[s].drain(..) {
+                        block.record_latency(done.saturating_sub(started));
+                    }
                 }
             }
             while let Some(handle) = side.endpoint.poll_drained() {

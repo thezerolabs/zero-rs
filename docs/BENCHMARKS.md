@@ -418,7 +418,8 @@ Four alternating rounds per arm on the shared KVM VPS (batch `21`, 4 edges,
   exited at startup (exit code 101) before measuring any traffic because
   `zr-bench network --link shm` leaves `max_connections` at `100,000` per edge
   across 4 edges (2 descriptors per shared-memory connection + 12 = `800,012`
-  required against the host's `524,288` soft limit).
+  required against the host's `524,288` soft limit). Raising the soft limit
+  to `1,048,576` resolved this; see the `0.4.1` breakdown table below (`D903`).
 
 ### Three-node cluster (`d8022b2f` against `d7934849`)
 
@@ -442,7 +443,8 @@ exclude commands a stall would have delayed*):**
   (`times`), and an idle 3-node group (`zr-bench node` × 3 over 20 s, 2 rounds)
   consumed `3,355` and `3,428` CPU ticks (`1.68–1.71` cores) at `d7934849`
   versus `3,047` and `3,314` ticks (`1.52–1.66` cores) at `d8022b2f` (~6.6%
-  higher).
+  higher). Both gaps are closed by `schedstat` per-command CPU reporting in
+  `zr-bench cluster` below (`D906`).
 
 **Durable 1 × 1 (`--sync full`, 2 × 20 s loops, 4 alternating rounds + 2 extra rounds; *closed-loop percentiles exclude commands a stall would have delayed*):**
 
@@ -704,6 +706,142 @@ scale**:
 | `n = 6` (`8` partitions) | `38,245/s` (`50,862`) / `52,154/s` (`2,041`) | `52/s` (`51`) / `22/s` (`1`) |
 | `n = 9` (`12` partitions) | `42,447/s` (`11,530`) / `32,361/s` (`11,671`) | `24/s` (`18`) / `11/s` (`14`) |
 
+### 0.4.1 targeted A/Bs, breakdowns, and scale runs
+
+Measured on the 12-vCPU Linux KVM host in `--release` mode (`ulimit -n 1048576`,
+1-min load averages noted per suite; *closed-loop percentiles exclude commands a
+stall would have delayed*). These runs close the deferred measurement, A/B, and
+harness gaps recorded prior to `0.4.1` (`D899–D907`).
+
+**Keyed hash micro-benchmark (`zr-bench scoped --case hash --seconds 1.0`, load `1.74 → 1.68`, `D899`, `#354`):**
+
+| key bytes | `hash64` (`ns/key`, `Mkeys/s`) | `siphash13` (`ns/key`, `Mkeys/s`) | `siphash24_128` (`ns/key`, `Mkeys/s`) |
+|---:|---:|---:|---:|
+| `16` | `6.27` (`159.38`) | `14.19` (`70.47`) | `18.03` (`55.45`) |
+| `64` | `34.94` (`28.62`) | `21.46` (`46.59`) | `30.93` (`32.33`) |
+| `256` | `209.68` (`4.77`) | `49.65` (`20.14`) | `81.38` (`12.29`) |
+
+`SipHash-1-3` adds `7.9 ns` on 16-byte keys while running faster than FNV-1a at
+64 B (`1.6×`) and 256 B (`4.2×`); both `SipHash-1-3` routing and
+`SipHash-2-4-128` idempotency derivation are kept.
+
+**Always-on latency histograms A/B (`--histograms on` vs `off`, 8 interleaved rounds each, load `1.32 → 3.7`, `D900`, `#355`):**
+
+| row (`#6`) | `on` med rate (`p50` / `p99` µs) | `off` med rate (`p50` / `p99` µs) | delta rate (`on` wins) | delta `p50` / `p99` |
+|---|---:|---:|---:|---:|
+| `closed` mem, `4 × 64` | `1,437,406/s` (`106.5` / `4,063.2`) | `1,415,234/s` (`108.5` / `4,063.2`) | `+1.57%` (`4/8`) | `-1.93%` / `0.00%` |
+| `closed` mem, `1 × 1` | `96,522/s` (`4.5` / `34.3`) | `96,398/s` (`4.5` / `35.3`) | `+0.13%` (`6/8`) | `-1.10%` / `-2.83%` |
+| `closed` dir (`--sync full`), `4 × 64` | `183,222/s` (`1,376.3` / `2,588.7`) | `181,786/s` (`1,376.3` / `2,588.7`) | `+0.79%` (`5/8`) | `0.00%` / `0.00%` |
+| `closed` dir (`--sync full`), `1 × 1` | `6,000/s` (`121.8` / `1,179.6`) | `6,000/s` (`123.9` / `1,179.6`) | `0.00%` (`3/8`) | `-1.65%` / `0.00%` |
+| `network` tcp, `1` client | `16,744/s` (`53.8` / `102.4`) | `16,874/s` (`51.2` / `112.6`) | `-0.77%` (`4/8`) | `+4.98%` / `-9.06%` |
+| `network` tcp, `16` clients | `87,732/s` (`100.4` / `3,932.2`) | `88,085/s` (`102.4` / `3,932.2`) | `-0.40%` (`4/8`) | `-1.95%` / `0.00%` |
+
+All six rows are flat within noise; always-on `AtomicHistogram` (`latency_histograms = true` default) is kept.
+
+**Edge-thread `schedstat` CPU per request (`zr-bench network --partitions 4 --edges 4 --clients 16`, in memory, load `1.05 → 5.62`, `D901`, `#380`):**
+
+| workload | rate (`cmd/s`) | partition CPU (`µs/cmd`) | edge CPU (`µs/cmd`; user / sys ms) |
+|---|---:|---:|---:|
+| `depth 1`, `1` client | `17,540` | `128.15` | `24.47` (`360` / `1,780`) |
+| `depth 1`, `16` clients | `90,315` | `27.69` | **`20.10`** (`1,580` / `7,470`, `82%` sys) |
+| `depth 64`, `1` client (unbatched) | `319,070` | `6.42` | `1.82` |
+| `depth 64`, `16` clients (unbatched) | `1,303,631` | `1.46` | **`1.79`** (`6,250` / `5,390`) |
+| `depth 64, batch 64`, `1` client | `355,641` | `7.99` | `1.42` |
+| `depth 64, batch 64`, `16` clients | `1,369,932` | `1.55` | `1.52` (`6,450` / `3,930`) |
+| open loop `50,000/s`, `16` clients | `49,928` | `20.98` | `12.51` (`3,126.86 ms` / 5 s) |
+| open loop `100,000/s`, `16` clients | `99,942` | `8.75` | `7.65` (`3,823.72 ms` / 5 s) |
+| open loop `150,000/s`, `16` clients | `149,883` | `5.57` | `5.88` (`4,407.77 ms` / 5 s) |
+| idle (`16` silent conns, `3.00 s`) | `0` | `7.93 ms` | `5.19 ms` (`1.73 ms/s`, `0.437%` total core) |
+
+The `11.2×` drop from `20.10 µs/req` (`depth 1`) to `1.79 µs/req` (unbatched
+`depth 64`) comes from **pipelining depth** amortizing kernel `epoll`/socket
+wake-ups, not frame batching (`batch 64` trims a further `15%` to `1.52 µs/req`).
+The 16-client open-loop sweep fits `~0.50` cores fixed wake-up cost across 4
+edges plus `~2.57 µs/req` incremental.
+
+**Single-node WAL Part C flags A/B (`ext4` buffered `io_uring`, `--sync full`, 8 interleaved rounds each, `D902`, `#402`):**
+
+| arm | loop | treatment med rate (`p50` / `p99` µs) | baseline med rate (`p50` / `p99` µs) | delta rate (wins) | delta `p50` / `p99` |
+|---|---|---:|---:|---:|---:|
+| `--writes-in-flight 4` vs `1` | `4 × 64` | `98,206/s` (`2,752.5` / `4,325.4`) | `184,084/s` (`1,376.3` / `2,555.9`) | **`-46.65%`** (`0/8`) | `+99.99%` / `+69.23%` |
+| `--writes-in-flight 4` vs `1` | `1 × 1` | `5,998/s` (`122.9` / `1,179.6`) | `6,000/s` (`122.9` / `1,179.6`) | `-0.03%` (`3/8`) | `0.00%` / `0.00%` |
+| `--reuse-segments 4` vs `0` (`512 B`) | `4 × 64` | `159,308/s` (`1,556.5` / `3,178.5`) | `159,622/s` (`1,540.1` / `3,080.2`) | `-0.20%` (`4/8`) | `+1.06%` / `+3.19%` |
+| `--reuse-segments 4` vs `0` (`512 B`) | `1 × 1` | `5,974/s` (`118.8` / `1,179.6`) | `5,973/s` (`135.2` / `1,179.6`) | `+0.02%` (`3/8`) | `-12.13%` / `0.00%` |
+
+Defaults remain `log_writes_in_flight = 1` (decisive on buffered `ext4`) and
+`log_reuse_segments = 0` (opt-in pooling exposed via `RuntimeConfig::log_reuse_segments`).
+
+**Per-stamp network latency breakdown (`zr-bench network --features latency-breakdown --partitions 4 --edges 4 --depth 1 --seconds 5`, `D903`, `#403`):**
+
+| step | `tcp 1c` mean (µs, %) | `tcp 16c` mean (µs, %) | `affine 1c` mean (µs, %) | `affine 16c` mean (µs, %) | `shm 1c` mean (µs, %) | `shm 16c` mean (µs, %) |
+|---|---:|---:|---:|---:|---:|---:|
+| `read->decode` | `1.64` (`4.2%`) | `3.74` (`2.7%`) | `2.04` (`8.7%`) | `2.17` (`2.5%`) | `0.73` (`2.5%`) | `0.86` (`0.7%`) |
+| `decode->enqueue` | `0.20` (`0.5%`) | `0.19` (`0.1%`) | `0.09` (`0.4%`) | `0.08` (`0.1%`) | `0.18` (`0.6%`) | `0.16` (`0.1%`) |
+| `enqueue->dequeue_part` | `6.70` (`17.2%`) | `50.80` (`36.0%`) | `0.68` (`2.9%`) | `2.67` (`3.1%`) | `4.96` (`16.7%`) | `47.23` (`40.3%`) |
+| `dequeue_part->engine` | `9.12` (`23.4%`) | `42.78` (`30.3%`) | `8.76` (`37.5%`) | `61.12` (`71.2%`) | `8.68` (`29.3%`) | `44.50` (`38.0%`) |
+| `engine->reply_enqueue` | `0.23` (`0.6%`) | `0.21` (`0.2%`) | `0.12` (`0.5%`) | `0.09` (`0.1%`) | `0.23` (`0.8%`) | `0.21` (`0.2%`) |
+| `reply_enqueue->dequeue_edge` | `10.36` (`26.5%`) | `19.03` (`13.5%`) | `0.31` (`1.3%`) | `0.67` (`0.8%`) | `10.19` (`34.4%`) | `12.84` (`11.0%`) |
+| `dequeue_edge->encode` | `0.59` (`1.5%`) | `0.66` (`0.5%`) | `0.28` (`1.2%`) | `0.32` (`0.4%`) | `0.56` (`1.9%`) | `0.65` (`0.6%`) |
+| `encode->write` | `10.20` (`26.1%`) | `23.64` (`16.8%`) | `11.05` (`47.4%`) | `18.72` (`21.8%`) | `4.10` (`13.8%`) | `10.66` (`9.1%`) |
+| **total (`p50` / `p99` µs; rate)** | **`39.04`** (`31.74` / `71.68`; `15,749/s`) | **`141.05`** (`67.58` / `3,932.16`; `85,859/s`) | **`23.33`** (`17.92` / `54.27`; `24,169/s`) | **`85.84`** (`53.25` / **`208.90`**; `116,219/s`) | **`29.63`** (`23.04` / `60.41`; `21,399/s`) | **`117.11`** (`49.15` / `3,735.55`; `108,540/s`) |
+
+Cross-thread hand-off (`enqueue->dequeue_part` + `reply_enqueue->dequeue_edge`:
+`43.7%` at `1c`, `49.5%` at `16c`) dominates socket I/O (`read->decode` +
+`encode->write`: `30.3%` at `1c`, `19.5%` at `16c`), validating the priority of
+Part B (`--affine on`, `0` hand-offs, `-40%` `1c` mean, **`18.8×` lower `16c` p99**),
+Part C (`spin` tuning, `0.437%` idle), and Part D (opt-in `--link shm`, `-24%` `1c` / `-17%` `16c` mean).
+
+**3-node `max_batches` scale & `SegmentReader` seek benchmarks (`D905`, `#445`, `#466`, load `1.68 → 2.12`):**
+
+- `zr-bench scoped --case log-limit`: 3-node group with default `max_batches = 1,048,576` committed **`1,100,000` batches in `2.02 s` with `0` refusals**. Cold `SegmentStore::boot` + `Replica::new` restart (4,096 retained batches): Depth A (`100,000` released) **`p50 19.31 ms` / `p99 19.73 ms`**; Depth B (`1,100,000` released) **`p50 18.28 ms` / `p99 18.69 ms`**.
+- `zr-bench scoped --case segment-seek` (`StdDir`, `SyncMode::Os`, `10,000` random seeks):
+
+| batches | segments | seeks | mean (µs) | `p50` (µs) | `p99` (µs) | `dir_lists` |
+|---:|---:|---:|---:|---:|---:|---:|
+| `1,000` | `3` | `10,000` | `2.27` | `1.85` | `7.93` | `0` |
+| `100,000` | `106` | `10,000` | `8.42` | `8.06` | `17.41` | `0` |
+| `1,000,000` | `1,043` | `10,000` | `9.15` | `9.21` | `17.41` | `0` |
+
+**RM-23 `cluster` `schedstat` CPU A/B (`--direct-send on` vs `off`, 8 interleaved rounds each, load `3.15 → 3.42`, `D906`, `#446`):**
+
+| mode (`direct-send` hit %) | metric | `on` med (range) | `off` med (range) | delta |
+|---|---|---:|---:|---:|
+| memory (`72.4%` vs `0.0%`) | `4 × 64` rate / `p50` | `218,005.5/s` / `1,081.3 µs` | `238,657.0/s` / `974.9 µs` | `-8.65%` / `+10.92%` |
+| memory | `4 × 64` replica CPU (`µs/cmd`) | `45.47` (`44.32–48.91`) | `42.32` (`40.87–46.54`) | `+7.44%` (`<= +10%`) |
+| memory | `1 × 1` replica CPU (`µs/cmd`) | `1,811.10` (`1,634.86–1,851.39`) | `1,892.31` (`1,804.22–1,950.85`) | `-4.29%` |
+| memory | idle replica CPU (`ms/s`) | `550.68` (`482.90–591.36`) | `548.66` (`539.00–582.92`) | `+0.37%` |
+| durable `--sync full` (`93.2%` vs `0.0%`) | `4 × 64` rate / `p50` | `53,219.0/s` / `4,718.6 µs` | `52,181.0/s` / `4,849.7 µs` | `+1.99%` / `-2.70%` |
+| durable | `4 × 64` replica CPU (`µs/cmd`) | `139.16` (`134.97–146.63`) | `144.75` (`143.49–150.38`) | `-3.86%` |
+| durable | `1 × 1` replica CPU (`µs/cmd`) | `4,106.10` (`3,810.71–4,509.58`) | `4,290.14` (`4,121.97–4,503.51`) | `-4.29%` |
+| durable | idle replica CPU (`ms/s`) | `525.84` (`484.17–566.29`) | `547.63` (`488.60–590.14`) | `-3.98%` |
+
+**Background scrub 3-way cost & `16 MiB/s` confirmation (`scrub_cost`, 64 MiB direct-write log, 2 s loop, 8 interleaved rounds, `D907`, `#450`):**
+
+| suite / arm | med rate | `p50` µs (delta) | `p99` µs (delta) | `p99.9` µs | scrub bytes read (med) |
+|---|---:|---:|---:|---:|---:|
+| 3-way `absent` (compiled out) | `10,462/s` | `92.7` (`+0.00%`) | `161.7` (`+0.00%`) | `508.0` | `0` |
+| 3-way `off` (`rate = 0`) | `10,366/s` | `93.3` (`+0.65%`) | `154.4` (`-4.51%`) | `470.5` | `0` |
+| 3-way `on` (`32 MiB/s`) | `10,162/s` | `95.0` (**`+2.48%`**) | `152.9` (`-5.41%`) | `489.6` | `67,491,840` |
+| confirm `off` (`rate = 0`, load `1.65`) | `9,942/s` | `96.8` (`+0.00%`) | `162.2` (`+0.00%`) | `529.2` | `0` |
+| confirm `on` (**`16 MiB/s`** default) | `10,192/s` | `95.0` (`-1.81%`) | `157.6` (`-2.84%`) | `482.3` | `33,585,152` |
+
+Under `#66`'s `2%`/`5%` rule, `off` passes (`+0.65%` / `-4.51%`) while `32 MiB/s`
+exceeded `2%` at `p50` (`+2.48%`), so `RuntimeConfig::scrub_rate` default was
+lowered to **`16 MiB/s`**, confirmed at `-1.81%` `p50` and `-2.84%` `p99`.
+
+**Admission, router, and one-pass parity checks (`zr-bench scoped`, load `1.74 → 1.68`, `D907`, `#452`, `#469`):**
+
+- `App::admit` (`#452`, target `<= 200 ns`): `admit` **`172.2 ns/op`** (`5.81M ops/s`, `p50 0.17 µs`, `p99 0.22 µs`); `refuse` `94.8 ns/op` (`10.55M ops/s`).
+- `Partitioner::route_for` (`#452`, 64 partitions, 32-entry exception map, target `<= 30 ns`): `wholekey` default `14.53 ns`, hit `10.26 ns`, miss `18.82 ns`; `prefix` default `14.79 ns`, hit `11.79 ns`, miss `20.32 ns`.
+- One-pass `zr_state::parity::find_damage` vs two-pass frame + `mismatched` (8 interleaved rounds, `#469`):
+
+| scheme (image size) | one-pass med (`GiB/s`) | two-pass med (`GiB/s`) | delta | one-pass wins |
+|---|---:|---:|---:|---:|
+| `OneInSixteen` (`16.0 MiB`) | `1.019 ms` (`15.35`) | `1.006 ms` (`15.55`) | `+1.35%` | `5/8` |
+| `OneInSixteen` (`64.1 MiB`) | `7.162 ms` (`8.74`) | `9.477 ms` (`6.60`) | **`-24.43%`** | **`8/8`** |
+| `FourteenPlusTwo` (`17.2 MiB`) | `2.020 ms` (`8.30`) | `2.208 ms` (`7.59`) | **`-8.51%`** | **`8/8`** |
+| `FourteenPlusTwo` (`68.6 MiB`) | `11.468 ms` (`5.85`) | `14.989 ms` (`4.47`) | **`-23.49%`** | **`8/8`** |
+
 ### Not measured on reference hardware, and uninstrumented items
 
 The following still require dedicated hardware or missing benchmark
@@ -717,15 +855,11 @@ instruments before reference 0.3.0 speed or scaling claims can be made:
   fleet scaling (`scripts/machines.sh`), dedicated hosts for `1,000,000`
   and `10,000,000` held connections, and dedicated NVMe `--sync full`
   runs of `state-restart --ratio 10` and `promotion --state-mib 1|100|500` (#520).
-- **Uninstrumented or blocked in `zr-bench`:** `--link shm` FD-budget
-  adjustment (`max_connections` lowered below `100,000`/edge),
-  `cluster --memory-acks on`, per-command CPU reporting in `cluster` (`times`
-  currently prints `0`), `connections --buffer-pool` and blocks-in-use counter,
-  snapshots-on vs snapshots-off RSS, RSA-2048 handshakes, keyed-hash
-  micro-benchmark (`hash64` vs `siphash13`/`siphash24_128`), `log_writes_in_flight > 1`
-  and single-node segment reuse flags,
-  `redb` comparison (#517), 100-kill failover / quorum-read / 100k–1M-batch
-  seek harnesses, 100 B / 1 KiB `--idem on`, and 30-minute soak runs.
+- **Uninstrumented or blocked in `zr-bench`:** `cluster --memory-acks on`,
+  `connections --buffer-pool` and blocks-in-use counter,
+  snapshots-on vs snapshots-off RSS,
+  `redb` comparison (#517), 100-kill failover / quorum-read harnesses,
+  100 B / 1 KiB `--idem on`, and 30-minute soak runs.
 
 ### Reproducing
 
@@ -1631,7 +1765,8 @@ servers. Under classical ECDHE alone, a resumed handshake cost the server what
 a full one did, to within what the runs could tell: the means differed by 3%,
 and runs of one kind by up to 22%. In TLS 1.3 a resumed handshake still
 exchanges keys, and what it saved a classical-ECDHE server was one signature
-with an ECDSA P-256 key. A server with an RSA key was not measured. Nine runs
+with an ECDSA P-256 key. A server with an RSA key was not measured in 0.2.0;
+see below for 0.4.1 RSA-2048 vs ECDSA P-256 figures (`D904`, `#404`). Nine runs
 earlier in the day gave 195 to 252 µs in full, six of them, and 193 to 231 µs
 resumed.
 
@@ -1652,6 +1787,15 @@ reference bare-metal NVMe/host validation tracked in `#520`) measured:
 | `--resume 1` (run 1) | `3,996 / 4,000` | `X25519` (+ 256-bit PSK) | `1.69 s` | `2,361 / s` | `352.5 µs` (`170.0 / 182.5 µs`) |
 | `--resume 0` (run 2) | `0 / 4,000` | `X25519MLKEM768` | `2.33 s` | `1,714 / s` | `482.5 µs` (`245.0 / 237.5 µs`) |
 | `--resume 1` (run 2) | `3,996 / 4,000` | `X25519` (+ 256-bit PSK) | `1.56 s` | `2,563 / s` | `335.0 µs` (`155.0 / 180.0 µs`) |
+
+**RSA-2048 vs ECDSA P-256 (`zr-bench connections --tls-key rsa-2048|ecdsa-p256 --threads 4`, 3 interleaved rounds each, Linux KVM host, load `1.62 → 1.70`, `D904`, `#404`):**
+
+| Key type | Mode (`handshakes`, resumed) | Negotiated key exchange | Med throughput | Server CPU / handshake med (range; user / sys) |
+|---|---|---|---:|---:|
+| `rsa-2048` | full (`2,000`, `0`) | `X25519MLKEM768` | `1,523 / s` | **`650.0 µs`** (`645–670 µs`; `555.0 / 100.0 µs`) |
+| `rsa-2048` | resumed (`5,000`, `4,996`) | `X25519` (+ 256-bit PSK) | `5,745 / s` | **`166.0 µs`** (`162–174 µs`; `80.0 / 86.0 µs`, `3.9×` reduction) |
+| `ecdsa-p256` | full (`2,000`, `0`) | `X25519MLKEM768` | `4,911 / s` | `195.0 µs` (`185–195 µs`; `105.0 / 85.0 µs`) |
+| `ecdsa-p256` | resumed (`5,000`, `4,996`) | `X25519` (+ 256-bit PSK) | `5,901 / s` | `162.0 µs` (`160–164 µs`; `80.0 / 82.0 µs`) |
 
 A ping costs the server the same whatever it holds. Every held connection
 sent one in turn, 200,000 to 500,000 in a run from 4 threads, and had its

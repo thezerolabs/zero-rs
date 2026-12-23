@@ -1530,6 +1530,13 @@ pub struct ServerConfig {
     /// inherits the runtime's event sink automatically unless overridden with
     /// [`ServerBuilder::event_sink`](crate::ServerBuilder::event_sink).
     pub event_sink: EventSinkHandle,
+    /// Enables always-on per-edge and per-resident request latency histograms
+    /// (`AtomicHistogram`). Defaults to `true`.
+    ///
+    /// When `false`, edge and resident threads skip completion clock reads and
+    /// histogram updates (per-stage timestamps behind the `latency-breakdown`
+    /// feature remain unaffected).
+    pub latency_histograms: bool,
 }
 
 impl ServerConfig {
@@ -2086,6 +2093,7 @@ impl Default for ServerConfig {
             attach_to_partitions: false,
             max_attached: Self::DEFAULT_MAX_ATTACHED,
             event_sink: EventSinkHandle::none(),
+            latency_histograms: true,
         }
     }
 }

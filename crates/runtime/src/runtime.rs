@@ -809,6 +809,19 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 note(&mut notes, "log_writes_in_flight", why);
             }
         }
+        if cfg.log_reuse_segments > 0 {
+            let refused = if group.is_some() {
+                Err(
+                    "a replica of a group uses GroupConfig::with_reuse_segments for its own store"
+                        .to_string(),
+                )
+            } else {
+                storage.log_reuse_segments(cfg.log_reuse_segments)
+            };
+            if let Err(why) = refused {
+                note(&mut notes, "log_reuse_segments", why);
+            }
+        }
         let threads = match cfg.follower_threads {
             0 => (cfg.partitions as usize).clamp(1, AUTO_FOLLOWER_THREADS),
             threads => threads,

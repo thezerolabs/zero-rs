@@ -31,6 +31,7 @@ zr-state.workspace = true
 zr-store.workspace = true
 zr-archive.workspace = true
 zr-seal.workspace = true
+zr-wal.workspace = true
 bytes.workspace = true
 rcgen.workspace = true
 serde_json.workspace = true

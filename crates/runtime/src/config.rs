@@ -472,7 +472,7 @@ pub struct RuntimeConfig {
     pub scrub_interval: Duration,
     /// The most bytes a second the scrub reads: shared evenly across the
     /// partitions' logs and the blob store (for example, with the default of
-    /// 32 MiB a second, four partitions and a blob store read 6.4 MiB a second
+    /// 16 MiB a second, four partitions and a blob store read 3.2 MiB a second
     /// each), and when `disk_state` is configured also applied as the
     /// per-device rate limit of the state-store [`zr_state::scrub::Scrubber`]
     /// across all partitions on the store device. 0 turns the scrub off.
@@ -662,6 +662,21 @@ pub struct RuntimeConfig {
     /// [`Health::log_cut`](crate::Health::log_cut). At `1` nothing past the
     /// last batch is cut.
     pub log_writes_in_flight: usize,
+    /// Number of released single-node WAL segments each partition keeps in its
+    /// `.pool` spare pool for format-5 segment reuse (`WalConfig::reuse_segments`).
+    ///
+    /// Defaults to `0` (disabled). When set above `0` on a [`Storage`](crate::Storage)
+    /// backend that does not support single-node segment reuse, the runtime opens
+    /// without reuse and records `log_reuse_segments` in
+    /// [`Health::refused`](crate::Health::refused).
+    pub log_reuse_segments: usize,
+    /// Enables always-on per-partition request latency histograms
+    /// (`AtomicHistogram`). Defaults to `true`.
+    ///
+    /// When `false`, partition threads skip intake/release clock reads and
+    /// histogram updates on the command path (per-stage timestamps behind the
+    /// `latency-breakdown` feature remain unaffected).
+    pub latency_histograms: bool,
     /// Optional per-[`NamespaceId`](zr_base::NamespaceId) Deficit Round-Robin
     /// (DRR) fair queuing settings for each partition's MPSC intake ring.
     ///
@@ -774,7 +789,7 @@ impl Default for RuntimeConfig {
             edge_share: None,
             tenant_in_flight: None,
             scrub_interval: Duration::from_secs(3600),
-            scrub_rate: 32 << 20,
+            scrub_rate: 16 << 20,
             scrub_step: 1 << 20,
             tenant_share: None,
             stall_after: Duration::from_secs(2),
@@ -793,6 +808,8 @@ impl Default for RuntimeConfig {
             export_bytes: None,
             disk_log_max_batches: None,
             log_writes_in_flight: 1,
+            log_reuse_segments: 0,
+            latency_histograms: true,
             drr: None,
             priority_admission: None,
             storage_watermark: None,

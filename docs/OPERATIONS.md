@@ -960,13 +960,15 @@ superblock open refused while `superblock.unsynced` exists (cannot write
 **Procedure:**
 
 1. Inspect disk usage by component (`df -h`, `df -i`, `du -sh`):
-   - **Single-node WAL (`p<NNNN>/log/*.seg`)**: check whether
+   - **Single-node WAL (`p<NNNN>/log/*.seg`, `*.pool`)**: check whether
      `snapshot_every` is `0` (disables retention), whether a `ReleaseHold` is
      stuck open during a backup, or whether a view, uncapped sink, or `blob_pins`
      follower is holding release back (`zr-ctl --json health` -> `follower_lag`;
-     D48). The runtime leaves `WalConfig::reuse_segments` at `0`, so its
-     single-node log keeps no pooled `.pool` spares. Remember format-5 WAL
-     batches are padded to the filesystem write unit (4 KiB–64 KiB; D501, D502).
+     D48). `RuntimeConfig::log_reuse_segments` defaults to `0` (keeping no
+     `.pool` spares); when set `> 0`, each partition retains up to
+     `log_reuse_segments` pooled `.pool` segment files for format-5 reuse
+     (#402, D902). Remember format-5 WAL batches are padded to the filesystem
+     write unit (4 KiB–64 KiB; D501, D502).
    - **Replica store (`p<NNNN>/replica/batches/*.frame`, `spare.part`, `snap/received.part`)**:
      check whether a view or sink lags behind, or whether `max_batches` is sized
      for disk capacity (must be at least `2 * snapshot_every`; D487).
@@ -1619,7 +1621,7 @@ contention against writers:
 - `RuntimeConfig::scrub_interval`: target time between starts of consecutive
   passes (default `1 h`, minimum `1 ms`).
 - `RuntimeConfig::scrub_rate`: aggregate read ceiling in bytes/second divided
-  evenly across all partitions and the blob store (default `32 MiB/s`; `0`
+  evenly across all partitions and the blob store (default `16 MiB/s`; `0`
   disables scrubbing).
 - `RuntimeConfig::scrub_step`: bytes checked per step before yielding the
   follower thread (default `1 MiB` plus at most one log batch or one 64 KiB blob
@@ -1716,8 +1718,8 @@ zr-ctl verify --blobs /var/lib/zero-rs/blobs \
 `chmod 0555/0444` directories, never writes, creates, locks, truncates, or
 repairs any file. Checks `partitions` metadata (printing routing fingerprint,
 never the raw seed), single-node WAL segments (formats `1`, `2`, `3`, and `5`
-kind `0`/`1`, pooled `.pool` spares of a log opened with reuse outside the
-runtime, headers, batch padding, trailing zeros,
+kind `0`/`1`, pooled `.pool` spares when `RuntimeConfig::log_reuse_segments > 0`
+(or `WalConfig::reuse_segments > 0`), headers, batch padding, trailing zeros,
 chain links, `closed`, `settle`, blank prepared above gap), snapshots (`.snap`,
 `.tmp`, `.unsynced`), disk-backed table stores (`p<NNNN>/state` checkpoint
 `.seal`/`.intent` companion pairs, sealed and unsealed `.run` files, `.tmp`, and

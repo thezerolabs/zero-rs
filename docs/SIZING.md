@@ -54,7 +54,7 @@ time for a zero-rs deployment, given a connection count and workload mix.
 | `t_accept_tls` | Server CPU to accept a TLS 1.3 connection (full ECDSA P-256) and answer one 4 B query | `314–347 µs` (7 runs; 4-thread holder rate `3,435–4,167/s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `t_hs_full` | TLS 1.3 full ECDSA P-256 handshake CPU alone | `178–217 µs`, mean `194 µs` (6 × 20,000) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `t_hs_resumed` | TLS 1.3 resumed handshake CPU alone | `175–207 µs`, mean `188 µs` (6 × 20,000) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
-| `t_hs_rsa` | TLS 1.3 full RSA-2048 handshake CPU | Significantly higher than ECDSA P-256; measure before choosing RSA | `estimated` | Not yet measured |
+| `t_hs_rsa` | TLS 1.3 full RSA-2048 handshake CPU | `645–670 µs`, median `650 µs` full (`X25519MLKEM768`, 3 × 2,000); `162–174 µs`, median `166 µs` resumed (`3.9×` reduction, 3 × 5,000) | `measured` | `BENCHMARKS.md` (`D904`), Linux server (`#404`) |
 | `t_ping` | Server CPU to answer one native plain TCP keep-alive ping | `19.6–21.5 µs` (10k), `22.4–23.5 µs` (50k), `21.2–22.9 µs` (99,996 held, 7 clean runs; `25.4–29.8 µs` on 4 busy/slow runs); use `22 µs` baseline | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `t_ping_tls` | Server CPU per keep-alive ping over TLS / WebSocket / MQTT | Use `t_ping` (`22 µs`) as a lower bound; TLS record framing adds overhead | `estimated` | Not yet measured |
 | `c_idle` | Silent idle server CPU per edge (flat at 10k and 100k held) | `0.015–0.020` cores (`15–20 ms/s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
@@ -62,8 +62,9 @@ time for a zero-rs deployment, given a connection count and workload mix.
 | `t_storm_tls` | Server CPU per connection in a 50k TLS 1.3 storm (full ECDSA P-256, 32 threads ≤ 128 backlog) | `251.8–275.8 µs` (1 edge, wall `10.87–13.15 s`); `304.2–360.8 µs` (4 edges, wall `4.49–5.42 s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `r_part_mem` | 4-partition closed-loop command rate, in memory (`4 × 64`, sample ledger) | `2,976,722–3,274,480 cmd/s`, mean `3,085,266/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
 | `r_part_dur` | 4-partition closed-loop command rate, durable (`--sync full` / `fdatasync`, KVM virtual disk w/ write-back cache, host flush & power-loss semantics unknown, 16 rounds) | `185,171–607,886 cmd/s`, mean `354,454/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
-| `r_net_d1` | Network native rate, depth 1, 16 clients, 4 edges, in memory | `185,373–202,558 cmd/s`, mean `194,138/s` (`~20.6 µs` edge CPU equiv/req) | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
+| `r_net_d1` | Network native rate, depth 1, 16 clients, 4 edges, in memory | `185,373–202,558 cmd/s`, mean `194,138/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
 | `r_net_batch` | Network native rate, depth 64 batch 64, 16 clients, 4 edges, in memory | `1,885,464–2,385,708 cmd/s`, mean `2,092,737/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
+| `t_req` | Edge-thread CPU per active native request (`schedstat`, 4 edges × 4 partitions, in memory) | `20.10 µs/req` at depth 1 (`16` clients, `90,315/s`, `82%` sys); `1.79 µs/req` at depth 64 unbatched (`1,303,631/s`); `1.52 µs/req` at depth 64 batch 64 (`1,369,932/s`) | `measured` | `BENCHMARKS.md` (`D901`), Linux server |
 | `r_busy_4` | 4 busy plain TCP connections (4 B queries, 1 edge, 10 s) | `34,768–66,836 req/s` (0 held, p50 `53.1–59.1 µs`, p99 `152.7–948.4 µs`); `54,551–67,316 req/s` (99,996 held, p50 `51.7–55.0 µs`, p99 `161.5–432.1 µs`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `t_delivery` | Edge CPU per delivered subscription push | `~15 µs` (range `5–25 µs`) | `estimated` | Not yet measured |
 | `t_sweep` | Idle-sweep latency effect on active traffic closing 100k sockets | Unmeasured; keep timeouts staggered when clients connect in bulk | `estimated` | Not yet measured |
@@ -394,10 +395,17 @@ where:
 
 - `r_acc_plain`, `r_acc_tls`: steady-state new connections per second (plain
   and TLS).
-- `r_req`: active requests per second; `t_req`: edge CPU per request. For
-  unbatched depth-1 native calls, `4 / 194,138 ≈ 20.6 µs` is the reference
-  figure; deeply pipelined batched calls (`depth 64, batch 64`) amortize edge
-  overhead by roughly 10× (`4 / 2,092,737 ≈ 1.9 µs`).
+- `r_req`: active requests per second; `t_req`: edge-thread CPU per request
+  (`schedstat`, 4 edges × 4 partitions, in memory, `D901`). For unbatched
+  depth-1 native calls with 16 clients (`90,315/s`), edge threads measured
+  `20.10 µs/req` (`82%` kernel syscall/epoll wake-up cost). At **unbatched**
+  `depth 64` (`1,303,631/s`), edge CPU drops `11.2×` to **`1.79 µs/req`** —
+  the bulk of the reduction comes from **pipelining depth** amortizing
+  epoll/socket wake-ups, not frame batching. Adding `batch 64` (`depth 64,
+  batch 64`, `1,369,932/s`) trims edge CPU a further `15%` to `1.52 µs/req`.
+  Across 16-client open-loop runs at `50k`, `100k`, and `150k req/s`, edge CPU
+  fits `~0.50` cores fixed wake-up cost across 4 edges plus `~2.57 µs/req`
+  incremental (`1.73 ms/s` across 4 edges when holding 16 silent connections).
 - `r_pub`: published facts per second that match subscriptions; `S_avg`: mean
   subscribers per matching key; `t_delivery`: edge CPU per pushed frame
   (`~15 µs` `estimated`, range `5–25 µs`).
@@ -684,10 +692,10 @@ Adding fixed node allocations (`M_os = 4.0 GiB`, `M_base = 0.2 GiB`,
 | :--- | :--- | ---: | :--- |
 | Keep-alive pings | `(700k / 20 s + 100k / 15 s + 50k / 60 s) = 42,500/s × 22 µs` | `0.94` | `measured` plain base / `estimated` for TLS, WS, MQTT |
 | Steady accepts | `5,000/s × 125 µs` plain + `1,000/s × 330 µs` TLS | `0.96` | `measured` (`b3ad0f2` midpoints) |
-| Active requests | `200,000 req/s × (4 / 194,138 s)` (unbatched native equiv) | `4.12` | `measured` (`46f3cf3`) |
+| Active requests | `200,000 req/s × 20.10 µs` (measured `schedstat` unbatched depth-1 native edge CPU) | `4.02` | `measured` (`D901`) |
 | Fan-out delivery | `1,000 pub/s × 50 subs = 50,000 push/s × 15 µs` | `0.75` | `estimated` |
 | Silent edge baseline | `18 × 0.02` cores | `0.36` | `measured` (`b3ad0f2`) |
-| **Total edge CPU** | | **`7.12`** | **`39.6%` of 18 edges** (`<= 65%` target) |
+| **Total edge CPU** | | **`7.03`** | **`39.1%` of 18 edges** (`<= 65%` target) |
 
 **Host limits:** `LimitNOFILE >= 1,002,048` (set `1,200,000` with failover
 margin), aggregate listen backlog `128 × 18 = 2,304`, and `EngineConfig`

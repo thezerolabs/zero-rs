@@ -628,7 +628,7 @@ read back directly, and atomically renamed over the damaged file.
 | Full disk (`ENOSPC` / low free) | Pre-write account vs `log_reserve` (default >= 4 GiB) | Delete temp file and wait; store never consumes `log_reserve`. Refusal, not damage |
 | Device stall | — | Same backpressure chain; partition thread never blocks |
 
-A per-device **background scrub** (`scrub_rate` default `32 MiB/s`, ~22 hours
+A per-device **background scrub** (`scrub_rate` default `16 MiB/s`, ~44 hours
 for 2.4 TiB across 24 × 100 GiB partitions, **E**) reads past the page cache
 across all partitions on the device in turn, repairing damaged blocks from
 parity immediately and pausing during any 10-minute background `B` measurement.
@@ -803,7 +803,7 @@ partition thread takes zero minor page faults under load.
 | **Node:** sharded `BlockCache` (16 shards, `disk_state`) | `disk_state.block_cache_bytes` / `disk_state.cache_account_bytes` | `1 GiB` (grown up to `2 ×` declared filter + index bytes within `cache_account_bytes`) | Loaders / readers |
 | **Node:** loader pool | `loaders` | 8 threads (~2.5 MiB pooled 16 KiB buffers, **E**) | Loaders |
 | **Device:** merge threads | `disk_state.explicit_merge_threads` / `default_merge_threads_max` | `max(2, ceil(1.2 * min(B, L) / 1 GB/s))` (~260 MiB/thread, **E**; capped at half of shared cores) | Merge |
-| **Device:** background scrub | `scrub_rate` | 32 MiB/s (1 scrub/device) | Follower / scrub |
+| **Device:** background scrub | `scrub_rate` | 16 MiB/s (1 scrub/device) | Follower / scrub |
 
 Defaults total **~0.8 GiB per partition** (plus the `1 GiB` shared `BlockCache`
 under `disk_state`; enforce a node-wide cap via `max_state_memory_bytes`, with a

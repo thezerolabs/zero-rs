@@ -5,7 +5,7 @@
 //! scrub reading, with it off, and of a build without it.
 //!
 //! The settings come from the environment: `ZR_SCRUB_COST_RATE` (the
-//! scrub's bytes a second, 0 for off; 32 MiB by default),
+//! scrub's bytes a second, 0 for off; 16 MiB by default),
 //! `ZR_SCRUB_COST_SECONDS` (the loop's, 1), `ZR_SCRUB_COST_MIB` (the log
 //! written before the loop, 8) and `ZR_SCRUB_COST_DIRECT` (1, the default,
 //! to write the log past the page cache where the directory can, so that
@@ -53,7 +53,7 @@ fn accepted(outcome: Outcome<Ledger>) {
 
 #[test]
 fn the_latency_of_commands_while_the_scrub_reads_the_log_is_measured() {
-    let rate = number("ZR_SCRUB_COST_RATE", 32 << 20);
+    let rate = number("ZR_SCRUB_COST_RATE", 16 << 20);
     let seconds = number("ZR_SCRUB_COST_SECONDS", 1);
     let mib = number("ZR_SCRUB_COST_MIB", 8);
     let direct = number("ZR_SCRUB_COST_DIRECT", 1) == 1;

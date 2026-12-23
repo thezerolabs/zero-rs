@@ -1372,7 +1372,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 meta,
                 command,
             } => {
-                let at = *intake_now.get_or_insert_with(|| self.shared.clock.now());
+                let at = if self.shared.cfg.latency_histograms {
+                    *intake_now.get_or_insert_with(|| self.shared.clock.now())
+                } else {
+                    0
+                };
                 if !self.engine.is_stopped() {
                     let approx_bytes = 64u64
                         .saturating_add(key.len() as u64)
