@@ -45,7 +45,10 @@
 # appends (ZR_SIM_SEG_REUSE, ZR_SIM_SEG_GROUP; issue #223). The damage step runs the group chaos
 # plans with damaged disks, damaged snapshots and reconfiguration at NIGHTLY_CLUSTER_SEEDS (issue
 # #227). The loom-state and loom-runtime steps run the models of zero-rs-state and
-# zero-rs-runtime as loom runs zero-rs-base's (issue #221).
+# zero-rs-runtime as loom runs zero-rs-base's (issue #221). The minver step stages a clean copy of
+# HEAD under target/nightly/minver/src and verifies `cargo +<nightly> update -Z
+# direct-minimal-versions` followed by `cargo +<nightly> check --workspace --all-features` without
+# touching the repository's Cargo.lock (issue #389).
 #
 # The dview and hops steps are the full sets of two tests whose gate runs a part. They keep the
 # debug assertions and overflow checks of the gate's build. dview builds the workspace's crates at
@@ -83,12 +86,14 @@ disk_store_seeds="${NIGHTLY_DISK_STORE_SEEDS:-500}"
 driver_seeds="${NIGHTLY_DRIVER_SEEDS:-2000}"
 driver_steps="${NIGHTLY_DRIVER_STEPS:-300}"
 multiprocess_rounds="${NIGHTLY_MULTIPROCESS_ROUNDS:-6}"
+minver_toolchain="${MIRI_TOOLCHAIN:-nightly-2026-11-29}"
 day_of_year="$(date -u +%j | sed 's/^0*//')"
 fault_skip=$((${day_of_year:-0} * fault_seeds))
 
 steps() {
-  cat << 'EOF'
+  cat << EOF
 miri     scripts/miri.sh
+minver   rm -rf target/nightly/minver && mkdir -p target/nightly/minver/src && git archive HEAD | tar -x -C target/nightly/minver/src && (cd target/nightly/minver/src && CARGO_TARGET_DIR="\$root/target/nightly/minver/target" cargo +$minver_toolchain update -Z direct-minimal-versions && CARGO_TARGET_DIR="\$root/target/nightly/minver/target" cargo +$minver_toolchain check --workspace --all-features) && rm -rf target/nightly/minver
 loom     RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-base --lib --release --target-dir target/loom -- model::
 loom-state  RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-state --lib --release --target-dir target/loom -- model::
 loom-runtime  RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-runtime --lib --release --target-dir target/loom -- model::

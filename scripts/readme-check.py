@@ -380,6 +380,133 @@ def state_store_problems(root):
     return found
 
 
+def decisions_problems(root):
+    dec_path = os.path.join(root, "docs", "DECISIONS.md")
+    dx_path = os.path.join(root, "docs", "DX_DECISIONS.md")
+    if not os.path.isfile(dec_path) and not os.path.isfile(dx_path):
+        return []
+    dec_text = open(dec_path, encoding="utf-8").read() if os.path.isfile(dec_path) else ""
+    dx_text = open(dx_path, encoding="utf-8").read() if os.path.isfile(dx_path) else ""
+    defined_d = set(re.findall(r"^\|\s*(D\d+)\s*\|", dec_text, re.M))
+    defined_dx = set(re.findall(r"^\|\s*(DX\d+)\s*\|", dec_text + "\n" + dx_text, re.M))
+
+    token_re = re.compile(r"\b(DX?\d+)\b")
+    range_re = re.compile(r"\b(DX?)(\d+)\s*(?:to|\.\.=?|–|—|-)\s*\1(\d+)\b")
+
+    files = []
+    for top in ("bench", "crates", "ext", "fuzz", "protocols"):
+        base = os.path.join(root, top)
+        if not os.path.isdir(base):
+            continue
+        for rdir, dirs, fns in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in ("target", ".git"))
+            for fn in sorted(fns):
+                if fn.endswith(".rs"):
+                    files.append(os.path.join(rdir, fn))
+    for fn in sorted(os.listdir(root)):
+        if fn.endswith(".md") and os.path.isfile(os.path.join(root, fn)):
+            files.append(os.path.join(root, fn))
+    docs_dir = os.path.join(root, "docs")
+    if os.path.isdir(docs_dir):
+        for fn in sorted(os.listdir(docs_dir)):
+            if fn.endswith(".md") and os.path.isfile(os.path.join(docs_dir, fn)):
+                files.append(os.path.join(docs_dir, fn))
+
+    missing_d = {}
+    missing_dx = {}
+    for fpath in sorted(files):
+        rel = os.path.relpath(fpath, root).replace("\\", "/")
+        for lineno, line in enumerate(open(fpath, encoding="utf-8").read().splitlines(), 1):
+            site = f"{rel}:{lineno}"
+            for m in token_re.finditer(line):
+                tok = m.group(1)
+                if tok.startswith("DX"):
+                    if tok not in defined_dx:
+                        missing_dx.setdefault(tok, site)
+                elif tok not in defined_d:
+                    missing_d.setdefault(tok, site)
+            for m in range_re.finditer(line):
+                prefix, start, end = m.group(1), int(m.group(2)), int(m.group(3))
+                if start <= end and end - start <= 100:
+                    for num in range(start, end + 1):
+                        tok = f"{prefix}{num}"
+                        if prefix == "DX":
+                            if tok not in defined_dx:
+                                missing_dx.setdefault(tok, site)
+                        elif tok not in defined_d:
+                            missing_d.setdefault(tok, site)
+
+    found = [
+        f"docs/DECISIONS.md has no entry for `{tok}` cited in {missing_d[tok]}"
+        for tok in sorted(missing_d, key=lambda t: int(t[1:]))
+    ]
+    found.extend(
+        f"docs/DX_DECISIONS.md has no entry for `{tok}` cited in {missing_dx[tok]}"
+        for tok in sorted(missing_dx, key=lambda t: int(t[2:]))
+    )
+    return found
+
+
+def license_problems(root):
+    found = []
+    for pat in ("crates/*", "protocols/*", "ext/*"):
+        for member_dir in sorted(glob.glob(os.path.join(root, pat))):
+            manifest = os.path.join(member_dir, "Cargo.toml")
+            if not os.path.isfile(manifest):
+                continue
+            mtext = open(manifest, encoding="utf-8").read()
+            pkg = re.search(r"^\[package\]\n(.*?)(?=^\[|\Z)", mtext, re.S | re.M)
+            if not pkg:
+                continue
+            if re.search(r"^publish\s*=\s*false\b", pkg.group(1), re.M):
+                continue
+            if not os.path.isfile(os.path.join(member_dir, "LICENSE-MIT")):
+                rel = os.path.relpath(member_dir, root).replace("\\", "/")
+                found.append(f"{rel} is a publishable crate directory missing LICENSE-MIT")
+    return sorted(found)
+
+
+def todo_problems(root):
+    todo_path = os.path.join(root, "TODO.md")
+    if not os.path.isfile(todo_path):
+        return []
+    lines = open(todo_path, encoding="utf-8").read().splitlines()
+    found = []
+    item_re = re.compile(r"^\s*\d+\.\s+\*\*")
+    issue_re = re.compile(r"(?<![A-Za-z0-9_])#\d+\b")
+    idx = 0
+    while idx < len(lines):
+        if not item_re.match(lines[idx]):
+            idx += 1
+            continue
+        start = idx
+        idx += 1
+        while idx < len(lines) and not item_re.match(lines[idx]) and not lines[idx].startswith("#"):
+            idx += 1
+        block = "\n".join(lines[start:idx])
+        if not issue_re.search(block):
+            label = lines[start].strip()
+            found.append(f"TODO.md:{start + 1}: numbered item lacks a `#<issue>` link: {label}")
+    return found
+
+
+def layer_check_problems(root, run_self_test=False):
+    script = os.path.join(root, "scripts", "layer-check.py")
+    if not os.path.isfile(script):
+        return []
+    cmd = [sys.executable, "-B", script]
+    if run_self_test:
+        if "--self-test" not in open(script, encoding="utf-8").read():
+            return []
+        cmd.append("--self-test")
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    if proc.returncode == 0:
+        return []
+    detail = (proc.stdout + proc.stderr).strip() or f"exit {proc.returncode}"
+    mode = " --self-test" if run_self_test else ""
+    return [f"scripts/layer-check.py{mode} failed: {detail}"]
+
+
 def problems(root, require_fresh_bench=False):
     version = workspace_version(root)
     major, minor = version.split(".")[:2]
@@ -411,6 +538,9 @@ def problems(root, require_fresh_bench=False):
     found.extend(guarantees_problems(root))
     found.extend(state_store_problems(root))
     found.extend(fuzz_doc_problems(root, text))
+    found.extend(decisions_problems(root))
+    found.extend(license_problems(root))
+    found.extend(todo_problems(root))
     return found
 
 
@@ -438,6 +568,13 @@ def self_test():
         open(os.path.join(tmp, "SECURITY.md"), "w", encoding="utf-8").write(
             "# Security\nIn scope: `zero-rs-alpha`.\n"
         )
+        lic_errs = license_problems(tmp)
+        assert any("crates/alpha" in e for e in lic_errs), f"got {lic_errs}"
+        assert not any("crates/unpub" in e for e in lic_errs), f"unexpected unpub error: {lic_errs}"
+        open(os.path.join(tmp, "crates", "alpha", "LICENSE-MIT"), "w", encoding="utf-8").write(
+            "MIT License\n"
+        )
+        assert license_problems(tmp) == [], f"got {license_problems(tmp)}"
         assert problems(tmp) == [], f"expected clean problems(), got {problems(tmp)}"
         open(os.path.join(tmp, "README.md"), "w", encoding="utf-8").write(
             'Version 0.4.0 is the current release.\nzero-rs = "0.4"\n'
@@ -514,6 +651,78 @@ def self_test():
             "| D1 | `fuzz_alpha` 1,100,000; `fuzz_beta` (seed-checked) | ok |\n"
         )
         assert fuzz_doc_problems(tmp, "2 fuzz targets (seed-checked on every gate)\n") == []
+        assert fuzz_doc_problems(tmp, "2 fuzz targets (seed-checked on every gate)\n") == []
+
+        # Verify decisions_problems catches missing direct D<n>, missing direct DX<n>,
+        # prose-only non-table DX<n>, and missing range-interior DX<n>.
+        os.makedirs(os.path.join(tmp, "crates", "alpha", "src"), exist_ok=True)
+        os.makedirs(os.path.join(tmp, "crates", "zero-rs", "docs"), exist_ok=True)
+        open(
+            os.path.join(tmp, "crates", "zero-rs", "docs", "README.md"),
+            "w",
+            encoding="utf-8",
+        ).write("Redirect stub mentioning DX99999.\n")
+        open(
+            os.path.join(tmp, "crates", "alpha", "src", "lib.rs"),
+            "w",
+            encoding="utf-8",
+        ).write("// D1 D2 DX10001 DX10002 DX15012 to DX15015\n")
+        open(os.path.join(tmp, "docs", "DECISIONS.md"), "w", encoding="utf-8").write(
+            "| D1 | `fuzz_alpha` 1,100,000; `fuzz_beta` (seed-checked) | ok |\n"
+            "See DX10002 in prose only.\n"
+        )
+        open(os.path.join(tmp, "docs", "DX_DECISIONS.md"), "w", encoding="utf-8").write(
+            "| DX15012 | first | ok |\n"
+            "| DX15013 | second | ok |\n"
+            "| DX15015 | fourth | ok |\n"
+        )
+        d_errs = decisions_problems(tmp)
+        assert any("`D2`" in e for e in d_errs), f"expected missing D2, got {d_errs}"
+        assert any("`DX10001`" in e for e in d_errs), f"expected missing DX10001, got {d_errs}"
+        assert any("`DX10002`" in e for e in d_errs), f"expected prose-only DX10002, got {d_errs}"
+        assert any("`DX15014`" in e for e in d_errs), f"expected missing DX15014, got {d_errs}"
+        assert not any("`DX99999`" in e for e in d_errs), f"stub should be skipped, got {d_errs}"
+        open(os.path.join(tmp, "docs", "DECISIONS.md"), "w", encoding="utf-8").write(
+            "| D1 | `fuzz_alpha` 1,100,000; `fuzz_beta` (seed-checked) | ok |\n"
+            "| D2 | second | ok |\n"
+        )
+        open(os.path.join(tmp, "docs", "DX_DECISIONS.md"), "w", encoding="utf-8").write(
+            "| DX10001 | a | ok |\n"
+            "| DX10002 | b | ok |\n"
+            "| DX15012 | first | ok |\n"
+            "| DX15013 | second | ok |\n"
+            "| DX15014 | third | ok |\n"
+            "| DX15015 | fourth | ok |\n"
+        )
+        assert decisions_problems(tmp) == [], f"got {decisions_problems(tmp)}"
+
+        # Verify todo_problems requires every numbered bold item to link #<issue>.
+        open(os.path.join(tmp, "TODO.md"), "w", encoding="utf-8").write(
+            "# To do\n\n## Section\n\n"
+            "1. **First item.** Details.\n\n   Follow-up line (#384).\n"
+            "2. **Second item.** Missing issue link.\n"
+        )
+        t_errs = todo_problems(tmp)
+        assert len(t_errs) == 1 and "Second item" in t_errs[0], f"got {t_errs}"
+        open(os.path.join(tmp, "TODO.md"), "w", encoding="utf-8").write(
+            "# To do\n\n## Section\n\n"
+            "1. **First item.** Details.\n\n   Follow-up line (#384).\n"
+            "2. **Second item.** Linked (#385).\n"
+        )
+        assert todo_problems(tmp) == [], f"got {todo_problems(tmp)}"
+
+        # Verify layer_check_problems handles missing, passing, and failing scripts.
+        assert layer_check_problems(tmp) == []
+        os.makedirs(os.path.join(tmp, "scripts"), exist_ok=True)
+        lc = os.path.join(tmp, "scripts", "layer-check.py")
+        open(lc, "w", encoding="utf-8").write("import sys\nprint('bad layer')\nsys.exit(1)\n")
+        assert layer_check_problems(tmp), "expected layer-check failure"
+        assert layer_check_problems(tmp, run_self_test=True) == []
+        open(lc, "w", encoding="utf-8").write(
+            "import sys\nif '--self-test' in sys.argv: sys.exit(1)\nsys.exit(0)\n"
+        )
+        assert layer_check_problems(tmp) == []
+        assert layer_check_problems(tmp, run_self_test=True), "expected layer-check --self-test failure"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 0
@@ -529,9 +738,15 @@ def main():
         help="fail even when historical benchmark disclosure is present if table commit predates previous release tag",
     )
     args = parser.parse_args()
+    root = os.path.abspath(args.root)
     if args.self_test:
-        return self_test()
-    found = problems(os.path.abspath(args.root), require_fresh_bench=args.require_fresh_bench)
+        rc = self_test()
+        found = layer_check_problems(root, run_self_test=True)
+        for problem in found:
+            print(f"error: {problem}")
+        return 1 if (rc or found) else 0
+    found = problems(root, require_fresh_bench=args.require_fresh_bench)
+    found.extend(layer_check_problems(root))
     for problem in found:
         print(f"error: {problem}")
     return 1 if found else 0

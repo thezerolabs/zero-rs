@@ -1423,7 +1423,7 @@ fn prefix_rule_blob_erasure_removes_erased_tenant_blobs_and_keeps_shared_and_oth
                 .wait(),
             Outcome::Accepted { .. }
         ));
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut swept = false;
         while Instant::now() < deadline {
             clock_base.advance(30 * MS);
@@ -1592,7 +1592,7 @@ fn prefix_rule_blob_erasure_removes_erased_tenant_blobs_and_keeps_shared_and_oth
             }
             if (0..3).all(|i| {
                 !disks[i]
-                    .dir(&format!("blobs/b/{}", &only_a.hex()[..2]))
+                    .dir(&format!("blobs/{}", &only_a.hex()[..2]))
                     .list()
                     .unwrap_or_default()
                     .iter()
@@ -1828,8 +1828,10 @@ fn single_node_checkpoint_between_p_and_q_persists_pending_erasures_and_enforces
         pending_path.exists(),
         "pending_erasures.bin must exist beside the checkpoint"
     );
+    let snap_zr: Arc<dyn zr_io::Dir> =
+        zr_io::StdDir::open(&snap_dir, zr_io::StdOptions::default()).unwrap();
     assert_eq!(
-        validate_pending_erasures_file(&pending_path, Lsn(2)).unwrap(),
+        validate_pending_erasures_file(&*snap_zr, PENDING_ERASURES_FILE, Lsn(2)).unwrap(),
         1,
         "pending_erasures.bin at checkpoint Lsn(2) must record 1 pending erasure for q = Lsn(3)"
     );

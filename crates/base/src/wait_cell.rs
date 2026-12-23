@@ -57,7 +57,7 @@ impl Waiter {
 /// middle of a step, and only the last registration stays.
 pub struct WaitCell {
     /// `SIGNAL`, `WAITER` and `BUSY`. The table of the states, and of the
-    /// ordering of each step, is in the decisions file (DX12002).
+    /// ordering of each step, is in docs/DX_DECISIONS.md (DX12002).
     state: AtomicUsize,
     /// The registered waiter. Touched only by the thread that owns it under
     /// `state`: the one that set `BUSY`, or the signaller that found

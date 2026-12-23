@@ -87,7 +87,8 @@ What each release brought, newest first:
   - **Low-latency links and scale hardening:** partition-affine TCP hand-over
     (`CAP_AFFINE`), same-host shared-memory (`SHM`) ring-pair links, optional
     Linux RDMA peer links with TLS 1.3 sealing and automatic TCP fallback
-    (off unless the operator opts in, until they have run on a card; D591),
+    (off unless the operator opts in, and not yet measured on RDMA network
+    cards; D591, issue 160),
     standalone Linux NVMe `io_uring` pass-through block store seam
     (`zero-rs-store::block`), write-unit padding,
     pipelined log writes, buffer give-back and per-edge buffer pools,
@@ -120,10 +121,31 @@ What each release brought, newest first:
 - [docs/ARCHIVE.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/ARCHIVE.md) — hash-chained immutable partition archive design
 - [docs/WIRE.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/WIRE.md) — native wire protocol, capabilities, and peer framing
 - [docs/PROTOCOLS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/PROTOCOLS.md) — HTTP/1.1, HTTP/2, HTTP/3, WebSocket, MQTT, SMTP, and JMAP bindings
-- [docs/SIZING.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/SIZING.md) & [docs/TUNING.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/TUNING.md) — capacity formulas, host limits, and latency tuning
+- [docs/SIZING.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/SIZING.md) & [docs/TUNING.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/TUNING.md) — capacity formulas, host limits, and latency tuning (rows marked `estimated` in `SIZING.md`, `STATE_STORE.md`, and `ARCHIVE.md` are derived and not yet measured on dedicated datacenter hardware; issues 159, 160, 161)
 - [docs/BENCHMARKS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/BENCHMARKS.md) — reproducible benchmark method and measured numbers
 - [docs/DECISIONS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/DECISIONS.md) — permanent record of every design decision and its rationale
 - [CHANGELOG.md](https://github.com/thezerolabs/zero-rs/blob/develop/CHANGELOG.md), [CONTRIBUTING.md](https://github.com/thezerolabs/zero-rs/blob/develop/CONTRIBUTING.md), and [SECURITY.md](https://github.com/thezerolabs/zero-rs/blob/develop/SECURITY.md) — release history, development gate rules, and security reporting policy
+
+## Build requirements
+
+Building zero-rs requires Rust 1.100 or later (edition 2024, resolver 3).
+Any build that includes TLS, AEAD, or signature helpers compiles `aws-lc-sys`
+from C:
+
+- **C compiler (always):** Clang, GCC, or MSVC is required to build the
+  vendored AWS-LC C sources.
+- **CMake:** required when enabling the `fips` feature, setting
+  `AWS_LC_SYS_CMAKE_BUILDER=1`, `AWS_LC_SYS_NO_ASM=1`,
+  `AWS_LC_SYS_SANITIZER=*`, or `AWS_LC_SYS_NO_PREGENERATED_SRC=1`, when
+  `bindgen` is needed, or when the `cc` builder probe fails.
+- **`libclang` (`bindgen`):** required on targets without pre-generated
+  bindings, when enabling `fips` or `ssl`, or when setting
+  `AWS_LC_SYS_EXTERNAL_BINDGEN=1` or `AWS_LC_SYS_NO_PREFIX=1`.
+- **System AWS-LC auto-detection:** unless `AWS_LC_SYS_USE_SYSTEM=0` is set,
+  `aws-lc-sys` searches `OPENSSL_DIR`, `OPENSSL_INCLUDE_DIR`/`OPENSSL_LIB_DIR`,
+  and `pkg-config` for a compatible system AWS-LC library and links it if
+  found. Set `AWS_LC_SYS_USE_SYSTEM=0` for reproducible release and CI builds
+  that must compile the vendored AWS-LC sources.
 
 ## Embedded
 

@@ -250,6 +250,7 @@
   - `zero-rs-engine::EngineError` is now `#[non_exhaustive]`.
   - `zero-rs-engine::NoopDecryptor` and `zero-rs-engine::PayloadDecryptor` moved to `zero-rs-base` and remain re-exported from `zero-rs-engine`.
   - `zero-rs-engine::ObserverEvent` is now `#[non_exhaustive]`, gained `ResyncRequired`, and `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
+  - `zero-rs-engine::validate_pending_erasures_file`, `zero-rs-engine::PendingErasures::with_spill_dir`, `zero-rs-engine::PendingErasures::set_spill_dir`, `zero-rs-engine::PendingErasures::open_companion`, `zero-rs-engine::PendingErasures::stage_companion`, `zero-rs-engine::PendingErasures::commit_staged_companion`, `zero-rs-engine::PendingErasures::discard_staged_companion`, `zero-rs-engine::PendingErasures::write_companion`, `zero-rs-engine::Core::set_pending_dir`, `zero-rs-engine::Core::save_pending_erasures`, `zero-rs-engine::Core::load_pending_erasures`, `zero-rs-engine::Replica::with_pending_dir`, and `zero-rs-engine::Engine::open_with_pending_dir` now accept `&dyn zr_io::Dir` / `Arc<dyn zr_io::Dir>` instead of `&Path` / `PathBuf` (D879, #382).
 - **`zero-rs-gateway`:**
   - `zero-rs-gateway::Kind` and `zero-rs-gateway::Reply` are now `#[non_exhaustive]`.
 - **`zero-rs-mqtt`:**
@@ -282,7 +283,7 @@
 - **`zero-rs-server`:**
   - `AdminToken::from_file` now opens without following symlinks and refuses regular files with `mode & 0o077 != 0` on Unix (D873, #367).
   - `zero-rs-server::EdgeStats` gained `connection_panics` and `link_bytes`.
-  - `zero-rs-server::ServerConfig` gained `link_memory` and `event_sink`.
+  - `zero-rs-server::ServerConfig` gained `link_memory`, `event_sink`, and `health_listeners` (D885, #395).
 - **`zero-rs-sim`:**
   - `zero-rs-sim::fleet::FleetPlan` gained `lose_disk` (D824, #409).
   - `zero-rs-sim::fleet::FleetReport` gained `lost_disks` (D824, #409).

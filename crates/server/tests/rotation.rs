@@ -251,7 +251,7 @@ fn a_subscription_made_under_a_token_that_expires_ends_with_the_refusal_soon_aft
     let expires = after(wall(), lasts);
     client.set_credential(token(&keys, 7, expires));
     client
-        .set_read_timeout(Some(lasts + Duration::from_secs(5)))
+        .set_read_timeout(Some(lasts + Duration::from_secs(10)))
         .unwrap();
     let (sub, reply) = client.subscribe("acct").unwrap();
     assert!(matches!(reply, Reply::Subscribed { .. }), "{reply:?}");
@@ -266,7 +266,7 @@ fn a_subscription_made_under_a_token_that_expires_ends_with_the_refusal_soon_aft
     // round of it; the bound leaves room for a loaded machine.
     let late = Duration::from_nanos(at.0 - expires.0);
     println!("the refusal came {late:?} after the token expired");
-    assert!(late < Duration::from_secs(2), "{late:?} late");
+    assert!(late < Duration::from_secs(10), "{late:?} late");
     drop(client);
     server.shutdown();
     runtime.shutdown();

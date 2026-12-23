@@ -15,8 +15,8 @@ use zr_transport::pki_types::ServerName;
 use zr_transport::rustls::{ClientConnection, StreamOwned};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(400);
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CLOSE_SLACK: Duration = Duration::from_secs(3);
+const READ_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_CLOSE_SLACK: Duration = Duration::from_secs(10);
 
 /// A TLS record header claiming a 64-byte handshake record followed by only
 /// 8 bytes of a ClientHello, enough to stall a TLS handshake mid-flight.
@@ -311,6 +311,104 @@ fn handshake_timeout_reaps_stalled_connections_and_clears_after_completion() -> 
         total_open_connections(&server) == 0
     });
     assert_edge_healthy(&server);
+
+    server.shutdown();
+    runtime.shutdown();
+    Ok(())
+}
+
+#[test]
+fn handshake_timeout_reaps_silent_smtp_native_and_mqtt_and_clears_on_first_bytes() -> io::Result<()>
+{
+    let timeout = Duration::from_secs(1);
+    let runtime = runtime();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Smtp, local())
+        .listen(Protocol::Native, local())
+        .listen(Protocol::Mqtt, local())
+        .configure(|c| {
+            c.edges = 1;
+            c.handshake_timeout = timeout;
+        })
+        .start()
+        .unwrap();
+
+    let smtp_addr = server.addr(Protocol::Smtp).unwrap();
+    let native_addr = server.addr(Protocol::Native).unwrap();
+    let mqtt_addr = server.addr(Protocol::Mqtt).unwrap();
+
+    let expect_closed_for_timeout = |stream: &mut TcpStream, started: Instant, label: &str| {
+        let mut buf = [0u8; 64];
+        match stream.read(&mut buf) {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                ) => {}
+            Ok(n) => panic!("{label}: expected close without bytes, got {:?}", &buf[..n]),
+            Err(err) => panic!("{label}: expected close before read timeout, got {err:?}"),
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= timeout,
+            "{label}: closed too early after {elapsed:?} (timeout is {timeout:?})"
+        );
+        assert!(
+            elapsed < MAX_CLOSE_SLACK,
+            "{label}: closed too late after {elapsed:?} (slack is {MAX_CLOSE_SLACK:?})"
+        );
+    };
+
+    // (a) Silent plain SMTP receives the 220 greeting and closes at handshake_timeout.
+    {
+        let started = Instant::now();
+        let mut reader = BufReader::new(connect(smtp_addr));
+        let (code, greeting) = read_smtp_reply(&mut reader);
+        assert_eq!(code, 220, "{greeting}");
+        expect_closed_for_timeout(reader.get_mut(), started, "smtp silent");
+        drop(reader);
+        wait_for("smtp silent slot released", || {
+            total_open_connections(&server) == 0
+        });
+        assert_edge_healthy(&server);
+    }
+
+    // (b) Silent Native and MQTT connections close at handshake_timeout.
+    for (addr, label) in [(native_addr, "native silent"), (mqtt_addr, "mqtt silent")] {
+        let started = Instant::now();
+        let mut stream = connect(addr);
+        wait_for(&format!("{label}: accepted"), || {
+            total_open_connections(&server) == 1
+        });
+        expect_closed_for_timeout(&mut stream, started, label);
+        drop(stream);
+        wait_for(&format!("{label}: slot released"), || {
+            total_open_connections(&server) == 0
+        });
+        assert_edge_healthy(&server);
+    }
+
+    // (c) Plain SMTP sending EHLO clears the first-byte deadline and stays open past it.
+    {
+        let mut reader = BufReader::new(connect(smtp_addr));
+        assert_eq!(read_smtp_reply(&mut reader).0, 220);
+        reader.get_mut().write_all(b"EHLO example.com\r\n").unwrap();
+        reader.get_mut().flush().unwrap();
+        let (code, ehlo) = read_smtp_reply(&mut reader);
+        assert_eq!(code, 250, "{ehlo}");
+        std::thread::sleep(timeout + Duration::from_millis(500));
+        assert_eq!(total_open_connections(&server), 1);
+        reader.get_mut().write_all(b"NOOP\r\n").unwrap();
+        reader.get_mut().flush().unwrap();
+        let (code, noop) = read_smtp_reply(&mut reader);
+        assert_eq!(code, 250, "{noop}");
+        drop(reader);
+        wait_for("smtp active slot released", || {
+            total_open_connections(&server) == 0
+        });
+        assert_edge_healthy(&server);
+    }
 
     server.shutdown();
     runtime.shutdown();

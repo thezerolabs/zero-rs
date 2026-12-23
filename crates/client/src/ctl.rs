@@ -1239,12 +1239,15 @@ fn describe(report: &Json, status: &str, out: &mut String) {
         .and_then(Json::as_array)
         .unwrap_or_default()
     {
-        let _ = writeln!(
-            out,
-            "  partition {} has stopped: {}",
-            number_at(stopped, "partition"),
-            text_at(stopped, "reason")
-        );
+        let partition = number_at(stopped, "partition");
+        match opt_text_at(stopped, "reason") {
+            Some(reason) => {
+                let _ = writeln!(out, "  partition {partition} has stopped: {reason}");
+            }
+            None => {
+                let _ = writeln!(out, "  partition {partition} has stopped");
+            }
+        }
     }
     for stalled in report
         .get("stalled")
@@ -1275,25 +1278,48 @@ fn describe(report: &Json, status: &str, out: &mut String) {
         .and_then(Json::as_array)
         .unwrap_or_default()
     {
-        let _ = writeln!(
-            out,
-            "  partition {} log retention warning: {}",
-            number_at(entry, "partition"),
-            text_at(entry, "warning")
-        );
+        let partition = number_at(entry, "partition");
+        match opt_text_at(entry, "warning") {
+            Some(warning) => {
+                let _ = writeln!(
+                    out,
+                    "  partition {partition} log retention warning: {warning}"
+                );
+            }
+            None => {
+                let _ = writeln!(out, "  partition {partition} log retention warning");
+            }
+        }
     }
     for failing in report
         .get("followers")
         .and_then(Json::as_array)
         .unwrap_or_default()
     {
-        let _ = writeln!(
-            out,
-            "  partition {}, follower {} is failing: {}",
-            number_at(failing, "partition"),
-            text_at(failing, "follower"),
-            text_at(failing, "error")
-        );
+        let partition = number_at(failing, "partition");
+        match (
+            opt_text_at(failing, "follower"),
+            opt_text_at(failing, "error"),
+        ) {
+            (Some(follower), Some(error)) => {
+                let _ = writeln!(
+                    out,
+                    "  partition {partition}, follower {follower} is failing: {error}"
+                );
+            }
+            (Some(follower), None) => {
+                let _ = writeln!(
+                    out,
+                    "  partition {partition}, follower {follower} is failing"
+                );
+            }
+            (None, Some(error)) => {
+                let _ = writeln!(out, "  partition {partition} follower is failing: {error}");
+            }
+            (None, None) => {
+                let _ = writeln!(out, "  partition {partition} follower is failing");
+            }
+        }
     }
     for worker in report
         .get("blob_workers")
@@ -1366,6 +1392,14 @@ fn number_at<'a>(item: &'a Json, key: &str) -> &'a str {
 /// The text in field `key` of a report's item, on one line.
 fn text_at(item: &Json, key: &str) -> String {
     one_line(item.get(key).and_then(Json::as_str).unwrap_or(""))
+}
+
+/// The non-empty text in field `key` of a report's item, on one line, if present.
+fn opt_text_at(item: &Json, key: &str) -> Option<String> {
+    item.get(key)
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+        .map(one_line)
 }
 
 /// Asks for the counters and writes them out by partition and by edge.

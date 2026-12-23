@@ -1293,6 +1293,23 @@ impl StdDir {
         Ok(file)
     }
 
+    /// Opens an existing regular file strictly read-only, following symbolic
+    /// links while never blocking on special files such as FIFOs.
+    pub fn open_readonly_regular(path: impl AsRef<Path>) -> io::Result<fs::File> {
+        let path = path.as_ref();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+
     /// Opens an existing directory strictly read-only without following a
     /// final-component symbolic link.
     pub fn open_dir_nofollow(path: impl AsRef<Path>) -> io::Result<fs::File> {

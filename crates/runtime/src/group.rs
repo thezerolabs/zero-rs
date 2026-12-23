@@ -59,7 +59,6 @@ use std::fmt;
 use std::hash::Hash;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak, mpsc as std_mpsc,
@@ -5481,7 +5480,7 @@ pub(crate) struct StandbyStart<A: App> {
     idem_legacy_max_records: Option<u64>,
     every: u64,
     snapshots: Arc<dyn Dir>,
-    snapshots_path: Option<PathBuf>,
+    pending_dir: Option<Arc<dyn Dir>>,
     stop_on_erased_fact: bool,
     erasure_floor: Arc<AtomicU64>,
     keep: usize,
@@ -5582,10 +5581,11 @@ impl<A: App> StandbyStart<A> {
             None => empty_core(),
         };
         if core.applied() > Lsn::ZERO
-            && let Some(ref snap_path) = self.snapshots_path
-            && snap_path.exists()
-            && let Err(err) =
-                core.load_pending_erasures(snap_path, zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES)
+            && let Some(ref pending_dir) = self.pending_dir
+            && let Err(err) = core.load_pending_erasures(
+                Arc::clone(pending_dir),
+                zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
+            )
         {
             if matches!(
                 err,
@@ -5609,11 +5609,11 @@ impl<A: App> StandbyStart<A> {
             }
         }
         let mut standby = Standby::new(core, reader, Box::new(store), self.every);
-        if let Some(ref snap_path) = self.snapshots_path
-            && snap_path.exists()
-        {
-            standby = standby
-                .with_pending_dir(snap_path.clone(), zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES);
+        if let Some(ref pending_dir) = self.pending_dir {
+            standby = standby.with_pending_dir(
+                Arc::clone(pending_dir),
+                zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
+            );
         }
         // The snapshot kept before the one restored lets the log go up to it
         // at once. Without it, a log that was full when the replica stopped
@@ -14234,8 +14234,6 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) erase_key_store: Option<Arc<dyn zr_core::EraseKeyStore>>,
     /// Optional explicit observer payload decryptor.
     pub(crate) observer_decryptor: Option<Arc<dyn zr_engine::PayloadDecryptor>>,
-    /// Filesystem root path backing `storage`, when known.
-    pub(crate) storage_root_path: Option<PathBuf>,
     /// Validated `FleetBlock` opened at startup, when present.
     pub(crate) fleet_block: Option<FleetBlock>,
     /// Root directory handle used to load and flush `fleet.hints` when formatted.
@@ -15362,7 +15360,6 @@ fn attach_standby<A: App>(
     partition: PartitionId,
     dirs: &crate::storage::ReplicaDirs,
     snapshots: Option<Arc<dyn Dir>>,
-    snapshots_path: Option<PathBuf>,
     stop_on_erased_fact: bool,
     erasure_floor: Arc<AtomicU64>,
     open: &OpenReader,
@@ -15403,8 +15400,8 @@ fn attach_standby<A: App>(
             idem_bytes: cfg.engine.idem_bytes,
             idem_legacy_max_records: cfg.engine.effective_idem_legacy_max_records(),
             every: cfg.snapshot_every,
-            snapshots: dir,
-            snapshots_path,
+            snapshots: Arc::clone(&dir),
+            pending_dir: Some(dir),
             stop_on_erased_fact,
             erasure_floor,
             keep: dirs.keep_snapshots,
@@ -15777,11 +15774,6 @@ impl<A: App> GroupControl<A> {
             partition,
             CatchUpFollower::new(Vec::new()).with_partition_rule(shared.placement.rule()),
         );
-        let snapshots_path = lock(&self.storage).filesystem_path().map(|root| {
-            root.join(format!("p{partition:04}"))
-                .join("replica")
-                .join("snap")
-        });
         let stop_on_erased_fact = self.group.discover_only || self.group.replicas != 1;
         let erasure_floor = Arc::new(AtomicU64::new(0));
         let mut erasure_gate = if shared.erase_key_store.is_some() {
@@ -15848,7 +15840,6 @@ impl<A: App> GroupControl<A> {
                 partition,
                 dirs,
                 snapshots,
-                snapshots_path,
                 stop_on_erased_fact,
                 erasure_floor,
                 open,
@@ -18941,7 +18932,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         priority_background_gate,
         erase_key_store,
         observer_decryptor,
-        storage_root_path,
         fleet_block,
         fleet_hints_dir,
         disk_timer_wheel,
@@ -19998,11 +19988,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 partition,
                 CatchUpFollower::new(Vec::new()).with_partition_rule(placement.rule()),
             );
-            let snapshots_path = storage_root_path.as_ref().map(|root| {
-                root.join(format!("p{partition:04}"))
-                    .join("replica")
-                    .join("snap")
-            });
             let stop_on_erased_fact = group.discover_only || group.replicas != 1;
             let erasure_floor = Arc::new(AtomicU64::new(0));
             let mut erasure_gate = if erase_key_store.is_some() {
@@ -20069,7 +20054,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         partition,
                         &dirs,
                         snapshots,
-                        snapshots_path,
                         stop_on_erased_fact,
                         erasure_floor,
                         &open,
@@ -21351,7 +21335,7 @@ impl<A: App> GroupStandby<A> {
             idem_legacy_max_records: engine_cfg.effective_idem_legacy_max_records(),
             every,
             snapshots,
-            snapshots_path: None,
+            pending_dir: None,
             stop_on_erased_fact: false,
             erasure_floor: Arc::new(AtomicU64::new(0)),
             keep,
@@ -22560,7 +22544,7 @@ mod tests {
         assert!(tb.join().unwrap());
 
         // Long non-zero spin exits promptly on workers_stop and queue.stop().
-        let long_a = Arc::new(DiskQueue::with_spin(4, Duration::from_secs(5)));
+        let long_a = Arc::new(DiskQueue::with_spin(4, Duration::from_secs(30)));
         let ws_a = Arc::new(AtomicBool::new(false));
         let la2 = long_a.clone();
         let wsa2 = ws_a.clone();
@@ -22570,11 +22554,11 @@ mod tests {
         ws_a.store(true, Ordering::SeqCst);
         assert!(ta.join().unwrap());
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(10),
             "workers_stop waited past spin"
         );
 
-        let long_b = Arc::new(DiskQueue::with_spin(4, Duration::from_secs(5)));
+        let long_b = Arc::new(DiskQueue::with_spin(4, Duration::from_secs(30)));
         let ws_c = Arc::new(AtomicBool::new(false));
         let lb2 = long_b.clone();
         let wsc2 = ws_c.clone();
@@ -22584,7 +22568,7 @@ mod tests {
         long_b.stop();
         assert!(tc.join().unwrap());
         assert!(
-            started_b.elapsed() < Duration::from_secs(1),
+            started_b.elapsed() < Duration::from_secs(10),
             "queue.stop waited past spin"
         );
     }

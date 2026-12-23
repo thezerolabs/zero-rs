@@ -26,6 +26,7 @@ zr-web.workspace = true
 zr-mqtt.workspace = true
 zr-smtp.workspace = true
 bytes.workspace = true
+aws-lc-rs.workspace = true
 mio = { workspace = true, features = ["os-ext"] }
 rcgen.workspace = true
 socket2.workspace = true

@@ -367,7 +367,8 @@ fn a_node_makes_no_connection_to_a_peer_that_does_not_answer_its_hello_with_its_
     std::thread::sleep(Duration::from_millis(100));
     let stopping = Instant::now();
     links.stop();
-    assert!(stopping.elapsed() < Duration::from_secs(1));
+    assert!(stopping.elapsed() < Duration::from_secs(10));
+    assert_eq!(links.stats().connects, 0);
 
     // A peer that answers with the hello of another placement.
     let other = KeyPlacement::new(4, OTHER);

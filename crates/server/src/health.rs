@@ -108,6 +108,7 @@ pub(crate) struct HealthBinding {
     health: Box<dyn Fn() -> Health + Send + Sync>,
     edges: Arc<[Mutex<EdgeHealth>]>,
     residents: Arc<[Mutex<Option<String>>]>,
+    full: bool,
 }
 
 impl HealthBinding {
@@ -115,11 +116,13 @@ impl HealthBinding {
         health: impl Fn() -> Health + Send + Sync + 'static,
         edges: Arc<[Mutex<EdgeHealth>]>,
         residents: Arc<[Mutex<Option<String>>]>,
+        full: bool,
     ) -> HealthBinding {
         HealthBinding {
             health: Box::new(health),
             edges,
             residents,
+            full,
         }
     }
 }
@@ -130,8 +133,10 @@ fn stopped(health: &Health, server: &ServerHealth) -> bool {
     !health.stopped.is_empty() || !server.dead.is_empty()
 }
 
-/// The body for a health report.
-pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
+/// The body for a health report. When `full` is `false`, free-form error,
+/// warning, panic, follower, and log-damage detail strings are omitted or
+/// replaced with `"redacted"` while preserving the top-level JSON schema.
+pub(crate) fn health_json(health: &Health, server: &ServerHealth, full: bool) -> String {
     let status = if stopped(health, server) {
         "stopped"
     } else if health.is_ok() && server.is_ok() {
@@ -151,8 +156,10 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         }
         out.push_str("{\"partition\":");
         out.push_str(&partition.to_string());
-        out.push_str(",\"reason\":");
-        json_string(&mut out, reason);
+        if full {
+            out.push_str(",\"reason\":");
+            json_string(&mut out, reason);
+        }
         out.push('}');
     }
     // A partition whose write has been outstanding past `stall_after`:
@@ -179,10 +186,12 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         }
         out.push_str("{\"partition\":");
         out.push_str(&partition.to_string());
-        out.push_str(",\"follower\":");
-        json_string(&mut out, follower);
-        out.push_str(",\"error\":");
-        json_string(&mut out, error);
+        if full {
+            out.push_str(",\"follower\":");
+            json_string(&mut out, follower);
+            out.push_str(",\"error\":");
+            json_string(&mut out, error);
+        }
         out.push('}');
     }
     out.push_str("],\"follower_lag\":[");
@@ -229,8 +238,10 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         }
         out.push_str("{\"partition\":");
         out.push_str(&partition.to_string());
-        out.push_str(",\"warning\":");
-        json_string(&mut out, warning);
+        if full {
+            out.push_str(",\"warning\":");
+            json_string(&mut out, warning);
+        }
         out.push('}');
     }
     // Only the count of missing blobs: under shared naming a blob's name is
@@ -239,12 +250,14 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
     out.push_str(&health.missing_blobs.to_string());
     out.push_str(",\"sweep_error\":");
     match &health.sweep_error {
-        Some(error) => json_string(&mut out, error),
+        Some(error) if full => json_string(&mut out, error),
+        Some(_) => out.push_str("\"redacted\""),
         None => out.push_str("null"),
     }
     out.push_str(",\"watch_error\":");
     match &health.watch_error {
-        Some(error) => json_string(&mut out, error),
+        Some(error) if full => json_string(&mut out, error),
+        Some(_) => out.push_str("\"redacted\""),
         None => out.push_str("null"),
     }
     // Only the numbers of the blob workers whose store panicked: what a
@@ -257,9 +270,9 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         }
         out.push_str(&worker.to_string());
     }
-    // What the scrub found: in the logs, each damage in full; in the blob
-    // store, only how many, since a blob's name may be all it takes to read
-    // it.
+    // What the scrub found: in the logs, each damage in full on private
+    // listeners (partition id only on public listeners); in the blob store,
+    // only how many, since a blob's name may be all it takes to read it.
     out.push_str("],\"scrub\":{\"log\":[");
     for (i, (partition, damage)) in health.log_damage.iter().enumerate() {
         if i > 0 {
@@ -267,16 +280,18 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         }
         out.push_str("{\"partition\":");
         out.push_str(&partition.to_string());
-        out.push_str(",\"segment\":");
-        json_string(&mut out, &damage.unit);
-        out.push_str(",\"offset\":");
-        out.push_str(&damage.offset.to_string());
-        out.push_str(",\"why\":");
-        json_string(&mut out, &damage.why);
-        out.push_str(",\"expected\":");
-        json_string(&mut out, &damage.expected);
-        out.push_str(",\"found\":");
-        json_string(&mut out, &damage.found);
+        if full {
+            out.push_str(",\"segment\":");
+            json_string(&mut out, &damage.unit);
+            out.push_str(",\"offset\":");
+            out.push_str(&damage.offset.to_string());
+            out.push_str(",\"why\":");
+            json_string(&mut out, &damage.why);
+            out.push_str(",\"expected\":");
+            json_string(&mut out, &damage.expected);
+            out.push_str(",\"found\":");
+            json_string(&mut out, &damage.found);
+        }
         out.push('}');
     }
     out.push_str("],\"blobs\":");
@@ -387,8 +402,10 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         out.push_str(&edge.to_string());
         out.push_str(",\"listener\":");
         out.push_str(&listener.to_string());
-        out.push_str(",\"error\":");
-        json_string(&mut out, error);
+        if full {
+            out.push_str(",\"error\":");
+            json_string(&mut out, error);
+        }
         out.push('}');
     }
     out.push_str("],\"dead_edges\":[");
@@ -398,8 +415,10 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         }
         out.push_str("{\"edge\":");
         out.push_str(&edge.to_string());
-        out.push_str(",\"reason\":");
-        json_string(&mut out, reason);
+        if full {
+            out.push_str(",\"reason\":");
+            json_string(&mut out, reason);
+        }
         out.push('}');
     }
     out.push_str("]}");
@@ -433,7 +452,7 @@ impl HttpBinding for HealthBinding {
         let server = ServerHealth::read_with_residents(&self.edges, &self.residents);
         let status = if stopped(&health, &server) { 503 } else { 200 };
         Step::Respond(
-            HttpResponse::json(status, health_json(&health, &server))
+            HttpResponse::json(status, health_json(&health, &server, self.full))
                 .header("cache-control", "no-store"),
         )
     }
@@ -468,7 +487,7 @@ mod tests {
             .push((2, "the store said \"no\"".to_string()));
         health.blob_workers.push((3, "gone".to_string()));
         assert!(!health.is_ok());
-        let body = health_json(&health, &server);
+        let body = health_json(&health, &server, true);
         assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
         assert!(
             body.contains(",\"blob_workers\":[2,3],\"scrub\":"),
@@ -492,7 +511,7 @@ mod tests {
         }
         // The rest of the group goes on without such a peer.
         assert!(health.is_ok());
-        let body = health_json(&health, &server);
+        let body = health_json(&health, &server, true);
         assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
         assert!(
             body.contains(
@@ -519,7 +538,7 @@ mod tests {
             .push((1, std::time::Duration::from_micros(2_345_678)));
         assert!(!health.is_ok());
         assert!(!stopped(&health, &server));
-        let body = health_json(&health, &server);
+        let body = health_json(&health, &server, true);
         assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
         assert!(
             body.contains(",\"stopped\":[],\"stalled\":[{\"partition\":1,\"waited_ms\":2345}],"),
@@ -537,7 +556,7 @@ mod tests {
         health.left_running = 2;
         assert!(!health.is_ok());
         assert!(!stopped(&health, &server));
-        let body = health_json(&health, &server);
+        let body = health_json(&health, &server, true);
         assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
         assert!(
             body.contains(",\"stalled\":[],\"left_running\":2,\"followers\":[],"),
@@ -557,7 +576,7 @@ mod tests {
         health.watch_error = Some("left running at shutdown".to_string());
         assert!(!health.is_ok());
         assert!(!stopped(&health, &server));
-        let body = health_json(&health, &server);
+        let body = health_json(&health, &server, true);
         assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
         assert!(
             body.contains(
@@ -582,7 +601,7 @@ mod tests {
             zr_core::OpenCut::new(zr_core::Lsn(7), 2, zr_core::Lsn(8), zr_core::Lsn(9)),
         ));
         assert!(health.is_ok());
-        let body = health_json(&health, &server);
+        let body = health_json(&health, &server, true);
         assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
         assert!(
             body.contains(
@@ -603,7 +622,7 @@ mod tests {
         let mut health = serving();
         health.storage_not_local = Some("fuse".to_string());
         assert!(health.is_ok());
-        let body = health_json(&health, &server);
+        let body = health_json(&health, &server, true);
         assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
         assert!(
             body.contains(
@@ -623,7 +642,7 @@ mod tests {
             ..ServerHealth::default()
         };
         assert_eq!(
-            health_json(&serving(), &server),
+            health_json(&serving(), &server, true),
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\"follower_lag\":[],\"without_primary\":[],\
              \"log_retention_warnings\":[],\
@@ -645,7 +664,7 @@ mod tests {
         };
         assert!(!server.is_ok());
         assert!(stopped(&serving(), &server));
-        let body = health_json(&serving(), &server);
+        let body = health_json(&serving(), &server, true);
         assert_eq!(
             body,
             "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
@@ -685,7 +704,7 @@ mod tests {
             request_latency: Latency::default(),
         };
         assert!(!server.is_ok());
-        let body = health_json(&serving(), &server);
+        let body = health_json(&serving(), &server, true);
         assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
         assert!(
             body.ends_with(
@@ -697,7 +716,7 @@ mod tests {
         // A partition that has stopped still says more.
         let mut health = serving();
         health.stopped.push((1, "it panicked".to_string()));
-        let body = health_json(&health, &server);
+        let body = health_json(&health, &server, true);
         assert!(body.starts_with("{\"status\":\"stopped\","), "{body}");
     }
 
@@ -757,7 +776,7 @@ mod tests {
         });
         assert!(!health.is_ok());
         assert!(!stopped(&health, &server));
-        let body = health_json(&health, &server);
+        let body = health_json(&health, &server, true);
         assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
         assert!(
             body.contains(
@@ -782,7 +801,7 @@ mod tests {
         warn.log_retention_warnings
             .push((1, "retention \"tight\"".to_string()));
         assert!(warn.is_ok());
-        let warn_body = health_json(&warn, &server);
+        let warn_body = health_json(&warn, &server, true);
         assert!(warn_body.starts_with("{\"status\":\"ok\","), "{warn_body}");
         assert!(
             warn_body.contains(
@@ -797,11 +816,62 @@ mod tests {
             .push((0, Duration::from_millis(1234)));
         assert!(!no_primary.is_ok());
         assert!(!stopped(&no_primary, &server));
-        let body = health_json(&no_primary, &server);
+        let body = health_json(&no_primary, &server, true);
         assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
         assert!(
             body.contains("\"without_primary\":[{\"partition\":0,\"without_primary_ms\":1234}],"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn redacted_health_json_keeps_schema_and_strips_free_form_strings() {
+        let mut health = serving();
+        health.stopped.push((0, "secret panic detail".to_string()));
+        health.followers.push((
+            1,
+            "secret-follower".to_string(),
+            "secret follower error".to_string(),
+        ));
+        health
+            .log_retention_warnings
+            .push((2, "secret retention warning".to_string()));
+        health.sweep_error = Some("secret sweep error".to_string());
+        health.watch_error = Some("secret watch error".to_string());
+        health.log_damage.push((
+            3,
+            zr_core::ScrubDamage {
+                unit: "seg-secret".to_string(),
+                offset: 42,
+                why: "secret why".to_string(),
+                expected: "secret expected".to_string(),
+                found: "secret found".to_string(),
+            },
+        ));
+        let server = ServerHealth {
+            edges: 2,
+            udp: vec![(0, 1, "secret udp error".to_string())],
+            dead: vec![(1, "secret edge panic".to_string())],
+            request_latency: Latency::default(),
+        };
+        let body = health_json(&health, &server, false);
+        assert!(!body.contains("secret"), "{body}");
+        assert!(body.contains("\"stopped\":[{\"partition\":0}]"), "{body}");
+        assert!(body.contains("\"followers\":[{\"partition\":1}]"), "{body}");
+        assert!(
+            body.contains("\"log_retention_warnings\":[{\"partition\":2}]"),
+            "{body}"
+        );
+        assert!(body.contains("\"sweep_error\":\"redacted\""), "{body}");
+        assert!(body.contains("\"watch_error\":\"redacted\""), "{body}");
+        assert!(
+            body.contains("\"scrub\":{\"log\":[{\"partition\":3}],\"blobs\":0}"),
+            "{body}"
+        );
+        assert!(
+            body.contains("\"udp\":[{\"edge\":0,\"listener\":1}]"),
+            "{body}"
+        );
+        assert!(body.contains("\"dead_edges\":[{\"edge\":1}]"), "{body}");
     }
 }

@@ -56,7 +56,7 @@ fn a_udp_socket_whose_every_read_fails_costs_a_few_reads_a_turn_and_shows_in_the
     let runtime = runtime();
     let server = Server::builder(&runtime)
         .listen(Protocol::Http3, local())
-        .listen(Protocol::Http, local())
+        .listen_with_metrics(Protocol::Http, local())
         .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
         .start()
         .unwrap();

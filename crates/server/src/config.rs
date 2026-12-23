@@ -603,12 +603,40 @@ pub(crate) fn read_roots(path: &Path) -> Result<Vec<CertificateDer<'static>>, Se
     Ok(roots)
 }
 
-/// Reads certificate revocation lists from a PEM file.
+/// Maximum size in bytes accepted for a certificate revocation list PEM file.
+pub(crate) const MAX_CRL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads certificate revocation lists from a regular PEM file of at most
+/// [`MAX_CRL_BYTES`] bytes.
 pub(crate) fn read_crls(
     path: &Path,
 ) -> Result<Vec<CertificateRevocationListDer<'static>>, ServerError> {
-    let crls = CertificateRevocationListDer::pem_file_iter(path)
-        .and_then(|crls| crls.collect::<Result<Vec<_>, _>>())
+    use std::io::Read as _;
+
+    let file = zr_io::StdDir::open_readonly_regular(path)
+        .map_err(|e| ServerError::Tls(format!("{}: {e}", path.display())))?;
+    let len = file
+        .metadata()
+        .map_err(|e| ServerError::Tls(format!("{}: {e}", path.display())))?
+        .len();
+    if len > MAX_CRL_BYTES as u64 {
+        return Err(ServerError::Tls(format!(
+            "{}: revocation list file is {len} bytes, exceeding the {MAX_CRL_BYTES}-byte limit",
+            path.display()
+        )));
+    }
+    let mut pem = Vec::new();
+    file.take(MAX_CRL_BYTES as u64 + 1)
+        .read_to_end(&mut pem)
+        .map_err(|e| ServerError::Tls(format!("{}: {e}", path.display())))?;
+    if pem.len() > MAX_CRL_BYTES {
+        return Err(ServerError::Tls(format!(
+            "{}: revocation list file exceeds the {MAX_CRL_BYTES}-byte limit",
+            path.display()
+        )));
+    }
+    let crls = CertificateRevocationListDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ServerError::Tls(format!("{}: {e}", path.display())))?;
     if crls.is_empty() {
         return Err(ServerError::Tls(format!(
@@ -905,6 +933,24 @@ pub struct ServerConfig {
     /// private address (D454). See also
     /// [`ServerBuilder::listen_with_metrics`](crate::ServerBuilder::listen_with_metrics).
     pub metrics_listeners: Vec<usize>,
+    /// The listeners, by their place in [`ServerConfig::listeners`], that
+    /// answer `GET /healthz`, or `None` for the default placement. Only HTTP,
+    /// HTTPS and HTTP/3 listeners can; duplicate or out-of-range indices are
+    /// rejected at startup.
+    ///
+    /// When `None` (the default), `GET /healthz` is mounted on every HTTP,
+    /// HTTPS and HTTP/3 listener: public listeners (those in neither
+    /// [`ServerConfig::metrics_listeners`] nor
+    /// [`ServerConfig::admin_listeners`]) omit free-form error, warning,
+    /// panic, follower, and log-damage strings, while listeners in
+    /// `metrics_listeners` or `admin_listeners` return full detail. When
+    /// `Some(vec![])`, `GET /healthz` is not mounted on any listener. When
+    /// `Some(indices)`, `GET /healthz` is mounted only on those listeners,
+    /// with full detail. See also
+    /// [`ServerBuilder::health_listeners`](crate::ServerBuilder::health_listeners)
+    /// and
+    /// [`ServerBuilder::listen_with_health`](crate::ServerBuilder::listen_with_health).
+    pub health_listeners: Option<Vec<usize>>,
     /// The listeners, by their place in [`ServerConfig::listeners`], whose
     /// clients of the native protocol are told in the hello how keys are
     /// placed on partitions ([`RoutingHash`](zr_core::RoutingHash)), so
@@ -1196,8 +1242,10 @@ pub struct ServerConfig {
     /// [`ServerConfig::share`].
     pub connection_share: Option<usize>,
     /// How long a new connection may take to send its first bytes or finish
-    /// its TLS handshake. It also bounds the handshake that STARTTLS starts
-    /// on a plain SMTP connection, counted from the STARTTLS.
+    /// its TLS handshake. On plain `Smtp`, `Mqtt`, and `Native` listeners it
+    /// bounds the wait for the client's first bytes, complementing carrier
+    /// timeouts once bytes arrive. It also bounds the handshake that STARTTLS
+    /// starts on a plain SMTP connection, counted from the STARTTLS.
     pub handshake_timeout: Duration,
     /// How long a closing connection may take to flush what it was sent.
     /// Defaults to 5 seconds and must not exceed [`ServerConfig::shutdown_grace`].
@@ -1303,16 +1351,30 @@ pub struct ServerConfig {
     /// Zero is taken as one nanosecond.
     pub h3_reset_window: zr_core::Nanos,
     /// The listeners, by their place in [`ServerConfig::listeners`], that
-    /// also serve the operator's admin paths: `/admin/node`,
-    /// `/admin/reload-tls`, `/admin/rotate-token-keys`,
-    /// `/admin/retire-token-keys`, `/admin/revoke-token`, and
-    /// `/admin/unrevoke-token`. A `GET /admin/node` answers immediately from
-    /// last-published runtime state with the node's number, cluster identity,
-    /// and held partitions with their roles. A `POST` on a mutating route
-    /// submits work to the server's `zr-admin` thread and answers `202` at
-    /// once with the reload or job number; a `GET` reports its outcome (with
-    /// `?id=N` on token admin routes). Matching `zr-ctl` subcommands call
-    /// them. Only HTTP, HTTPS and HTTP/3 listeners can serve them.
+    /// also serve the operator's admin paths:
+    ///
+    /// * Read-only: `/admin/node`, `/admin/placement`,
+    ///   `/admin/members/<partition>`, `/admin/commands/<id>`.
+    /// * TLS and token administration: `/admin/reload-tls`,
+    ///   `/admin/rotate-token-keys`, `/admin/retire-token-keys`,
+    ///   `/admin/revoke-token`, `/admin/unrevoke-token`.
+    /// * Membership, view-rebuild, fencing, and loss-waiver mutations
+    ///   (destructive and cluster-state-changing operations):
+    ///   `/admin/members/join`, `/admin/members/change`,
+    ///   `/admin/members/drop-change`, `/admin/members/drop-partition`,
+    ///   `/admin/members/forget`, `/admin/members/new-group`,
+    ///   `/admin/members/transfer-leadership`, `/admin/views/rebuild`,
+    ///   `/admin/fence`, `/admin/unfence`, and `/admin/accept-loss`.
+    ///
+    /// A `GET /admin/node` answers immediately from last-published runtime
+    /// state with the node's number, cluster identity, and held partitions
+    /// with their roles. A `POST` on a mutating route submits work to the
+    /// server's `zr-admin` thread or runtime admin queue and answers `202` at
+    /// once with the reload, job, or command number; a `GET` reports its
+    /// outcome (with `?id=N` on token admin routes, or via
+    /// `/admin/commands/<id>` for runtime membership, view, fencing, and
+    /// `accept-loss` commands). Matching `zr-ctl` subcommands call them. Only
+    /// HTTP, HTTPS and HTTP/3 listeners can serve them.
     ///
     /// None does by default. Every admin listener must be bound to a loopback
     /// address (`127.0.0.0/8` or `::1`) or require a client certificate
@@ -1369,12 +1431,13 @@ pub struct ServerConfig {
     /// credential. With it off, such a certificate passes the handshake and
     /// its connection has no verified name.
     pub client_common_name: bool,
-    /// The token the operator's path asks for, on the listeners of
-    /// [`ServerConfig::admin_listeners`]: a request that changes something
-    /// must carry it as `authorization: Bearer <token>`, or come over a
-    /// connection whose client certificate chains to the admin roots
-    /// ([`TlsSettings::with_admin_roots`]). One of the two is needed for a
-    /// server with admin listeners to start. See also
+    /// The token the operator's path asks for, on loopback listeners of
+    /// [`ServerConfig::admin_listeners`]: **every** `/admin/*` request
+    /// (`GET`, `HEAD`, and `POST`) requires a credential — either this token
+    /// as `authorization: Bearer <token>` (accepted **only on loopback** admin
+    /// listeners) or a connection whose client certificate chains to the admin
+    /// roots ([`TlsSettings::with_admin_roots`]). One of the two is needed for
+    /// a server with admin listeners to start. See also
     /// [`ServerBuilder::admin_token`](crate::ServerBuilder::admin_token).
     pub admin_token: Option<AdminToken>,
     /// The most the wall clocks of a group's nodes may differ by. A revoke
@@ -1396,10 +1459,11 @@ pub struct ServerConfig {
     /// DNS names, compared without regard to ASCII case; a certificate must
     /// carry exactly one matching DNS SAN and no wildcard). Empty by default.
     ///
-    /// When both `admin_cluster_suffix` and `admin_operators` are unset, any
-    /// client certificate chaining to [`TlsSettings::with_admin_roots`] with
-    /// at least one strictly valid canonical DER non-wildcard DNS SAN (and no
-    /// wildcard DNS SAN) is accepted.
+    /// When both `admin_cluster_suffix` and `admin_operators` are unset
+    /// (permitted only on loopback HTTPS admin listeners), a client
+    /// certificate chaining to [`TlsSettings::with_admin_roots`] must carry
+    /// **exactly one** strictly valid canonical DER non-wildcard DNS SAN
+    /// without a trailing dot.
     pub admin_operators: Vec<String>,
     /// Optional Unix-domain socket path for local shared-memory native (`zr1`)
     /// connections. `None` by default.
@@ -1960,6 +2024,7 @@ impl Default for ServerConfig {
         ServerConfig {
             listeners: Vec::new(),
             metrics_listeners: Vec::new(),
+            health_listeners: None,
             tell_routing: Vec::new(),
             edges: 1,
             pin_from: None,

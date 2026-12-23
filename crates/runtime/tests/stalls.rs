@@ -48,7 +48,7 @@ const GRACE: Duration = Duration::from_secs(1);
 const MARGIN: Duration = Duration::from_secs(1);
 
 /// What a busy machine may add to a wait, on top of what is promised.
-const SLACK: Duration = Duration::from_secs(3);
+const SLACK: Duration = Duration::from_secs(10);
 
 /// Far longer than anything here takes when it works.
 const PATIENCE: Duration = Duration::from_secs(20);

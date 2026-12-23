@@ -2,7 +2,8 @@
 
 How zero-rs trades processors and memory for latency, what the host is
 assumed to provide, and what it costs. The decisions named here as `DX12nnn`
-are in [DECISIONS.md](DECISIONS.md).
+are in [DX_DECISIONS.md](DX_DECISIONS.md) (sequential `D<n>` rows are in
+[DECISIONS.md](DECISIONS.md)).
 
 Everything below says what the code does. Where a part was not run on a host
 set up as described, it says so.

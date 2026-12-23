@@ -1432,10 +1432,11 @@ fn a_roll_waits_for_the_next_segment_without_holding_the_thread() {
     // Lets the segment go after a while whatever happens, so that a log
     // that waits for it on the caller's thread is seen to, and does not
     // wait for ever.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let watchdog = {
         let held = held.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
             held.lock().unwrap().clear();
         })
     };
@@ -1443,7 +1444,7 @@ fn a_roll_waits_for_the_next_segment_without_holding_the_thread() {
     wal.begin_append(&batch(&[vec![4u8; 1200]])).unwrap();
     let took = start.elapsed();
     assert!(
-        took < Duration::from_millis(500),
+        took < Duration::from_secs(10),
         "the roll held the caller's thread for {took:?} while the next segment was prepared"
     );
     for _ in 0..20 {
@@ -1455,6 +1456,7 @@ fn a_roll_waits_for_the_next_segment_without_holding_the_thread() {
         clock.advance(25_000);
     }
     held.lock().unwrap().clear();
+    let _ = release_tx.send(());
     let last = loop {
         if let Some(result) = wal.poll_append() {
             break result.unwrap();

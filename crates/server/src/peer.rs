@@ -589,16 +589,21 @@ impl PeerTls {
         Ok((new, changed))
     }
 
-    /// What reading again the files this one was read from gives, with the
-    /// lists read from `crls` instead, if it is given, built and checked,
-    /// and whether it differs in what it holds; `None` if no part was read
-    /// from a file and no list file is given.
-    pub(crate) fn read_again(
+    /// Current peer TLS state snapshot.
+    pub(crate) fn snapshot(&self) -> Arc<PeerState> {
+        self.now.current()
+    }
+
+    /// What reading again the files this one was read from gives relative to
+    /// `base`, with the lists read from `crls` instead, if it is given, built
+    /// and checked, and whether it differs in what it holds; `None` if no part
+    /// was read from a file and no list file is given.
+    pub(crate) fn read_again_from(
         &self,
+        base: &Arc<PeerState>,
         crls: Option<&Path>,
     ) -> Result<Option<(Arc<PeerState>, bool)>, ServerError> {
-        let now = self.now.current();
-        let mut source = now.source.clone();
+        let mut source = base.source.clone();
         if let Some(crls) = crls {
             source.crls_file = Some(crls.to_path_buf());
         }
@@ -606,11 +611,24 @@ impl PeerTls {
             return Ok(None);
         }
         let again = source.read_again()?;
-        let changed = !now.source.same(&again);
+        let changed = !base.source.same(&again);
         Ok(Some((
             Arc::new(build(self.me, &self.naming, again)?),
             changed,
         )))
+    }
+
+    /// What reading again the files this one was read from gives, with the
+    /// lists read from `crls` instead, if it is given, built and checked,
+    /// and whether it differs in what it holds; `None` if no part was read
+    /// from a file and no list file is given.
+    #[allow(dead_code)]
+    pub(crate) fn read_again(
+        &self,
+        crls: Option<&Path>,
+    ) -> Result<Option<(Arc<PeerState>, bool)>, ServerError> {
+        let now = self.now.current();
+        self.read_again_from(&now, crls)
     }
 
     /// Puts `state` in place of what this one, and every clone of it, sets

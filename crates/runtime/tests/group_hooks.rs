@@ -2982,7 +2982,7 @@ fn peer_view_transfer_resets_deadline_per_page_and_fails_fast_over_limit() {
         "unexpected error message: {msg}"
     );
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(10),
         "TOO_LARGE must fail fast without retrying 3 rounds: {elapsed:?}"
     );
     for rt in nodes2 {

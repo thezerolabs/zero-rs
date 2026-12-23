@@ -1213,3 +1213,108 @@ fn protocols_doc_matches_conformance_results_files() {
         );
     }
 }
+
+/// Extracts every admin route path matched by `Route::from_path` in
+/// `crates/server/src/admin.rs`.
+fn extract_admin_routes(admin_rs: &str) -> BTreeSet<String> {
+    let mut consts = std::collections::BTreeMap::new();
+    for line in admin_rs.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("pub(crate) const ")
+            .or_else(|| trimmed.strip_prefix("const "))
+            && let Some((name, after)) = rest.split_once(": &str = \"")
+            && let Some((value, _)) = after.split_once("\";")
+            && value.starts_with("/admin/")
+        {
+            consts.insert(name.trim().to_string(), value.to_string());
+        }
+    }
+    let start = admin_rs
+        .find("fn from_path(")
+        .expect("could not locate `fn from_path(` in admin.rs");
+    let body = &admin_rs[start..];
+    let end = body
+        .find("\n    }\n")
+        .expect("could not locate end of `from_path`");
+    let from_path = &body[..end];
+    let mut routes = BTreeSet::new();
+    for line in from_path.lines() {
+        let trimmed = line.trim();
+        if let Some((pat, _)) = trimmed.split_once(" => Some(Route::")
+            && let Some(path) = consts.get(pat.trim())
+        {
+            routes.insert(path.clone());
+        }
+    }
+    if from_path.contains("MEMBERS_PREFIX") {
+        routes.insert("/admin/members/<partition>".to_string());
+    }
+    if from_path.contains("COMMANDS_PREFIX") {
+        routes.insert("/admin/commands/<id>".to_string());
+    }
+    if from_path.contains("Some(\"placement\")") {
+        routes.insert("/admin/placement".to_string());
+    }
+    routes
+}
+
+/// Returns the contiguous `///` doc comment lines immediately preceding `anchor`.
+fn doc_comment_before(src: &str, anchor: &str) -> String {
+    let pos = src
+        .find(anchor)
+        .unwrap_or_else(|| panic!("could not locate `{anchor}`"));
+    let prefix = src[..pos].trim_end_matches([' ', '\t']);
+    let mut lines = Vec::new();
+    for line in prefix.lines().rev() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("///") {
+            lines.push(trimmed);
+        } else {
+            break;
+        }
+    }
+    lines.reverse();
+    assert!(!lines.is_empty(), "no rustdoc found before `{anchor}`");
+    lines.join("\n")
+}
+
+#[test]
+fn admin_routes_match_rustdoc_of_admin_listeners_and_listen_with_admin() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let admin_rs = read_workspace(root, "crates/server/src/admin.rs");
+    let config_rs = read_workspace(root, "crates/server/src/config.rs");
+    let server_rs = read_workspace(root, "crates/server/src/server.rs");
+
+    let routes = extract_admin_routes(&admin_rs);
+    assert_eq!(
+        routes.len(),
+        20,
+        "expected 20 admin routes from Route::from_path, got {routes:?}"
+    );
+
+    let admin_module_doc: String = admin_rs
+        .lines()
+        .take_while(|line| line.starts_with("//!"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let config_doc = doc_comment_before(&config_rs, "pub admin_listeners: Vec<usize>,");
+    let builder_doc = doc_comment_before(&server_rs, "pub fn listen_with_admin(");
+
+    for route in &routes {
+        assert!(
+            admin_module_doc.contains(route),
+            "crates/server/src/admin.rs module doc is missing route {route}"
+        );
+        assert!(
+            config_doc.contains(route),
+            "ServerConfig::admin_listeners rustdoc is missing route {route}"
+        );
+        assert!(
+            builder_doc.contains(route),
+            "ServerBuilder::listen_with_admin rustdoc is missing route {route}"
+        );
+    }
+}

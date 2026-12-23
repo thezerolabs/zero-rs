@@ -24,12 +24,16 @@ steps:
 | :--- | :--- |
 | `lock` | `Cargo.lock` and `fuzz/Cargo.lock` are what the manifests ask for (`cargo metadata --locked`) |
 | `fmt` | the workspace and the fuzz workspace are formatted, with rustfmt's defaults (D139) |
-| `clippy` | no lint, in any target, with every feature (`-D warnings`; D131, D139) |
-| `test` | `cargo test --workspace --all-features --no-fail-fast` |
+| `readme` | `scripts/readme-check.py`: `README.md` names the workspace's release, and its links work |
+| `api` | `scripts/api-check.py`: `docs/API.md` covers every published public item and `CHANGELOG.md` lists every break |
+| `clippy` | no lint, in any target, with every feature (`-D warnings`; D131, D139), plus default features of `zero-rs-store`, `zero-rs-client`, `zero-rs-runtime` and `zero-rs-server` |
+| `test` | `cargo test --workspace --all-features --no-fail-fast` (or `cargo nextest run` when installed, plus doc-tests), then default features of `zero-rs-store`, `zero-rs-client`, `zero-rs-runtime` and `zero-rs-server` |
 | `doc` | the documentation builds with no warning |
 | `fuzz` | `scripts/fuzz.sh check`: the fuzz workspace's lints and tests, and every seed run once |
 | `msrv` | the same tests under the toolchain that is the `rust-version` of `Cargo.toml` |
 | `deny` | `cargo deny check` with `deny.toml`, for the workspace and the fuzz workspace: advisories, yanked versions, licences, banned crates and sources |
+| `loom` | the loom models of `zero-rs-base`, `zero-rs-state` and `zero-rs-runtime` compile under `--cfg loom` |
+| `interop` | `scripts/interop.sh`: third-party clients against one live `zr-ledger` across all 10 protocols |
 
 What it needs:
 
@@ -46,6 +50,10 @@ What it needs:
   advisory database each time it runs. It installs nothing, and fails, saying so, without it.
 - On Linux, where io_uring must be there, set `ZR_EXPECT_URING=1`, so that a run in which the log
   fell back to plain writes fails instead of passing on the slower path.
+- Native build requirements for `aws-lc-sys`: a C compiler is always required; `CMake` and
+  `libclang` are required for FIPS, no-asm, sanitizer, or non-pregenerated targets. Set
+  `AWS_LC_SYS_USE_SYSTEM=0` to force building the vendored AWS-LC rather than auto-linking a host
+  system copy.
 
 Work on one crate with `cargo test -p zero-rs-<name> --all-features` and run the gate before you
 send the change. A test that fails now and then is a defect to find, not a test to run again.
@@ -66,7 +74,11 @@ decision you can read.
    disk system call, read a clock, spawn a thread or draw entropy from the system. Time, bytes,
    datagrams and seeded randomness are passed in by the driver (`zero-rs-runtime`,
    `zero-rs-server`, or `zero-rs-sim`), so that the simulator runs the code that production
-   runs. Engine fixed rule 8 (the "Fixed rules" of `docs/DECISIONS.md`).
+   runs. Two narrow non-state-machine RNG exceptions are permitted and enforced by
+   `scripts/layer-check.py`: `zero-rs-wire::crypto` standalone signature helpers using AWS-LC's
+   internal RNG (`SystemRandom`) per D877, and `zero-rs-engine`'s once-per-process `table_seed()`
+   SipHash DoS seed (`OsEntropy`) per D611. Engine fixed rule 8 (the "Fixed rules" of
+   `docs/DECISIONS.md`).
 2. **`unsafe` is in two crates.** Only `zero-rs-base` and `zero-rs-io` may contain `unsafe`. Every
    other crate has `#![forbid(unsafe_code)]` at its root. Every `unsafe` block has a
    `// SAFETY:` comment that says why it is sound, and new or changed `unsafe` has to pass Miri:
@@ -74,15 +86,24 @@ decision you can read.
    Miri cannot run the code (io_uring, for one), the native tests on Linux stand in, and the head
    of `scripts/miri.sh` says which. D10, D204; D412 and D484 for Miri.
 3. **Dependencies point down.** A crate depends only on crates of a lower layer, and cargo
-   refuses a cycle. As the manifests stand, the layers are, from the bottom: `core`, `base` and
-   `hcodec`; then `gateway`, `io` and `seal`; then `wal`, `blob`, `http`, `wire`, `transport`,
-   `mqtt`, `smtp`, `auth`, `tenancy`, `sinks` and `testkit`; then `cluster`, `client`, `h1`, `h2`,
-   `h3`, `web` and `jmap`; then `engine` and `store`; then `runtime` and `sim`; then `server`; and
-   the facade `zero-rs` and the benchmarks on top. A new dependency that points up, or that makes
-   a cycle, is wrong. A dev-dependency can reach elsewhere, but only for tests. No crate takes an
-   async runtime (such as tokio or async-std) as a dependency, and an embedding program is never
-   made to have one. Prefer no new external dependency; if you add one, say why in the change.
-   D8; D6 and D80 for the runtime.
+   refuses a cycle. As the manifests stand, the topological layers (0 through 8, including optional
+   dependencies and checked by `scripts/layer-check.py`) are:
+   - Layer 0: `base`, `core`;
+   - Layer 1: `gateway`, `io`;
+   - Layer 2: `archive`, `auth`, `blob`, `http`, `mqtt`, `sinks`, `smtp`, `state`, `tenancy`, `testkit`, `wal`, `wire`;
+   - Layer 3: `cluster`, `hcodec`, `jmap`, `seal`, `transport`, `web`;
+   - Layer 4: `engine`, `h1`, `h2`, `h3`, `store`;
+   - Layer 5: `runtime`;
+   - Layer 6: `client`, `server`;
+   - Layer 7: `bench`, `sim`;
+   - Layer 8: `zero-rs`.
+
+   `zero-rs-client` defaults to `["tls"]` at layer 3 without `runtime` or `archive` and reaches
+   layer 6 only when its optional `dir` or `archive` CLI features are enabled. A new dependency
+   that points up, or that makes a cycle, is wrong. A dev-dependency can reach elsewhere, but only
+   for tests. No crate takes an async runtime (such as tokio or async-std) as a dependency, and an
+   embedding program is never made to have one. Prefer no new external dependency; if you add one,
+   say why in the change. D8; D6 and D80 for the runtime.
 4. **Durability and overload are honest.** Under `Durability::Strict`, a command is never
    acknowledged before its record is durable: the sync of the local log in a single node, the
    commit by a quorum in a replicated group. A failed write or sync stops the partition and is

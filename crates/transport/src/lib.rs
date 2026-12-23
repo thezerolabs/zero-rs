@@ -76,8 +76,6 @@ pub mod shm;
 mod tcp;
 mod tls;
 
-#[doc(hidden)]
-pub use aws_lc_rs;
 pub use error::TransportError;
 pub use group::QuicGroup;
 pub use link::{ByteLink, LinkLimits};

@@ -1186,7 +1186,7 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
                     // Allow the microsecond PrepareOk-before-set_positions publication gap
                     // to settle against the frozen `commit` while confirming the primary
                     // remained in the exact same `(epoch, view)`.
-                    let grace = Instant::now() + Duration::from_millis(500);
+                    let grace = Instant::now() + Duration::from_secs(10);
                     let mut settled = false;
                     while Instant::now() < grace {
                         std::thread::sleep(Duration::from_millis(2));

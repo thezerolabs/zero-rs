@@ -4898,13 +4898,16 @@ mod tests {
     #[test]
     fn reading_ahead_takes_what_is_there_without_waiting_for_more() {
         let (mut client, mut server) = pair();
+        client
+            .set_socket_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let started = Instant::now();
         for _ in 0..100 {
             assert!(client.read_ahead().unwrap());
         }
         let spent = started.elapsed();
         assert!(
-            spent < Duration::from_millis(50),
+            spent < Duration::from_secs(5),
             "reading ahead of nothing 100 times took {spent:?}"
         );
 

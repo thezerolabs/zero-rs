@@ -14,6 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use zr_blob::{BlobReport, StreamSha256, verify_blobs};
 use zr_core::{Lsn, PartitionRule, RoutingSeed};
@@ -1770,19 +1771,22 @@ fn backup_single_partition(
             let pending_rel = format!("{pname}/snap/{}", zr_engine::PENDING_ERASURES_FILE);
             if let Ok((pfile, _)) = open_file_under_no_symlinks(src, &pending_rel) {
                 let pentry = copy_open_file_hashed(pfile, dst, &pending_rel, buf)?;
-                let dst_pending = dst
-                    .root
-                    .join(pname)
-                    .join("snap")
-                    .join(zr_engine::PENDING_ERASURES_FILE);
-                match zr_engine::validate_pending_erasures_file(&dst_pending, lsn) {
+                let dst_snap_path = dst.root.join(pname).join("snap");
+                let dst_pending = dst_snap_path.join(zr_engine::PENDING_ERASURES_FILE);
+                let dst_snap_dir: Arc<dyn Dir> =
+                    StdDir::open(&dst_snap_path, StdOptions::default())?;
+                match zr_engine::validate_pending_erasures_file(
+                    &*dst_snap_dir,
+                    zr_engine::PENDING_ERASURES_FILE,
+                    lsn,
+                ) {
                     Ok(_) => files.push(pentry),
                     Err(_) if live => {
                         let _ = std::fs::remove_file(&dst_pending);
                     }
                     Err(e) => {
                         let p_ro = zr_engine::PendingErasures::open_companion(
-                            &dst.root.join(pname).join("snap"),
+                            Arc::clone(&dst_snap_dir),
                             lsn,
                             zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
                         );
@@ -2706,20 +2710,22 @@ fn backup_replica_partition(
             let pending_rel = format!("{pname}/replica/snap/{}", zr_engine::PENDING_ERASURES_FILE);
             if let Ok((pfile, _)) = open_file_under_no_symlinks(src, &pending_rel) {
                 let pentry = copy_open_file_hashed(pfile, dst, &pending_rel, buf)?;
-                let dst_pending = dst
-                    .root
-                    .join(pname)
-                    .join("replica")
-                    .join("snap")
-                    .join(zr_engine::PENDING_ERASURES_FILE);
-                match zr_engine::validate_pending_erasures_file(&dst_pending, lsn) {
+                let dst_snap_path = dst.root.join(pname).join("replica").join("snap");
+                let dst_pending = dst_snap_path.join(zr_engine::PENDING_ERASURES_FILE);
+                let dst_snap_dir: Arc<dyn Dir> =
+                    StdDir::open(&dst_snap_path, StdOptions::default())?;
+                match zr_engine::validate_pending_erasures_file(
+                    &*dst_snap_dir,
+                    zr_engine::PENDING_ERASURES_FILE,
+                    lsn,
+                ) {
                     Ok(_) => files.push(pentry),
                     Err(_) if live => {
                         let _ = std::fs::remove_file(&dst_pending);
                     }
                     Err(e) => {
                         let p_ro = zr_engine::PendingErasures::open_companion(
-                            &dst.root.join(pname).join("replica").join("snap"),
+                            Arc::clone(&dst_snap_dir),
                             lsn,
                             zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
                         );

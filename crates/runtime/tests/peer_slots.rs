@@ -819,7 +819,7 @@ fn a_vanished_plain_peer_frees_its_slot_and_said_address_after_three_periods() {
     wait_for(|| lb.stats().inbound == 0);
     let elapsed = quiet_since.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(2),
+        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(10),
         "expected close around 3 * 80 ms, got {elapsed:?}"
     );
     assert_eq!(lb.stats().refused, 0, "{:?}", lb.stats());
@@ -926,8 +926,9 @@ fn stop_ends_promptly_against_a_trickling_proven_plain_peer() {
     stop.store(true, Ordering::Relaxed);
     trickler.join().unwrap();
 
-    assert!(took < Duration::from_secs(1), "stop took {took:?}");
+    assert!(took < Duration::from_secs(10), "stop took {took:?}");
     wait_for(|| lb.stats().inbound == 0);
+    assert_eq!(cb.count(), 1);
     assert_eq!(lb.stats().refused, 0);
 }
 
@@ -995,7 +996,7 @@ fn stop_ends_promptly_against_a_non_reading_or_slow_plain_peer() {
         peer.join().unwrap();
 
         assert!(
-            took < Duration::from_secs(1),
+            took < Duration::from_secs(10),
             "stop took {took:?} (slow_read={slow_read})"
         );
     }

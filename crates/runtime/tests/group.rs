@@ -3916,7 +3916,7 @@ fn corrupt_blob_on_group_replica_is_quarantined_and_repaired_without_stopping_bl
             let mut gcfg = GroupConfig::new(164, me, 3, GROUP_SEED);
             gcfg.new_group = true;
             gcfg.tune = quick_blobs;
-            gcfg.blob_copy_timeout = Duration::from_secs(2);
+            gcfg.blob_copy_timeout = Duration::from_millis(500);
             let rt = Runtime::builder(zr_testkit::inbox::Inbox)
                 .partitions(1)
                 .configure(|c| {
@@ -4093,16 +4093,22 @@ fn corrupt_blob_on_group_replica_is_quarantined_and_repaired_without_stopping_bl
         .expect("client load on damaged_peer must fetch from healthy peer");
     assert_eq!(got_client, body_client);
 
-    wait_for(|| {
-        nodes
-            .iter()
-            .flatten()
-            .all(|n| n.health().blobs_whole && n.health().blobs_wanted == 0)
-            && disks.iter().all(|d| {
-                zr_blob::verify_blobs(d.dir("blobs").as_ref(), false)
-                    .is_ok_and(|r| r.is_clean() && r.blobs_checked == 3)
-            })
-    });
+    let repair_deadline = Instant::now() + SETTLE;
+    while !(nodes
+        .iter()
+        .flatten()
+        .all(|n| n.health().blobs_whole && n.health().blobs_wanted == 0)
+        && disks.iter().all(|d| {
+            zr_blob::verify_blobs(d.dir("blobs").as_ref(), false)
+                .is_ok_and(|r| r.is_clean() && r.blobs_checked == 3)
+        }))
+    {
+        assert!(
+            Instant::now() < repair_deadline,
+            "timed out waiting for blob repair"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let health = nodes[damaged_peer].as_ref().unwrap().health();
     assert!(health.blob_damage >= 2, "{health:?}");
     let serve_unit = format!("{}:{}", blob_serve.hex(), blob_serve.len);

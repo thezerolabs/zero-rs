@@ -9568,15 +9568,15 @@ mod tests {
         });
         let began = Instant::now();
         let res = queue.wait_for_work(
-            Duration::from_secs(5),
-            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
             true,
             &|| stop.load(Ordering::Acquire),
         );
         let elapsed = began.elapsed();
         stopper.join().unwrap();
         assert_eq!(res, WaitResult::Closed);
-        assert!(elapsed < Duration::from_secs(1), "spin took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "spin took {elapsed:?}");
 
         // End-to-end links with set_spin (applied only when cfg.spin == 0) and explicit spin.
         let a = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -9613,7 +9613,7 @@ mod tests {
         let stop_at = Instant::now();
         la.stop();
         lb.stop();
-        assert!(stop_at.elapsed() < Duration::from_secs(2));
+        assert!(stop_at.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

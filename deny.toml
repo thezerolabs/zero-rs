@@ -14,6 +14,20 @@
 # needs the network; the licence check reads the sources of the dependencies, which a build has
 # fetched. The deny step of the gate (scripts/gate.sh deny) runs both commands above.
 
+[graph]
+# Native targets supported by zero-rs. Excluding wasm targets here ensures that
+# quinn-proto's wasm32-unknown-unknown-only dependency on ring does not trip the
+# native ring ban below, while any native pull of ring fails immediately (D579).
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
 [advisories]
 version = 2
 # A version that has been yanked from crates.io is refused. A vulnerability, an unsound crate or an
@@ -51,11 +65,13 @@ exceptions = [
 # The same crate in two versions: warned, not refused. None is skipped, so each duplicate brought
 # in by third-party dependencies shows up in a run.
 multiple-versions = "warn"
-# No async runtime, in any crate of the workspace.
+# No async runtime, and no ring on any native target (aws-lc-rs is the sole
+# native cryptographic provider, D579).
 deny = [
     { crate = "tokio" },
     { crate = "async-std" },
     { crate = "smol" },
+    { crate = "ring" },
 ]
 
 [sources]

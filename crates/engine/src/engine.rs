@@ -22,6 +22,7 @@ use zr_core::{
     PublishBuf, QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, Run, RunKind, StateRead,
     StateVersion, SubscriptionEnd, TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
 };
+use zr_io::Dir;
 use zr_state::TimerBudgetConfig;
 use zr_wal::{CausalEnvelope, decode_enveloped_record, has_envelope_magic};
 
@@ -1488,7 +1489,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         log: Box<dyn Log>,
         snapshot: Option<(Lsn, &[u8])>,
         cfg: EngineConfig,
-        pending_dir: Option<(std::path::PathBuf, usize)>,
+        pending_dir: Option<(Arc<dyn Dir>, usize)>,
     ) -> Result<Engine<A, T, H>, EngineError> {
         fits(&*log, false)?;
         let mut core = match snapshot {
@@ -1503,9 +1504,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             None => Core::new(app, cfg.partition, cfg.idem_entries, cfg.idem_bytes),
         };
         if let Some((dir, spill_threshold_bytes)) = pending_dir {
-            if snapshot.is_some() && dir.exists() {
-                core.load_pending_erasures(&dir, spill_threshold_bytes)?;
-            } else if dir.exists() {
+            if snapshot.is_some() {
+                core.load_pending_erasures(dir, spill_threshold_bytes)?;
+            } else {
                 core.set_pending_dir(dir, spill_threshold_bytes);
             }
         }
