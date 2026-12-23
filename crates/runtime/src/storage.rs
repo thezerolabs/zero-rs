@@ -390,6 +390,19 @@ pub trait Storage: Send + 'static {
         )
     }
 
+    /// Asks that single-node logs opened from now on keep up to `n` released
+    /// segments as `.pool` spares for format-5 reuse (`WalConfig::reuse_segments`);
+    /// otherwise says why not. The runtime asks it as it starts, before any log
+    /// is opened, when
+    /// [`RuntimeConfig::log_reuse_segments`](crate::RuntimeConfig::log_reuse_segments)
+    /// is greater than `0`, and names a refusal in
+    /// [`Health::refused`](crate::Health::refused).
+    ///
+    /// The default refuses: a storage that does not say how cannot.
+    fn log_reuse_segments(&mut self, _n: usize) -> Result<(), String> {
+        Err("storage backend does not support single-node WAL segment reuse".to_string())
+    }
+
     /// Registers a per-partition [`WalArchiveCallback`] factory invoked before
     /// each single-node partition WAL is opened.
     ///
@@ -433,6 +446,8 @@ pub struct DirStorage {
     log_root: Option<Arc<dyn Dir>>,
     /// Approved log write concurrency (`1` by default).
     writes_in_flight: usize,
+    /// Number of released single-node WAL segments pooled for reuse (`0` by default).
+    reuse_segments: usize,
     /// The size of each log segment in bytes. A batch has to fit in one.
     pub segment_size: u64,
     /// How many snapshots are kept for each partition.
@@ -545,6 +560,7 @@ impl DirStorage {
             direct_root: None,
             log_root: None,
             writes_in_flight: 1,
+            reuse_segments: 0,
             segment_size: WalConfig::default().segment_size,
             keep_snapshots: zr_store::DEFAULT_KEEP,
             allow_not_local: false,
@@ -1623,7 +1639,7 @@ impl Storage for DirStorage {
             WalConfig {
                 segment_size: self.segment_size,
                 writes_in_flight: self.writes_in_flight,
-                ..WalConfig::default()
+                reuse_segments: self.reuse_segments,
             },
             fresh_secret(),
             floor,
@@ -1687,6 +1703,11 @@ impl Storage for DirStorage {
         let dir = base.writes_in_flight(k).map_err(|e| e.to_string())?;
         self.log_root = Some(dir);
         self.writes_in_flight = k;
+        Ok(())
+    }
+
+    fn log_reuse_segments(&mut self, n: usize) -> Result<(), String> {
+        self.reuse_segments = n;
         Ok(())
     }
 

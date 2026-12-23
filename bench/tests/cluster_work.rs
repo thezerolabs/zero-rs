@@ -175,7 +175,14 @@ fn each_loop_against_a_group_adds_the_lines_of_its_replicas_disk_work() {
     let disk = check_loop(&one, name);
     // In memory there is no journal to count, so the hand-offs follow, and
     // that is all.
-    let read = disk + check_handed(&one[disk..], name);
+    let mut read = disk + check_handed(&one[disk..], name);
+    if read < one.len()
+        && one[read]
+            .trim_start()
+            .starts_with(&format!("cpu in {name}"))
+    {
+        read += 1;
+    }
     assert_eq!(read, one.len(), "{}", one.join("\n"));
 
     // A second loop adds its lines, and leaves those of the first.
@@ -185,7 +192,14 @@ fn each_loop_against_a_group_adds_the_lines_of_its_replicas_disk_work() {
     assert_eq!(two[..read], one[..]);
     let name = "loop 2 (2 threads x 4 on their way, ";
     let disk = check_loop(&two[read..], name);
-    let more = disk + check_handed(&two[read + disk..], name);
+    let mut more = disk + check_handed(&two[read + disk..], name);
+    if read + more < two.len()
+        && two[read + more]
+            .trim_start()
+            .starts_with(&format!("cpu in {name}"))
+    {
+        more += 1;
+    }
     assert_eq!(read + more, two.len(), "{}", two.join("\n"));
     group.shutdown();
 }
@@ -221,6 +235,13 @@ fn check_printed(text: &str, run: &str) {
         }
         // Then what the replicas' threads handed each other in that loop.
         at += check_handed(&lines[at..], &name);
+        if at < lines.len()
+            && lines[at]
+                .trim_start()
+                .starts_with(&format!("cpu in {name}"))
+        {
+            at += 1;
+        }
     }
     assert!(loops > reports, "{run}: {text}");
     assert_eq!(at, lines.len(), "{run}: {text}");

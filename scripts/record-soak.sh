@@ -7,7 +7,7 @@ cd "$root"
 
 seeds="${ZR_SIM_SEEDS:-20000}"
 steps="${ZR_SIM_STEPS:-600}"
-commit="$(git rev-parse HEAD)"
+commit="${ZR_SOAK_COMMIT:-$(git rev-parse HEAD)}"
 out="$root/scripts/soak-result.txt"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT

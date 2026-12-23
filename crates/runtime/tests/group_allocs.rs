@@ -651,6 +651,7 @@ fn tune_runtime_group(c: &mut ReplicaConfig) {
     c.scrub_interval = 0;
     c.trim_after = 0;
     c.max_batches = 65_536;
+    c.max_batch_bytes = 64 << 10;
     c.commit_every = 256;
     c.release_step = 1_024;
 }
@@ -692,7 +693,7 @@ fn start_three_node_runtime() -> (Vec<SimDisk>, Vec<Arc<TcpLinks>>, Vec<Runtime<
         .map(|me| {
             let mut group = GroupConfig::new(CLUSTER_ID, me as u16, 3, GROUP_SEED)
                 .with_segments()
-                .with_segment_bytes(4 << 20)
+                .with_segment_bytes(512 << 10)
                 .with_reuse_segments(4);
             group.new_group = true;
             group.tune = tune_runtime_group;
@@ -1132,7 +1133,7 @@ fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
                 let mut group = GroupConfig::new(CLUSTER_ID + seed_base, ids[idx], 3, GROUP_SEED)
                     .with_formation_members(members.clone())
                     .with_segments()
-                    .with_segment_bytes(4 << 20)
+                    .with_segment_bytes(512 << 10)
                     .with_reuse_segments(4);
                 group.new_group = true;
                 group.tune = tune_runtime_group;

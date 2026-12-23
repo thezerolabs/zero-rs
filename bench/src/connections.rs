@@ -158,6 +158,7 @@ pub const CONNECTIONS_OPTIONS: &[&str] = &[
     "floor-mb",
     "stop-after",
     "cert",
+    "tls-key",
     "handshakes",
     "resume",
     "pings",
@@ -407,6 +408,28 @@ impl App for Echo {
     }
 }
 
+/// Server TLS key type used by `zr-bench connections --cert ...`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TlsKeyKind {
+    /// ECDSA P-256 self-signed key (default).
+    #[default]
+    EcdsaP256,
+    /// RSA-2048 self-signed key (`PKCS_RSA_SHA256`).
+    Rsa2048,
+}
+
+impl TlsKeyKind {
+    fn parse(text: &str) -> Result<TlsKeyKind, String> {
+        match text {
+            "ecdsa-p256" => Ok(TlsKeyKind::EcdsaP256),
+            "rsa-2048" => Ok(TlsKeyKind::Rsa2048),
+            other => Err(format!(
+                "--tls-key {other}: expected ecdsa-p256 or rsa-2048"
+            )),
+        }
+    }
+}
+
 /// What the command line says the server is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServeOptions {
@@ -430,6 +453,8 @@ pub struct ServeOptions {
     /// server serves over TLS (`native`, `http1`, `ws`, `sub`); without it
     /// over plain TCP.
     pub cert: Option<PathBuf>,
+    /// `--tls-key`: server certificate key algorithm (`ecdsa-p256` or `rsa-2048`).
+    pub tls_key: TlsKeyKind,
 }
 
 /// What the command line says the holder does.
@@ -541,7 +566,13 @@ impl Role {
             "{}: connections takes options only",
             args.words.join(" ")
         );
-        let of_server = ["listen", "edges", "max-connections", "idle-timeout"];
+        let of_server = [
+            "listen",
+            "edges",
+            "max-connections",
+            "idle-timeout",
+            "tls-key",
+        ];
         let of_holder = [
             "to",
             "count",
@@ -582,6 +613,14 @@ impl Role {
                         "--{option}: an option of the holder, and --listen starts the server"
                     );
                 }
+                let tls_key = match args.get("tls-key") {
+                    Some(text) => TlsKeyKind::parse(text).unwrap_or_else(|why| panic!("{why}")),
+                    None => TlsKeyKind::EcdsaP256,
+                };
+                assert!(
+                    args.get("tls-key").is_none() || cert.is_some(),
+                    "--tls-key requires --cert FILE"
+                );
                 Role::Serve(ServeOptions {
                     listen: addresses("listen", listen),
                     kind,
@@ -594,6 +633,7 @@ impl Role {
                         .map(|_| seconds(args, "idle-timeout", 0.0)),
                     stop_after,
                     cert,
+                    tls_key,
                 })
             }
             (None, Some(to)) => {
@@ -700,9 +740,23 @@ pub struct Holding {
 
 /// Makes a certificate for [`SERVER_NAME`] that its own key has signed, and
 /// writes it to `file` as it goes over the wire, for the holder to trust.
-fn certificate(file: &Path) -> io::Result<TlsSettings> {
-    let settings = TlsSettings::self_signed(&[SERVER_NAME])
-        .map_err(|e| io::Error::other(format!("no certificate: {e}")))?;
+fn certificate(file: &Path, key_kind: TlsKeyKind) -> io::Result<TlsSettings> {
+    let settings = match key_kind {
+        TlsKeyKind::EcdsaP256 => TlsSettings::self_signed(&[SERVER_NAME])
+            .map_err(|e| io::Error::other(format!("no certificate: {e}")))?,
+        TlsKeyKind::Rsa2048 => {
+            let kp =
+                rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+                    .map_err(|e| io::Error::other(format!("rsa-2048 keygen: {e}")))?;
+            let cert = rcgen::CertificateParams::new(vec![SERVER_NAME.to_string()])
+                .and_then(|p| p.self_signed(&kp))
+                .map_err(|e| io::Error::other(format!("rsa-2048 cert: {e}")))?;
+            TlsSettings::new(
+                vec![cert.der().clone()],
+                zr_transport::pki_types::PrivateKeyDer::Pkcs8(kp.serialize_der().into()),
+            )
+        }
+    };
     let own = settings
         .cert_chain
         .first()
@@ -733,7 +787,11 @@ impl Serving {
                 "MQTT runs over plain TCP, without --cert",
             ));
         }
-        let tls = options.cert.as_deref().map(certificate).transpose()?;
+        let tls = options
+            .cert
+            .as_deref()
+            .map(|p| certificate(p, options.tls_key))
+            .transpose()?;
         let protocol = options.kind.server_protocol(tls.is_some());
         let defaults = ServerConfig::default();
         let per_edge_conns = options.max_connections.unwrap_or(defaults.max_connections);
@@ -3355,6 +3413,7 @@ mod tests {
                 idle_timeout: Some(Duration::from_secs(90)),
                 stop_after: Duration::from_secs(30),
                 cert: None,
+                tls_key: TlsKeyKind::EcdsaP256,
             })
         );
         let holder = role(&[
@@ -3445,6 +3504,7 @@ mod tests {
             idle_timeout: None,
             stop_after: Duration::from_secs(60),
             cert,
+            tls_key: TlsKeyKind::EcdsaP256,
         })
         .expect("the server starts")
     }
@@ -3582,7 +3642,7 @@ mod tests {
         let (file, other) = (cert_file("own"), cert_file("other"));
         let serving = serving(Some(file.clone()));
         // The certificate of another server, made the same way.
-        certificate(&other).expect("a certificate");
+        certificate(&other, TlsKeyKind::EcdsaP256).expect("a certificate");
         let outcome = hold(&HoldOptions {
             cert: Some(other.clone()),
             threads: 1,
@@ -4039,6 +4099,7 @@ mod tests {
             idle_timeout: Some(Duration::from_millis(1500)),
             stop_after: Duration::from_secs(60),
             cert: None,
+            tls_key: TlsKeyKind::EcdsaP256,
         })
         .expect("the server starts");
         let outcome = hold(&HoldOptions {

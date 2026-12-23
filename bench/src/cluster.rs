@@ -34,8 +34,8 @@ use zr_testkit::ledger::Query;
 use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::{
-    Counted, GateGuard, KeyBuf, Load, OPEN_LOOP_GRACE, PhaseGate, Report, due_after,
-    keep_on_their_way_from, micros, on_their_way_at_most, scheduled_count,
+    Counted, GateGuard, KeyBuf, Load, OPEN_LOOP_GRACE, PhaseGate, ProcessCpu, Report, due_after,
+    keep_on_their_way_from, micros, on_their_way_at_most, read_process_cpu, scheduled_count,
 };
 
 /// How many nodes the group has.
@@ -276,12 +276,17 @@ struct Looped {
     counted: PartitionStats,
     /// How many transactions the journals committed meanwhile.
     journal: Option<u64>,
+    /// Process and replica-thread CPU consumed during the loop.
+    cpu: Option<ProcessCpu>,
+    /// Number of accepted operations during the loop.
+    ops: u64,
 }
 
 /// What a loop found before it started, for [`LocalGroup::looped`].
 struct Before {
     counted: PartitionStats,
     journal: Option<u64>,
+    cpu: Option<ProcessCpu>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -332,6 +337,28 @@ impl LocalGroup {
         configure: impl Fn(usize, &mut RuntimeConfig),
         configure_group: impl Fn(usize, GroupConfig) -> GroupConfig,
     ) -> io::Result<LocalGroup> {
+        LocalGroup::start_configured_with_links(
+            wire,
+            store,
+            partitions,
+            dirs,
+            true,
+            configure,
+            configure_group,
+        )
+    }
+
+    /// Starts a group like [`LocalGroup::start_configured`] with explicit
+    /// `LinkConfig::direct_send`.
+    pub fn start_configured_with_links(
+        wire: Wire,
+        store: ClusterStore,
+        partitions: u32,
+        dirs: &[Arc<StdDir>],
+        direct_send: bool,
+        configure: impl Fn(usize, &mut RuntimeConfig),
+        configure_group: impl Fn(usize, GroupConfig) -> GroupConfig,
+    ) -> io::Result<LocalGroup> {
         if !dirs.is_empty() && dirs.len() != REPLICAS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -364,6 +391,7 @@ impl LocalGroup {
             let me = me as u16;
             let link_cfg = LinkConfig {
                 cluster_id: CLUSTER_ID,
+                direct_send,
                 ..LinkConfig::default()
             };
             let links = match &proofs {
@@ -556,13 +584,15 @@ impl LocalGroup {
         Before {
             counted: self.replicas_counted(),
             journal: journal_commits(&self.journals),
+            cpu: read_process_cpu(),
         }
     }
 
     /// Keeps what the replicas counted while the loop `name` ran: since
     /// `before`, up to now. A replica that is still writing what the loop
     /// sent counts the rest with the next loop.
-    fn looped(&self, name: String, before: &Before) {
+    fn looped(&self, name: String, before: &Before, ops: u64) {
+        let cpu_after = read_process_cpu();
         let after = self.replicas_counted();
         let group = match (after.group, &before.counted.group) {
             (Some(after), Some(before)) => Some(Box::new(after.since(before))),
@@ -572,6 +602,7 @@ impl LocalGroup {
             (Some(after), Some(before)) => Some(after.saturating_sub(before)),
             _ => None,
         };
+        let cpu = before.cpu.zip(cpu_after).map(|(b, a)| a.delta(&b));
         lock(&self.loops).push(Looped {
             name,
             counted: PartitionStats {
@@ -579,6 +610,8 @@ impl LocalGroup {
                 ..PartitionStats::default()
             },
             journal,
+            cpu,
+            ops,
         });
     }
 
@@ -594,6 +627,23 @@ impl LocalGroup {
             let name = format!("loop {} ({})", at + 1, looped.name);
             let mut lines = counted_lines(&name, &looped.counted, looped.journal, self.on_disk);
             lines.extend(handed_lines(&name, &looped.counted));
+            if let Some(d) = looped.cpu {
+                let cmds = looped.ops.max(1) as f64;
+                let src = if d.uses_schedstat() {
+                    "schedstat"
+                } else {
+                    "proc stat"
+                };
+                lines.push(format!(
+                    "  cpu in {name}: replica threads {:.2} ms ({:.2} µs/cmd), whole process {:.2} ms ({:.2} µs/cmd; {} ms user, {} ms sys) [{src}]",
+                    d.replica_ms(),
+                    d.replica_ms() * 1_000.0 / cmds,
+                    d.process_ms(),
+                    d.process_ms() * 1_000.0 / cmds,
+                    d.user_ms(),
+                    d.system_ms(),
+                ));
+            }
             lines
         });
         lines.collect()
@@ -1035,7 +1085,7 @@ pub fn group_loop(
         "{threads} threads x {depth} on their way, {:.2} s",
         report.elapsed.as_secs_f64()
     );
-    group.looped(name, &before);
+    group.looped(name, &before, report.ops);
     report
 }
 
@@ -1204,6 +1254,6 @@ pub fn group_open_loop(
         "open loop {rate}/s from {senders} threads, {:.2} s",
         report.elapsed.as_secs_f64()
     );
-    group.looped(name, &before);
+    group.looped(name, &before, report.ops);
     report
 }

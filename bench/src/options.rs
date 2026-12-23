@@ -46,6 +46,10 @@ const KNOWN: &[&str] = &[
     "affine",
     "spin",
     "idle-seconds",
+    "writes-in-flight",
+    "reuse-segments",
+    "histograms",
+    "direct-send",
 ];
 
 /// Transport link used by `zr-bench network`.
@@ -125,6 +129,14 @@ pub struct Options {
     /// silent connections open for `S` seconds and report silent server thread
     /// processor time (default `0.0`, skipped).
     pub idle_seconds: f64,
+    /// `--writes-in-flight K`: single-node WAL concurrent write depth (`1..=16`, default `1`).
+    pub writes_in_flight: usize,
+    /// `--reuse-segments N`: single-node WAL released segment pool size (default `0`).
+    pub reuse_segments: usize,
+    /// `--histograms on|off`: enable always-on `AtomicHistogram` recording (default `on`).
+    pub histograms: bool,
+    /// `--direct-send on|off`: enable `LinkConfig::direct_send` on `cluster` (default `on`).
+    pub direct_send: bool,
 }
 
 impl Options {
@@ -159,6 +171,11 @@ impl Options {
             idle_seconds.is_finite() && idle_seconds >= 0.0,
             "--idle-seconds {idle_seconds}: must be a non-negative finite number"
         );
+        let writes_in_flight: usize = args.num("writes-in-flight", 1);
+        assert!(
+            (1..=16).contains(&writes_in_flight),
+            "--writes-in-flight {writes_in_flight}: must be in 1..=16"
+        );
         Options {
             what: what.to_string(),
             partitions: args.num("partitions", 4),
@@ -183,6 +200,10 @@ impl Options {
             spin: args.get("spin").map(|_| args.num("spin", 0)),
             tls: args.switch("tls", false),
             idle_seconds,
+            writes_in_flight,
+            reuse_segments: args.num("reuse-segments", 0),
+            histograms: args.switch("histograms", true),
+            direct_send: args.switch("direct-send", true),
         }
     }
 
@@ -330,6 +351,10 @@ mod tests {
                 spin: None,
                 tls: false,
                 idle_seconds: 0.0,
+                writes_in_flight: 1,
+                reuse_segments: 0,
+                histograms: true,
+                direct_send: true,
             }
         );
         assert_eq!(defaults.duration(), Duration::from_secs(5));

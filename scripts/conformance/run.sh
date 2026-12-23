@@ -45,7 +45,7 @@
 #   CONFORMANCE_REQUIRE        makes a missing tool a failure: `all`, or the protocols' names, separated
 #                              by spaces or commas. For a machine where every tool is installed, so that
 #                              a tool that goes away turns the run red instead of a quiet "skipped". The
-#                              nightly step leaves it off.
+#                              nightly step sets it to all by default.
 #   CONFORMANCE_LOGS           where each run keeps its files: the output of the server, of every tool,
 #                              its reports and each script's standard error (default target/conformance)
 #   CONFORMANCE_COMMIT         the commit named in the results (default: that of the clone)

@@ -607,3 +607,66 @@ fn runtime_refuses_damaged_acknowledged_overlapping_batches_after_idle_or_snapsh
         );
     }
 }
+
+#[test]
+fn log_reuse_segments_defaults_to_zero_refuses_unsupported_and_pools_released_segments() {
+    assert_eq!(RuntimeConfig::default().log_reuse_segments, 0);
+    assert_eq!(
+        RuntimeConfig::for_profile(Profile::Frugal).log_reuse_segments,
+        0
+    );
+    assert_eq!(
+        RuntimeConfig::for_profile(Profile::Latency).log_reuse_segments,
+        0
+    );
+
+    let plain_rt = Runtime::builder(Ledger)
+        .storage(PlainStorage(DirStorage::memory()))
+        .configure(|cfg| cfg.log_reuse_segments = 2)
+        .start()
+        .unwrap();
+    let why = has_refusal(&plain_rt, "log_reuse_segments").expect("default Storage must refuse");
+    assert!(!why.is_empty());
+    plain_rt.shutdown();
+
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(49907, clock);
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let storage = DirStorage::new(disk.dir("rt")).segment_size(64 * 1024);
+    let rt = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(storage)
+        .configure(|cfg| {
+            cfg.log_reuse_segments = 2;
+            cfg.snapshot_every = 16;
+            cfg.snapshot_on_shutdown = false;
+        })
+        .start()
+        .unwrap();
+    assert_eq!(has_refusal(&rt, "log_reuse_segments"), None);
+    let h = rt.handle();
+    for i in 0..80 {
+        assert!(matches!(
+            h.command(format!("reuse-{i}"), Command::Pad(4000))
+                .wait_timeout(WAIT),
+            Ok(Outcome::Accepted { .. })
+        ));
+    }
+    let pool_deadline = Instant::now() + WAIT;
+    while !disk
+        .durable_names("rt/p0000/log")
+        .iter()
+        .any(|n| n.ends_with(".pool"))
+    {
+        assert!(
+            Instant::now() < pool_deadline,
+            "timed out waiting for released WAL segments to enter .pool: {:?}",
+            disk.durable_names("rt/p0000/log")
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rt.shutdown();
+}

@@ -13526,7 +13526,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 }
                 let (idem, promise, causal) = meta.unpack();
                 let promise = resolve_command_promise(promise, self.default_promise);
-                let stamped = Stamped::command(to, now);
+                let stamped = Stamped::command(
+                    to,
+                    if self.shared.cfg.latency_histograms {
+                        now
+                    } else {
+                        0
+                    },
+                );
                 self.mark(&stamped);
                 let caller = Caller::new(&key, &principal, &tenant);
                 let cmd_meta = causal.map(|env| zr_engine::CommandMeta::new(*env));
