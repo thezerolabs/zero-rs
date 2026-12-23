@@ -1,283 +1,649 @@
-//! What a command allocates in the engine alone, and what its record
-//! allocates in the standby's copy as it follows the log: the shelf's
-//! commands that do part of the store's five operations and the five,
-//! beside the ledger's deposit, which touches no table.
+//! Warm table-writing commands allocate zero bytes on the partition thread:
+//! no heap allocation and no byte requested across `Put`, `Add`, `Bump`,
+//! `Delete`, `DeleteRange`, `CopyTag`, `Five`, and `take_version` at batch
+//! sizes `[1, 8, 64]` with `DEPTH = 256`, cycling more than 256 keys through
+//! a capacity-256 table cache backed by a pre-allocated `Ring` log and fixed
+//! stack keys/values (`Copy`).
 //!
-//! The allocator counts for the whole process, so this binary holds a
-//! single test.
+//! Uses a per-thread counting global allocator mirroring `command_allocs.rs`,
+//! checking its own counter first against a known `Vec::with_capacity(100)`
+//! allocation and a cold engine.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Arc;
-use std::time::Instant;
 
-use zr_base::alloc::Counting;
-use zr_core::{App, Log, LogReader, Lsn, StateVersion, Timestamp};
-use zr_testkit::MemLog;
-use zr_testkit::ledger::{self, Ledger};
-use zr_testkit::shelf::{Command, Shelf};
+use zero_rs_engine::{Caller, Engine, EngineConfig, Outcome};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, KeyRange, Log, LogError,
+    LogReader, Lsn, NotLoaded, PartitionId, QueryCtx, ReadSet, Records, StateVersion, StoreError,
+    TableId, TableSpec, Timestamp,
+};
 
-use zero_rs_engine::{Caller, Core, Engine, EngineConfig, Outcome};
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    static BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+struct PerThread;
+
+fn count(size: usize) {
+    let _ = COUNTING.try_with(|on| {
+        if on.get() {
+            ALLOCATIONS.with(|n| n.set(n.get() + 1));
+            BYTES.with(|n| n.set(n.get() + size as u64));
+        }
+    });
+}
+
+// SAFETY: every call delegates unchanged to System; thread-local counters never allocate.
+unsafe impl GlobalAlloc for PerThread {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size());
+        // SAFETY: forwarded to System.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(layout.size());
+        // SAFETY: forwarded to System.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count(new_size);
+        // SAFETY: forwarded to System.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded to System.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
 
 #[global_allocator]
-static ALLOCATOR: Counting = Counting::new();
+static ALLOCATOR: PerThread = PerThread;
 
-/// Commands on their way.
-const DEPTH: u64 = 256;
-
-/// The keys the commands cycle through.
-const KEYS: u64 = 4096;
-
-fn key(what: &str, i: u64) -> Vec<u8> {
-    format!("{what}-{i:08}").into_bytes()
+fn start() {
+    ALLOCATIONS.with(|n| n.set(0));
+    BYTES.with(|n| n.set(0));
+    COUNTING.with(|on| on.set(true));
 }
 
-/// An engine on a log in memory and its standby, driven on this thread.
-/// Allocations are counted apart in the engine's own calls and in the
-/// standby's apply and publish.
-struct Driver<A: App> {
-    e: Engine<A, u64>,
-    _log: MemLog,
-    reader: Box<dyn LogReader>,
-    from: Lsn,
-    standby: Core<A>,
-    newest: Option<Arc<dyn StateVersion>>,
-    unpublished: usize,
-    token: u64,
-    on_way: u64,
-    epoch: Instant,
-    counting: bool,
-    engine_allocs: u64,
-    standby_allocs: u64,
-    decided: u64,
-    applied: u64,
+fn stop() -> (u64, u64) {
+    COUNTING.with(|on| on.set(false));
+    (ALLOCATIONS.with(Cell::get), BYTES.with(Cell::get))
 }
 
-impl<A: App> Driver<A> {
-    fn new(app: A) -> Self {
-        let log = MemLog::new();
-        let cfg = EngineConfig::default();
-        let app = Arc::new(app);
-        let e: Engine<A, u64> = Engine::open(
-            Arc::clone(&app),
-            (),
-            Box::new(log.reopen()),
-            None,
-            cfg.clone(),
-        )
-        .expect("the engine opens");
-        let reader = log.reopen().reader().expect("the log reads");
-        let newest = e.tables_version();
-        Driver {
-            e,
-            _log: log,
-            reader,
-            from: Lsn(1),
-            standby: Core::new(app, 0, cfg.idem_entries, cfg.idem_bytes),
-            newest,
-            unpublished: 0,
-            token: 0,
-            on_way: 0,
-            epoch: Instant::now(),
-            counting: false,
-            engine_allocs: 0,
-            standby_allocs: 0,
-            decided: 0,
-            applied: 0,
-        }
-    }
+const ITEMS: TableId = TableId(1);
+const TAGS: TableId = TableId(2);
+const COUNTS: TableId = TableId(3);
 
-    fn start(&self) {
-        if self.counting {
-            ALLOCATOR.start();
-        }
-    }
+const KEY_LEN: usize = 16;
+const VAL_LEN: usize = 32;
 
-    fn stop(&self) -> u64 {
-        if self.counting { ALLOCATOR.stop() } else { 0 }
-    }
+const RING_SLOTS: usize = 256;
+const RING_SLOT_CAP: usize = 512;
 
-    /// One turn: commands sent to keep `DEPTH` on their way, a tick, the
-    /// outcomes taken; then the standby follows.
-    fn turn(&mut self, make: &impl Fn(u64) -> (Vec<u8>, A::Command)) {
-        let batch: Vec<_> = (self.token..self.token + DEPTH - self.on_way)
-            .map(make)
-            .collect();
-        let mut keys = Vec::with_capacity(batch.len());
-        self.start();
-        self.e
-            .set_time(Timestamp(self.epoch.elapsed().as_nanos() as u64));
-        for (key, command) in batch {
-            self.e
-                .command(self.token, &Caller::key(&key), None, command);
-            keys.push(key);
-            self.token += 1;
-            self.on_way += 1;
-        }
-        self.e.tick();
-        while let Some((_, outcome)) = self.e.next_outcome() {
-            if outcome.is_answer() {
-                self.on_way -= 1;
-                assert!(matches!(outcome, Outcome::Accepted { .. }), "accepted");
-                self.decided += 1;
-            }
-        }
-        self.engine_allocs += self.stop();
-        drop(keys);
-        self.follow();
-    }
+const DEPTH: usize = 256;
+const KEYS: u64 = 384; // > 256 to exercise clock eviction on capacity-256 table caches
+const WARM: u64 = 20_480;
+const COUNTED: u64 = 64_000;
 
-    /// The standby follows the log, publishing every thousand records; the
-    /// loads asked are run against the newest version.
-    fn follow(&mut self) {
-        let Driver {
-            reader,
-            standby,
-            unpublished,
-            from,
-            applied,
-            counting,
-            ..
-        } = self;
-        let mut allocs = 0;
-        *from = reader
-            .read(*from, 4096, &mut |lsn, payload| {
-                if *counting {
-                    ALLOCATOR.start();
-                }
-                standby
-                    .apply_record(lsn, payload)
-                    .expect("the standby applies it");
-                if *counting {
-                    allocs += ALLOCATOR.stop();
-                }
-                *unpublished += 1;
-                *applied += 1;
-                Ok(())
-            })
-            .expect("the log reads");
-        if self.newest.is_none() {
-            self.standby_allocs += allocs;
-            return;
-        }
-        if self.unpublished >= 1000 {
-            self.start();
-            let version = self.standby.publish_tables();
-            allocs += self.stop();
-            if let Some(version) = version {
-                self.unpublished = 0;
-                self.newest = Some(Arc::clone(&version));
-                let _ = self.e.take_version(version);
-                let _ = self.e.retired();
-            }
-        }
-        self.standby_allocs += allocs;
-        assert!(self.e.wants_state().is_none(), "no limit is broken");
-        let newest = Arc::clone(self.newest.as_ref().expect("tables"));
-        while let Some(mut job) = self.e.next_load() {
-            job.run(&*newest);
-            self.e.loaded(job);
-        }
-    }
+fn key_bytes(tag: u8, i: u64) -> [u8; KEY_LEN] {
+    let mut out = [0u8; KEY_LEN];
+    out[0] = tag;
+    out[8..16].copy_from_slice(&i.to_be_bytes());
+    out
+}
 
-    /// Turns until every command sent is answered.
-    fn settle(&mut self) {
-        for _ in 0..100_000 {
-            if self.on_way == 0 {
-                return;
-            }
-            self.e
-                .set_time(Timestamp(self.epoch.elapsed().as_nanos() as u64));
-            self.e.tick();
-            while let Some((_, outcome)) = self.e.next_outcome() {
-                if outcome.is_answer() {
-                    self.on_way -= 1;
-                }
-            }
-            self.follow();
+fn val_bytes(i: u64) -> [u8; VAL_LEN] {
+    let mut out = [0u8; VAL_LEN];
+    out[0..8].copy_from_slice(&i.to_le_bytes());
+    out
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cmd {
+    Put([u8; KEY_LEN], [u8; VAL_LEN]),
+    Add([u8; KEY_LEN], i64),
+    Bump([u8; KEY_LEN]),
+    Delete([u8; KEY_LEN]),
+    DeleteRange([u8; KEY_LEN], [u8; KEY_LEN]),
+    CopyTag([u8; KEY_LEN], [u8; KEY_LEN]),
+    Five([u8; KEY_LEN], [u8; KEY_LEN], [u8; KEY_LEN]),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fact {
+    PutItem([u8; KEY_LEN], [u8; VAL_LEN]),
+    PutTag([u8; KEY_LEN], [u8; VAL_LEN]),
+    AddCount([u8; KEY_LEN], i64),
+    DelItem([u8; KEY_LEN]),
+    DelRange([u8; KEY_LEN], [u8; KEY_LEN]),
+    CopyItemToTag([u8; KEY_LEN], [u8; KEY_LEN]),
+}
+
+struct FixedShelf {
+    tables: [TableSpec; 3],
+}
+
+impl FixedShelf {
+    fn new() -> FixedShelf {
+        FixedShelf {
+            tables: [
+                TableSpec::records(ITEMS, "items").read_by_apply(),
+                TableSpec::records(TAGS, "tags").point_only(),
+                TableSpec::counters(COUNTS, "counts", 1).read_by_apply(),
+            ],
         }
-        panic!("the engine never answered: {:?}", self.e.stats());
     }
 }
 
-/// Allocations a command in the engine's own calls, and a record in the
-/// standby's apply and publish, over `n` commands after every key was
-/// decided twice.
-fn count<A: App>(app: A, make: &impl Fn(u64) -> (Vec<u8>, A::Command), n: u64) -> (f64, f64) {
-    let mut d = Driver::new(app);
-    while d.token < 2 * KEYS {
-        d.turn(make);
+fn number(v: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    let n = v.len().min(8);
+    b[..n].copy_from_slice(&v[..n]);
+    u64::from_le_bytes(b)
+}
+
+impl App for FixedShelf {
+    type Command = Cmd;
+    type Query = ();
+    type Fact = Fact;
+    type Reply = u64;
+    type Answer = ();
+    type Rejection = &'static str;
+    type State = u64;
+
+    fn tables(&self) -> &[TableSpec] {
+        &self.tables
     }
-    d.settle();
-    d.counting = true;
-    let (decided, applied) = (d.decided, d.applied);
-    let to = d.token + n;
-    while d.token < to {
-        d.turn(make);
+
+    fn init(&self, _partition: PartitionId) -> u64 {
+        0
     }
-    d.counting = false;
-    let (decided, applied) = (d.decided - decided, d.applied - applied);
-    d.settle();
-    (
-        d.engine_allocs as f64 / decided as f64,
-        d.standby_allocs as f64 / applied as f64,
+
+    fn prefetch(&self, command: &Cmd, _key: &[u8], reads: &mut ReadSet) {
+        match command {
+            Cmd::Bump(item) => reads.key(ITEMS, item),
+            Cmd::Five(item, counter, _) => {
+                reads.key(ITEMS, item);
+                reads.key(COUNTS, counter);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_reads(&self, fact: &Fact, reads: &mut ReadSet) {
+        if let Fact::CopyItemToTag(item, _) = fact {
+            reads.key(ITEMS, item);
+        }
+    }
+
+    fn decide(
+        &self,
+        _state: &u64,
+        command: &Cmd,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Fact>,
+    ) -> Result<u64, &'static str> {
+        let store = ctx.store;
+        match *command {
+            Cmd::Put(k, v) => {
+                facts.push(Fact::PutItem(k, v));
+                Ok(0)
+            }
+            Cmd::Add(c, n) => {
+                facts.push(Fact::AddCount(c, n));
+                Ok(0)
+            }
+            Cmd::Bump(item) => {
+                let n = match store.get(ITEMS, &item) {
+                    Ok(Some(v)) => number(v),
+                    Ok(None) => 0,
+                    Err(NotLoaded) => return Err("missed"),
+                };
+                facts.push(Fact::PutItem(item, val_bytes(n.wrapping_add(1))));
+                Ok(n)
+            }
+            Cmd::Delete(item) => {
+                facts.push(Fact::DelItem(item));
+                Ok(0)
+            }
+            Cmd::DeleteRange(from, to) => {
+                facts.push(Fact::DelRange(from, to));
+                Ok(0)
+            }
+            Cmd::CopyTag(item, tag) => {
+                facts.push(Fact::CopyItemToTag(item, tag));
+                Ok(0)
+            }
+            Cmd::Five(item, counter, tag) => {
+                let n = match store.get(ITEMS, &item) {
+                    Ok(Some(v)) => number(v),
+                    Ok(None) => 0,
+                    Err(NotLoaded) => return Err("missed"),
+                };
+                let mut lanes = [0i128; 1];
+                if store.count(COUNTS, &counter, &mut lanes).is_err() {
+                    return Err("missed");
+                }
+                facts.push(Fact::PutItem(item, val_bytes(n.wrapping_add(1))));
+                facts.push(Fact::AddCount(counter, 1));
+                facts.push(Fact::PutTag(tag, val_bytes(n ^ (lanes[0] as u64))));
+                Ok(n)
+            }
+        }
+    }
+
+    fn apply(&self, state: &mut u64, fact: &Fact, ctx: &mut ApplyCtx<'_>) {
+        *state += 1;
+        let store = &mut *ctx.store;
+        match *fact {
+            Fact::PutItem(k, v) => store.put(ITEMS, &k, &v),
+            Fact::PutTag(k, v) => store.put(TAGS, &k, &v),
+            Fact::AddCount(k, n) => store.add(COUNTS, &k, &[i128::from(n)]),
+            Fact::DelItem(k) => store.delete(ITEMS, &k),
+            Fact::DelRange(from, to) => store.delete_range(ITEMS, &from, &to),
+            Fact::CopyItemToTag(item, tag) => {
+                let mut buf = [0u8; VAL_LEN];
+                if let Some(seen) = store.named(ITEMS, &item) {
+                    let n = seen.len().min(VAL_LEN);
+                    buf[..n].copy_from_slice(&seen[..n]);
+                }
+                store.put(TAGS, &tag, &buf);
+            }
+        }
+    }
+
+    fn query(&self, _state: &u64, _query: &(), _ctx: &QueryCtx<'_>) {}
+
+    fn encode_fact(&self, fact: &Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        match *fact {
+            Fact::PutItem(k, v) => {
+                out.push(1);
+                out.extend_from_slice(&k);
+                out.extend_from_slice(&v);
+            }
+            Fact::PutTag(k, v) => {
+                out.push(2);
+                out.extend_from_slice(&k);
+                out.extend_from_slice(&v);
+            }
+            Fact::AddCount(k, n) => {
+                out.push(3);
+                out.extend_from_slice(&k);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            Fact::DelItem(k) => {
+                out.push(4);
+                out.extend_from_slice(&k);
+            }
+            Fact::DelRange(from, to) => {
+                out.push(5);
+                out.extend_from_slice(&from);
+                out.extend_from_slice(&to);
+            }
+            Fact::CopyItemToTag(item, tag) => {
+                out.push(6);
+                out.extend_from_slice(&item);
+                out.extend_from_slice(&tag);
+            }
+        }
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
+        let (&tag, rest) = bytes
+            .split_first()
+            .ok_or_else(|| CodecError::new("empty fact"))?;
+        match tag {
+            1 if rest.len() == KEY_LEN + VAL_LEN => {
+                let mut k = [0u8; KEY_LEN];
+                let mut v = [0u8; VAL_LEN];
+                k.copy_from_slice(&rest[..KEY_LEN]);
+                v.copy_from_slice(&rest[KEY_LEN..]);
+                Ok(DecodeOutcome::Value(Fact::PutItem(k, v)))
+            }
+            2 if rest.len() == KEY_LEN + VAL_LEN => {
+                let mut k = [0u8; KEY_LEN];
+                let mut v = [0u8; VAL_LEN];
+                k.copy_from_slice(&rest[..KEY_LEN]);
+                v.copy_from_slice(&rest[KEY_LEN..]);
+                Ok(DecodeOutcome::Value(Fact::PutTag(k, v)))
+            }
+            3 if rest.len() == KEY_LEN + 8 => {
+                let mut k = [0u8; KEY_LEN];
+                let mut n = [0u8; 8];
+                k.copy_from_slice(&rest[..KEY_LEN]);
+                n.copy_from_slice(&rest[KEY_LEN..]);
+                Ok(DecodeOutcome::Value(Fact::AddCount(
+                    k,
+                    i64::from_le_bytes(n),
+                )))
+            }
+            4 if rest.len() == KEY_LEN => {
+                let mut k = [0u8; KEY_LEN];
+                k.copy_from_slice(rest);
+                Ok(DecodeOutcome::Value(Fact::DelItem(k)))
+            }
+            5 if rest.len() == 2 * KEY_LEN => {
+                let mut a = [0u8; KEY_LEN];
+                let mut b = [0u8; KEY_LEN];
+                a.copy_from_slice(&rest[..KEY_LEN]);
+                b.copy_from_slice(&rest[KEY_LEN..]);
+                Ok(DecodeOutcome::Value(Fact::DelRange(a, b)))
+            }
+            6 if rest.len() == 2 * KEY_LEN => {
+                let mut a = [0u8; KEY_LEN];
+                let mut b = [0u8; KEY_LEN];
+                a.copy_from_slice(&rest[..KEY_LEN]);
+                b.copy_from_slice(&rest[KEY_LEN..]);
+                Ok(DecodeOutcome::Value(Fact::CopyItemToTag(a, b)))
+            }
+            _ => Err(CodecError::new("bad fact")),
+        }
+    }
+
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&reply.to_le_bytes());
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        let raw: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| CodecError::new("bad reply len"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(raw)))
+    }
+}
+
+struct Ring {
+    slots: Vec<Vec<u8>>,
+    lens: Vec<usize>,
+    last: u64,
+    flying: Option<u64>,
+}
+
+impl Ring {
+    fn new() -> Ring {
+        Ring {
+            slots: (0..RING_SLOTS).map(|_| vec![0u8; RING_SLOT_CAP]).collect(),
+            lens: vec![0; RING_SLOTS],
+            last: 0,
+            flying: None,
+        }
+    }
+}
+
+impl Log for Ring {
+    fn last(&self) -> Lsn {
+        Lsn(self.last)
+    }
+
+    fn first(&self) -> Lsn {
+        Lsn(self
+            .last
+            .saturating_sub(RING_SLOTS as u64)
+            .saturating_add(1)
+            .max(1))
+    }
+
+    fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+        if self.flying.is_some() {
+            return Err(LogError::Busy);
+        }
+        for i in 0..records.len() {
+            let rec = records.get(i);
+            let slot = ((self.last + 1 + i as u64) as usize) % RING_SLOTS;
+            let len = rec.len().min(RING_SLOT_CAP);
+            self.slots[slot][..len].copy_from_slice(&rec[..len]);
+            self.lens[slot] = len;
+        }
+        self.last += records.len() as u64;
+        self.flying = Some(self.last);
+        Ok(())
+    }
+
+    fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+        self.flying.take().map(|l| Ok(Lsn(l)))
+    }
+
+    fn replay(
+        &mut self,
+        _from: Lsn,
+        _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        Ok(())
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+
+    fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+        Ok(Box::new(NullReader))
+    }
+}
+
+struct NullReader;
+
+impl LogReader for NullReader {
+    fn last(&self) -> Lsn {
+        Lsn(0)
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        _max: usize,
+        _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        Ok(from)
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+}
+
+struct EmptyVersion(Lsn);
+
+impl StateVersion for EmptyVersion {
+    fn position(&self) -> Lsn {
+        self.0
+    }
+
+    fn kept(&self, _older: Lsn) -> u64 {
+        0
+    }
+
+    fn get_in_memory(&self, _table: TableId, _key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {
+        Ok(None)
+    }
+
+    fn get(&self, _table: TableId, _key: &[u8], _out: &mut Vec<u8>) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    fn range(
+        &self,
+        _table: TableId,
+        _range: KeyRange<'_>,
+        _limit: usize,
+        _visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Arm {
+    Put,
+    Add,
+    Bump,
+    Delete,
+    DeleteRange,
+    CopyTag,
+    Five,
+}
+
+impl Arm {
+    fn name(self) -> &'static str {
+        match self {
+            Arm::Put => "Put",
+            Arm::Add => "Add",
+            Arm::Bump => "Bump",
+            Arm::Delete => "Delete",
+            Arm::DeleteRange => "DeleteRange",
+            Arm::CopyTag => "CopyTag",
+            Arm::Five => "Five",
+        }
+    }
+
+    fn make(self, i: u64) -> ([u8; KEY_LEN], Cmd) {
+        let k = i % KEYS;
+        let item = key_bytes(b'i', k);
+        let tag = key_bytes(b't', k);
+        let count = key_bytes(b'c', k);
+        let cmd = match self {
+            Arm::Put => Cmd::Put(item, val_bytes(i)),
+            Arm::Add => Cmd::Add(count, 1),
+            Arm::Bump => Cmd::Bump(item),
+            Arm::Delete => Cmd::Delete(item),
+            Arm::DeleteRange => Cmd::DeleteRange(item, key_bytes(b'i', k + 1)),
+            Arm::CopyTag => Cmd::CopyTag(item, tag),
+            Arm::Five => Cmd::Five(item, count, tag),
+        };
+        (item, cmd)
+    }
+}
+
+fn measure_arm(arm: Arm, batch: usize, warm: u64, counted: u64) -> (u64, u64) {
+    // Keep cache compact so >256 keys exercise clock eviction cleanly.
+    let cfg = EngineConfig {
+        state_table_bytes: 256 * 256,
+        ..EngineConfig::default()
+    };
+    let mut e: Engine<FixedShelf, u64, ()> = Engine::open(
+        Arc::new(FixedShelf::new()),
+        (),
+        Box::new(Ring::new()),
+        None,
+        cfg,
     )
+    .expect("open FixedShelf engine");
+    e.set_time(Timestamp(1));
+
+    // Pre-allocate monotonic standby versions outside the measured section so
+    // `take_version` unpins ranges/writes cleanly without allocating on the hot path.
+    let ver_step: u64 = 512;
+    let total_vers = ((warm + counted) / ver_step + 4) as usize;
+    let versions: Vec<Arc<dyn StateVersion>> = (1..=total_vers as u64)
+        .map(|k| Arc::new(EmptyVersion(Lsn(k * ver_step))) as Arc<dyn StateVersion>)
+        .collect();
+    let mut ver_idx = 0usize;
+
+    let mut token = 0u64;
+    let mut run = |e: &mut Engine<FixedShelf, u64, ()>, total: u64| {
+        let mut done = 0u64;
+        let mut since_ver = 0u64;
+        let mut on_way = 0usize;
+        while done < total {
+            let target = batch.min(DEPTH).min((total - done) as usize);
+            while on_way < target {
+                let (key, cmd) = arm.make(token);
+                e.command(token, &Caller::key(&key), None, cmd);
+                token += 1;
+                on_way += 1;
+            }
+            loop {
+                e.tick();
+                while let Some(mut job) = e.next_load() {
+                    job.run(&*versions[0]);
+                    e.loaded(job);
+                }
+                while let Some((_, outcome)) = e.next_outcome() {
+                    if outcome.is_answer() {
+                        assert!(
+                            matches!(outcome, Outcome::Accepted { .. }),
+                            "{} batch {batch}: unexpected outcome {outcome:?}",
+                            arm.name()
+                        );
+                        on_way -= 1;
+                        done += 1;
+                        since_ver += 1;
+                    }
+                }
+                if since_ver >= ver_step && ver_idx < versions.len() {
+                    since_ver = 0;
+                    let _ = e.take_version(Arc::clone(&versions[ver_idx]));
+                    let _ = e.retired();
+                    ver_idx += 1;
+                }
+                if e.is_idle() && on_way == 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(done, total);
+    };
+
+    run(&mut e, warm);
+    start();
+    run(&mut e, counted);
+    stop()
 }
 
 #[test]
-fn what_a_command_and_its_record_allocate() {
-    let n = if cfg!(debug_assertions) {
-        20_000
-    } else {
-        200_000
-    };
-    let deposit = |i: u64| (key("account", i % KEYS), ledger::Command::Deposit(1));
-    let put = |i: u64| {
-        let i = i % KEYS;
-        let put = Command::Put {
-            item: key("item", i),
-            value: i.to_le_bytes().to_vec(),
-        };
-        (key("item", i), put)
-    };
-    let add = |i: u64| {
-        let i = i % KEYS;
-        let add = Command::Add {
-            counter: key("count", i),
-            n: 1,
-        };
-        (key("count", i), add)
-    };
-    let bump = |i: u64| {
-        let i = i % KEYS;
-        let bump = Command::Bump {
-            item: key("item", i),
-        };
-        (key("item", i), bump)
-    };
-    let five = |i: u64| {
-        let i = i % KEYS;
-        let five = Command::Five {
-            item: key("item", i),
-            counter: key("count", i),
-            tag: key("tag", i),
-        };
-        (key("item", i), five)
-    };
-    let arms = [
-        ("the ledger's deposit", count(Ledger, &deposit, n)),
-        ("the shelf's put", count(Shelf::new(), &put, n)),
-        ("its add", count(Shelf::new(), &add, n)),
-        ("its bump", count(Shelf::new(), &bump, n)),
-        ("the five operations", count(Shelf::new(), &five, n)),
-    ];
-    let line: Vec<String> = arms
-        .iter()
-        .map(|(name, (command, record))| {
-            format!("{name} {command:.3} a command, {record:.3} a record")
-        })
-        .collect();
-    println!(
-        "allocations, the engine alone over {n} commands of {KEYS} keys resident, and its \
-         standby: {}",
-        line.join("; ")
+fn warm_table_commands_allocate_nothing_on_partition_thread() {
+    // Self-check 1: counter detects a known 100-byte allocation.
+    start();
+    drop(std::hint::black_box(Vec::<u8>::with_capacity(100)));
+    assert_eq!(stop(), (1, 100), "per-thread counter sees known allocation");
+
+    // Self-check 2: counter detects allocations on a cold engine.
+    let cold = measure_arm(Arm::Put, 64, 0, 1_024);
+    assert!(
+        cold.0 > 0 && cold.1 > 0,
+        "cold engine must allocate: {cold:?}"
     );
+    println!(
+        "table_allocs cold Put batch 64: {} allocs, {} bytes",
+        cold.0, cold.1
+    );
+
+    let arms = [
+        Arm::Put,
+        Arm::Add,
+        Arm::Bump,
+        Arm::Delete,
+        Arm::DeleteRange,
+        Arm::CopyTag,
+        Arm::Five,
+    ];
+    for batch in [1usize, 8, 64] {
+        for arm in arms {
+            let (allocs, bytes) = measure_arm(arm, batch, WARM, COUNTED);
+            println!(
+                "table_allocs {} batch {batch}: {allocs} allocs, {bytes} bytes ({COUNTED} cmds)",
+                arm.name()
+            );
+            assert_eq!(
+                (allocs, bytes),
+                (0, 0),
+                "{} batch {batch}: warm table command must allocate zero bytes",
+                arm.name()
+            );
+        }
+    }
 }

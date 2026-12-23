@@ -25,8 +25,12 @@
 //! coordinator, such as a full sync of one file, that fails is told to it,
 //! and counts as a flush that failed.
 
+#[cfg(all(test, loom))]
+use loom::sync::{Condvar, Mutex, MutexGuard};
 use std::io;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
+#[cfg(not(all(test, loom)))]
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// What a writer takes before it writes: how many flushes had failed by
@@ -96,6 +100,10 @@ struct State {
     /// sets it.
     #[cfg(test)]
     bound: Option<Duration>,
+    /// Whether `gather()` may time out under loom instead of waiting for
+    /// `on_way == 0` or failure.
+    #[cfg(all(test, loom))]
+    can_time_out: bool,
 }
 
 /// Shares full flushes between the writers of one device.
@@ -229,21 +237,52 @@ impl FlushCoordinator {
         if gathered(&state) || bound.is_zero() {
             return (state, false, false);
         }
-        let until = Instant::now() + bound;
-        state.gathering = true;
-        let mut ran_out = false;
-        while state.failed == ticket && !gathered(&state) {
-            let now = Instant::now();
-            if now >= until {
-                ran_out = true;
-                break;
+        #[cfg(not(all(test, loom)))]
+        let ran_out = {
+            let until = Instant::now() + bound;
+            state.gathering = true;
+            let mut ran_out = false;
+            while state.failed == ticket && !gathered(&state) {
+                let now = Instant::now();
+                if now >= until {
+                    ran_out = true;
+                    break;
+                }
+                state = self
+                    .changed
+                    .wait_timeout(state, until - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
-            state = self
-                .changed
-                .wait_timeout(state, until - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+            ran_out
+        };
+        #[cfg(all(test, loom))]
+        let ran_out = {
+            let can_time_out = state.can_time_out;
+            state.gathering = true;
+            let mut ran_out = false;
+            if can_time_out {
+                let mut timed_out = false;
+                while state.failed == ticket && !gathered(&state) {
+                    if timed_out {
+                        ran_out = true;
+                        break;
+                    }
+                    drop(state);
+                    loom::thread::yield_now();
+                    state = self.lock();
+                    timed_out = true;
+                }
+            } else {
+                while state.failed == ticket && !gathered(&state) {
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            ran_out
+        };
         state.gathering = false;
         if state.failed != ticket {
             self.ended.notify_all();
@@ -295,14 +334,20 @@ impl FlushCoordinator {
         self.lock().bound = Some(bound);
     }
 
+    /// Controls whether `gather()` may simulate a wait timeout under loom.
+    #[cfg(all(test, loom))]
+    pub(crate) fn set_gather_can_time_out(&self, on: bool) {
+        self.lock().can_time_out = on;
+    }
+
     /// How many writers wait now for a flush that another makes.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     fn waiting(&self) -> usize {
         self.lock().waiting
     }
 
     /// Whether a writer is gathering the others now.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     fn gathering(&self) -> bool {
         self.lock().gathering
     }
@@ -377,7 +422,7 @@ fn failure(state: &State) -> io::Error {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -861,5 +906,198 @@ mod tests {
         assert_eq!(smoothed(4_000_000, 12_000_000), 5_000_000);
         let coordinator = FlushCoordinator::default();
         assert!(bound(&coordinator.lock()).is_zero());
+    }
+}
+
+#[cfg(all(test, loom))]
+mod model {
+    use super::*;
+
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use loom::thread;
+
+    /// Runs `body` under every schedule within the preemption bound (default 3,
+    /// overridable via `LOOM_MAX_PREEMPTIONS`).
+    fn check(body: impl Fn() + Send + Sync + 'static) {
+        let mut model = loom::model::Builder::new();
+        if model.preemption_bound.is_none() {
+            model.preemption_bound = Some(3);
+        }
+        model.check(body);
+    }
+
+    #[test]
+    fn concurrent_share_serializes_and_covers_each_ticket() {
+        check(|| {
+            let coordinator = Arc::new(FlushCoordinator::default());
+            let in_flush = Arc::new(AtomicUsize::new(0));
+            let begun = Arc::new(AtomicU64::new(0));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let coordinator = coordinator.clone();
+                    let in_flush = in_flush.clone();
+                    let begun = begun.clone();
+                    thread::spawn(move || {
+                        let ticket = coordinator.ticket();
+                        let came = begun.load(Ordering::SeqCst);
+                        let (made, result) = coordinator.flush(ticket, || {
+                            let prev = in_flush.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(prev, 0, "two flushes ran concurrently");
+                            begun.fetch_add(1, Ordering::SeqCst);
+                            thread::yield_now();
+                            in_flush.fetch_sub(1, Ordering::SeqCst);
+                            Ok(())
+                        });
+                        result.unwrap();
+                        assert!(
+                            begun.load(Ordering::SeqCst) > came,
+                            "writer returned without a flush beginning after entry"
+                        );
+                        u64::from(made)
+                    })
+                })
+                .collect();
+            let made: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+            assert_eq!(made, begun.load(Ordering::SeqCst));
+            assert!((1..=2).contains(&made));
+            assert_eq!(in_flush.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn gather_waits_for_on_way_ticket_or_ticket_drop() {
+        // Case 1: gather waits until an on-way ticket enters share(), covering both.
+        check(|| {
+            let coordinator = Arc::new(FlushCoordinator::default());
+            coordinator.set_bound(Duration::from_secs(10));
+            let flushes = Arc::new(AtomicU64::new(0));
+            let on_way = coordinator.ticket();
+
+            let maker = {
+                let coordinator = coordinator.clone();
+                let flushes = flushes.clone();
+                thread::spawn(move || {
+                    coordinator.share(coordinator.ticket(), || {
+                        flushes.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                })
+            };
+
+            let second = coordinator.share(on_way, || {
+                flushes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            let first = maker.join().unwrap();
+            first.result.unwrap();
+            second.result.unwrap();
+            let flushes = flushes.load(Ordering::SeqCst);
+            assert!((1..=2).contains(&flushes));
+            assert_eq!(u64::from(first.made) + u64::from(second.made), flushes);
+        });
+
+        // Case 2: dropping an on-way ticket releases the gatherer without deadlock.
+        check(|| {
+            let coordinator = Arc::new(FlushCoordinator::default());
+            coordinator.set_bound(Duration::from_secs(10));
+            let flushes = Arc::new(AtomicU64::new(0));
+
+            let dropper = {
+                let coordinator = coordinator.clone();
+                thread::spawn(move || {
+                    let dropped = coordinator.ticket();
+                    thread::yield_now();
+                    drop(dropped);
+                })
+            };
+            let shared = coordinator.share(coordinator.ticket(), || {
+                flushes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            dropper.join().unwrap();
+            assert!(shared.made);
+            shared.result.unwrap();
+            assert_eq!(flushes.load(Ordering::SeqCst), 1);
+        });
+
+        // Case 3: gather times out under loom and a late writer makes a second flush.
+        check(|| {
+            let coordinator = Arc::new(FlushCoordinator::default());
+            coordinator.set_bound(Duration::from_secs(10));
+            coordinator.set_gather_can_time_out(true);
+            let flushes = Arc::new(AtomicU64::new(0));
+            let slow = coordinator.ticket();
+
+            let first = coordinator.share(coordinator.ticket(), || {
+                flushes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            assert!(first.made && first.gathered && first.ran_out);
+            first.result.unwrap();
+
+            let second = coordinator.share(slow, || {
+                flushes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            assert!(second.made && !second.gathered);
+            second.result.unwrap();
+            assert_eq!(flushes.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn sync_failure_and_external_fail_fan_out_without_deadlock() {
+        // Case 1: a failing flush fails prior tickets and lets a post-failure ticket succeed.
+        check(|| {
+            let coordinator = Arc::new(FlushCoordinator::default());
+            let other = {
+                let coordinator = coordinator.clone();
+                thread::spawn(move || {
+                    let ticket = coordinator.ticket();
+                    coordinator.flush(ticket, || Err(io::Error::other("flush boom")))
+                })
+            };
+            let (made_a, res_a) =
+                coordinator.flush(coordinator.ticket(), || Err(io::Error::other("flush boom")));
+            let (made_b, res_b) = other.join().unwrap();
+            assert!(res_a.is_err());
+            assert!(res_b.is_err());
+            assert!((1..=2).contains(&(u64::from(made_a) + u64::from(made_b))));
+
+            let (made_after, res_after) = coordinator.flush(coordinator.ticket(), || Ok(()));
+            assert!(made_after);
+            res_after.unwrap();
+        });
+
+        // Case 2: external fail() while one writer gathers/flushes and another holds a ticket.
+        check(|| {
+            let coordinator = Arc::new(FlushCoordinator::default());
+            coordinator.set_bound(Duration::from_secs(10));
+
+            let failer = {
+                let coordinator = coordinator.clone();
+                thread::spawn(move || {
+                    coordinator.fail(&io::Error::other("external flush failed"));
+                })
+            };
+            let w1 = {
+                let coordinator = coordinator.clone();
+                thread::spawn(move || {
+                    let t1 = coordinator.ticket();
+                    coordinator.flush(t1, || Ok(()))
+                })
+            };
+            let (_, _) = coordinator.flush(coordinator.ticket(), || Ok(()));
+            let _ = w1.join().unwrap();
+            failer.join().unwrap();
+
+            // A ticket taken after join succeeds (allowing gather timeout when
+            // the earlier flush happened to serve both threads after fail()).
+            coordinator.set_gather_can_time_out(true);
+            let (made_after, res_after) = coordinator.flush(coordinator.ticket(), || Ok(()));
+            assert!(made_after);
+            res_after.unwrap();
+        });
     }
 }

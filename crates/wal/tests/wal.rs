@@ -1338,6 +1338,12 @@ impl Pending for Held {
         }
         self.started.as_mut()?.poll()
     }
+
+    fn wait(&mut self, timeout: Duration) {
+        if let Some(started) = &mut self.started {
+            started.wait(timeout);
+        }
+    }
 }
 
 impl Dir for SlowDir {

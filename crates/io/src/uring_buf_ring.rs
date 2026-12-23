@@ -690,6 +690,70 @@ impl ProvidedBufPool {
             }
         }
     }
+
+    /// Drains pending replenish slots, sorts them, and invokes `submit_run` for
+    /// each contiguous `(addr, buf_size, run_len, group_id, start_id)` run
+    /// after marking those slots `SlotState::Provided`. On error, rolls back
+    /// the current run and re-queues every remaining unsubmitted slot.
+    #[cfg(any(target_os = "linux", test))]
+    fn replenish_runs(
+        &self,
+        mut submit_run: impl FnMut(*mut u8, usize, u16, u16, u16) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let mut to_provide = {
+            let mut st = self.inner.lock_state();
+            if st.pending_replenish.is_empty() {
+                return Ok(0);
+            }
+            std::mem::take(&mut st.pending_replenish)
+        };
+        to_provide.sort_unstable();
+
+        let cfg = self.config();
+        let mut submitted_slots = 0usize;
+        let mut i = 0usize;
+
+        while i < to_provide.len() {
+            let start_id = to_provide[i];
+            let mut run_len: u16 = 1;
+            while i + usize::from(run_len) < to_provide.len()
+                && to_provide[i + usize::from(run_len)] == start_id.wrapping_add(run_len)
+            {
+                run_len += 1;
+            }
+
+            let addr = self.inner.backing.slot_ptr(start_id);
+            // Transition this run to `Provided` before exposing pointers to the
+            // kernel; if pushing or submitting fails, roll them back below.
+            {
+                let mut st = self.inner.lock_state();
+                for offset in 0..run_len {
+                    let id = start_id + offset;
+                    st.slots[usize::from(id)] = SlotState::Provided;
+                }
+                st.provided += usize::from(run_len);
+            }
+
+            if let Err(err) = submit_run(addr, cfg.buf_size, run_len, cfg.group_id, start_id) {
+                // Roll back this run and every remaining unsubmitted slot.
+                let mut st = self.inner.lock_state();
+                for offset in 0..run_len {
+                    let id = start_id + offset;
+                    st.slots[usize::from(id)] = SlotState::PendingReplenish;
+                    st.provided -= 1;
+                    st.pending_replenish.push(id);
+                }
+                for &rem in &to_provide[i + usize::from(run_len)..] {
+                    st.pending_replenish.push(rem);
+                }
+                return Err(err);
+            }
+            submitted_slots += usize::from(run_len);
+            i += usize::from(run_len);
+        }
+
+        Ok(submitted_slots)
+    }
 }
 
 impl std::fmt::Debug for ProvidedBufPool {
@@ -1280,6 +1344,28 @@ impl UringRecvRing {
         ))
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn replenish_with<C>(
+        pool: &ProvidedBufPool,
+        ctx: &mut C,
+        mut submit_run: impl FnMut(&mut C, *mut u8, usize, u16, u16, u16) -> io::Result<()>,
+        final_submit: impl FnOnce(&mut C) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let submitted_slots =
+            pool.replenish_runs(|addr, buf_size, run_len, group_id, start_id| {
+                submit_run(ctx, addr, buf_size, run_len, group_id, start_id)
+            })?;
+        if submitted_slots == 0 {
+            return Ok(0);
+        }
+        final_submit(ctx)?;
+        {
+            let mut st = pool.inner.lock_state();
+            st.replenishes_total += submitted_slots as u64;
+        }
+        Ok(submitted_slots)
+    }
+
     /// Submits `IORING_OP_PROVIDE_BUFFERS` entries for every returned
     /// [`BufLease`] waiting in the pool's replenishment queue, coalescing
     /// contiguous buffer IDs into single SQEs.
@@ -1287,93 +1373,30 @@ impl UringRecvRing {
     /// Returns the number of buffer slots provided back to the kernel.
     #[cfg(target_os = "linux")]
     pub fn replenish(&mut self) -> io::Result<usize> {
-        let mut to_provide = {
-            let mut st = self.pool.inner.lock_state();
-            if st.pending_replenish.is_empty() {
-                return Ok(0);
-            }
-            std::mem::take(&mut st.pending_replenish)
-        };
-        to_provide.sort_unstable();
-
-        let cfg = self.pool.config();
-        let mut submitted_slots = 0usize;
-        let mut i = 0usize;
-
-        while i < to_provide.len() {
-            let start_id = to_provide[i];
-            let mut run_len: u16 = 1;
-            while i + usize::from(run_len) < to_provide.len()
-                && to_provide[i + usize::from(run_len)] == start_id.wrapping_add(run_len)
-            {
-                run_len += 1;
-            }
-
-            let addr = self.pool.inner.backing.slot_ptr(start_id);
-            let sqe = opcode::ProvideBuffers::new(
-                addr,
-                cfg.buf_size as i32,
-                run_len,
-                cfg.group_id,
-                start_id,
-            )
-            .build()
-            .user_data(encode_provide_replenish_tag(start_id, run_len));
-
-            // Transition this run to `Provided` before exposing pointers to the
-            // kernel; if pushing or submitting fails, roll them back below.
-            {
-                let mut st = self.pool.inner.lock_state();
-                for offset in 0..run_len {
-                    let id = start_id + offset;
-                    st.slots[usize::from(id)] = SlotState::Provided;
-                }
-                st.provided += usize::from(run_len);
-            }
-
-            // SAFETY: Every slot in `start_id..start_id + run_len` was returned
-            // by a dropped `BufLease` (no user reference exists) and is
-            // contiguous in `self.pool`'s backing memory, which is freed only
-            // once no receive is armed (see `Drop`).
-            let push_err: Option<io::Error> = unsafe {
-                if self.ring.submission().push(&sqe).is_err() {
-                    match self.ring.submit() {
-                        Ok(_) => self
-                            .ring
-                            .submission()
+        Self::replenish_with(
+            &self.pool,
+            &mut self.ring,
+            |ring, addr, buf_size, run_len, group_id, start_id| {
+                let sqe =
+                    opcode::ProvideBuffers::new(addr, buf_size as i32, run_len, group_id, start_id)
+                        .build()
+                        .user_data(encode_provide_replenish_tag(start_id, run_len));
+                // SAFETY: Every slot in `start_id..start_id + run_len` was returned
+                // by a dropped `BufLease` (no user reference exists) and is
+                // contiguous in `self.pool`'s backing memory, which is freed only
+                // once no receive is armed (see `Drop`).
+                unsafe {
+                    if ring.submission().push(&sqe).is_err() {
+                        ring.submit()?;
+                        ring.submission()
                             .push(&sqe)
-                            .err()
-                            .map(|_| io::Error::other("io_uring submission queue full")),
-                        Err(err) => Some(err),
+                            .map_err(|_| io::Error::other("io_uring submission queue full"))?;
                     }
-                } else {
-                    None
                 }
-            };
-            if let Some(err) = push_err {
-                // Roll back this run and every remaining unsubmitted slot.
-                let mut st = self.pool.inner.lock_state();
-                for offset in 0..run_len {
-                    let id = start_id + offset;
-                    st.slots[usize::from(id)] = SlotState::PendingReplenish;
-                    st.provided -= 1;
-                    st.pending_replenish.push(id);
-                }
-                for &rem in &to_provide[i + usize::from(run_len)..] {
-                    st.pending_replenish.push(rem);
-                }
-                return Err(err);
-            }
-            submitted_slots += usize::from(run_len);
-            i += usize::from(run_len);
-        }
-
-        self.ring.submit()?;
-        {
-            let mut st = self.pool.inner.lock_state();
-            st.replenishes_total += submitted_slots as u64;
-        }
-        Ok(submitted_slots)
+                Ok(())
+            },
+            |ring| ring.submit().map(|_| ()),
+        )
     }
 
     /// Replenishes returned buffers (unsupported on non-Linux).
@@ -1630,8 +1653,52 @@ impl Drop for UringRecvRing {
 }
 
 #[cfg(test)]
+fn ensure_multishot_or_allow_skip(support: &MultishotRecvSupport, expect_uring: bool) -> bool {
+    if support.is_supported() {
+        return true;
+    }
+    if expect_uring {
+        panic!("ZR_EXPECT_URING is set, but io_uring multishot recv is unavailable: {support:?}");
+    }
+    false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn have_multishot_recv() -> bool {
+    ensure_multishot_or_allow_skip(
+        &probe_multishot_recv_support(),
+        std::env::var_os("ZR_EXPECT_URING").is_some(),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_multishot_allows_skip_when_not_expected() {
+        let unsupported = MultishotRecvSupport::Unsupported {
+            reason: "test unavailable",
+        };
+        assert!(!ensure_multishot_or_allow_skip(&unsupported, false));
+        assert!(ensure_multishot_or_allow_skip(
+            &MultishotRecvSupport::Supported,
+            false
+        ));
+        assert!(ensure_multishot_or_allow_skip(
+            &MultishotRecvSupport::Supported,
+            true
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "ZR_EXPECT_URING")]
+    fn ensure_multishot_panics_when_expected_and_unavailable() {
+        let unsupported = MultishotRecvSupport::Unsupported {
+            reason: "test unavailable",
+        };
+        let _ = ensure_multishot_or_allow_skip(&unsupported, true);
+    }
 
     #[test]
     fn buf_ring_config_validates_bounds() {
@@ -1710,9 +1777,9 @@ mod tests {
 
     #[test]
     fn probe_multishot_recv_support_matches_platform() {
-        let probe = probe_multishot_recv_support();
         #[cfg(not(target_os = "linux"))]
         {
+            let probe = probe_multishot_recv_support();
             assert!(!probe.is_supported());
             assert_eq!(
                 UringRecvRing::new(BufRingConfig::default(), 32)
@@ -1723,9 +1790,10 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         {
-            // On Linux the probe must complete cleanly either way; if supported,
-            // constructing a real ring must succeed.
-            if probe.is_supported() {
+            // On Linux the probe must complete cleanly either way (unless
+            // ZR_EXPECT_URING requires support); if supported, constructing a
+            // real ring must succeed.
+            if have_multishot_recv() {
                 let ring = UringRecvRing::new(BufRingConfig::new(1, 8, 4096), 32)
                     .expect("create UringRecvRing when probe succeeded");
                 assert_eq!(ring.pool().stats().provided, 8);
@@ -1741,7 +1809,7 @@ mod tests {
         use std::net::{TcpListener, TcpStream};
         use std::os::unix::io::AsRawFd as _;
 
-        if !probe_multishot_recv_support().is_supported() {
+        if !have_multishot_recv() {
             return;
         }
 
@@ -1839,7 +1907,7 @@ mod tests {
         use std::io::{Read as _, Write as _};
         use std::os::unix::io::{AsRawFd as _, OwnedFd};
 
-        if !probe_multishot_recv_support().is_supported() {
+        if !have_multishot_recv() {
             return;
         }
         let (mut client, mut server) = loopback_pair();
@@ -1882,7 +1950,7 @@ mod tests {
     fn dropping_an_armed_ring_on_another_thread_keeps_its_buffers() {
         use std::os::unix::io::AsRawFd as _;
 
-        if !probe_multishot_recv_support().is_supported() {
+        if !have_multishot_recv() {
             return;
         }
         let (_client, server) = loopback_pair();
@@ -1908,7 +1976,7 @@ mod tests {
         use std::io::Write as _;
         use std::os::unix::io::AsRawFd as _;
 
-        if !probe_multishot_recv_support().is_supported() {
+        if !have_multishot_recv() {
             return;
         }
         let (mut client, server) = loopback_pair();
@@ -1993,7 +2061,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_failed_provide_cqe_rolls_back_slots_and_stats() {
-        if !probe_multishot_recv_support().is_supported() {
+        if !have_multishot_recv() {
             return;
         }
         let mut ring =
@@ -2019,5 +2087,157 @@ mod tests {
         let stats = ring.pool().stats();
         assert_eq!(stats.provided, 2);
         assert_eq!(stats.pending_replenish, 2);
+    }
+
+    #[test]
+    fn replenish_rolls_back_current_and_remaining_runs_when_sq_flush_submit_fails() {
+        let pool = ProvidedBufPool::new(BufRingConfig::new(4, 8, 1024)).expect("create pool");
+        {
+            let mut st = pool.inner.lock_state();
+            st.free_list.clear();
+            st.slots.fill(SlotState::Provided);
+            st.provided = 2; // slots 2 and 5 remain Provided
+            for id in [6u16, 1, 7, 3, 0, 4] {
+                st.slots[usize::from(id)] = SlotState::PendingReplenish;
+                st.pending_replenish.push(id);
+            }
+        }
+
+        let mut seen_runs = Vec::new();
+        let err = UringRecvRing::replenish_with(
+            &pool,
+            &mut seen_runs,
+            |seen, _addr, buf_size, run_len, group_id, start_id| {
+                assert_eq!(buf_size, 1024);
+                assert_eq!(group_id, 4);
+                seen.push((start_id, run_len));
+                if start_id == 3 {
+                    return Err(io::Error::other("sq flush submit failed"));
+                }
+                Ok(())
+            },
+            |_| panic!("final submit must not run after mid-batch failure"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sq flush submit failed"), "{err}");
+        assert_eq!(seen_runs, vec![(0, 2), (3, 2)]);
+
+        let stats = pool.stats();
+        assert_eq!(stats.provided, 4);
+        assert_eq!(stats.pending_replenish, 4);
+        assert_eq!(stats.replenishes_total, 0);
+        {
+            let st = pool.inner.lock_state();
+            for id in [0usize, 1, 2, 5] {
+                assert_eq!(st.slots[id], SlotState::Provided);
+            }
+            for id in [3usize, 4, 6, 7] {
+                assert_eq!(st.slots[id], SlotState::PendingReplenish);
+            }
+            let mut pending = st.pending_replenish.clone();
+            pending.sort_unstable();
+            assert_eq!(pending, vec![3, 4, 6, 7]);
+        }
+
+        // Subsequent replenish succeeds for all remaining rolled-back runs.
+        let mut recovered_runs = Vec::new();
+        let provided = UringRecvRing::replenish_with(
+            &pool,
+            &mut recovered_runs,
+            |recovered, _addr, _buf_size, run_len, _group_id, start_id| {
+                recovered.push((start_id, run_len));
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .expect("recovery replenish");
+        assert_eq!(provided, 4);
+        assert_eq!(recovered_runs, vec![(3, 2), (6, 2)]);
+        let stats = pool.stats();
+        assert_eq!(stats.provided, 8);
+        assert_eq!(stats.pending_replenish, 0);
+        assert_eq!(stats.replenishes_total, 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_uring_replenish_sq_full_submit_failure_rolls_back_and_recovers() {
+        if !have_multishot_recv() {
+            return;
+        }
+        let mut ring =
+            UringRecvRing::new(BufRingConfig::new(14, 6, 4096), 16).expect("create UringRecvRing");
+        // Mark slots 0..2 and 4..6 pending replenish (two runs, leaving 2..4 Provided).
+        {
+            let mut st = ring.pool.inner.lock_state();
+            st.provided = 2;
+            for id in [0u16, 1, 4, 5] {
+                st.slots[usize::from(id)] = SlotState::PendingReplenish;
+                st.pending_replenish.push(id);
+            }
+        }
+        // Fill the 16-entry SQ with NOPs so the next ProvideBuffers push fails SQ full.
+        for i in 0..16u64 {
+            let nop = opcode::Nop::new()
+                .build()
+                .user_data(INTERNAL_TAG_BIT | (100 + i));
+            // SAFETY: Nop references no user memory.
+            unsafe {
+                ring.ring.submission().push(&nop).expect("fill SQ with NOP");
+            }
+        }
+
+        let err = UringRecvRing::replenish_with(
+            &ring.pool,
+            &mut ring.ring,
+            |io_ring, addr, buf_size, run_len, group_id, start_id| {
+                let sqe =
+                    opcode::ProvideBuffers::new(addr, buf_size as i32, run_len, group_id, start_id)
+                        .build()
+                        .user_data(encode_provide_replenish_tag(start_id, run_len));
+                // SAFETY: slots are owned by `ring.pool` and no receive is armed.
+                unsafe {
+                    if io_ring.submission().push(&sqe).is_err() {
+                        return Err(io::Error::other("injected SQ flush failure"));
+                    }
+                }
+                Ok(())
+            },
+            |io_ring| io_ring.submit().map(|_| ()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected SQ flush failure"));
+        assert_eq!(ring.pool.stats().provided, 2);
+        assert_eq!(ring.pool.stats().pending_replenish, 4);
+
+        // Recovery through live `replenish()` flushes the SQ and restores all 6 slots.
+        let provided = ring.replenish().expect("recover replenish");
+        assert_eq!(provided, 4);
+        assert_eq!(ring.pool.stats().provided, 6);
+        assert_eq!(ring.pool.stats().pending_replenish, 0);
+        let _ = ring.has_pending_completions();
+    }
+
+    #[test]
+    fn uring_recv_ring_new_early_errors_clean_up_pool() {
+        assert_eq!(
+            UringRecvRing::new(BufRingConfig::new(0, 0, 4096), 16)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            UringRecvRing::new(BufRingConfig::new(0, 1, 0), 16)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        #[cfg(target_os = "linux")]
+        {
+            if !have_multishot_recv() {
+                return;
+            }
+            assert!(UringRecvRing::new(BufRingConfig::new(13, 4, 4096), 1 << 30).is_err());
+        }
     }
 }

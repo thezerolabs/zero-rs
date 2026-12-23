@@ -189,7 +189,7 @@ struct BlobHost {
     wanted: Arc<Wanted>,
     pin_follower: Option<BlobPinFollower<Inbox>>,
     synced_targets: BTreeMap<PartitionId, Lsn>,
-    sink: Option<(SinkFollower, Option<SinkLead>)>,
+    sinks: Vec<(SinkFollower, Option<SinkLead>)>,
     swept: Timestamp,
     last_commit: Lsn,
     last_commit_at: Nanos,
@@ -260,7 +260,7 @@ pub(crate) struct ServedBlobs {
     damage_chance: (u64, u64),
     damage_mode: BlobChunkDamage,
     chunks_damaged: u64,
-    sink_setup: Option<SinkSetup>,
+    sink_setups: Vec<SinkSetup>,
     outgoing: VecDeque<OutBlobFrame>,
     epoch_notices: VecDeque<OutEpochNotice>,
     whole_reports: VecDeque<OutWholeReport>,
@@ -313,7 +313,7 @@ impl ServedBlobs {
             damage_chance: (0, 1),
             damage_mode: BlobChunkDamage::Mixed,
             chunks_damaged: 0,
-            sink_setup: None,
+            sink_setups: Vec::new(),
             outgoing: VecDeque::new(),
             epoch_notices: VecDeque::new(),
             whole_reports: VecDeque::new(),
@@ -358,12 +358,13 @@ impl ServedBlobs {
         roles: &[(Option<u64>, Role)],
         clocks: &[Nanos],
     ) {
-        self.sink_setup = Some(SinkSetup { mode, make });
+        self.sink_setups.push(SinkSetup { mode, make });
+        let setup_idx = self.sink_setups.len() - 1;
         for i in 0..self.n {
             if let Some(host) = self.hosts[i].as_mut()
-                && let Some(setup) = self.sink_setup.as_mut()
                 && let Ok(raw) = (host.open)()
             {
+                let setup = &mut self.sink_setups[setup_idx];
                 let reader = Box::new(Bounded::new(raw, host.member.point().clone()));
                 let sink = (setup.make)(i);
                 let mut follower = SinkFollower::new(PARTITION, sink, reader);
@@ -378,7 +379,7 @@ impl ServedBlobs {
                 if let Some(lead) = &lead {
                     follower = follower.leader_only(lead.clone(), self.cfg.sink_poll);
                 }
-                host.sink = Some((follower, lead));
+                host.sinks.push((follower, lead));
             }
         }
     }
@@ -661,8 +662,11 @@ impl ServedBlobs {
         };
         let _ = copier.set_pin(PARTITION, init_pin);
 
-        let sink = self.sink_setup.as_mut().and_then(|setup| {
-            let raw = open().ok()?;
+        let mut sinks = Vec::with_capacity(self.sink_setups.len());
+        for setup in &mut self.sink_setups {
+            let Ok(raw) = open() else {
+                continue;
+            };
             let reader = Box::new(Bounded::new(raw, point.clone()));
             let s = (setup.make)(i);
             let mut follower = SinkFollower::new(PARTITION, s, reader);
@@ -677,8 +681,8 @@ impl ServedBlobs {
             if let Some(lead) = &lead {
                 follower = follower.leader_only(lead.clone(), self.cfg.sink_poll);
             }
-            Some((follower, lead))
-        });
+            sinks.push((follower, lead));
+        }
 
         let mut member = Member::new(self.engine_cfg.clone(), point, open.clone());
         member.set_time(Timestamp(now).max(swept));
@@ -700,7 +704,7 @@ impl ServedBlobs {
             wanted,
             pin_follower,
             synced_targets,
-            sink,
+            sinks,
             swept,
             last_commit,
             last_commit_at: now,
@@ -906,8 +910,10 @@ impl ServedBlobs {
             if role != Role::Primary {
                 host.oracle_members = host.oracle_members.without_next();
             }
-            if let Some((_, Some(lead))) = host.sink.as_mut() {
-                lead.set_view(if role == Role::Primary { view } else { 0 });
+            for (_, lead) in &mut host.sinks {
+                if let Some(lead) = lead {
+                    lead.set_view(if role == Role::Primary { view } else { 0 });
+                }
             }
             if host.stopped_err.is_none() && !host.copier.is_stopped() {
                 host.copier
@@ -1080,7 +1086,7 @@ impl ServedBlobs {
             }
         }
 
-        if let Some((sink, lead)) = host.sink.as_mut() {
+        for (sink, lead) in &mut host.sinks {
             if let Some(lead) = lead {
                 lead.set_now(now);
             }
@@ -1141,12 +1147,15 @@ impl ServedBlobs {
                 others = others.min(s);
             }
         }
-        if let Some((sink, _)) = host.sink.as_ref()
-            && !sink.is_cut()
-        {
-            let s = sink.settled();
-            if s.next() >= first {
-                others = others.min(s);
+        for (sink, lead) in &host.sinks {
+            if lead.as_ref().is_some_and(|l| l.view() == 0) {
+                continue;
+            }
+            if !sink.is_cut() {
+                let s = sink.settled();
+                if s.next() >= first {
+                    others = others.min(s);
+                }
             }
         }
         let _ = host.standby.release(others);
@@ -1182,7 +1191,7 @@ impl ServedBlobs {
                     }
                 }
             }
-            if let Some((sink, lead)) = host.sink.as_mut() {
+            for (sink, lead) in &mut host.sinks {
                 if let Some(lead) = lead {
                     lead.set_now(now);
                 }

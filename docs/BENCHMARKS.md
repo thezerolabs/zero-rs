@@ -635,6 +635,20 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | run 1 | `29.48 ms` (`1,695,917 timers/s`, `50,000/50,000` fired, `0` dup) | `458.75 µs` / `2.23 ms` / `2.23 ms` (`48` ops) |
 | run 2 | `29.78 ms` (`1,679,171 timers/s`, `50,000/50,000` fired, `0` dup) | `434.18 µs` / `1.31 ms` / `1.31 ms` (`64` ops) |
 
+**`scoped --case seal --seconds 1.0 --partitions 4` (`MultiScopeKeyRing` `seal_record_into` / `open_record` and 10-scope withholding ratio on the 12-vCPU Linux KVM host, `D893`):**
+
+| case | latency | throughput | allocations |
+|---|--:|--:|--:|
+| `seal_into 64B no-salt` | `2,335.8 ns/op` | `428,114 ops/s` | `0.00 allocs/op` |
+| `open 64B no-salt` | `1,599.6 ns/op` | `625,161 ops/s` | `1.00 allocs/op` |
+| `seal_into 64B mem-salt` | `2,184.2 ns/op` | `457,837 ops/s` | `0.00 allocs/op` |
+| `open 64B mem-salt` | `1,624.7 ns/op` | `615,493 ops/s` | `1.00 allocs/op` |
+| `seal_into 256B no-salt` | `2,962.3 ns/op` | `337,570 ops/s` | `0.00 allocs/op` |
+| `open 256B no-salt` | `2,555.3 ns/op` | `391,337 ops/s` | `1.00 allocs/op` |
+| `seal_into 256B mem-salt` | `2,274.9 ns/op` | `439,581 ops/s` | `0.00 allocs/op` |
+| `open 256B mem-salt` | `1,817.2 ns/op` | `550,304 ops/s` | `1.00 allocs/op` |
+| `10-scope healthy ratio` | — | baseline `401,943 ops/s` / withheld `442,969 ops/s` (`1.102×`) | — |
+
 **In-memory table store write cost and Path 1 / Path 3 measurements (`ZR_TABLES_TIMING=1 ZR_TABLES_ROUNDS=5 --release`, 5-round medians on the 12-vCPU Linux KVM host; target gap tracked in `#519`; *closed-loop latency percentiles exclude commands a stall would have delayed*):**
 
 | workload | measured median (5-round range) | `STATE_STORE.md` target / estimate | status |
@@ -734,6 +748,7 @@ target/release/zr-bench scoped --case all --seconds 1.0 --partitions 4
 target/release/zr-bench scoped --case observer --seconds 3.0
 target/release/zr-bench scoped --case drr --seconds 2.0
 target/release/zr-bench scoped --case timer-storm
+target/release/zr-bench scoped --case seal --seconds 1.0 --partitions 4
 target/release/zr-bench state-restart --ratio 10 --sync os --dir DIR
 target/release/zr-bench state-restart --ratio 10 --tail-records 99999 --sync os --dir DIR
 target/release/zr-bench promotion --state-mib 1 --sync os --dir DIR

@@ -18,3 +18,11 @@ libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"
+
+# The model of FlushCoordinator (src/flush.rs) is built and run only with
+# RUSTFLAGS="--cfg loom". No other build asks for this crate.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

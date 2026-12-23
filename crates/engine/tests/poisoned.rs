@@ -306,6 +306,7 @@ const CALLS: &[(&str, &str)] = &[
     ("set_observer_default_namespace", "nothing"),
     ("observer_node_id", "reads"),
     ("set_observer_node_id", "nothing"),
+    ("set_drop_unkeyed_facts", "nothing"),
     ("envelope_at", "reads"),
     ("last_envelope", "reads"),
     ("read_only_fence", "reads"),
@@ -474,6 +475,7 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.set_observer_node_id(Some(999));
     assert_eq!(e.observer_node_id(), node_before);
     e.set_observer_node_id(None);
+    e.set_drop_unkeyed_facts(true);
     let prefetched_before = e.timer_prefetched_len();
     e.set_disk_timer_wheel(
         zr_state::MemStore::new(&[]),

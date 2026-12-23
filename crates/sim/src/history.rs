@@ -518,7 +518,7 @@ impl<A: App> History<A> {
             Rule::Lost
         };
         match found {
-            None | Some((_, false)) if maybe_none && !duplicate => {}
+            Some((_, false)) if maybe_none && !duplicate => {}
             None => self.violate(
                 rule,
                 format!("command {token} was acknowledged at position {lsn}, where no record was written"),

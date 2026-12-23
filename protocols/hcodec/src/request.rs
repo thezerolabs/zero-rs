@@ -120,39 +120,155 @@ fn no_blanks(value: &[u8]) -> bool {
     value.iter().all(|&b| b > 0x20 && b != 0x7f)
 }
 
-/// Whether every byte of `value` is one that a URI allows in an authority
-/// (RFC 3986 section 3.2): letters, digits, `-._~`, percent escapes, the
-/// sub-delimiters other than the comma, the brackets of an IP literal and
-/// the colon before a port. The deprecated user information is not
-/// accepted, and neither is anything that would end the authority in a URI.
-/// The comma is refused because it is what joins two field lines into one.
-///
-/// An empty value passes. HTTP/1.1 allows an empty `host` (RFC 9112 section
-/// 3.2); HTTP/2 and HTTP/3 do not, and [`request_head`] says so itself.
-pub fn valid_authority(value: &[u8]) -> bool {
-    value.iter().all(|&b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'%'
-                    | b':'
-                    | b'['
-                    | b']'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b';'
-                    | b'='
+/// Whether `b` is a URI unreserved byte (RFC 3986 section 2.3).
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~".contains(&b)
+}
+
+/// Whether `b` is a URI sub-delimiter other than the comma (RFC 3986 section
+/// 2.2). The comma is refused because it joins repeated field lines into one.
+fn is_sub_delim_no_comma(b: u8) -> bool {
+    b"!$&'()*+;=".contains(&b)
+}
+
+/// Whether every byte of `s` is allowed directly by `allowed` or is part of
+/// a valid `pct-encoded` triplet (RFC 3986 section 2.1).
+fn chars_or_escapes(s: &[u8], allowed: impl Fn(u8) -> bool) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'%' {
+            let [hi, lo, ..] = &s[i + 1..] else {
+                return false;
+            };
+            if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+        } else if allowed(s[i]) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `s` is an `IPv4address`: four decimal octets `0..=255` with no
+/// leading zeros (RFC 3986 section 3.2.2).
+fn is_ipv4(s: &[u8]) -> bool {
+    let mut count = 0;
+    for octet in s.split(|&b| b == b'.') {
+        count += 1;
+        if count > 4
+            || octet.is_empty()
+            || octet.len() > 3
+            || !octet.iter().all(u8::is_ascii_digit)
+            || (octet.len() > 1 && octet[0] == b'0')
+        {
+            return false;
+        }
+        let value = octet
+            .iter()
+            .fold(0u32, |acc, &d| acc * 10 + u32::from(d - b'0'));
+        if value > 255 {
+            return false;
+        }
+    }
+    count == 4
+}
+
+/// Counts the 16-bit groups in one half of an IPv6 address, allowing a
+/// trailing dotted-quad IPv4 address when `allow_ipv4` is set.
+fn ipv6_groups(part: &[u8], allow_ipv4: bool) -> Option<usize> {
+    if part.is_empty() {
+        return Some(0);
+    }
+    let mut count = 0;
+    let mut pieces = part.split(|&b| b == b':').peekable();
+    while let Some(piece) = pieces.next() {
+        if allow_ipv4 && pieces.peek().is_none() && piece.contains(&b'.') {
+            if !is_ipv4(piece) {
+                return None;
+            }
+            count += 2;
+        } else if (1..=4).contains(&piece.len()) && piece.iter().all(u8::is_ascii_hexdigit) {
+            count += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+/// Whether `s` is an `IPv6address` (RFC 3986 section 3.2.2).
+fn is_ipv6(s: &[u8]) -> bool {
+    match s.windows(2).position(|w| w == b"::") {
+        None => ipv6_groups(s, true) == Some(8),
+        Some(at) => {
+            let (before, after) = (&s[..at], &s[at + 2..]);
+            if after.windows(2).any(|w| w == b"::") {
+                return false;
+            }
+            matches!(
+                (ipv6_groups(before, false), ipv6_groups(after, true)),
+                (Some(b), Some(a)) if b + a <= 7
             )
-    })
+        }
+    }
+}
+
+/// Whether `s` is an `IPvFuture` literal (RFC 3986 section 3.2.2), with the
+/// comma excluded because it joins repeated field lines into one.
+fn is_ipv_future(s: &[u8]) -> bool {
+    let Some(rest) = s.strip_prefix(b"v").or_else(|| s.strip_prefix(b"V")) else {
+        return false;
+    };
+    let Some(dot) = rest.iter().position(|&b| b == b'.') else {
+        return false;
+    };
+    let (hex, tail) = (&rest[..dot], &rest[dot + 1..]);
+    !hex.is_empty()
+        && hex.iter().all(u8::is_ascii_hexdigit)
+        && !tail.is_empty()
+        && tail
+            .iter()
+            .all(|&b| is_unreserved(b) || is_sub_delim_no_comma(b) || b == b':')
+}
+
+/// Whether `value` is `uri-host [ ":" port ]` (RFC 3986 section 3.2, RFC 9112
+/// section 3.2): an IPv6 or IPvFuture literal in brackets, or a `reg-name` with
+/// valid percent-escapes, followed by an optional `:digits` port. The
+/// deprecated user information and commas are refused.
+///
+/// An empty host (including `""` and `":80"`) passes because HTTP/1.1 allows
+/// an empty `Host` field (RFC 9112 section 3.2); HTTP/2, HTTP/3, and
+/// absolute-form request targets reject empty hosts separately.
+pub fn valid_authority(value: &[u8]) -> bool {
+    if value.contains(&b',') {
+        return false;
+    }
+    let rest = if value.first() == Some(&b'[') {
+        let Some(close) = value.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        let literal = &value[1..close];
+        if !is_ipv6(literal) && !is_ipv_future(literal) {
+            return false;
+        }
+        &value[close + 1..]
+    } else {
+        let end = value.iter().position(|&b| b == b':').unwrap_or(value.len());
+        let host = &value[..end];
+        if !chars_or_escapes(host, |b| is_unreserved(b) || is_sub_delim_no_comma(b)) {
+            return false;
+        }
+        &value[end..]
+    };
+    match rest {
+        [] => true,
+        [b':', port @ ..] => port.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
 }
 
 /// Whether `value` is a URI scheme (RFC 3986 section 3.1).
@@ -492,16 +608,49 @@ mod tests {
     fn an_authority_holds_what_a_uri_allows_there() {
         for good in [
             &b""[..],
+            b":80",
             b"example.com",
+            b"example.com:",
             b"EXAMPLE.com:8443",
+            b"[::]",
+            b"[::1]",
             b"[2001:db8::1]:443",
+            b"[::ffff:192.0.2.1]:8080",
+            b"[v1.fe80::a+en1]",
+            b"[V1A.host:1]:443",
             b"%65xample.com",
             b"sub!$&'()*+;=.example",
         ] {
             assert!(valid_authority(good), "{good:?}");
         }
+        for bad in [
+            &b"h%din"[..],
+            b"h%",
+            b"h%2",
+            b"h%2g",
+            b"a:b:c",
+            b"example.com:80a",
+            b"example.com:80:90",
+            b"a,b",
+            b"[::1",
+            b"[::1]x",
+            b"[::1]:abc",
+            b"[1:2:3:4:5:6:7]",
+            b"[1::2::3]",
+            b"[::01.2.3.4]",
+            b"[::256.2.3.4]",
+            b"[127.0.0.1]",
+            b"[v.abc]",
+            b"[v1.]",
+            b"[v1.a,b]",
+            b"[v1.a%20b]",
+            b"user@example.com",
+        ] {
+            assert!(!valid_authority(bad), "{bad:?}");
+        }
         for b in 0..=255u8 {
-            let allowed = b.is_ascii_alphanumeric() || b"-._~%:[]!$&'()*+;=".contains(&b);
+            // In `a<b>`, `b` sits inside a `reg-name` (except `:`, which opens a port).
+            let allowed = b.is_ascii_alphanumeric() || b"-._~!$&'()*+;=".contains(&b);
             assert_eq!(valid_authority(&[b'a', b, b'b']), allowed, "{b:#x}");
         }
     }

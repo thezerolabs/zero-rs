@@ -81,14 +81,16 @@ pub struct OracleStats {
     pub found: u64,
 }
 
-/// A command as it arrived, with an idempotency key, so that a record is
-/// written for it whenever it is accepted and not a duplicate.
+/// A command as it arrived, with or without an idempotency key.
 struct Asked<C> {
     key: Vec<u8>,
-    idem: IdemKey,
+    idem: Option<IdemKey>,
     command: C,
     /// What the engine had given out when it was asked.
     gate: Lsn,
+    /// Assigned position observed at submission (used to distinguish records
+    /// written by an unkeyed command from 0-fact no-record accepts).
+    before: Lsn,
 }
 
 /// The writer the reference is built with: the maps, and a note of every
@@ -150,8 +152,8 @@ pub(crate) struct Oracle<A: App, H: Hooks<A>> {
     /// The last position applied to the reference.
     at: Lsn,
     asked: HashMap<u64, Asked<A::Command>>,
-    /// Commands accepted with a record, by its position.
-    decided: BTreeMap<Lsn, u64>,
+    /// Commands accepted (with or without a record), by reported position.
+    decided: BTreeMap<Lsn, Vec<(u64, Vec<u8>)>>,
     /// Rejections to run again once the reference reaches their gate.
     rejected: BTreeMap<Lsn, Vec<(u64, String)>>,
     touched: BTreeSet<(TableId, Vec<u8>)>,
@@ -238,15 +240,13 @@ where
         self.reader = None;
     }
 
-    /// A command offered to the engine with `token` and an idempotency
-    /// key, when the engine had given out positions up to `gate`. Only these
-    /// are run again: a command without a key and without facts writes no
-    /// record, and its outcome names the position of another.
+    /// A command offered to the engine with `token` (keyed or unkeyed), when
+    /// the engine had given out positions up to `gate`.
     pub(crate) fn asked(
         &mut self,
         token: u64,
         key: &[u8],
-        idem: IdemKey,
+        idem: Option<IdemKey>,
         command: &A::Command,
         gate: Lsn,
     ) {
@@ -257,6 +257,7 @@ where
                 idem,
                 command: command.clone(),
                 gate,
+                before: gate,
             },
         );
     }
@@ -273,10 +274,16 @@ where
         match outcome {
             Outcome::Accepted {
                 position,
+                reply,
                 duplicate: false,
-                ..
             } => {
-                self.decided.insert(position.lsn, token);
+                let codec_ctx = CodecCtx::new(self.partition, &asked.key, *position);
+                let mut reply_bytes = Vec::new();
+                self.app.encode_reply(reply, &codec_ctx, &mut reply_bytes);
+                self.decided
+                    .entry(position.lsn)
+                    .or_default()
+                    .push((token, reply_bytes));
                 self.asked.insert(token, asked);
             }
             Outcome::Rejected(rejection) if assigned == asked.gate => {
@@ -298,6 +305,7 @@ where
         let Some(mut reader) = self.reader.take() else {
             return;
         };
+        self.check_no_record_accepts();
         self.check_rejections();
         while self.at < durable {
             let from = self.at.next();
@@ -320,6 +328,7 @@ where
                     break;
                 }
                 self.record(lsn, &payload);
+                self.check_no_record_accepts();
                 self.check_rejections();
             }
         }
@@ -336,20 +345,82 @@ where
                 return;
             }
         };
-        let token = self.decided.remove(&lsn);
-        let asked = token.and_then(|token| self.asked.remove(&token));
-        if let Some(asked) = asked {
-            if view.idem == Some(asked.idem) && asked.key == view.key {
-                self.rerun(lsn, &view, asked);
+        let entries = self.decided.remove(&lsn).unwrap_or_default();
+        let mut keyed = Vec::new();
+        let mut unkeyed = Vec::new();
+        for (tok, reply_bytes) in entries {
+            if self.asked.get(&tok).is_some_and(|a| a.idem.is_some()) {
+                keyed.push((tok, reply_bytes));
             } else {
+                unkeyed.push((tok, reply_bytes));
+            }
+        }
+        if !keyed.is_empty() {
+            let (token, reply_bytes) = keyed.remove(0);
+            for (extra, _) in keyed {
+                self.asked.remove(&extra);
                 self.find(format!(
-                    "the command accepted at {lsn} is not the one its record holds"
+                    "multiple keyed commands were accepted at record {lsn} (extra token {extra})"
                 ));
+            }
+            if let Some(asked) = self.asked.remove(&token) {
+                if view.idem == asked.idem && asked.key == view.key {
+                    self.rerun(lsn, &view, asked, &reply_bytes);
+                } else {
+                    self.find(format!(
+                        "the command accepted at {lsn} is not the one its record holds"
+                    ));
+                }
             }
         } else if let Some(id) = view.timer {
             self.rerun_timer(lsn, &view, id);
+        } else if view.idem.is_none() && !unkeyed.is_empty() {
+            let mut matched_idx = None;
+            let mut first_candidate = None;
+            for (idx, (tok, reply_bytes)) in unkeyed.iter().enumerate() {
+                let Some((asked_key, asked_cmd, asked_before)) = self
+                    .asked
+                    .get(tok)
+                    .map(|a| (a.key.clone(), a.command.clone(), a.before))
+                else {
+                    continue;
+                };
+                if asked_key != view.key {
+                    continue;
+                }
+                if first_candidate.is_none() {
+                    first_candidate = Some(idx);
+                }
+                let ran = self.run(lsn, view.at, &asked_key, &asked_cmd, true);
+                if self.matches_record(lsn, &view, reply_bytes, &ran) {
+                    matched_idx = Some((idx, asked_before));
+                    if asked_before < lsn {
+                        break;
+                    }
+                }
+            }
+            if let Some((idx, _)) = matched_idx {
+                let (tok, _) = unkeyed.remove(idx);
+                self.asked.remove(&tok);
+                self.stats.commands += 1;
+            } else if let Some(idx) = first_candidate
+                && self
+                    .asked
+                    .get(&unkeyed[idx].0)
+                    .is_some_and(|a| a.before < lsn)
+            {
+                let (tok, reply_bytes) = unkeyed.remove(idx);
+                if let Some(asked) = self.asked.remove(&tok) {
+                    self.rerun(lsn, &view, asked, &reply_bytes);
+                }
+            } else {
+                self.stats.unmatched += 1;
+            }
         } else {
             self.stats.unmatched += 1;
+        }
+        if !unkeyed.is_empty() {
+            self.decided.entry(lsn).or_default().extend(unkeyed);
         }
         let mut writer = Noting {
             store: &mut self.store,
@@ -362,6 +433,49 @@ where
         }
         self.stats.records += 1;
         self.at = lsn;
+    }
+
+    fn matches_record(
+        &self,
+        lsn: Lsn,
+        view: &RecordView<'_>,
+        expected_reply: &[u8],
+        ran: &Ran<A>,
+    ) -> bool {
+        let Ok((reply, facts)) = ran else {
+            return false;
+        };
+        let codec_ctx = CodecCtx::new(
+            self.partition,
+            view.key,
+            Position {
+                partition: self.partition,
+                lsn,
+            },
+        );
+        let mut bytes = Vec::new();
+        self.app.encode_reply(reply, &codec_ctx, &mut bytes);
+        if view.idem.is_some() {
+            if bytes != view.reply {
+                return false;
+            }
+        } else if bytes != expected_reply {
+            return false;
+        }
+        let held: Vec<&[u8]> = view.facts().collect();
+        if held.len() != facts.len() {
+            return false;
+        }
+        let fact_count = facts.len() as u32;
+        for (idx, (fact, held)) in facts.iter().zip(&held).enumerate() {
+            bytes.clear();
+            let fact_ctx = codec_ctx.with_fact_position(idx as u32, fact_count);
+            self.app.encode_fact(fact, &fact_ctx, &mut bytes);
+            if bytes.as_slice() != *held {
+                return false;
+            }
+        }
+        true
     }
 
     /// Runs the hook twice and `decide` once on the reference, for the
@@ -394,7 +508,14 @@ where
     /// Compares a run on the reference with the record at `lsn`: its facts,
     /// and its reply when the record keeps one (a command with an
     /// idempotency key).
-    fn compare(&mut self, lsn: Lsn, view: &RecordView<'_>, what: &str, ran: Ran<A>) -> bool {
+    fn compare(
+        &mut self,
+        lsn: Lsn,
+        view: &RecordView<'_>,
+        what: &str,
+        expected_reply: Option<&[u8]>,
+        ran: Ran<A>,
+    ) -> bool {
         match ran {
             Ok((reply, facts)) => {
                 let codec_ctx = CodecCtx::new(
@@ -410,6 +531,14 @@ where
                 if view.idem.is_some() && bytes != view.reply {
                     self.find(format!(
                         "{what} at {lsn}, run again on the reference, replies otherwise than its record"
+                    ));
+                    return false;
+                }
+                if let Some(want_reply) = expected_reply
+                    && bytes != want_reply
+                {
+                    self.find(format!(
+                        "{what} at {lsn}, run again on the reference, replies otherwise than released"
                     ));
                     return false;
                 }
@@ -441,9 +570,15 @@ where
         }
     }
 
-    fn rerun(&mut self, lsn: Lsn, view: &RecordView<'_>, asked: Asked<A::Command>) {
+    fn rerun(
+        &mut self,
+        lsn: Lsn,
+        view: &RecordView<'_>,
+        asked: Asked<A::Command>,
+        reply_bytes: &[u8],
+    ) {
         let ran = self.run(lsn, view.at, &asked.key, &asked.command, true);
-        if self.compare(lsn, view, "the command", ran) {
+        if self.compare(lsn, view, "the command", Some(reply_bytes), ran) {
             self.stats.commands += 1;
         }
     }
@@ -476,7 +611,76 @@ where
                 // A timer's command rejected, or dropped at a bound, leaves
                 // a bare record.
                 if ran.is_ok() || view.facts().count() != 0 {
-                    self.compare(lsn, view, "the timer's command", ran);
+                    self.compare(lsn, view, "the timer's command", None, ran);
+                }
+            }
+        }
+    }
+
+    /// Checks accepted commands left in `decided` at or below `self.at`:
+    /// keyed commands or unkeyed commands that produce facts must never be
+    /// accepted without a matching record.
+    fn check_no_record_accepts(&mut self) {
+        let due: Vec<Lsn> = self.decided.range(..=self.at).map(|(&l, _)| l).collect();
+        for lsn in due {
+            let Some(list) = self.decided.remove(&lsn) else {
+                continue;
+            };
+            for (token, reply_bytes) in list {
+                let Some(asked) = self.asked.remove(&token) else {
+                    continue;
+                };
+                if asked.idem.is_some() {
+                    self.find(format!(
+                        "keyed command {token} accepted at {lsn} has no matching record"
+                    ));
+                    continue;
+                }
+                if lsn < self.at {
+                    self.find(format!(
+                        "unkeyed command {token} accepted at {lsn} had no matching record before reference advanced to {}",
+                        self.at
+                    ));
+                    continue;
+                }
+                match self.run(
+                    lsn.next(),
+                    self.core_time(),
+                    &asked.key,
+                    &asked.command,
+                    true,
+                ) {
+                    Ok((reply, want_facts)) => {
+                        if !want_facts.is_empty() {
+                            self.find(format!(
+                                "unkeyed command {token} accepted without a record at {lsn} produces {} fact(s) on the reference",
+                                want_facts.len()
+                            ));
+                            continue;
+                        }
+                        let codec_ctx = CodecCtx::new(
+                            self.partition,
+                            &asked.key,
+                            Position {
+                                partition: self.partition,
+                                lsn,
+                            },
+                        );
+                        let mut got = Vec::new();
+                        self.app.encode_reply(&reply, &codec_ctx, &mut got);
+                        if got != reply_bytes {
+                            self.find(format!(
+                                "unkeyed command {token} accepted without a record at {lsn} replies otherwise on the reference"
+                            ));
+                        } else {
+                            self.stats.commands += 1;
+                        }
+                    }
+                    Err(rejection) => {
+                        self.find(format!(
+                            "unkeyed command {token} accepted without a record at {lsn} is rejected on the reference ({rejection:?})"
+                        ));
+                    }
                 }
             }
         }
@@ -525,6 +729,7 @@ where
         if engine.assigned() != self.at {
             return;
         }
+        self.check_no_record_accepts();
         self.stats.looks += 1;
         let mut keys: BTreeSet<(TableId, Vec<u8>)> = std::mem::take(&mut self.touched);
         keys.extend(engine.table_keys());

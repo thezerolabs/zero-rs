@@ -69,7 +69,7 @@ result is in `scripts/conformance/results/http1.txt`.
 | Streamed responses, chunked; to HTTP/1.0, ended by the close. | `protocols/h1/tests/carrier.rs` |
 | The WebSocket upgrade of RFC 6455 (version 13), handed to the web binding as a tunnel. | `protocols/web/tests/websocket.rs`, `protocols/web/tests/end_to_end.rs`; the script of the web binding runs it |
 | HTTP/2 on the same cleartext listener, chosen by the first four bytes (`PRI `), and over TLS by ALPN (D103). | `crates/server/tests/h2.rs` |
-| The check of an authority and of `content-length` that HTTP/2 and HTTP/3 use too; field names and values are held by the parser to the same rules. The 54 cases of the shared table (authorities, field names and values, `content-length`) are refused or taken by HTTP/1.1 as by HTTP/2 and HTTP/3; outside the table the versions differ where their RFCs do. | `protocols/h1/tests/conformance.rs` |
+| The check of an authority and of `content-length` that HTTP/2 and HTTP/3 use too; field names and values are held by the parser to the same rules. The 54 cases of the shared table (authorities, field names and values, `content-length`) are refused or taken by HTTP/1.1 as by HTTP/2 and HTTP/3; outside the table the versions differ where their RFCs do. Differential fuzzing (`fuzz_h1_diff`, `fuzz_hcodec_diff`) holds zero open discrepancies (`OPEN = &[]`, `OPEN_SPLIT = &[]`; `D898`). | `protocols/h1/tests/conformance.rs`, `fuzz/src/targets/h1_diff.rs` |
 | A bare LF ends a line of the request head as CRLF does (RFC 9112 section 2.2 lets a server take it); the size line of a chunk must end in CRLF. | `protocols/h1/src/parse.rs` (`bare_line_feeds_end_lines_too`), `protocols/h1/tests/carrier.rs` |
 | A minimum rate both ways (1 KiB a second by default) for slow requests and slow readers. | `protocols/h1/tests/pace.rs` |
 
@@ -139,7 +139,7 @@ multiplexing over TLS and `h2c`.
 | HTTP/2 over TLS (ALPN `h2`) and over cleartext by prior knowledge. `scripts/conformance/http2.sh` runs h2spec against `-P /healthz` over TLS (all 146 cases, including `6.9.2/2`) and over cleartext (`http2/3.5` expected), with results recorded in `scripts/conformance/results/http2.txt`. | `protocols/h2/tests/carrier/framing.rs`, `states.rs`, `settings.rs`, `wire.rs`; `scripts/conformance/http2.sh` |
 | Every frame type, checked as section 6 asks; errors answered as section 5.4 asks. Frames of unknown types are ignored. | `protocols/h2/tests/carrier/framing.rs`, `robustness.rs` |
 | Up to 128 streams at once (`max_concurrent_streams`), flow control both ways, a 1 MiB stream window and a 4 MiB connection window. | `protocols/h2/tests/carrier/flow.rs`, `session.rs` |
-| HPACK decoding with the dynamic table; responses encoded with the static table and Huffman coding only. | `protocols/h2/tests/carrier/compression.rs`, `vectors.rs` |
+| HPACK decoding with the dynamic table; responses encoded with the static table and Huffman coding only. Differential header-codec fuzzing (`fuzz_hcodec_diff`) holds zero open discrepancies (`D898`). | `protocols/h2/tests/carrier/compression.rs`, `vectors.rs`, `fuzz/src/targets/hcodec_diff.rs` |
 | The checks of a request of section 8, shared with HTTP/3 (HTTP/1.1 shares the check of an authority and of `content-length`). The 54 cases of the shared table (authorities, field names and values, `content-length`) are refused or taken by HTTP/2 as by HTTP/1.1 and HTTP/3; outside the table the versions differ where their RFCs do. | `protocols/h2/tests/carrier/validation.rs`, `conformance.rs` |
 | Extended `CONNECT` (RFC 8441), for the WebSocket. | `protocols/h2/tests/carrier/tunnel.rs`, `crates/server/tests/ws_extended_connect.rs` |
 | `Expect: 100-continue`. | `protocols/h2/tests/carrier/validation.rs` (`a_client_that_waits_for_100_continue_gets_it`) |
@@ -430,14 +430,18 @@ that follow a routing key. It is not a general broker.
 
 The script is `scripts/conformance/mqtt.sh`. It runs the MQTT 3.1.1 tests of
 the Eclipse Paho interoperability suite (`client_test.py`) against the MQTT
-listener of the sample server. The suite expects a general broker, so
+listener of the sample server, plus `scripts/conformance/mqtt_binding_test.py`
+driving Eclipse Paho's MQTT 3.1.1 client stack directly against `MqttBinding`'s
+`c/<name>/<key>[/<idem>]`, `s/<name>/<key>`, `t/<key>`, QoS 0/1,
+`CleanSession=0` resume/takeover, and refusal contracts (`D897`). The
+broker-oriented suite expects a general broker, so
 `scripts/conformance/mqtt-expected-failures.txt` lists the cases that fail
 by design (wildcards, wills, retained messages and the like); such a case
 counts as neither passed nor failed. The gate's `interop` step
 (`scripts/interop.sh mqtt`) also exercises `curl mqtt://` (`PUBLISH`,
 idempotent `PUBLISH`, and race-free `SUBSCRIBE` with `s/ping` signals) and
-runs the Paho suite when present. The last recorded result is in
-`scripts/conformance/results/mqtt.txt`.
+runs `mqtt_binding_test.py` and the Paho suite when present. The last
+recorded result is in `scripts/conformance/results/mqtt.txt`.
 
 | What | How | Checked by |
 |---|---|---|

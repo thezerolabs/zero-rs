@@ -1472,9 +1472,11 @@ impl Superblock {
     /// none, it writes the area held. Each copy is written whole, with zeros
     /// to the end of its file, the length of a file in the directory. A file
     /// of a copy that is missing, of another length, or `superblock.1` after
-    /// an open at generation 0 is made anew under another name, written,
-    /// synced and renamed over its name, and then the directory is synced; any
-    /// other is written in place.
+    /// an open at generation 0 — and every single-copy commit-only write when
+    /// disk space permits — is made anew under another name
+    /// (`superblock.new`), written, synced and renamed over its name, and then
+    /// the directory is synced; two-copy writes and zero-room writes overwrite
+    /// existing unit-sized copy files in place.
     ///
     /// The write makes the mark first, and removes it last, once its last
     /// sync has succeeded; neither change to the directory is synced, and
@@ -1551,9 +1553,19 @@ impl Superblock {
             .ok_or_else(|| corrupt("the superblock is at its last generation"))?;
         // The two copies of a write of both share one mark.
         let mut steps = VecDeque::from([Step::Mark]);
+        let out_of_place_one = one
+            && self
+                .inner
+                .dir
+                .free_bytes()
+                .is_none_or(|b| b >= self.inner.len as u64);
         for generation in self.generation + 1..=last {
             let bytes = self.copy_of(generation, state, area, next_carried.as_deref());
-            self.plan_copy(&mut steps, generation, bytes);
+            if out_of_place_one {
+                self.plan_copy_new(&mut steps, generation, bytes);
+            } else {
+                self.plan_copy(&mut steps, generation, bytes);
+            }
         }
         steps.push_back(Step::Unmark);
         self.inner.plan = Some(Plan {
@@ -1630,20 +1642,28 @@ impl Superblock {
         )
     }
 
+    /// Adds the steps that write `bytes` to a fresh temporary file
+    /// (`superblock.new`), sync it, rename it over the copy of `generation`,
+    /// and sync the directory, so a lost write combined with a crash tear
+    /// never overwrites the sole up-to-date copy in place.
+    fn plan_copy_new(&self, steps: &mut VecDeque<Step>, generation: u64, bytes: Vec<u8>) {
+        let copy = (generation % 2) as usize;
+        steps.push_back(Step::CreateNew(copy));
+        steps.push_back(Step::Write(copy, bytes));
+        steps.push_back(Step::Sync(copy));
+        steps.push_back(Step::Rename(copy));
+        steps.push_back(Step::SyncDir);
+    }
+
     /// Adds the steps that write `bytes`, the file of the copy of
     /// `generation`. A file that is missing, not of the directory's length,
-    /// or `superblock.1` after an open at generation 0 is made anew, as
-    /// [`replace`] makes it: under another name, written, synced, renamed over
-    /// its name, and the directory synced. Any other is written in place, and
-    /// synced.
+    /// or `superblock.1` after an open at generation 0 is made anew via
+    /// `superblock.new`, synced, renamed over its name, and the directory
+    /// synced. Any other is written in place and synced.
     fn plan_copy(&self, steps: &mut VecDeque<Step>, generation: u64, bytes: Vec<u8>) {
         let copy = (generation % 2) as usize;
         if self.inner.fresh[copy] {
-            steps.push_back(Step::CreateNew(copy));
-            steps.push_back(Step::Write(copy, bytes));
-            steps.push_back(Step::Sync(copy));
-            steps.push_back(Step::Rename(copy));
-            steps.push_back(Step::SyncDir);
+            self.plan_copy_new(steps, generation, bytes);
         } else {
             steps.push_back(Step::Write(copy, bytes));
             steps.push_back(Step::Sync(copy));

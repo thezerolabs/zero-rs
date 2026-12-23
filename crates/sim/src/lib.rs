@@ -110,8 +110,8 @@ pub use cluster::{
     CLUSTER_META_DIR, CLUSTER_SNAP_DIR, ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport,
     ClusterRule, ClusterViolation, ClusterWorld, LogStore, ReplicaStore, SIM_CLUSTER, ServedCounts,
     ShippedClusterConfig, ShippedClusterPlan, ShippedClusterReport, ShippedClusterWorld,
-    StoreStats, batch_file, batch_of, run_cluster, run_served, run_shipped_blobs,
-    run_shipped_cluster,
+    StoreStats, batch_file, batch_of, run_cluster, run_served, run_served_with_followers,
+    run_shipped_blobs, run_shipped_cluster,
 };
 pub use follow::{Delivered, Followers, SINK_DIR, VIEW_DIR};
 pub use history::{Checked, Rule, Violation};

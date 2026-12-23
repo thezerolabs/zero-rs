@@ -270,7 +270,7 @@ fn split_target(target: &Bytes, method: &[u8]) -> Result<(Option<Bytes>, Bytes, 
         Some(mark) => (rest.slice(..mark), rest.slice(mark + 1..)),
         None => (rest, Bytes::new()),
     };
-    if authority.is_some() && !valid_path_abempty(&path) {
+    if !valid_path_abempty(&path) || !valid_query(&query) {
         return Err(bad);
     }
     let path = if path.is_empty() {
@@ -334,6 +334,28 @@ fn valid_path_abempty(path: &[u8]) -> bool {
             }
             i += 3;
         } else if PATH_ABEMPTY_BYTE[usize::from(b)] {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `query` matches RFC 3986 `query = *( pchar / "/" / "?" )`.
+fn valid_query(query: &[u8]) -> bool {
+    let mut i = 0;
+    while i < query.len() {
+        let b = query[i];
+        if b == b'%' {
+            let [hi, lo, ..] = &query[i + 1..] else {
+                return false;
+            };
+            if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+        } else if b == b'?' || PATH_ABEMPTY_BYTE[usize::from(b)] {
             i += 1;
         } else {
             return false;
@@ -732,14 +754,25 @@ mod tests {
             assert_eq!(status(bad), 400, "{bad}");
         }
 
-        // Valid origin-form paths stay untouched, and malformed origin-form
-        // percent-escapes stay accepted while tracked as an open finding.
-        let h = ok("GET /%41b%2f HTTP/1.1\r\nHost: h\r\n\r\n");
+        // Valid origin-form paths and queries stay untouched; malformed
+        // percent-escapes and disallowed query bytes are refused with 400.
+        let h = ok("GET /%41b%2f?a%2Fb/c?d=e HTTP/1.1\r\nHost: h\r\n\r\n");
         assert_eq!(h.request.path_str(), "/%41b%2f");
-        assert_eq!(
-            ok("GET /% HTTP/1.1\r\nHost: h\r\n\r\n").request.path_str(),
-            "/%"
-        );
+        assert_eq!(&h.request.query[..], b"a%2Fb/c?d=e");
+        for bad in [
+            "GET /% HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /%2 HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /%2g HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /?} HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /?a|b HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /?a^b HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /?%2 HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /?%2g HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET /?a#b HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET http://a:b:c/ HTTP/1.1\r\nHost: h\r\n\r\n",
+        ] {
+            assert_eq!(status(bad), 400, "{bad}");
+        }
     }
 
     #[test]

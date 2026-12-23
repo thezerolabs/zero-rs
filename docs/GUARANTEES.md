@@ -490,7 +490,9 @@ missing later segment (with an earlier written segment still present), when
 any blank segment past segment 2 remains with no written segment below it,
 or after a close in order, the open refuses and says so; a lost first
 segment with only prepared segment 2 above it and no close in order also
-starts empty.
+starts empty. Segment preparation itself runs as multiple crashable steps
+(create, chunked zero-fill, `set_len`, file sync, and directory sync),
+exercised by `SimPrepare` and `Wal::open` torn-noise recovery (`D894`).
 
 Snapshots and view stores carry checksums of their own. A view store's
 journal starts each record on the write unit of its directory, so a commit
@@ -540,7 +542,10 @@ see Replication.
   while it was made, stops, and nothing it was waiting for is acknowledged
   (D407, D413). Checked over 10,000 simulated seeds of four partitions
   with failed flushes and crashes: no acknowledged record lost, none
-  acknowledged before it was durable (D408, D416). A full flush that
+  acknowledged before it was durable (D408, D416). The shared-flush state
+  machine (`crates/io/src/flush.rs` `mod model`) is also exhaustively
+  model-checked under `loom` (`LOOM_MAX_PREEMPTIONS=3`) in the release gate
+  (D896). A full flush that
   fails in another process is not seen, as without sharing.
 - **Appends held back for more commands (macOS, with shared full flushes).**
   A partition whose log waits for full flushes that other partitions share
@@ -733,11 +738,21 @@ runs one node, as before, and nothing in this section applies to it.
   the target of a failed `begin_rename` (`.rpool` to `.rseg`) when its
   directory sync fails, and sweeps resurrected empty or all-zero `.rseg`
   files across sequence gaps while preserving a contiguous prepared spare.
-  The superblock is written under `superblock.unsynced` (D516), and both
-  `FileSnapshotStore::save` and replica snapshot installation
+  The superblock is written under `superblock.unsynced` (D516), always
+  out-of-place via `superblock.new` + sync + rename + directory sync, and
+  both `FileSnapshotStore::save` and replica snapshot installation
   (`SnapInstall`) bracket the rename with `snap-<lsn>.unsynced` (D521) so
   an in-doubt snapshot is rewritten under a fresh inode before it is held
-  or released behind. A replica's log in segments also writes the frames
+  or released behind. In `SegmentStore`, `meta/tail.<lsn>` is pre-created
+  at `0` on format, renamed in place when the covering mark is durable
+  (keeping steady-state appends at zero directory syncs and zero listings),
+  and durably lowered before cuts; segment scans refuse to let a
+  1-unit misdirected multi-unit frame header swallow an adjacent `Mark`,
+  and `class_log_with` downgrades position-independent frames contradicted
+  by later position-bound marks, segment headers, or `HeaderCopy` owners
+  (`D894`). Both `BatchStore` and `SegmentStore` pass 1,000-seed
+  `every_fault` sweeps including lying-disk (`misdirected_write` /
+  `corrupt_read`) and mid-prepare crash faults (`D894`). A replica's log in segments also writes the frames
   after its last mark again and syncs them before it reports any of them
   durable (D601), as the single-node log does for its last batch (D34).
 

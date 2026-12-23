@@ -138,6 +138,7 @@ fn finish(world: &mut World<Ledger>) -> Result<Checked, SimError> {
     }
     world.fail_next_syncs(0);
     world.fail_next_writes(0);
+    world.snapshots().fail_next_saves(0);
     if !world.is_up() {
         world.restart()?;
     }
@@ -755,6 +756,7 @@ fn finish_disk(world: &mut World<Ledger>, views: usize) -> Result<Checked, SimEr
     }
     world.fail_next_syncs(0);
     world.fail_next_writes(0);
+    world.snapshots().fail_next_saves(0);
     if !world.is_up() {
         world.restart()?;
     }

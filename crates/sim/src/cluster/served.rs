@@ -30,14 +30,15 @@ use zr_cluster::{Bounded, MemberRole, OpenReader, Output, ReadPoint, Replica, Ro
 use zr_core::record::{RecordView, put_var};
 use zr_core::{
     App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Fact as MarkFact, Follow,
-    IdemKey, LogReader, Lsn, Mark, Nanos, Next, PartitionId, Place, Position, Promise, QueryCtx,
-    Refusal, RefusalCode, Release, SnapshotCtx, Timer, Timestamp,
+    IdemKey, LogReader, Lsn, Mark, Nanos, Next, PartitionId, Place, Position, Projection, Promise,
+    QueryCtx, Refusal, RefusalCode, Release, SnapshotCtx, StoreError, Timer, Timestamp, ViewBatch,
+    ViewRead,
 };
 use zr_engine::{
     Caller, CatchUpFollower, Core, Delivery, Durability, EngineConfig, Follower, Member, Outcome,
-    Replica as Standby,
+    Replica as Standby, view_checkpoint,
 };
-use zr_io::SimDisk;
+use zr_io::{Clock, SimClock, SimDisk};
 use zr_testkit::Ledger;
 use zr_testkit::ledger::{Answer, Balance, Command, Fact as LedgerFact, Query, Rejection, State};
 use zr_wal::batch::{BatchMark, batch_records};
@@ -45,6 +46,7 @@ use zr_wal::batch::{BatchMark, batch_records};
 use super::history::{Batch, ClusterRule, History};
 use super::store::{CLUSTER_SNAP_DIR, Held};
 use super::{ClusterPlan, MS};
+use crate::follow::{Followers, Held as FollowHeld, SINK_DIR, Slot, compare_leader_only};
 use crate::history::{Rule, name};
 use crate::snapshots::SnapshotFiles;
 
@@ -203,6 +205,38 @@ impl App for ServedLedger {
     }
 }
 
+/// Adapts a `Projection<Ledger>` to `Projection<ServedLedger>`.
+struct ServedProjection(Box<dyn Projection<Ledger>>);
+
+impl Projection<ServedLedger> for ServedProjection {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn project(
+        &mut self,
+        lsn: Lsn,
+        at: Timestamp,
+        key: &[u8],
+        fact: &LedgerFact,
+        out: &mut ViewBatch,
+    ) {
+        self.0.project(lsn, at, key, fact, out);
+    }
+
+    fn project_read(
+        &mut self,
+        view: &dyn ViewRead,
+        lsn: Lsn,
+        at: Timestamp,
+        key: &[u8],
+        fact: &LedgerFact,
+        out: &mut ViewBatch,
+    ) -> Result<(), StoreError> {
+        self.0.project_read(view, lsn, at, key, fact, out)
+    }
+}
+
 /// Converts a [`ServedLedger`] outcome into a [`Ledger`] outcome; both apps
 /// share identical reply, answer, and rejection types.
 fn ledger_outcome(outcome: Outcome<ServedLedger>) -> Outcome<Ledger> {
@@ -243,6 +277,11 @@ struct Host {
     member: Member<ServedLedger, u64>,
     standby: Standby<ServedLedger>,
     open: OpenReader,
+    /// Read point used by local `EveryNode` sinks (mirrors `member.point()`
+    /// unless `plant_backup_sink_reads_head` is enabled on a backup).
+    sink_point: ReadPoint,
+    /// Views and sinks following this replica's log.
+    slots: Vec<Slot<ServedLedger>>,
     /// The catch-ups of the engine, while the replica has one.
     catch_up: Option<CatchUpFollower<u64>>,
     /// Number of peer snapshot installs (`Replica::counters().installed`) this
@@ -478,7 +517,11 @@ pub(crate) struct Served {
     app: Arc<ServedLedger>,
     cfg: EngineConfig,
     rng: Rng,
+    disks: Vec<SimDisk>,
     files: Vec<SnapshotFiles>,
+    followers: Option<Followers<Ledger>>,
+    follower_skipped: Vec<Vec<bool>>,
+    follower_settled: Vec<Lsn>,
     /// A standby saves a snapshot once it has applied this many records
     /// since its last one.
     every: u64,
@@ -526,6 +569,9 @@ pub(crate) struct Served {
     /// Planted defect: on the next failover promotion with existing account
     /// state, promote with an empty core so a command decides before catch-up.
     plant_early_promote_decision: bool,
+    /// Planted defect: expose `replica.head()` instead of `replica.readable()`
+    /// to backup `EveryNode` sinks so uncommitted records can be delivered.
+    plant_backup_sink_reads_head: bool,
 }
 
 /// The position an outcome carries, if it carries one.
@@ -624,11 +670,15 @@ impl Served {
             app: Arc::new(ServedLedger(Ledger)),
             cfg: EngineConfig::default(),
             rng,
+            disks,
             node_ids,
             slot_of,
             stints: vec![0; n],
             hosts: (0..n).map(|_| None).collect(),
             files,
+            followers: None,
+            follower_skipped: vec![Vec::new(); n],
+            follower_settled: Vec::new(),
             every,
             clients,
             asked: BTreeMap::new(),
@@ -653,6 +703,7 @@ impl Served {
             notes: Vec::new(),
             digest: 0,
             plant_early_promote_decision: false,
+            plant_backup_sink_reads_head: false,
         }
     }
 
@@ -711,6 +762,221 @@ impl Served {
 
     pub(crate) fn set_plant_early_promote_decision(&mut self, on: bool) {
         self.plant_early_promote_decision = on;
+    }
+
+    pub(crate) fn set_plant_backup_sink_reads_head(&mut self, on: bool) {
+        self.plant_backup_sink_reads_head = on;
+    }
+
+    /// Attaches views and sinks (`EveryNode` and `LeaderOnly`) to every
+    /// running and future replica host in this served group.
+    pub(crate) fn attach_followers(
+        &mut self,
+        followers: Followers<Ledger>,
+        roles: &[(Option<u64>, Role)],
+        clocks: &[Nanos],
+        protocol: &mut History,
+    ) {
+        let count = followers.slot_count();
+        let n = self.hosts.len();
+        self.follower_skipped = vec![vec![false; count]; n];
+        self.follower_settled = vec![Lsn::ZERO; count];
+        for i in 0..n {
+            if let Some(host) = self.hosts[i].as_mut() {
+                let mut slots = followers.make_slots_mapped(|p| Box::new(ServedProjection(p)));
+                let first = host.member.point().first();
+                let newest = host.standby.newest();
+                let (view_opt, role) = roles[i];
+                let is_primary = role == Role::Primary;
+                let view = view_opt.unwrap_or(0);
+                let now = clocks[i];
+                let clock: Arc<dyn Clock> = Arc::new(SimClock::new(now));
+                for (k, slot) in slots.iter_mut().enumerate() {
+                    let Ok(raw) = (host.open)() else {
+                        continue;
+                    };
+                    let rp = if slot.is_sink() && !slot.is_leader_only() {
+                        host.sink_point.clone()
+                    } else {
+                        host.member.point().clone()
+                    };
+                    let reader = Box::new(Bounded::new(raw, rp));
+                    let dir = self.disks[i].dir(&slot.dir);
+                    if let Err(e) = slot.open_with_bounds(
+                        &self.app,
+                        self.cfg.partition,
+                        dir,
+                        clock.clone(),
+                        reader,
+                        first,
+                        newest,
+                        now,
+                        is_primary,
+                        view,
+                    ) {
+                        if first > Lsn(1) && !slot.is_leader_only() {
+                            self.follower_skipped[i][k] = true;
+                        } else {
+                            protocol.broke(
+                                ClusterRule::Engine(if slot.is_view() {
+                                    Rule::View
+                                } else {
+                                    Rule::Sink
+                                }),
+                                format!("replica {i} could not open {}: {e}", slot.name),
+                            );
+                        }
+                    } else if !slot.is_leader_only()
+                        && slot.position().is_some_and(|p| p.next() < first)
+                    {
+                        self.follower_skipped[i][k] = true;
+                    }
+                }
+                host.slots = slots;
+            }
+        }
+        self.followers = Some(followers);
+    }
+
+    /// Updates `LeaderOnly` [`SinkLead`](zr_engine::SinkLead) handles on replica `i`.
+    pub(crate) fn on_role(&mut self, i: usize, role: Role, view: u64, now: Nanos) {
+        if let Some(host) = self.hosts[i].as_mut() {
+            for slot in &mut host.slots {
+                slot.on_role(role == Role::Primary, view, now);
+            }
+        }
+    }
+
+    fn local_follower_floor(&self, i: usize, first: Lsn) -> Lsn {
+        let mut floor = Lsn(u64::MAX);
+        let Some(host) = self.hosts[i].as_ref() else {
+            return floor;
+        };
+        for (k, slot) in host.slots.iter().enumerate() {
+            if slot.is_leader_only() || slot.is_cut() {
+                continue;
+            }
+            if self
+                .follower_skipped
+                .get(i)
+                .and_then(|v| v.get(k))
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(s) = slot.position()
+                && s.next() >= first
+            {
+                floor = floor.min(s);
+            }
+        }
+        floor
+    }
+
+    fn step_followers(
+        &mut self,
+        i: usize,
+        now: Nanos,
+        replica: Option<&Replica>,
+        steps: usize,
+        protocol: &mut History,
+    ) {
+        let Some(host) = self.hosts[i].as_mut() else {
+            return;
+        };
+        let first = host.member.point().first();
+        let newest = host.standby.newest();
+        host.sink_point.set_first(first);
+        let sink_at = if self.plant_backup_sink_reads_head
+            && replica.is_some_and(|r| r.role() != Role::Primary)
+        {
+            replica.map_or_else(|| host.member.point().get(), Replica::head)
+        } else {
+            host.member.point().get()
+        };
+        host.sink_point.set(sink_at);
+        let is_primary = replica.is_some_and(|r| r.role() == Role::Primary);
+        let view = replica.map_or(0, Replica::view);
+        let clock: Arc<dyn Clock> = Arc::new(SimClock::new(now));
+        for (k, slot) in host.slots.iter_mut().enumerate() {
+            slot.set_now(now);
+            slot.set_snapshot(newest);
+            let skipped = self
+                .follower_skipped
+                .get(i)
+                .and_then(|v| v.get(k))
+                .copied()
+                .unwrap_or(false);
+            if !slot.is_leader_only()
+                && !skipped
+                && first > Lsn(1)
+                && slot.position().is_some_and(|p| p.next() < first)
+            {
+                if let Some(flag) = self.follower_skipped.get_mut(i).and_then(|v| v.get_mut(k)) {
+                    *flag = true;
+                }
+                if slot.is_sink() {
+                    slot.close();
+                    if let Ok(raw) = (host.open)() {
+                        let reader = Box::new(Bounded::new(raw, host.sink_point.clone()));
+                        let dir = self.disks[i].dir(&slot.dir);
+                        let _ = slot.open_with_bounds(
+                            &self.app,
+                            self.cfg.partition,
+                            dir,
+                            clock.clone(),
+                            reader,
+                            first,
+                            newest,
+                            now,
+                            is_primary,
+                            view,
+                        );
+                    }
+                }
+                continue;
+            }
+            if skipped && !slot.is_leader_only() {
+                continue;
+            }
+            let before = slot.settled();
+            for _ in 0..steps {
+                if slot.step().is_some() || !slot.busy {
+                    break;
+                }
+            }
+            let after = slot.settled();
+            if let Some(s) = self.follower_settled.get_mut(k) {
+                *s = (*s).max(after);
+            }
+            if !slot.is_leader_only()
+                && slot.is_sink()
+                && after > before
+                && let Some(r) = replica
+                && after > r.commit()
+            {
+                protocol.broke(
+                    ClusterRule::Engine(Rule::Sink),
+                    format!(
+                        "replica {i} {} delivered position {after}, past commit {}",
+                        slot.name,
+                        r.commit()
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Ticks views and sinks on replica `i` at local clock `now`.
+    pub(crate) fn tick(
+        &mut self,
+        i: usize,
+        now: Nanos,
+        replica: Option<&Replica>,
+        protocol: &mut History,
+    ) {
+        self.step_followers(i, now, replica, 4, protocol);
     }
 
     /// Takes the released outcome for a request submitted directly, if ready.
@@ -908,9 +1174,20 @@ impl Served {
         open: OpenReader,
         replica: &mut Replica,
         chosen_boundaries: &[(u32, Lsn, u64)],
+        now: Nanos,
         protocol: &mut History,
     ) {
         let point = ReadPoint::new();
+        let first = replica.base().next();
+        point.set_first(first);
+        let sink_point = ReadPoint::new();
+        sink_point.set_first(first);
+        let sink_init = if self.plant_backup_sink_reads_head && replica.role() != Role::Primary {
+            replica.head()
+        } else {
+            replica.readable()
+        };
+        sink_point.set(sink_init);
         match self.standby(i, &open, &point) {
             Ok(mut standby) => {
                 if !chosen_boundaries.is_empty() {
@@ -933,11 +1210,70 @@ impl Served {
                         standby.core().incarnations(),
                     );
                 }
+                let newest = standby.newest();
+                let mut slots = self
+                    .followers
+                    .as_ref()
+                    .map(|f| f.make_slots_mapped(|p| Box::new(ServedProjection(p))))
+                    .unwrap_or_default();
+                let is_primary = replica.role() == Role::Primary;
+                let view = replica.view();
+                let clock: Arc<dyn Clock> = Arc::new(SimClock::new(now));
+                for (k, slot) in slots.iter_mut().enumerate() {
+                    let Ok(raw) = open() else {
+                        continue;
+                    };
+                    let rp = if slot.is_sink() && !slot.is_leader_only() {
+                        sink_point.clone()
+                    } else {
+                        point.clone()
+                    };
+                    let reader = Box::new(Bounded::new(raw, rp));
+                    let dir = self.disks[i].dir(&slot.dir);
+                    if let Err(e) = slot.open_with_bounds(
+                        &self.app,
+                        self.cfg.partition,
+                        dir,
+                        clock.clone(),
+                        reader,
+                        first,
+                        newest,
+                        now,
+                        is_primary,
+                        view,
+                    ) {
+                        if first > Lsn(1) && !slot.is_leader_only() {
+                            if let Some(flag) =
+                                self.follower_skipped.get_mut(i).and_then(|v| v.get_mut(k))
+                            {
+                                *flag = true;
+                            }
+                        } else {
+                            protocol.broke(
+                                ClusterRule::Engine(if slot.is_view() {
+                                    Rule::View
+                                } else {
+                                    Rule::Sink
+                                }),
+                                format!("replica {i} could not open {}: {e}", slot.name),
+                            );
+                        }
+                    } else if !slot.is_leader_only()
+                        && first > Lsn(1)
+                        && slot.position().is_some_and(|p| p.next() < first)
+                        && let Some(flag) =
+                            self.follower_skipped.get_mut(i).and_then(|v| v.get_mut(k))
+                    {
+                        *flag = true;
+                    }
+                }
                 let member = Member::new(self.cfg.clone(), point, open.clone());
                 self.hosts[i] = Some(Host {
                     member,
                     standby,
                     open,
+                    sink_point,
+                    slots,
                     catch_up: None,
                     installed_seen: replica.counters().installed,
                 });
@@ -983,12 +1319,14 @@ impl Served {
         replica: &mut Replica,
         out: &mut Vec<Output>,
     ) {
+        let floor = self.local_follower_floor(i, replica.base().next());
         let Some(host) = self.hosts[i].as_mut() else {
             return;
         };
         if host.standby.core().applied() < replica.base() {
             return;
         }
+        let _ = host.standby.release(floor);
         replica.snapshot_saved(host.standby.newest());
         replica.set_local_replay_floor(host.standby.replay_floor().max(replica.base()));
         let wanted = host.member.point().release_wanted();
@@ -998,9 +1336,12 @@ impl Served {
     /// Replica `i` went down: what its clients waited for has an unknown
     /// outcome, and its subscriptions are gone.
     pub(crate) fn down(&mut self, i: usize) {
-        let Some(host) = self.hosts[i].take() else {
+        let Some(mut host) = self.hosts[i].take() else {
             return;
         };
+        for slot in &mut host.slots {
+            slot.close();
+        }
         let s = host.member.stats();
         self.counts.step_downs += s.step_downs + s.stops;
         self.counts.refused_at_step_down += s.refused_at_step_down;
@@ -1166,6 +1507,7 @@ impl Served {
             }
         }
         if !wait_snapshot {
+            let floor = self.local_follower_floor(i, replica.base().next());
             let Some(host) = self.hosts[i].as_mut() else {
                 return written;
             };
@@ -1189,7 +1531,7 @@ impl Served {
                 );
             }
             if failed.is_none()
-                && let Err(e) = host.standby.release(Lsn(u64::MAX))
+                && let Err(e) = host.standby.release(floor)
             {
                 failed = Some(e.to_string());
             }
@@ -1203,6 +1545,7 @@ impl Served {
                 self.promote(i, head, replica);
             }
         }
+        self.step_followers(i, now, Some(replica), 4, protocol);
         let quiet = !had
             && self.hosts[i]
                 .as_ref()
@@ -3081,6 +3424,135 @@ impl Served {
                 ClusterRule::Engine(rule),
                 format!("{what} rests on position {at}, past the end of the settled log at {end}"),
             );
+        }
+
+        // Check attached views and sinks (`EveryNode` and `LeaderOnly`) against
+        // the settled log.
+        if let Some(mut followers) = self.followers.take() {
+            let written: Vec<Vec<u8>> = records.iter().map(|r| r.to_vec()).collect();
+            let mut bad = Vec::new();
+            for (i, host_opt) in self.hosts.iter_mut().enumerate() {
+                let Some(host) = host_opt.as_mut() else {
+                    continue;
+                };
+                let ds = self.disks[i].stats();
+                let media_damage = ds.rotted_bits + ds.lost_writes + ds.misdirected_writes > 0;
+                let held = FollowHeld {
+                    written: &written,
+                    first: host.member.point().first(),
+                    last: end,
+                };
+                for (k, slot) in host.slots.iter_mut().enumerate() {
+                    if slot.is_leader_only() {
+                        continue;
+                    }
+                    let skipped = self
+                        .follower_skipped
+                        .get(i)
+                        .and_then(|v| v.get(k))
+                        .copied()
+                        .unwrap_or(false);
+                    if skipped {
+                        if slot.is_view() {
+                            if let Some(store) = slot.store()
+                                && view_checkpoint(store) > end
+                            {
+                                bad.push((
+                                    Rule::View,
+                                    format!(
+                                        "replica {i} {} has its checkpoint past end {end}",
+                                        slot.name
+                                    ),
+                                ));
+                            }
+                        } else if slot.is_sink()
+                            && let Ok(held_records) =
+                                followers.read_sink(k, &*self.disks[i].dir(&slot.dir))
+                        {
+                            for rec in &held_records {
+                                let wrong = rec
+                                    .lsn
+                                    .0
+                                    .checked_sub(1)
+                                    .and_then(|idx| written.get(idx as usize));
+                                let same = wrong.is_some_and(|payload| {
+                                    zr_wal::parse_enveloped_record_view(payload).is_ok_and(
+                                        |(_, v)| {
+                                            v.at == rec.at
+                                                && v.key == rec.key
+                                                && v.facts().eq(rec.facts.iter().map(Vec::as_slice))
+                                        },
+                                    )
+                                });
+                                if !same {
+                                    bad.push((
+                                        Rule::Sink,
+                                        format!(
+                                            "replica {i} {} holds uncommitted or divergent record at {}",
+                                            slot.name, rec.lsn
+                                        ),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let dir = self.disks[i].dir(&slot.dir);
+                    let mut slot_bad = Vec::new();
+                    let _ = slot.check_with_options(
+                        &self.app,
+                        self.cfg.partition,
+                        dir,
+                        &held,
+                        media_damage,
+                        false,
+                        &mut slot_bad,
+                    );
+                    for (rule, detail) in slot_bad {
+                        bad.push((rule, format!("replica {i}: {detail}")));
+                    }
+                }
+            }
+            for k in 0..followers.slot_count() {
+                if !followers.is_leader_sink(k) {
+                    continue;
+                }
+                let dir = self.disks[0].dir(&format!("{SINK_DIR}/{k}"));
+                let held_records = match followers.read_sink(k, &*dir) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        bad.push((
+                            Rule::Sink,
+                            format!("leader-only sink slot {k} cannot be read back: {e}"),
+                        ));
+                        continue;
+                    }
+                };
+                let mut high = Lsn::ZERO;
+                for rec in &held_records {
+                    if let Some(wrong) =
+                        compare_leader_only(rec, high, self.cfg.partition, &written, end)
+                    {
+                        bad.push((Rule::Sink, format!("leader-only sink slot {k} {wrong}")));
+                        break;
+                    }
+                    high = high.max(rec.lsn);
+                }
+                let settled = self.follower_settled.get(k).copied().unwrap_or(Lsn::ZERO);
+                if high < settled {
+                    bad.push((
+                        Rule::Sink,
+                        format!(
+                            "leader-only sink slot {k} was delivered up to {settled}, and what it holds ends at {high}"
+                        ),
+                    ));
+                }
+            }
+            for (rule, detail) in bad {
+                protocol.broke(ClusterRule::Engine(rule), detail);
+            }
+            self.followers = Some(followers);
         }
     }
 

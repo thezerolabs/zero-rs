@@ -333,4 +333,45 @@ mod tests {
         let too_far = HlcTimestamp::new(1_050_000, 0, 1);
         assert!(clock.observe(1_000_000, too_far).is_err());
     }
+
+    #[test]
+    fn observe_under_backward_wall_skew_checks_current_wall_and_preserves_state_on_rejection() {
+        let base_us: u64 = 1_700_000_000_000;
+        let max_drift_us: u64 = 50_000;
+        let mut clock = HlcClock::with_max_drift_us(7, max_drift_us);
+        let initial = clock.tick(base_us + 500);
+        let remote = HlcTimestamp::new(base_us + 250, 99, 99);
+
+        // Exact boundary: remote_us - local_us == 50_000 is accepted.
+        let at_limit = base_us + 250 - max_drift_us;
+        let ok = clock.observe(at_limit, remote).unwrap();
+        assert_eq!(ok.physical_us, initial.physical_us);
+        assert_eq!(ok.logical, initial.logical + 1);
+        assert_eq!(clock.last(), ok);
+
+        // One microsecond past the boundary: diff == 50_001 is rejected and preserves state.
+        let past_one = at_limit - 1;
+        assert_eq!(
+            clock.observe(past_one, remote),
+            Err(HlcDriftError {
+                remote_us: remote.physical_us,
+                local_us: past_one,
+                max_drift_us,
+            })
+        );
+        assert_eq!(clock.last(), ok);
+
+        // Deep backward skew (diff == 55_750) is rejected and preserves state.
+        let skewed_wall = base_us - 55_500;
+        assert_eq!(remote.physical_us - skewed_wall, 55_750);
+        assert_eq!(
+            clock.observe(skewed_wall, remote),
+            Err(HlcDriftError {
+                remote_us: remote.physical_us,
+                local_us: skewed_wall,
+                max_drift_us,
+            })
+        );
+        assert_eq!(clock.last(), ok);
+    }
 }

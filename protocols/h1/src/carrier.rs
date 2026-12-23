@@ -354,7 +354,9 @@ impl<H: HttpHandler> H1Carrier<H> {
                 self.buf_at = None;
             }
         }
-        if !self.inbuf.is_empty() {
+        if !self.inbuf.is_empty()
+            && (self.head_started || self.peer_end || &self.inbuf[..] != b"\r")
+        {
             if !self.head_started {
                 self.head_started = true;
                 self.request_at = self.buf_at.take().or(Some(now));

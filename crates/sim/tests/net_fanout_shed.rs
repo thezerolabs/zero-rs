@@ -439,6 +439,10 @@ fn ktls_probe_and_uring_buf_pool_idle_zero_memory_parity() {
                 assert_eq!(ring.pool().idle_conn_bytes(), 0);
             }
             MultishotRecvSupport::Unsupported { reason } => {
+                assert!(
+                    std::env::var_os("ZR_EXPECT_URING").is_none(),
+                    "ZR_EXPECT_URING is set, but io_uring multishot recv is unavailable: {reason}"
+                );
                 assert!(!reason.is_empty());
                 let Err(err) = UringRecvRing::new(BufRingConfig::new(0, 16, 4096), 16) else {
                     panic!("Unsupported multishot probe must reject UringRecvRing::new");

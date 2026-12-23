@@ -60,8 +60,9 @@ use zr_runtime::{
     ActiveMembers, AdminCommand, AdminCommandStatus, AdminNodeSnapshot, AdminOutcome,
     ExpectedChange, ForgetResult, JoinResult, KEPT_ADMIN_OUTCOMES, LearnerMove, LearnerMoveInfo,
     MAX_ADMIN_QUEUE, MembershipError, NodePartitionRole, PartitionMembers, PartitionSlotState,
-    RebuildViewResult, check_forget_quorum, forget_target_record, record_to_placement_entry,
-    retired_refusal_with_gossip,
+    RebuildViewResult, check_forget_quorum, forget_target_record, read_learner_move,
+    record_to_placement_entry, remove_learner_move, retired_refusal_with_gossip,
+    write_learner_move,
 };
 use zr_store::FileSnapshotStore;
 use zr_store::batches::{
@@ -1504,9 +1505,10 @@ pub struct FleetWorld {
     clients: Vec<SimClient>,
     active_moves: Vec<OperatorMove>,
     saved_pre_move: BTreeMap<(u16, u32), SavedPartitionDisk>,
-    /// Persisted learner move records keyed by `(node, partition, stint)` so
-    /// restarting a learner node recovers its move identity cleanly.
-    learner_records: BTreeMap<(u16, u32, u64), Option<(NodeId, u64)>>,
+    /// Probability `(num, den)` of simulating a crash between persisting
+    /// `learner.move` and formatting the learner superblock in
+    /// `join_learner_for_move`.
+    mid_join_crash: (u64, u64),
     planted_wrongs: Vec<PlantedWrong>,
     planted_hashes: BTreeSet<u64>,
     planted_entries: Vec<PlacementEntry>,
@@ -1719,7 +1721,7 @@ impl FleetWorld {
             clients,
             active_moves: Vec::new(),
             saved_pre_move: BTreeMap::new(),
-            learner_records: BTreeMap::new(),
+            mid_join_crash: (0, 1),
             planted_wrongs: Vec::new(),
             planted_hashes: BTreeSet::new(),
             planted_entries: Vec::new(),
@@ -2191,11 +2193,28 @@ impl FleetWorld {
         let mut boot_failed = false;
         for p in 0..part_count {
             let meta_dir = part_meta_dir(p);
-            let has_sb = self.nodes[idx].disk.undisturbed(|| {
+            let (has_sb, has_move) = self.nodes[idx].disk.undisturbed(|| {
                 let d = self.nodes[idx].disk.dir(&meta_dir);
-                d.list().is_ok_and(|names| !names.is_empty())
+                match d.list() {
+                    Ok(names) => (
+                        names
+                            .iter()
+                            .any(|n| n == "superblock" || n == "superblock.1"),
+                        names
+                            .iter()
+                            .any(|n| n == "learner.move" || n == "learner.move.tmp"),
+                    ),
+                    Err(_) => (false, false),
+                }
             });
             if !has_sb {
+                if has_move {
+                    let meta = self.nodes[idx].disk.dir(&meta_dir);
+                    if remove_learner_move(&*meta).is_err() {
+                        boot_failed = true;
+                        break;
+                    }
+                }
                 continue;
             }
             // Check if this is a forgotten tombstone (retired superblock with
@@ -2210,6 +2229,10 @@ impl FleetWorld {
                 && area.role == MemberRole::Retired
                 && log_empty
             {
+                if has_move {
+                    let meta = self.nodes[idx].disk.dir(&meta_dir);
+                    let _ = remove_learner_move(&*meta);
+                }
                 let forgotten = self.forgotten_tombstones.contains_key(&(node_id, p));
                 staged_tombs.push((p, PartHost::Tombstone { area, forgotten }));
                 continue;
@@ -2248,39 +2271,21 @@ impl FleetWorld {
             let durable_epoch = boot_area.as_ref().map(|a| a.record.epoch).or(Some(0));
             let held_items = store.take_held();
             let learner = if replica.member_role() == MemberRole::Learner {
-                let rec = self
-                    .learner_records
-                    .get(&(node_id, p, stint))
-                    .copied()
-                    .flatten()
-                    .or_else(|| {
-                        self.active_moves
-                            .iter()
-                            .find_map(|m| match &m.task {
-                                OperatorTask::Replace { step, .. }
-                                    if step.partition() == p
-                                        && step.to() == node_id
-                                        && step.to_stint() == Some(stint) =>
-                                {
-                                    Some(Some((step.from(), step.from_stint())))
-                                }
-                                OperatorTask::AddMember {
-                                    partition,
-                                    to,
-                                    to_stint,
-                                    ..
-                                } if *partition == p
-                                    && *to == node_id
-                                    && *to_stint == Some(stint) =>
-                                {
-                                    Some(None)
-                                }
-                                _ => None,
-                            })
-                            .flatten()
-                    });
+                let meta = self.nodes[idx].disk.dir(&meta_dir);
+                let rec = match read_learner_move(&*meta) {
+                    Ok(Some((move_stint, info))) if move_stint == stint => info.move_for.replace,
+                    Ok(_) => None,
+                    Err(_) => {
+                        boot_failed = true;
+                        break;
+                    }
+                };
                 Some(Learner::new(stint, rec))
             } else {
+                if has_move {
+                    let meta = self.nodes[idx].disk.dir(&meta_dir);
+                    let _ = remove_learner_move(&*meta);
+                }
                 None
             };
             let mut follower = PartitionFollowerSim::default();
@@ -3108,6 +3113,8 @@ impl FleetWorld {
                 }
                 if area.role == MemberRole::Member {
                     // Promoted learner is no longer a learner.
+                    let meta = self.nodes[idx].disk.dir(&part_meta_dir(partition));
+                    let _ = remove_learner_move(&*meta);
                     self.nodes[idx].learners.remove(&partition);
                     self.refresh_feeders_for(node_id);
                 }
@@ -3281,6 +3288,8 @@ impl FleetWorld {
                         }
                     }
                     if role == MemberRole::Member {
+                        let meta = self.nodes[idx].disk.dir(&part_meta_dir(partition));
+                        let _ = remove_learner_move(&*meta);
                         self.nodes[idx].learners.remove(&partition);
                         self.refresh_feeders_for(node_id);
                         should_publish_own = true;
@@ -3312,6 +3321,8 @@ impl FleetWorld {
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.record_committed_group_record(partition, node_id, &rec);
                     }
+                    let meta = self.nodes[idx].disk.dir(&part_meta_dir(partition));
+                    let _ = remove_learner_move(&*meta);
                     self.nodes[idx].learners.remove(&partition);
                     let mut held = self.nodes[idx].gossip.held_partitions().clone();
                     held.remove(&partition);
@@ -4962,6 +4973,31 @@ impl FleetWorld {
         };
         match decision {
             Ok(JoinDecision::ExistingLearner { stint }) => {
+                let meta = self.nodes[idx].disk.dir(&part_meta_dir(partition));
+                let stored = match read_learner_move(&*meta) {
+                    Ok(v) => v,
+                    Err(_) => return Err(JoinAnswer::Overloaded),
+                };
+                match stored {
+                    Some((move_stint, info)) if move_stint == stint => {
+                        if info.move_for.replace != record {
+                            self.report.joins_refused_other_record += 1;
+                            return Err(JoinAnswer::Refused(Learner::new(
+                                stint,
+                                info.move_for.replace,
+                            )));
+                        }
+                    }
+                    _ => {
+                        let move_info = LearnerMoveInfo {
+                            move_for: LearnerMove { replace: record },
+                            joined_at_ms: self.local(target, self.now) / MS,
+                        };
+                        if write_learner_move(&*meta, stint, move_info).is_err() {
+                            return Err(JoinAnswer::Overloaded);
+                        }
+                    }
+                }
                 self.nodes[idx]
                     .learners
                     .insert(partition, Learner::new(stint, record));
@@ -4973,27 +5009,39 @@ impl FleetWorld {
             }
         }
 
+        let is_replace_retired = matches!(decision, Ok(JoinDecision::ReplaceRetired));
         let stint = self.next_stint();
         let Ok(area) = GroupArea::new_learner(target, stint, active_rec) else {
             return Err(JoinAnswer::Overloaded);
         };
-        // Snapshot any existing directory state (e.g. a preserved retired
-        // superblock tombstone under `JoinDecision::ReplaceRetired`) so a
-        // transient disk fault mid-join restores it intact instead of wiping it.
-        let prev_log = snapshot_dir_files(&self.nodes[idx].disk, &part_log_dir(partition));
-        let prev_meta = snapshot_dir_files(&self.nodes[idx].disk, &part_meta_dir(partition));
-        let prev_snap = snapshot_dir_files(&self.nodes[idx].disk, &part_snap_dir(partition));
-        let restore_prev = |disk: &SimDisk| {
-            restore_dir_files(disk, &part_log_dir(partition), &prev_log);
-            restore_dir_files(disk, &part_meta_dir(partition), &prev_meta);
-            restore_dir_files(disk, &part_snap_dir(partition), &prev_snap);
+        if is_replace_retired {
+            // Clear log and snapshots strictly BEFORE `meta` so a crash
+            // mid-teardown never leaves unreferenced data without its retired
+            // superblock tombstone.
+            self.nodes[idx].disk.wipe(&part_log_dir(partition));
+            self.nodes[idx].disk.wipe(&part_snap_dir(partition));
+            self.nodes[idx].disk.wipe(&part_meta_dir(partition));
+            self.forgotten_tombstones.remove(&(target, partition));
+        } else {
+            self.nodes[idx].disk.wipe(&part_log_dir(partition));
+            self.nodes[idx].disk.wipe(&part_snap_dir(partition));
+        }
+        let meta = self.nodes[idx].disk.dir(&part_meta_dir(partition));
+        let move_info = LearnerMoveInfo {
+            move_for: LearnerMove { replace: record },
+            joined_at_ms: self.local(target, self.now) / MS,
         };
-        for d in [
-            part_log_dir(partition),
-            part_meta_dir(partition),
-            part_snap_dir(partition),
-        ] {
-            self.nodes[idx].disk.wipe(&d);
+        // Persist `learner.move` strictly BEFORE formatting the learner
+        // superblock so a crash never leaves a learner without its move record.
+        if write_learner_move(&*meta, stint, move_info).is_err() {
+            return Err(JoinAnswer::Overloaded);
+        }
+        let (mc_num, mc_den) = self.mid_join_crash;
+        if mc_num > 0 && self.rng.chance(mc_num, mc_den) {
+            self.crash_node(target);
+            let delay = self.rng.range(5 * MS, 30 * MS);
+            self.nodes[idx].restart_at = Some(self.now.saturating_add(delay));
+            return Err(JoinAnswer::Overloaded);
         }
         let sb_state = SuperblockState {
             cluster_id: FLEET_CLUSTER,
@@ -5004,7 +5052,7 @@ impl FleetWorld {
         if format_part_with_area(&self.nodes[idx].disk, partition, &sb_state, &area.to_arc())
             .is_err()
         {
-            restore_prev(&self.nodes[idx].disk);
+            let _ = remove_learner_move(&*meta);
             return Err(JoinAnswer::Overloaded);
         }
         let store_seed = self.rng.next_u64();
@@ -5012,7 +5060,7 @@ impl FleetWorld {
         let Ok((mut store, boot)) =
             PartStore::boot(&self.nodes[idx].disk, partition, store_seed, latency)
         else {
-            restore_prev(&self.nodes[idx].disk);
+            let _ = remove_learner_move(&*meta);
             return Err(JoinAnswer::Overloaded);
         };
         let rcfg = self.replica_config(target, partition, false);
@@ -5020,7 +5068,7 @@ impl FleetWorld {
         let local_now = self.local(target, now);
         self.out.clear();
         let Ok(mut replica) = Replica::new(rcfg, boot, local_now, &mut self.out) else {
-            restore_prev(&self.nodes[idx].disk);
+            let _ = remove_learner_move(&*meta);
             return Err(JoinAnswer::Overloaded);
         };
         replica.set_wall(local_now / MS);
@@ -5033,8 +5081,6 @@ impl FleetWorld {
             self.partitions[partition as usize].note_held(target, stint, h);
         }
         self.forgotten_tombstones.remove(&(target, partition));
-        self.learner_records
-            .insert((target, partition, stint), record);
         self.nodes[idx].partitions.insert(
             partition,
             PartHost::Running {
@@ -5192,7 +5238,13 @@ impl FleetWorld {
         {
             return false;
         }
-        if learner.record() != expected_record {
+        let meta = self.nodes[idx].disk.dir(&part_meta_dir(partition));
+        let stored_record = match read_learner_move(&*meta) {
+            Ok(Some((move_stint, info))) if move_stint == learner.stint() => info.move_for.replace,
+            Ok(_) => None,
+            Err(_) => return false,
+        };
+        if stored_record != expected_record {
             if self.defect != Some(FleetDefect::DropOtherMoveLearner) {
                 return false;
             }
@@ -5232,7 +5284,7 @@ impl FleetWorld {
         self.learner_drops.push(LearnerDropEvent {
             partition,
             target,
-            dropped_record: learner.record(),
+            dropped_record: stored_record,
             requested_record: expected_record,
         });
         self.refresh_feeders_for(target);
@@ -5362,6 +5414,7 @@ impl FleetWorld {
         let disk = &self.nodes[idx].disk;
         disk.wipe(&part_log_dir(partition));
         disk.wipe(&part_snap_dir(partition));
+        let _ = remove_learner_move(&*disk.dir(&part_meta_dir(partition)));
         if self.defect == Some(FleetDefect::ForgetWipesTombstone) {
             disk.wipe(&part_meta_dir(partition));
         }
@@ -6206,6 +6259,7 @@ impl FleetWorld {
         let disk = &self.nodes[idx].disk;
         disk.wipe(&part_log_dir(partition));
         disk.wipe(&part_snap_dir(partition));
+        let _ = remove_learner_move(&*disk.dir(&part_meta_dir(partition)));
         if self.defect == Some(FleetDefect::ForgetWipesTombstone) {
             disk.wipe(&part_meta_dir(partition));
         }
@@ -9069,7 +9123,6 @@ impl FleetWorld {
         self.nodes[idx].disk = fresh_disk;
 
         self.forgotten_tombstones.retain(|&(n, _), _| n != node);
-        self.learner_records.retain(|&(n, _, _), _| n != node);
         self.saved_pre_move.retain(|&(n, _), _| n != node);
 
         self.report.lost_disks += 1;
@@ -10117,4 +10170,154 @@ pub fn run_fleet(cfg: FleetConfig, plan: &FleetPlan) -> Result<FleetReport, Box<
     world.drive(plan);
     let _ = world.settle(plan.settle_within);
     world.check()
+}
+
+#[cfg(test)]
+mod learner_move_tests {
+    use super::*;
+
+    #[test]
+    fn mid_join_crash_leaves_orphan_cleaned_on_boot_and_move_persists_across_restart() {
+        let mut world = FleetWorld::new(FleetConfig::calm(901_001, 4, 1, 3));
+        world.settle(30_000 * MS).expect("initial fleet settles");
+
+        let active = world.partitions[0].active_record.clone();
+        let members: Vec<(u16, u64)> = active.members.iter().map(|m| (m.node, m.stint)).collect();
+        let target = (0..4u16)
+            .find(|n| !members.iter().any(|&(m, _)| m == *n))
+            .expect("one non-member node");
+        let (from, from_stint) = members[0];
+        let (other, other_stint) = members[1];
+
+        // Force a crash strictly after `write_learner_move` and before
+        // `format_part_with_area`.
+        world.mid_join_crash = (1, 1);
+        assert_eq!(
+            world.try_join_learner(0, target, from, from_stint),
+            Err(JoinAnswer::Overloaded)
+        );
+        world.mid_join_crash = (0, 1);
+        {
+            let meta = world.nodes[usize::from(target)].disk.dir(&part_meta_dir(0));
+            let names = meta.list().expect("list meta dir");
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| n == "superblock" || n == "superblock.1"),
+                "superblock should not exist after mid-join crash: {names:?}"
+            );
+            let stored = read_learner_move(&*meta)
+                .expect("read orphan learner.move")
+                .expect("orphan learner.move present");
+            assert_eq!(stored.1.move_for.replace, Some((from, from_stint)));
+        }
+
+        // Reboot cleans up the orphan `learner.move` without turning target into a learner.
+        world.boot_node(target);
+        assert!(!world.nodes[usize::from(target)].down);
+        assert!(!world.nodes[usize::from(target)].learners.contains_key(&0));
+        {
+            let meta = world.nodes[usize::from(target)].disk.dir(&part_meta_dir(0));
+            assert_eq!(read_learner_move(&*meta).expect("orphan removed"), None);
+        }
+
+        // Clean join persists `learner.move` on disk, refuses mismatched join/drop,
+        // and survives crash + reboot with zero in-memory fallback.
+        let stint = world
+            .try_join_learner(0, target, from, from_stint)
+            .expect("clean learner join succeeds");
+        {
+            let meta = world.nodes[usize::from(target)].disk.dir(&part_meta_dir(0));
+            let stored = read_learner_move(&*meta)
+                .expect("read learner.move")
+                .expect("learner.move persisted");
+            assert_eq!(stored.0, stint);
+            assert_eq!(stored.1.move_for.replace, Some((from, from_stint)));
+        }
+        assert!(matches!(
+            world.try_join_learner(0, target, other, other_stint),
+            Err(JoinAnswer::Refused(_))
+        ));
+        assert!(!world.try_drop_learner(0, target, other, other_stint));
+
+        world.crash_node(target);
+        world.boot_node(target);
+        assert!(!world.nodes[usize::from(target)].down);
+        assert_eq!(
+            world.nodes[usize::from(target)]
+                .learners
+                .get(&0)
+                .map(|l| (l.stint(), l.record())),
+            Some((stint, Some((from, from_stint))))
+        );
+        assert!(matches!(
+            world.try_join_learner(0, target, other, other_stint),
+            Err(JoinAnswer::Refused(_))
+        ));
+        assert!(!world.try_drop_learner(0, target, other, other_stint));
+
+        assert!(world.try_drop_learner(0, target, from, from_stint));
+        let meta = world.nodes[usize::from(target)].disk.dir(&part_meta_dir(0));
+        assert_eq!(read_learner_move(&*meta).expect("dropped"), None);
+    }
+
+    #[test]
+    fn corrupt_learner_move_fails_boot_without_falling_back() {
+        let mut world = FleetWorld::new(FleetConfig::calm(901_002, 4, 1, 3));
+        world.settle(30_000 * MS).expect("initial fleet settles");
+
+        let active = world.partitions[0].active_record.clone();
+        let target = (0..4u16)
+            .find(|n| !active.members.iter().any(|m| m.node == *n))
+            .expect("one non-member node");
+        let from = active
+            .members
+            .iter()
+            .next()
+            .cloned()
+            .expect("active member");
+        let _ = world
+            .try_join_learner(0, target, from.node, from.stint)
+            .expect("learner join succeeds");
+
+        world.crash_node(target);
+        {
+            let meta = world.nodes[usize::from(target)].disk.dir(&part_meta_dir(0));
+            let _ = meta.remove("learner.move");
+            let mut file = meta.create("learner.move").expect("overwrite learner.move");
+            file.write_at(0, b"corrupt").expect("write garbage");
+            file.sync().expect("sync garbage");
+            meta.sync().expect("sync meta");
+        }
+        world.boot_node(target);
+        assert!(
+            world.nodes[usize::from(target)].down,
+            "corrupt learner.move must fail boot instead of falling back"
+        );
+    }
+
+    #[test]
+    fn chaos_with_mid_join_crash_completes_or_cancels_cleanly() {
+        for seed in [901_101u64, 901_102] {
+            let mut cfg = FleetConfig::calm(seed, 5, 4, 3);
+            cfg.net = NetFaults {
+                drop: (1, 16),
+                hold: (1, 10),
+                ..NetFaults::default()
+            };
+            let mut world = FleetWorld::new(cfg);
+            world.mid_join_crash = (1, 4);
+            let plan = FleetPlan {
+                steps: 600,
+                move_start: (1, 20),
+                cancel_move: (1, 60),
+                crash_node: (1, 120),
+                ..FleetPlan::calm(600)
+            };
+            world.drive(&plan);
+            world.mid_join_crash = (0, 1);
+            world.settle(plan.settle_within).expect("fleet settles");
+            world.check().expect("fleet rules hold");
+        }
+    }
 }

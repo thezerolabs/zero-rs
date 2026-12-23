@@ -363,10 +363,24 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
         .runtime
         .handle()
         .partition_of(b"bob");
+    const MAX_TRIES: usize = 8;
+    const MAX_ABSORBED_VIEW_CHANGES: u64 = 6;
+    let view_changes_now = |nodes: &[Option<Node>]| -> Vec<u64> {
+        nodes
+            .iter()
+            .map(|node| {
+                node.as_ref()
+                    .and_then(|n| n.runtime.election_stats(partition))
+                    .map_or(0, |(_, vc, _)| vc)
+            })
+            .collect()
+    };
+    let start_view_changes = view_changes_now(&nodes);
     let deadline = Instant::now() + SETTLE;
     let mut sum = 0;
     let mut last = String::new();
     let mut tries = 0;
+    let mut absorbed_retries = 0usize;
     let (mut group, primary) = loop {
         assert!(
             Instant::now() < deadline,
@@ -388,6 +402,7 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
             assert_eq!(balance(&reply), Some(sum), "{reply:?}");
             untaken.extend(before_taken);
         }
+        absorbed_retries += untaken.len();
         let after = primary_of(&addrs, "bob");
         let during = rounds(&nodes, partition);
         let elsewhere = (0..3).any(|node| node != primary && during[node] != before[node]);
@@ -407,6 +422,25 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
             group.hops()
         );
     };
+    let end_view_changes = view_changes_now(&nodes);
+    let absorbed_view_changes = end_view_changes
+        .iter()
+        .zip(&start_view_changes)
+        .map(|(end, start)| end.saturating_sub(*start))
+        .max()
+        .unwrap_or(0);
+    println!(
+        "group hint test: tries={tries} absorbed_retries={absorbed_retries} \
+         absorbed_view_changes={absorbed_view_changes}"
+    );
+    assert!(
+        tries <= MAX_TRIES,
+        "group hint test needed {tries} tries (max {MAX_TRIES}); last={last}"
+    );
+    assert!(
+        absorbed_view_changes <= MAX_ABSORBED_VIEW_CHANGES,
+        "group hint test absorbed {absorbed_view_changes} view changes (max {MAX_ABSORBED_VIEW_CHANGES})"
+    );
     assert_eq!(group.hops(), 1, "one hop, then straight to the primary");
     assert_eq!(group.node(), primary);
 
@@ -638,4 +672,210 @@ fn two_single_node_fleets_enforce_cluster_id_pinning_in_group_and_affine_clients
     drop(client_a);
     fleet_a.stop();
     fleet_b.stop();
+}
+
+const STABILITY_ELECTION_TIMEOUT: Duration = Duration::from_millis(250);
+
+fn quick_250(c: &mut ReplicaConfig) {
+    c.heartbeat = 20 * MS;
+    c.election_timeout = 250 * MS;
+    c.request_timeout = 50 * MS;
+}
+
+struct DropSends {
+    links: TcpLinks,
+    drop: Arc<AtomicBool>,
+}
+
+impl PeerLinks for DropSends {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> std::io::Result<()> {
+        self.links.start(inbound)
+    }
+
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        self.links.cluster(cluster_id)
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        if self.drop.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.links.send(to, version, message)
+    }
+
+    fn versions(&self, into: &mut [u16]) {
+        self.links.versions(into);
+    }
+
+    fn stop(&self) {
+        self.links.stop();
+    }
+}
+
+fn group_250_over(
+    over: impl Fn(u16, TcpLinks) -> Arc<dyn PeerLinks>,
+) -> (Vec<Option<Node>>, Vec<SocketAddr>) {
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let mut nodes = Vec::new();
+    let mut addrs = Vec::new();
+    for (me, listener) in listeners.into_iter().enumerate() {
+        let me = me as u16;
+        let links = TcpLinks::new(me, listener, peers.clone(), LinkConfig::default()).unwrap();
+        let mut cfg = GroupConfig::new(5, me, 3, GROUP_SEED);
+        cfg.new_group = true;
+        cfg.tune = quick_250;
+        let runtime = Runtime::builder(Ledger)
+            .partitions(2)
+            .memory()
+            .group(cfg, over(me, links))
+            .start()
+            .unwrap();
+        let server = Server::builder(&runtime)
+            .listen(Protocol::Native, "127.0.0.1:0".parse().unwrap())
+            .start()
+            .unwrap();
+        addrs.push(server.addr(Protocol::Native).unwrap());
+        nodes.push(Some(Node { server, runtime }));
+    }
+    (nodes, addrs)
+}
+
+fn election_snapshot(nodes: &[Option<Node>], partitions: u32) -> Vec<(u64, u64, u64)> {
+    let mut out = Vec::with_capacity(nodes.len() * partitions as usize);
+    for slot in nodes {
+        let node = slot.as_ref().expect("running node");
+        for p in 0..partitions {
+            out.push(
+                node.runtime
+                    .election_stats(p)
+                    .unwrap_or_else(|| panic!("missing election_stats for partition {p}")),
+            );
+        }
+    }
+    out
+}
+
+fn wait_all_partitions_settled(nodes: &[Option<Node>], addrs: &[SocketAddr], partitions: u32) {
+    let handle = nodes[0].as_ref().unwrap().runtime.handle();
+    for p in 0..partitions {
+        let key = (0u64..)
+            .map(|i| format!("settle-p{p}-{i}"))
+            .find(|k| handle.partition_of(k.as_bytes()) == p)
+            .unwrap();
+        let _ = primary_of(addrs, &key);
+    }
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let snap = election_snapshot(nodes, partitions);
+        let views_agree = (0..partitions as usize).all(|p| {
+            let v0 = snap[p].0;
+            v0 > 0 && (0..nodes.len()).all(|n| snap[n * partitions as usize + p].0 == v0)
+        });
+        if views_agree {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for matching views across all nodes/partitions: {snap:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn check_primary_stability(
+    nodes: &[Option<Node>],
+    addrs: &[SocketAddr],
+    partitions: u32,
+    election_timeout: Duration,
+    mut inject: impl FnMut(),
+) -> Result<(), String> {
+    let check_delta = |phase: &str, base: &[(u64, u64, u64)]| -> Result<(), String> {
+        let cur = election_snapshot(nodes, partitions);
+        for n in 0..nodes.len() {
+            for p in 0..partitions as usize {
+                let idx = n * partitions as usize + p;
+                let (bv, bvc, bpv) = base[idx];
+                let (cv, cvc, cpv) = cur[idx];
+                if cv != bv || cvc != bvc || cpv != bpv {
+                    return Err(format!(
+                        "{phase}: node {n} partition {p} drifted from (view={bv}, view_changes={bvc}, pre_votes={bpv}) \
+                         to (view={cv}, view_changes={cvc}, pre_votes={cpv})"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let base = election_snapshot(nodes, partitions);
+    // Idle phase: 5 * election_timeout.
+    std::thread::sleep(election_timeout * 5);
+    inject();
+    check_delta("idle", &base)?;
+
+    // Light load phase: 5 * election_timeout with periodic ops across both partitions.
+    let handle = nodes[0].as_ref().unwrap().runtime.handle();
+    let keys: Vec<String> = (0..partitions)
+        .map(|p| {
+            (0u64..)
+                .map(|i| format!("stable-p{p}-{i}"))
+                .find(|k| handle.partition_of(k.as_bytes()) == p)
+                .unwrap()
+        })
+        .collect();
+    let mut client = GroupClient::new(addrs.to_vec());
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let until = Instant::now() + election_timeout * 5;
+    let mut step = 0u64;
+    while Instant::now() < until {
+        let key = &keys[(step as usize) % keys.len()];
+        let idem = client.new_key();
+        let (reply, _) = until_taken(&mut client, |g| {
+            g.command_idem("deposit", key.clone(), "1", idem)
+        });
+        assert!(matches!(reply, Reply::Accepted { .. }), "{reply:?}");
+        step += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    check_delta("light_load", &base)
+}
+
+#[test]
+fn a_healthy_three_node_group_keeps_its_primary_idle_and_under_light_load() {
+    let (nodes, addrs) = group_250_over(|_, links| Arc::new(links));
+    wait_all_partitions_settled(&nodes, &addrs, 2);
+    check_primary_stability(&nodes, &addrs, 2, STABILITY_ELECTION_TIMEOUT, || {})
+        .unwrap_or_else(|e| panic!("healthy group lost primary stability: {e}"));
+    for node in nodes.into_iter().flatten() {
+        node.stop();
+    }
+}
+
+#[test]
+fn a_group_that_re_elects_every_few_election_timeouts_fails_the_primary_stability_check() {
+    let drop_flag = Arc::new(AtomicBool::new(false));
+    let (nodes, addrs) = group_250_over(|_, links| {
+        Arc::new(DropSends {
+            links,
+            drop: drop_flag.clone(),
+        })
+    });
+    wait_all_partitions_settled(&nodes, &addrs, 2);
+    let err = check_primary_stability(&nodes, &addrs, 2, STABILITY_ELECTION_TIMEOUT, || {
+        drop_flag.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(600));
+        drop_flag.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(350));
+    })
+    .expect_err("periodic 600 ms heartbeat drop must fail primary stability check");
+    assert!(
+        err.contains("drifted"),
+        "unexpected stability failure message: {err}"
+    );
+    for node in nodes.into_iter().flatten() {
+        node.stop();
+    }
 }

@@ -946,7 +946,9 @@ fn draw_nonzero_stint(avoid: Option<u64>) -> io::Result<u64> {
     ))
 }
 
-fn write_learner_move(meta: &dyn Dir, stint: u64, info: LearnerMoveInfo) -> io::Result<()> {
+/// Writes the learner move metadata file durably into `meta`.
+#[doc(hidden)]
+pub fn write_learner_move(meta: &dyn Dir, stint: u64, info: LearnerMoveInfo) -> io::Result<()> {
     let mut buf = [0u8; LEARNER_MOVE_LEN];
     buf[..8].copy_from_slice(&LEARNER_MOVE_MAGIC);
     buf[8..16].copy_from_slice(&stint.to_le_bytes());
@@ -976,7 +978,9 @@ fn write_learner_move(meta: &dyn Dir, stint: u64, info: LearnerMoveInfo) -> io::
     meta.sync()
 }
 
-fn read_learner_move(meta: &dyn Dir) -> io::Result<Option<(u64, LearnerMoveInfo)>> {
+/// Reads and validates the learner move metadata file from `meta`, if present.
+#[doc(hidden)]
+pub fn read_learner_move(meta: &dyn Dir) -> io::Result<Option<(u64, LearnerMoveInfo)>> {
     if !meta.exists(LEARNER_MOVE_FILE)? {
         return Ok(None);
     }
@@ -1049,7 +1053,10 @@ fn read_learner_move(meta: &dyn Dir) -> io::Result<Option<(u64, LearnerMoveInfo)
     )))
 }
 
-fn remove_learner_move(meta: &dyn Dir) -> io::Result<()> {
+/// Removes any learner move metadata and temp files from `meta`, syncing when
+/// anything was removed.
+#[doc(hidden)]
+pub fn remove_learner_move(meta: &dyn Dir) -> io::Result<()> {
     let mut removed = false;
     for name in [LEARNER_MOVE_FILE, LEARNER_MOVE_TMP] {
         match meta.remove(name) {
@@ -3661,6 +3668,9 @@ enum PartCmd<A: App> {
         expected: Option<ExpectedChange>,
         reply: std_mpsc::SyncSender<Result<bool, MembershipError>>,
     },
+    ClearPendingChangeForTest {
+        reply: std_mpsc::SyncSender<bool>,
+    },
     CheckJoin {
         incoming: GroupRecord,
         reply: std_mpsc::SyncSender<Result<JoinActiveCheck, MembershipError>>,
@@ -4735,6 +4745,10 @@ pub(crate) struct GroupInbox<A: App> {
     /// Latest per-partition replication metrics snapshot (updated on cold ticks
     /// or position/role changes, read only by `/metrics`).
     metrics: Mutex<Option<GroupPartitionMetrics>>,
+    /// Latest `(view, view_changes, pre_votes)` published on every replica turn.
+    election_view: AtomicU64,
+    election_view_changes: AtomicU64,
+    election_pre_votes: AtomicU64,
     /// Non-FIFO streaming snapshot completions queued by transfer workers or the
     /// follower thread for the partition thread.
     snap_dones: Mutex<VecDeque<SnapDone>>,
@@ -4853,6 +4867,9 @@ impl<A: App> GroupInbox<A> {
             without_primary_since_ns: AtomicU64::new(u64::MAX),
             without_primary_bound_ns: AtomicU64::new(0),
             metrics: Mutex::new(None),
+            election_view: AtomicU64::new(0),
+            election_view_changes: AtomicU64::new(0),
+            election_pre_votes: AtomicU64::new(0),
             snap_dones: Mutex::new(VecDeque::new()),
             has_snap_done: AtomicBool::new(false),
             snap_install: Mutex::new(None),
@@ -5058,10 +5075,26 @@ impl<A: App> GroupInbox<A> {
         lock(&self.metrics).clone()
     }
 
+    pub(crate) fn set_election_stats(&self, view: u64, view_changes: u64, pre_votes: u64) {
+        self.election_view.store(view, Ordering::Release);
+        self.election_view_changes
+            .store(view_changes, Ordering::Release);
+        self.election_pre_votes.store(pre_votes, Ordering::Release);
+    }
+
+    pub(crate) fn election_stats(&self) -> (u64, u64, u64) {
+        (
+            self.election_view.load(Ordering::Acquire),
+            self.election_view_changes.load(Ordering::Acquire),
+            self.election_pre_votes.load(Ordering::Acquire),
+        )
+    }
+
     fn clear_health_and_metrics(&self) {
         self.without_primary_since_ns
             .store(u64::MAX, Ordering::Release);
         self.set_metrics(None);
+        self.set_election_stats(0, 0, 0);
     }
 
     /// Approximate count of batches currently held in this replica's log.
@@ -11062,6 +11095,10 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                         let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
                         continue;
                     }
+                    PartCmd::ClearPendingChangeForTest { reply } => {
+                        let _ = reply.send(false);
+                        continue;
+                    }
                     PartCmd::CheckJoin { reply, .. } => {
                         let _ = reply.send(Ok(JoinActiveCheck::NotRunning));
                         continue;
@@ -11889,6 +11926,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     self.after();
                     self.publish_members(true);
                     let _ = reply.send(result);
+                }
+                PartCmd::ClearPendingChangeForTest { reply } => {
+                    let cleared = self.replica.clear_pending_change_for_test();
+                    self.after();
+                    self.publish_members(true);
+                    let _ = reply.send(cleared);
                 }
                 PartCmd::CheckJoin { incoming, reply } => {
                     let result = match self.replica.check_join(&incoming) {
@@ -13087,6 +13130,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             &*self.links,
             &mut disk,
             &mut sink,
+        );
+        let counters = self.replica.counters();
+        self.inbox.set_election_stats(
+            self.replica.view(),
+            counters.view_changes,
+            counters.pre_votes,
         );
         if self.replica.has_events() {
             let mut evs = Vec::new();
@@ -17219,6 +17268,40 @@ impl<A: App> GroupControl<A> {
         reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
     }
 
+    fn clear_pending_change_for_test(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+    ) -> Result<bool, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let slot = self.slot_checked(partition)?;
+        let inbox = match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => inbox.clone(),
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_FAILED => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} replica failed"
+                )));
+            }
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
+            }
+            _ => return Err(MembershipError::NotHeld(partition)),
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        inbox
+            .push_cmd(PartCmd::ClearPendingChangeForTest { reply: reply_tx })
+            .map_err(|_| MembershipError::ShuttingDown)?;
+        shared.parts[partition as usize].wake();
+        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)
+    }
+
     fn drop_partition(
         &self,
         shared: &Shared<A>,
@@ -18515,6 +18598,17 @@ impl<A: App> Runtime<A> {
     ) -> Result<bool, MembershipError> {
         let control = self.group_control_membership()?;
         control.drop_change(&self.shared, partition, expected)
+    }
+
+    /// Test-only hook simulating a silent loss of `pending_change` on a stable
+    /// primary without advancing the view or emitting `Output::Proposed`.
+    #[doc(hidden)]
+    pub fn clear_pending_change_for_test(
+        &self,
+        partition: PartitionId,
+    ) -> Result<bool, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.clear_pending_change_for_test(&self.shared, partition)
     }
 
     /// Atomically checks and stops an unwanted learner replica of `partition`
@@ -21845,7 +21939,9 @@ mod tests {
         assert_eq!(two.unplaced, 0);
 
         // A write of the superblock is one durable write of an operation
-        // that is not an append.
+        // that is not an append; single-copy commit-only writes go out of
+        // place via `superblock.new` + file sync + rename + directory sync
+        // (`D894`), so they take two sync waits.
         let state = SuperblockState {
             cluster_id: 9,
             ..SuperblockState::default()
@@ -21859,7 +21955,7 @@ mod tests {
             three.other_calls.durable_writes,
             opened.other_calls.durable_writes + 1
         );
-        assert_eq!(three.other_calls.waits(), opened.other_calls.waits() + 1);
+        assert_eq!(three.other_calls.waits(), opened.other_calls.waits() + 2);
     }
 
     #[test]

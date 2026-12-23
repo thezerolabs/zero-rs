@@ -408,19 +408,41 @@ fn answered_by_the_primary(
     now: u64,
     idem: &mut u128,
 ) -> usize {
+    const MAX_RETRIES: usize = 16;
+    let initial_views = before.clone();
+    let mut total_retries = 0usize;
     let deadline = Instant::now() + SETTLE;
     loop {
         let (by, answer) = balance_until(nodes, "alice", deadline);
         assert_eq!(answer, now, "a query missed an acknowledged deposit");
-        if one_view(nodes, &before, &net.views()) {
+        let after = net.views();
+        if one_view(nodes, &before, &after) {
             assert_eq!(by, at, "a node other than the primary answered a query");
+            let max_view_delta = after
+                .iter()
+                .zip(&initial_views)
+                .map(|(cur, start)| cur.saturating_sub(*start))
+                .max()
+                .unwrap_or(0);
+            println!(
+                "answered_by_the_primary: total_retries={total_retries} max_view_delta={max_view_delta}"
+            );
+            assert!(
+                total_retries <= MAX_RETRIES,
+                "answered_by_the_primary exceeded retry bound ({total_retries} > {MAX_RETRIES})"
+            );
             return at;
         }
+        total_retries += 1;
+        assert!(
+            total_retries <= MAX_RETRIES,
+            "answered_by_the_primary exceeded retry bound ({total_retries} > {MAX_RETRIES})"
+        );
         assert!(
             Instant::now() < deadline,
             "the group never kept one view for a deposit and a query"
         );
-        before = net.views();
+        before = after;
         *idem += 1;
         let (taken, balance) = deposit_until(nodes, "alice", *idem, 0, deadline);
         assert_eq!(balance, now);

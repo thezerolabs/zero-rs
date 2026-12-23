@@ -5,7 +5,7 @@ mod support;
 use support::*;
 use zero_rs_smtp::SmtpConfig;
 use zr_core::Nanos;
-use zr_gateway::{Budget, Carrier, Connection, Read, StreamId};
+use zr_gateway::{Budget, Carrier, Charge, Connection, Read, StreamId};
 
 /// What the client does each time its turn comes.
 #[derive(Copy, Clone)]
@@ -230,4 +230,78 @@ fn a_client_that_takes_its_reply_at_half_the_minimum_rate_is_given_up_after_abou
     assert!(h.now > started + 2 * grace - 5 * SECOND);
     assert!(h.now <= started + 2 * grace);
     h.assert_closed("client is not reading");
+}
+
+#[test]
+fn a_client_taking_a_large_queued_reply_at_min_rate_is_abandoned_within_drain_time() {
+    // SmtpCarrier pauses reading while out.pending() > 0, so at most one
+    // reply sits in out. Use min_rate = 1 (as owed_a_reply does) and pipeline
+    // ~8 KiB of EHLOs in one read so carry + reply keep budget.used() > 7,500
+    // and drain_time = 10 s demands > 750 B/s.
+    let cfg = SmtpConfig {
+        min_rate: 1,
+        drain_time: 10 * SECOND,
+        ..config()
+    };
+    let (grace, rate) = (cfg.write_timeout, cfg.min_rate as usize);
+    let mut h = Harness::new(cfg);
+    h.gateway.budget = Budget::new(1 << 20);
+    h.drive();
+    assert_eq!(h.read(), GREETING);
+
+    h.now = SECOND;
+    let pipelined = b"EHLO client.example\r\n".repeat(380);
+    h.client.write_all(StreamId::SINGLE, &pipelined);
+    h.client.set_window(16);
+    h.drive();
+    assert!(
+        h.gateway.budget.used() > 7_500,
+        "expected carried input plus queued reply, held {}",
+        h.gateway.budget.used()
+    );
+    let started = h.now;
+    trickle(&mut h, Step::Take(rate), SECOND, started + 2 * grace);
+    assert!(
+        h.carrier.is_done(),
+        "still connected {} seconds on",
+        (h.now - started) / SECOND
+    );
+    assert!(h.now <= started + 2 * grace);
+    h.assert_closed("client is not reading");
+    assert_eq!(h.gateway.budget.used(), 0);
+}
+
+#[test]
+fn a_client_taking_at_min_rate_while_three_mb_is_held_is_abandoned_under_default_drain_time() {
+    let cfg = SmtpConfig {
+        min_rate: 1,
+        ..config()
+    };
+    assert_eq!(cfg.drain_time, 600 * SECOND);
+    let (grace, rate) = (cfg.write_timeout, cfg.min_rate as usize);
+    let budget = Budget::new(4 << 20);
+    let mut held = Charge::new();
+    assert!(held.hold(&budget, 3_000_000));
+
+    let mut h = Harness::new(cfg);
+    h.gateway.budget = budget.clone();
+    h.drive();
+    assert_eq!(h.read(), GREETING);
+
+    // With 3 MB held in the shared budget and default drain_time = 600 s,
+    // Pace::rate_to_drain asks for > 5,000 B/s while the client takes min_rate.
+    h.client.set_window(16);
+    h.now = SECOND;
+    h.write(b"EHLO client.example\r\n");
+    assert!(budget.used() > 3_000_000);
+    let started = h.now;
+    trickle(&mut h, Step::Take(rate), SECOND, started + 2 * grace);
+    assert!(
+        h.carrier.is_done(),
+        "still connected {} seconds on",
+        (h.now - started) / SECOND
+    );
+    assert!(h.now <= started + 2 * grace);
+    h.assert_closed("client is not reading");
+    assert_eq!(budget.used(), 3_000_000);
 }

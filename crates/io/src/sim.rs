@@ -229,9 +229,9 @@ pub struct Faults {
     /// It models a drive whose physical block is larger than the sector it
     /// reports, cut off in the middle of writing one. It is there to find
     /// two things kept apart by less than a block that must not be lost
-    /// together, such as the two copies of a superblock in the first
-    /// kilobyte of one file, and an append that goes into a block holding
-    /// records already acknowledged (DX16012).
+    /// together, such as two records or headers packed into the same 4 KiB
+    /// block, or an append that goes into a block holding records already
+    /// acknowledged (DX16012).
     pub crash_tear_block: (u64, u64),
     /// The chance that a read fails with an error. Nothing changes: the
     /// next read of the same bytes can succeed.
@@ -498,6 +498,9 @@ pub struct SimStats {
     /// Asynchronous write-and-syncs that completed on the simulated disk
     /// before an earlier write begun on the same file.
     pub out_of_order_completions: u64,
+    /// Crashes that occurred while at least one [`Dir::begin_prepare`] was in
+    /// flight.
+    pub crashes_during_prepare: u64,
 }
 
 impl SimStats {
@@ -825,6 +828,12 @@ struct Disk {
     next_file: u64,
     next_handle: u64,
     next_op: u64,
+    next_prepare_id: u64,
+    /// Whether `Dir::begin_prepare` runs asynchronously step by step over
+    /// simulated time (`SimPrepare`). Off by default per `DX16001`.
+    async_prepare: bool,
+    /// In-flight `begin_prepare` calls mapped to their directory path.
+    preparing: BTreeMap<u64, String>,
     /// Test switch that routes every slot of a handle through one shared
     /// writeback error cursor instead of one cursor per slot.
     shared_error_cursor: bool,
@@ -2635,6 +2644,17 @@ impl Disk {
         // looked.
         self.catch_up();
         self.stats.crashes += 1;
+        if !self.preparing.is_empty() {
+            self.stats.crashes_during_prepare += 1;
+            let unique: std::collections::BTreeSet<String> =
+                self.preparing.values().cloned().collect();
+            for path in unique {
+                if let Some(dir) = self.dirs.get_mut(&path) {
+                    dir.stats.crashes_during_prepare += 1;
+                }
+            }
+            self.preparing.clear();
+        }
         let (pn, pd) = self.faults.crash_keep_cache;
         if pn > 0 && self.rng.chance(pn, pd) {
             self.process_died();
@@ -2740,6 +2760,9 @@ impl SimDisk {
                 next_file: 1,
                 next_handle: 1,
                 next_op: 1,
+                next_prepare_id: 1,
+                async_prepare: false,
+                preparing: BTreeMap::new(),
                 shared_error_cursor: false,
                 swallow_failed_dir_sync: false,
                 scripted_times: VecDeque::new(),
@@ -3277,6 +3300,15 @@ impl SimDisk {
             .unwrap_or_default()
     }
 
+    /// Enables or disables multi-step asynchronous [`Dir::begin_prepare`]
+    /// execution over simulated time (`SimPrepare`). Off by default so raw
+    /// `SimDisk` unit tests draw no extra RNG choices (`DX16001`); enabled by
+    /// simulator worlds and multi-step preparation tests.
+    #[doc(hidden)]
+    pub fn set_async_prepare(&self, on: bool) {
+        self.lock().async_prepare = on;
+    }
+
     /// Starts keeping where writes go over durable data, for a test that
     /// must tell one such write from another: from now on, every write
     /// that leaves out or changes a byte that is not zero in a sector
@@ -3358,6 +3390,226 @@ impl SimDir {
             writes_in_flight: self.writes_in_flight,
         })
     }
+
+    fn create_inner(&self, d: &mut Disk, name: &str) -> io::Result<u64> {
+        d.stall();
+        let id = d.next_file;
+        let dir = d.dir_at(&self.path)?;
+        if dir.current.contains_key(name) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if d.call_fails(&self.path, Call::Create) {
+            return Err(injected(Call::Create.name()));
+        }
+        let dir = d.dir_at(&self.path)?;
+        dir.current.insert(name.to_string(), id);
+        dir.ops.push(DirOp::Create(name.to_string(), id));
+        d.next_file += 1;
+        d.files.insert(
+            id,
+            FileState {
+                dir: Arc::from(self.path.as_str()),
+                links: 1,
+                ..FileState::default()
+            },
+        );
+        Ok(id)
+    }
+
+    fn remove_inner(&self, d: &mut Disk, name: &str) -> io::Result<()> {
+        d.stall();
+        let dir = d.dir_at(&self.path)?;
+        if !dir.current.contains_key(name) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if d.call_fails(&self.path, Call::Remove) {
+            return Err(injected(Call::Remove.name()));
+        }
+        let dir = d.dir_at(&self.path)?;
+        let gone = dir.current.remove(name);
+        dir.ops.push(DirOp::Remove(name.to_string()));
+        if let Some(id) = gone {
+            d.unlinked(id);
+        }
+        Ok(())
+    }
+}
+
+/// Computes the zero-fill chunk size for a simulated segment preparation:
+/// `(len / 4)` clamped to `[write_unit, 1 MiB]` and rounded down to a multiple
+/// of `write_unit` so small segments span multiple zero-fill writes.
+fn prepare_chunk(len: u64, write_unit: usize) -> u64 {
+    let unit = write_unit.max(1) as u64;
+    let raw = (len / 4).min(1 << 20);
+    ((raw.max(unit) / unit) * unit).max(1)
+}
+
+/// Delay until the next preparation step completes. Returns `0` without
+/// drawing from `rng` when configured latency is `(0, 0)`.
+fn prepare_delay(d: &mut Disk) -> Nanos {
+    let (lo, hi) = d.faults.latency;
+    let (lo, hi) = (lo.min(hi), hi.max(lo));
+    if hi == 0 {
+        0
+    } else {
+        let step_lo = (lo / 4).max(1);
+        let step_hi = (hi / 4).max(step_lo);
+        d.rng.range(step_lo, step_hi)
+    }
+}
+
+enum PrepareStep {
+    Create,
+    Zero { offset: u64 },
+    SetLen,
+    SyncFile,
+    SyncDir,
+}
+
+/// Multi-step simulated [`Dir::begin_prepare`] handle that progresses through
+/// create, chunked zero-fill writes, `set_len`, file sync, and directory sync
+/// over simulated time, leaving each step open to faults and crashes.
+struct SimPrepare {
+    dir: SimDir,
+    name: String,
+    len: u64,
+    chunk: u64,
+    prepare_id: u64,
+    epoch: u64,
+    ready_at: Nanos,
+    step: PrepareStep,
+    file_id: Option<u64>,
+    done: bool,
+}
+
+impl SimPrepare {
+    fn fail(&mut self, d: &mut Disk, err: io::Error) -> Option<io::Result<()>> {
+        d.preparing.remove(&self.prepare_id);
+        if self.file_id.is_some() {
+            let _ = self.dir.remove_inner(d, &self.name);
+        }
+        self.done = true;
+        Some(Err(err))
+    }
+}
+
+impl Pending for SimPrepare {
+    fn poll(&mut self) -> Option<io::Result<()>> {
+        if self.done {
+            return None;
+        }
+        let disk = self.dir.disk.clone();
+        let mut d = disk.lock();
+        if d.epoch != self.epoch {
+            d.preparing.remove(&self.prepare_id);
+            self.done = true;
+            return Some(Err(io::Error::other(
+                "disk crashed during segment preparation",
+            )));
+        }
+        while d.clock.now() >= self.ready_at {
+            match self.step {
+                PrepareStep::Create => match self.dir.create_inner(&mut d, &self.name) {
+                    Ok(id) => {
+                        self.file_id = Some(id);
+                        self.step = if self.len > 0 {
+                            PrepareStep::Zero { offset: 0 }
+                        } else {
+                            PrepareStep::SetLen
+                        };
+                    }
+                    Err(e) => return self.fail(&mut d, e),
+                },
+                PrepareStep::Zero { offset } => {
+                    let id = self.file_id.expect("file created before zero-fill");
+                    let write_len = (self.len - offset).min(self.chunk) as usize;
+                    if write_len == 0 {
+                        self.step = PrepareStep::SetLen;
+                    } else {
+                        d.stall();
+                        let zeros = vec![0u8; write_len];
+                        if let Err(e) = d.write(id, offset, &zeros) {
+                            return self.fail(&mut d, e.into_io());
+                        }
+                        let next = offset + write_len as u64;
+                        self.step = if next >= self.len {
+                            PrepareStep::SetLen
+                        } else {
+                            PrepareStep::Zero { offset: next }
+                        };
+                    }
+                }
+                PrepareStep::SetLen => {
+                    let id = self.file_id.expect("file created before set_len");
+                    d.stall();
+                    let path = d.files[&id].dir.clone();
+                    if d.call_fails(&path, Call::SetLen) {
+                        return self.fail(&mut d, injected(Call::SetLen.name()));
+                    }
+                    let (was, named) = d.extent(id);
+                    let grow = (self.len as usize).saturating_sub(was) as u64;
+                    if named && d.room(grow) < grow {
+                        d.found_full(id);
+                        return self.fail(&mut d, full());
+                    }
+                    let now = d.clock.now();
+                    let f = d.files.get_mut(&id).expect("file exists");
+                    f.current.resize(self.len as usize, 0);
+                    clip_ranges(&mut f.unreadable_current, self.len);
+                    clip_ranges(&mut f.current_damaged_ranges, self.len);
+                    f.pending.push(Pend::SetLen(self.len));
+                    f.pending_meta.push((now, 0));
+                    d.resized(id, was);
+                    self.step = PrepareStep::SyncFile;
+                }
+                PrepareStep::SyncFile => {
+                    let id = self.file_id.expect("file created before file sync");
+                    d.stall();
+                    if d.roll_sync_failure(id) {
+                        d.sync_failed(id);
+                        return self.fail(&mut d, injected("sync"));
+                    }
+                    d.sync_ok(id);
+                    self.step = PrepareStep::SyncDir;
+                }
+                PrepareStep::SyncDir => {
+                    d.stall();
+                    if let Err(e) = self.dir.synced(&mut d) {
+                        return self.fail(&mut d, e);
+                    }
+                    d.preparing.remove(&self.prepare_id);
+                    self.done = true;
+                    return Some(Ok(()));
+                }
+            }
+            self.ready_at = d.clock.now() + prepare_delay(&mut d);
+        }
+        None
+    }
+
+    fn wait(&mut self, timeout: std::time::Duration) {
+        let d = self.dir.disk.lock();
+        if self.done || d.epoch != self.epoch {
+            return;
+        }
+        let now = d.clock.now();
+        if self.ready_at <= now {
+            d.clock.advance(1);
+            return;
+        }
+        let cap = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX).max(1);
+        d.clock.advance((self.ready_at - now).min(cap));
+    }
+}
+
+impl Drop for SimPrepare {
+    fn drop(&mut self) {
+        if !self.done {
+            let disk = self.dir.disk.clone();
+            let mut d = disk.lock();
+            d.preparing.remove(&self.prepare_id);
+        }
+    }
 }
 
 /// A sync of a directory begun with [`Dir::begin_sync`], done by the first
@@ -3376,7 +3628,8 @@ impl Pending for SimDirSync {
         if self.told {
             return None;
         }
-        let mut d = self.dir.disk.lock();
+        let disk = self.dir.disk.clone();
+        let mut d = disk.lock();
         let outcome = if d.epoch != self.epoch {
             Err(dead())
         } else if d.clock.now() < self.due {
@@ -3424,48 +3677,14 @@ impl Dir for SimDir {
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
         check_name(name)?;
         let mut d = self.disk.lock();
-        d.stall();
-        let id = d.next_file;
-        let dir = d.dir_at(&self.path)?;
-        if dir.current.contains_key(name) {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        if d.call_fails(&self.path, Call::Create) {
-            return Err(injected(Call::Create.name()));
-        }
-        let dir = d.dir_at(&self.path)?;
-        dir.current.insert(name.to_string(), id);
-        dir.ops.push(DirOp::Create(name.to_string(), id));
-        d.next_file += 1;
-        d.files.insert(
-            id,
-            FileState {
-                dir: Arc::from(self.path.as_str()),
-                links: 1,
-                ..FileState::default()
-            },
-        );
+        let id = self.create_inner(&mut d, name)?;
         Ok(self.handle(&mut d, id))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
         check_name(name)?;
         let mut d = self.disk.lock();
-        d.stall();
-        let dir = d.dir_at(&self.path)?;
-        if !dir.current.contains_key(name) {
-            return Err(io::ErrorKind::NotFound.into());
-        }
-        if d.call_fails(&self.path, Call::Remove) {
-            return Err(injected(Call::Remove.name()));
-        }
-        let dir = d.dir_at(&self.path)?;
-        let gone = dir.current.remove(name);
-        dir.ops.push(DirOp::Remove(name.to_string()));
-        if let Some(id) = gone {
-            d.unlinked(id);
-        }
-        Ok(())
+        self.remove_inner(&mut d, name)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
@@ -3677,21 +3896,49 @@ impl Dir for SimDir {
     }
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
-        let result = (|| {
-            let mut file = self.create(name)?;
-            let made = (|| {
-                file.set_len(len)?;
-                file.sync()?;
-                self.sync()
+        if let Err(err) = check_name(name) {
+            return Box::new(Ready(Some(Err(err))));
+        }
+        let mut d = self.disk.lock();
+        if !d.async_prepare {
+            drop(d);
+            let result = (|| {
+                let mut file = self.create(name)?;
+                let made = (|| {
+                    file.set_len(len)?;
+                    file.sync()?;
+                    self.sync()
+                })();
+                if made.is_err() {
+                    let _ = self.remove(name);
+                }
+                made
             })();
-            if made.is_err() {
-                // As the real directory does: a file that could not be
-                // prepared is not left behind under its name.
-                let _ = self.remove(name);
-            }
-            made
-        })();
-        Box::new(Ready(Some(result)))
+            return Box::new(Ready(Some(result)));
+        }
+        let prepare_id = d.next_prepare_id;
+        d.next_prepare_id += 1;
+        d.preparing.insert(prepare_id, self.path.clone());
+        let epoch = d.epoch;
+        let chunk = prepare_chunk(len, d.write_unit());
+        let ready_at = d.clock.now() + prepare_delay(&mut d);
+        drop(d);
+        Box::new(SimPrepare {
+            dir: SimDir {
+                disk: self.disk.clone(),
+                path: self.path.clone(),
+                writes_in_flight: self.writes_in_flight,
+            },
+            name: name.to_string(),
+            len,
+            chunk,
+            prepare_id,
+            epoch,
+            ready_at,
+            step: PrepareStep::Create,
+            file_id: None,
+            done: false,
+        })
     }
 
     fn shares_full_flushes(&self) -> bool {
@@ -4698,18 +4945,125 @@ mod tests {
         assert_ne!(run(11), run(12));
     }
 
+    fn finish_pending(mut p: Box<dyn Pending>) -> io::Result<()> {
+        loop {
+            if let Some(res) = p.poll() {
+                return res;
+            }
+            p.wait(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn prepare_makes_a_zeroed_file_that_survives() {
         let (disk, _) = disk(2);
         let dir = disk.dir("p");
-        let mut p = dir.begin_prepare("seg", 4096);
-        p.poll().unwrap().unwrap();
-        assert!(p.poll().is_none());
+        dir.begin_prepare("seg", 4096).poll().unwrap().unwrap();
         disk.crash();
         assert_eq!(disk.read_file("p", "seg").unwrap(), vec![0u8; 4096]);
         assert!(disk.corrupt("p", "seg", 10, 0xff));
         assert_eq!(disk.read_file("p", "seg").unwrap()[10], 0xff);
         assert!(!disk.corrupt("p", "seg", 5000, 1));
+
+        disk.set_async_prepare(true);
+        let mut p = dir.begin_prepare("seg2", 4096);
+        assert!(p.poll().is_none(), "async prepare starts in flight");
+        loop {
+            if let Some(res) = p.poll() {
+                res.unwrap();
+                break;
+            }
+            p.wait(std::time::Duration::from_millis(10));
+        }
+        assert!(p.poll().is_none());
+        disk.crash();
+        assert_eq!(disk.read_file("p", "seg2").unwrap(), vec![0u8; 4096]);
+    }
+
+    #[test]
+    fn crashes_during_prepare_are_counted_and_leave_clean_state() {
+        // A 64 KiB segment with 4 KiB write unit splits zero-fill into four 16 KiB writes.
+        let (d, clock) = disk(42);
+        d.set_async_prepare(true);
+        let dir = d.dir("p");
+        let mut p = dir.begin_prepare("seg", 65_536);
+        let mut pending_polls = 0u32;
+        loop {
+            match p.poll() {
+                Some(res) => {
+                    res.unwrap();
+                    break;
+                }
+                None => {
+                    pending_polls += 1;
+                    clock.advance(50_000);
+                }
+            }
+        }
+        assert!(
+            pending_polls >= 7,
+            "expected multi-step prepare, got {pending_polls}"
+        );
+        assert_eq!(d.stats().writes, 4);
+        assert_eq!(d.stats().crashes_during_prepare, 0);
+
+        // Dropping an unfinished prepare removes it from tracking before a crash.
+        {
+            let _aborted = dir.begin_prepare("aborted", 16_384);
+        }
+        d.crash();
+        assert_eq!(d.stats().crashes_during_prepare, 0);
+
+        // Crashing at every step of prepare records the crash and leaves clean state.
+        let mut crashes_seen = 0u64;
+        for target_wait in 0..10u32 {
+            let (d, _) = disk(100 + u64::from(target_wait));
+            d.set_async_prepare(true);
+            d.set_faults(Faults {
+                crash_tear_block: (0, 1),
+                ..Faults::default()
+            });
+            let dir = d.dir("p");
+            let mut p = dir.begin_prepare("seg", 65_536);
+            let mut finished = false;
+            for _ in 0..target_wait {
+                if let Some(res) = p.poll() {
+                    res.unwrap();
+                    finished = true;
+                    break;
+                }
+                p.wait(std::time::Duration::from_millis(10));
+            }
+            if finished {
+                break;
+            }
+            d.crash();
+            crashes_seen += 1;
+            assert_eq!(d.stats().crashes_during_prepare, 1);
+            assert_eq!(d.stats_in("p").crashes_during_prepare, 1);
+            let err = p
+                .poll()
+                .expect("post-crash poll reports error")
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("disk crashed during segment preparation"),
+                "{err}"
+            );
+            assert!(p.poll().is_none());
+            let reopened = d.dir("p");
+            if reopened.exists("seg").unwrap() {
+                let bytes = d.read_file("p", "seg").unwrap();
+                assert!(
+                    bytes.iter().all(|&b| b == 0),
+                    "partial prepare left non-zero bytes after crash"
+                );
+            }
+        }
+        assert!(
+            crashes_seen >= 7,
+            "expected crashes across prepare steps, got {crashes_seen}"
+        );
     }
 
     /// Writes `len` non-zero bytes to a new pool file `name` of `dir` and
@@ -4749,8 +5103,8 @@ mod tests {
                 earlier_life: (1, 1),
                 ..Faults::default()
             });
-            let mut p = dir.begin_prepare("0000000003.seg", len as u64);
-            p.poll().unwrap().unwrap();
+            let p = dir.begin_prepare("0000000003.seg", len as u64);
+            finish_pending(p).unwrap();
             off.crash();
             assert_eq!(
                 off.read_file("p", "0000000003.seg").unwrap(),
@@ -4759,8 +5113,8 @@ mod tests {
             assert_eq!(off.stats().earlier_lives, 0);
 
             // A zero-filled file renamed onto .seg gets noise when the fault fires.
-            let mut z = dir.begin_prepare("0000000003.pool", len as u64);
-            z.poll().unwrap().unwrap();
+            let z = dir.begin_prepare("0000000003.pool", len as u64);
+            finish_pending(z).unwrap();
             let noise = renamed(&off, "0000000003.pool", "0000000004.seg");
             assert!(noise.iter().any(|b| *b != 0));
             assert_eq!(off.stats().earlier_lives, 1);
@@ -4817,8 +5171,8 @@ mod tests {
         });
         let dir = disk.dir("p");
         // An earlier life handed on rename of a zero-filled pool file.
-        let mut p = dir.begin_prepare("0000000001.pool", 4096);
-        p.poll().unwrap().unwrap();
+        let p = dir.begin_prepare("0000000001.pool", 4096);
+        finish_pending(p).unwrap();
         dir.begin_rename("0000000001.pool", "0000000001.seg")
             .poll()
             .unwrap()
@@ -4870,8 +5224,8 @@ mod tests {
             ..Faults::default()
         });
         let dir = disk.dir("p");
-        let mut p = dir.begin_prepare("0000000001.pool", 8192);
-        p.poll().unwrap().unwrap();
+        let p = dir.begin_prepare("0000000001.pool", 8192);
+        finish_pending(p).unwrap();
         dir.begin_rename("0000000001.pool", "0000000001.seg")
             .poll()
             .unwrap()
@@ -5555,7 +5909,7 @@ mod tests {
                 let _ = sub.sync();
             }
             let _ = dir.remove(&format!("f{}", (round + 1) % 6));
-            let _ = dir.begin_prepare(&format!("s{round}"), 1024).poll();
+            let _ = finish_pending(dir.begin_prepare(&format!("s{round}"), 1024));
             if script.chance(1, 3) {
                 let _ = dir.sync();
             }
@@ -5794,16 +6148,18 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_prepared_fails_at_any_of_its_steps_and_leaves_nothing_behind() {
         let (disk, _) = disk(4);
+        disk.set_async_prepare(true);
         let dir = disk.dir("p");
-        let aims: [fn(&SimDisk); 4] = [
+        let aims: [fn(&SimDisk); 5] = [
             |disk| disk.fail_next_creates_in("p", 1),
+            |disk| disk.fail_next_writes_in("p", 1),
             |disk| disk.fail_next_set_lens_in("p", 1),
             |disk| disk.fail_next_syncs_in("p", 1),
             |disk| disk.fail_next_dir_syncs_in("p", 1),
         ];
         for aim in aims {
             aim(&disk);
-            assert!(dir.begin_prepare("seg", 4096).poll().unwrap().is_err());
+            assert!(finish_pending(dir.begin_prepare("seg", 4096)).is_err());
             assert!(
                 !dir.exists("seg").unwrap(),
                 "nothing is left under the name"
@@ -5813,9 +6169,9 @@ mod tests {
         // the next attempt finds the name taken.
         disk.fail_next_set_lens_in("p", 1);
         disk.fail_next_removes_in("p", 1);
-        assert!(dir.begin_prepare("seg", 4096).poll().unwrap().is_err());
+        assert!(finish_pending(dir.begin_prepare("seg", 4096)).is_err());
         assert!(dir.exists("seg").unwrap());
-        let taken = dir.begin_prepare("seg", 4096).poll().unwrap();
+        let taken = finish_pending(dir.begin_prepare("seg", 4096));
         assert_eq!(
             taken.err().map(|e| e.kind()),
             Some(io::ErrorKind::AlreadyExists)

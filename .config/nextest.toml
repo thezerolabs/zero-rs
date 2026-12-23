@@ -3,9 +3,13 @@ fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 15 }
 
 [[profile.default.overrides]]
-filter = "binary(timing) | binary(load) | binary(merges) | binary(rdma) | binary(rdma_seal) | binary(admin_membership) | binary(ctl_members) | (package(zero-rs-client) & binary(promise)) | (package(zero-rs-runtime) & test(load::tests::)) | (package(zero-rs-server) & test(revokes::tests::))"
+filter = "binary(timing) | binary(load) | binary(merges) | binary(rdma) | binary(rdma_seal) | binary(admin_membership) | binary(ctl_members) | binary(ctl_ops) | (package(zero-rs-client) & binary(promise)) | (package(zero-rs-runtime) & (test(load::tests::) | test(transfer::tests::concurrent_chunk_serving_and_receiving_keep_prepare_ok_and_pacing_p99_within_microseconds))) | (package(zero-rs-server) & test(revokes::tests::)) | (package(zero-rs-store) & binary(dview_front))"
 threads-required = "num-cpus"
 
 [[profile.default.overrides]]
-filter = "package(zero-rs-runtime) & (binary(bulk_heartbeat) | binary(fleet_bulk) | binary(fleet_move) | binary(profile) | binary(stalls) | binary(writes_in_flight))"
+filter = "package(zero-rs-runtime) & (binary(bulk_heartbeat) | binary(erasure) | binary(fleet_bulk) | binary(fleet_move) | binary(group) | binary(profile) | binary(stalls) | binary(writes_in_flight))"
+threads-required = "num-cpus"
+
+[[profile.default.overrides]]
+filter = "(package(zero-rs-server) & (binary(group) | binary(peer_links))) | (package(zero-rs-sim) & test(runtime_drr_bounds_50_quiet_tenants_p99_under_noisy_flood_and_fails_without_drr))"
 threads-required = "num-cpus"

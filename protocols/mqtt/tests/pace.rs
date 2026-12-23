@@ -345,3 +345,45 @@ fn under_default_config_silent_unauthenticated_clients_hit_idle_and_keep_alive_c
     h.drive();
     h.assert_closed("keep-alive timeout");
 }
+
+#[test]
+fn a_client_holding_a_large_backlog_at_min_rate_is_abandoned_within_twice_write_timeout() {
+    let config = MqttConfig {
+        idle_timeout: 0,
+        max_pending_output: 4 << 20,
+        ..MqttConfig::default()
+    };
+    let grace = config.write_timeout;
+    let rate = config.min_rate as usize;
+    let mut h = Harness::new(config);
+    h.gateway.budget = Budget::new(4 << 20);
+    h.send(&Packet::Connect(Connect {
+        keep_alive: 0,
+        ..connect()
+    }));
+    assert_eq!(h.read(), CONNACK_ACCEPTED);
+    h.send(&subscribe(1, &[("t/room", 0)]));
+    let request = h.gateway.take()[0].request;
+    h.deliver(request, subscribed());
+    assert_eq!(h.packets(), [suback(1, &[0])]);
+
+    // 3 MB held requires ~5,000 B/s under default drain_time = 600 s; reading
+    // at min_rate (1,024 B/s) must still be abandoned within <= 2 * write_timeout.
+    h.server.set_window(0);
+    h.now = 100 * SECOND;
+    h.deliver(request, push("room", &"z".repeat(3_000_000)));
+    assert!(h.gateway.budget.used() >= 3_000_000);
+    h.server.set_window(rate);
+    let start = h.now;
+    let mut buf = vec![0u8; rate];
+    drip(&mut h, SECOND, start + 2 * grace, |h| {
+        let _ = h.client.read(StreamId::SINGLE, &mut buf);
+    });
+    assert!(
+        h.now <= start + 2 * grace,
+        "still open {} seconds after the backlog began to wait",
+        (h.now - start) / SECOND
+    );
+    h.assert_closed("client is not reading");
+    assert_eq!(h.gateway.budget.used(), 0);
+}

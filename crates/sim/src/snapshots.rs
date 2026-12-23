@@ -55,6 +55,20 @@ impl SnapshotFiles {
         }))
     }
 
+    /// Opens the store together with the snapshot positions currently held on
+    /// disk (oldest first).
+    pub(crate) fn open_with_held(&self) -> Result<(Box<dyn SnapshotStore>, Vec<Lsn>), StoreError> {
+        let store = FileSnapshotStore::new(self.disk.dir(&self.dir))?;
+        let held = store.held();
+        Ok((
+            Box::new(Counted {
+                store,
+                counts: self.counts.clone(),
+            }),
+            held,
+        ))
+    }
+
     /// Makes the next `n` saves that reach the disk fail at the sync of
     /// their file. The store stops after such a failure, as it does after
     /// any, and refuses every save until a recovery opens it again.

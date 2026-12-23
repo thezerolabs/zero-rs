@@ -1259,7 +1259,9 @@ fn snapshot_install_advances_standby_and_readers_after_disk_loss() {
         send_query(&nodes, b"k", Query::Count(b"c".to_vec())).2,
         Answer::Count(total_count)
     );
-    assert!(nodes[lost].as_ref().unwrap().health().is_ok());
+    wait_until("recovered node reports healthy", || {
+        nodes[lost].as_ref().unwrap().health().is_ok()
+    });
 
     shutdown_all(nodes);
     assert!(

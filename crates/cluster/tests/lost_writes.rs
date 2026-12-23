@@ -4,9 +4,10 @@
 //! it cannot vouch for that log and takes no part in a view change with
 //! it. It recovers from its peers, as one whose disk was lost does, and
 //! catches up; its superblock says it is recovering before anything in its
-//! log changes, so that a stop on the way finds it recovering still. A
-//! lost or misplaced write that leaves no such sign is not caught, and can
-//! lose committed batches.
+//! log changes, so that a stop on the way finds it recovering still. Beside
+//! this check, the segment store records its durable tail marker in `meta`
+//! and restarts confirm their state with peers before voting or answering
+//! recovery, so up to f lying disks cannot lose committed batches.
 
 mod support;
 

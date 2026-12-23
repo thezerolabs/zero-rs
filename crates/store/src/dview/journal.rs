@@ -1236,9 +1236,12 @@ impl Journal {
         };
         let mut holding: Vec<Segment> = Vec::new();
         let mut spare: Vec<u64> = Vec::new();
+        let last_seq = numbers.last().copied();
         for seq in numbers {
             let file = dir.open(&segment_name(seq))?;
-            match reading.segment(&*file, seq, replay)? {
+            let is_last = Some(seq) == last_seq;
+            let has_earlier = !holding.is_empty();
+            match reading.segment(&*file, seq, is_last, has_earlier, replay)? {
                 Found::Holds(segment) => holding.push(segment),
                 Found::Spare => spare.push(seq),
             }
@@ -1694,6 +1697,8 @@ impl Reading<'_> {
         &mut self,
         file: &dyn File,
         seq: u64,
+        is_last: bool,
+        has_earlier: bool,
         replay: &mut dyn FnMut(u64, &[u8]) -> bool,
     ) -> Result<Found, BackError> {
         let layout = self.layout;
@@ -1741,8 +1746,9 @@ impl Reading<'_> {
                     ItemKind::Frame { header, .. } => top = top.max(Some(header.first.0)),
                 }
             }
+            let unfinished_spare = is_last && (has_earlier || self.walk.after == 0);
             return match top {
-                None if !holds => Ok(Found::Spare),
+                None if !holds || unfinished_spare => Ok(Found::Spare),
                 // Everything in it is the store's behind by now.
                 Some(top) if top <= self.walk.after => Ok(Found::Spare),
                 _ => Err(BackError::Damage(damage_at(seq, 0, 0, 0))),

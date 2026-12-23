@@ -107,8 +107,13 @@ fn w0(seed: u64, steps: u64) -> Seen {
     for step in 0..steps {
         for _ in 0..world.rng().range(1, 4) {
             let (key, command) = pick(world.rng());
-            idem += 1;
-            world.command(&key, Some(IdemKey(idem)), command);
+            let key_opt = if world.rng().chance(1, 3) {
+                None
+            } else {
+                idem += 1;
+                Some(IdemKey(idem))
+            };
+            world.command(&key, key_opt, command);
         }
         let nanos = world.rng().range(10_000, 200_000);
         world.advance(nanos);
@@ -479,6 +484,45 @@ fn an_app_with_tables_whose_table_write_depends_on_replay_fails_rule_diverged() 
     assert!(
         world.violations().iter().any(|v| v.rule == Rule::Diverged),
         "expected Rule::Diverged violation, got err={err:?}, violations={:?}",
+        world.violations()
+    );
+}
+
+#[test]
+fn an_unkeyed_command_whose_facts_are_dropped_fails_the_oracle() {
+    let mut world = World::new(Shelf::new(), cfg(1803)).expect("table world starts");
+    world.make_misses(false);
+    // Seed one valid record first so a fast-path accept lands on a real LSN.
+    world.command(
+        b"item-01",
+        None,
+        Command::Put {
+            item: b"item-01".to_vec(),
+            value: b"ok".to_vec(),
+        },
+    );
+    world.settle();
+    world.check().expect("clean before planted defect");
+
+    world.plant_drop_unkeyed_record();
+    world.command(
+        b"item-02",
+        None,
+        Command::Put {
+            item: b"item-02".to_vec(),
+            value: b"dropped".to_vec(),
+        },
+    );
+    world.settle();
+    let err = world
+        .check()
+        .expect_err("dropped unkeyed record must fail check");
+    assert!(
+        world
+            .violations()
+            .iter()
+            .any(|v| v.rule == Rule::Diverged && v.detail.starts_with("the oracle: ")),
+        "expected oracle Rule::Diverged violation, got err={err:?}, violations={:?}",
         world.violations()
     );
 }

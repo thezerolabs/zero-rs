@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use zr_core::{LogError, Refusal, RefusalCode};
-use zr_wal::{Superblock, SuperblockWireVersions};
+use zr_wal::{DELTA_WIRE_VER_CURRENT, DELTA_WIRE_VER_MIN, Superblock, SuperblockWireVersions};
 
 use crate::message::Versions;
 
@@ -41,6 +41,33 @@ pub struct PeerWireCaps {
 }
 
 impl PeerWireCaps {
+    /// Default delta-streaming capabilities spanning
+    /// [`DELTA_WIRE_VER_MIN`]..=[`DELTA_WIRE_VER_CURRENT`], preferring
+    /// [`DELTA_WIRE_VER_CURRENT`].
+    pub const DELTA_DEFAULT: PeerWireCaps = PeerWireCaps {
+        min_supported_ver: DELTA_WIRE_VER_MIN,
+        max_supported_ver: DELTA_WIRE_VER_CURRENT,
+        active_wire_ver: DELTA_WIRE_VER_CURRENT,
+    };
+
+    /// Constructs delta-streaming capabilities requiring at least
+    /// `min_supported_ver` while supporting and preferring
+    /// [`DELTA_WIRE_VER_CURRENT`].
+    ///
+    /// Returns `None` if `min_supported_ver` falls outside
+    /// `DELTA_WIRE_VER_MIN..=DELTA_WIRE_VER_CURRENT`.
+    pub const fn delta_with_min(min_supported_ver: u16) -> Option<PeerWireCaps> {
+        if min_supported_ver < DELTA_WIRE_VER_MIN || min_supported_ver > DELTA_WIRE_VER_CURRENT {
+            None
+        } else {
+            Self::new(
+                min_supported_ver,
+                DELTA_WIRE_VER_CURRENT,
+                DELTA_WIRE_VER_CURRENT,
+            )
+        }
+    }
+
     /// Constructs validated capabilities, returning `None` if
     /// `min_supported_ver == 0`, `min_supported_ver > max_supported_ver`, or
     /// `active_wire_ver` falls outside `min_supported_ver..=max_supported_ver`.
@@ -230,6 +257,7 @@ pub struct RollingUpgradeState {
     active_members: BTreeSet<u16>,
     peer_caps: BTreeMap<u16, PeerWireCaps>,
     pending_superblock: Option<SuperblockWireVersions>,
+    delta_caps: PeerWireCaps,
 }
 
 impl RollingUpgradeState {
@@ -264,6 +292,7 @@ impl RollingUpgradeState {
             active_members: active_members.into_iter().collect(),
             peer_caps: BTreeMap::new(),
             pending_superblock: None,
+            delta_caps: PeerWireCaps::DELTA_DEFAULT,
         })
     }
 
@@ -319,6 +348,49 @@ impl RollingUpgradeState {
             max_supported_ver: self.local_max_supported,
             active_wire_ver: self.persisted.active_wire_ver,
         }
+    }
+
+    /// Returns the delta-streaming wire capabilities for this replica,
+    /// decoupled from VSR superblock wire versions ([`Self::local_caps`]).
+    pub const fn delta_caps(&self) -> PeerWireCaps {
+        self.delta_caps
+    }
+
+    /// Replaces the delta-streaming wire capabilities independently of VSR
+    /// superblock wire versions.
+    pub fn set_delta_caps(&mut self, caps: PeerWireCaps) -> Result<(), WireVersionRefusal> {
+        if !caps.is_valid() || caps.max_supported_ver > DELTA_WIRE_VER_CURRENT {
+            return Err(WireVersionRefusal::InvalidCaps {
+                min_supported_ver: caps.min_supported_ver,
+                max_supported_ver: caps.max_supported_ver,
+                active_wire_ver: caps.active_wire_ver,
+            });
+        }
+        if caps.min_supported_ver < DELTA_WIRE_VER_MIN {
+            return Err(WireVersionRefusal::InvalidCaps {
+                min_supported_ver: caps.min_supported_ver,
+                max_supported_ver: caps.max_supported_ver,
+                active_wire_ver: caps.active_wire_ver,
+            });
+        }
+        self.delta_caps = caps;
+        Ok(())
+    }
+
+    /// Monotonically advances the minimum accepted delta-streaming wire version
+    /// without touching VSR superblock wire versions.
+    pub fn advance_delta_min_supported(&mut self, new_min: u16) -> Result<(), WireVersionRefusal> {
+        if new_min < DELTA_WIRE_VER_MIN || new_min > self.delta_caps.active_wire_ver {
+            return Err(WireVersionRefusal::InvalidCaps {
+                min_supported_ver: new_min,
+                max_supported_ver: self.delta_caps.max_supported_ver,
+                active_wire_ver: self.delta_caps.active_wire_ver,
+            });
+        }
+        if new_min > self.delta_caps.min_supported_ver {
+            self.delta_caps.min_supported_ver = new_min;
+        }
+        Ok(())
     }
 
     /// Returns the currently pending superblock update, if Phase 2 or a

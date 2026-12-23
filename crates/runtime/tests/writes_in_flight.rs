@@ -352,9 +352,13 @@ fn runtime_refuses_damaged_acknowledged_overlapping_batches_after_idle_or_snapsh
         let clock_bg = clock.clone();
         let stop_clock = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_clock);
+        let pause_clock = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pause_bg = Arc::clone(&pause_clock);
         let ticker = std::thread::spawn(move || {
             while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                clock_bg.advance(500_000);
+                if !pause_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    clock_bg.advance(500_000);
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
@@ -364,6 +368,7 @@ fn runtime_refuses_damaged_acknowledged_overlapping_batches_after_idle_or_snapsh
             .storage(DirStorage::new(disk.dir("rt")))
             .configure(|cfg| {
                 cfg.log_writes_in_flight = 4;
+                cfg.intake_burst = 1;
                 cfg.snapshot_every = 1_000_000;
                 cfg.snapshot_on_shutdown = false;
             })
@@ -375,12 +380,26 @@ fn runtime_refuses_damaged_acknowledged_overlapping_batches_after_idle_or_snapsh
             h.command("seed", Command::Deposit(1)).wait_timeout(WAIT),
             Ok(Outcome::Accepted { .. })
         ));
-        // Now submit 4 overlapping waves so multiple WAL writes fly concurrently (`c > 0`).
+        // Pause SimClock so all 4 `log_writes_in_flight` slots fill concurrently
+        // (`c > 0`, `unmarked_overlap = true`) regardless of host thread preemption.
+        pause_clock.store(true, std::sync::atomic::Ordering::Release);
+        let writes_before = disk.stats_in("rt/p0000/log").writes;
         let mut tickets = Vec::new();
         for wave in 0..8 {
             tickets.push(h.command(format!("acct-{wave}"), Command::Deposit(10)));
-            std::thread::sleep(Duration::from_micros(400));
         }
+        let overlap_deadline = Instant::now() + WAIT;
+        while disk.stats_in("rt/p0000/log").writes < writes_before + 4 {
+            assert!(
+                Instant::now() < overlap_deadline,
+                "timed out waiting for 4 concurrent WAL writes to begin (started {} of 4)",
+                disk.stats_in("rt/p0000/log")
+                    .writes
+                    .saturating_sub(writes_before)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pause_clock.store(false, std::sync::atomic::Ordering::Release);
         for t in tickets {
             assert!(matches!(t.wait_timeout(WAIT), Ok(Outcome::Accepted { .. })));
         }
@@ -514,7 +533,19 @@ fn runtime_refuses_damaged_acknowledged_overlapping_batches_after_idle_or_snapsh
                 Ok(Outcome::Accepted { .. })
             ));
         }
-        std::thread::sleep(Duration::from_millis(40));
+        let snap_deadline = Instant::now() + WAIT;
+        while !disk
+            .durable_names("rt/p0000/snap")
+            .iter()
+            .any(|n| n.ends_with(".snap"))
+        {
+            assert!(
+                Instant::now() < snap_deadline,
+                "timed out waiting for durable snapshot before shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(10));
         rt.shutdown();
 
         // Remove both `closed` and `idle` so ONLY the durable snapshot floor remains,

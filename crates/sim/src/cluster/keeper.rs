@@ -228,7 +228,10 @@ impl Keeper {
     /// of the log if there is none. The store is opened again, so that it
     /// knows of a snapshot installed from a peer.
     fn restore(&mut self) -> Result<(), Stop> {
-        let mut store = self.files.open().map_err(|e| Stop::store("", e))?;
+        let (mut store, held) = self
+            .files
+            .open_with_held()
+            .map_err(|e| Stop::store("", e))?;
         let (at, digest) = match store.latest().map_err(|e| Stop::store("", e))? {
             Some((lsn, bytes)) => {
                 let digest = digest_of(lsn, &bytes, self.pad).ok_or_else(|| {
@@ -240,6 +243,15 @@ impl Keeper {
             }
             None => (Lsn::ZERO, EMPTY),
         };
+        let mut older = Lsn::ZERO;
+        if at > Lsn::ZERO {
+            for lsn in held.into_iter().rev().filter(|&lsn| lsn < at) {
+                if store.check(lsn).map_err(|e| Stop::store("", e))? {
+                    older = lsn;
+                    break;
+                }
+            }
+        }
         self.store = store;
         self.reader = Bounded::new(
             (self.open)().map_err(|e| Stop::log("", e))?,
@@ -248,7 +260,7 @@ impl Keeper {
         self.at = at;
         self.digest = digest;
         self.newest = at;
-        self.older = Lsn::ZERO;
+        self.older = older;
         self.newest_digest = digest;
         self.at_ts = Timestamp(0);
         self.at_incarnations.clear();
@@ -365,7 +377,10 @@ impl Keeper {
         if let Some(lsn) = self.point.take_suspect() {
             replica.suspect(lsn, out);
         }
-        if self.at.0 >= self.newest.0.saturating_add(self.every) {
+        let log_full_without_older = self.older == Lsn::ZERO
+            && self.at > self.newest
+            && replica.batches().count() >= replica.config().max_batches;
+        if self.at.0 >= self.newest.0.saturating_add(self.every) || log_full_without_older {
             let bytes = snapshot(self.digest, self.at, self.pad);
             let what = format!("it could not save a snapshot at {}", self.at);
             self.store

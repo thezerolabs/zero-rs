@@ -1259,12 +1259,17 @@ run_mqtt() {
   fi
 
   # Optional Paho interoperability suite (without overwriting conformance/results/mqtt.txt)
-  if [ -n "$PAHO_DIR" ] && [ -n "$PYTHON" ]; then
-    paho_rev="$(git -C "$PAHO_DIR" rev-parse --short HEAD 2> /dev/null || echo unknown)"
-    clients="$clients, paho.mqtt.testing $paho_rev"
-    report="$tmp/paho.report"
-    (cd "$PAHO_DIR/interoperability" &&
-      run_to 120 "$PYTHON" -B - "$host" "$MQTT_PORT" "$report" << 'PY'
+  if [ -n "$PYTHON" ]; then
+    has_paho_mqtt=0
+    if "$PYTHON" -B -c "import paho.mqtt.client" > /dev/null 2>&1; then
+      has_paho_mqtt=1
+    fi
+    if [ -n "$PAHO_DIR" ]; then
+      paho_rev="$(git -C "$PAHO_DIR" rev-parse --short HEAD 2> /dev/null || echo unknown)"
+      clients="$clients, paho.mqtt.testing $paho_rev"
+      report="$tmp/paho.report"
+      (cd "$PAHO_DIR/interoperability" &&
+        run_to 120 "$PYTHON" -B - "$host" "$MQTT_PORT" "$report" << 'PY'
 import logging, sys, unittest, client_test
 client_test.host = sys.argv[1]
 client_test.port = int(sys.argv[2])
@@ -1277,12 +1282,38 @@ with open(sys.argv[3], "w") as out:
     result = unittest.TextTestRunner(stream=out, verbosity=2).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)
 PY
-    ) > "$tmp/paho.out" 2> "$tmp/paho.err"
-    paho_rc=$?
-    "$PYTHON" -I "$conformance_dir/unittest_report.py" "$report" "$paho_rc" "MQTT 3.1.1" "$conformance_dir/mqtt-expected-failures.txt" \
-      > "$tmp/paho.cases" 2> "$tmp/paho-parse.err" || true
-    awk -F '|' '$1 == "pass" { printf "pass|paho %s (%s cases)|\n", $3, $2 }
-                $1 == "fail" { printf "fail|paho %s|%s\n", $3, $4 }' "$tmp/paho.cases" >> "$p_cases"
+      ) > "$tmp/paho.out" 2> "$tmp/paho.err"
+      paho_rc=$?
+      "$PYTHON" -I "$conformance_dir/unittest_report.py" "$report" "$paho_rc" "MQTT 3.1.1" "$conformance_dir/mqtt-expected-failures.txt" \
+        > "$tmp/paho.cases" 2> "$tmp/paho-parse.err" || true
+      awk -F '|' '$1 == "pass" { printf "pass|paho %s (%s cases)|\n", $3, $2 }
+                  $1 == "fail" { printf "fail|paho %s|%s\n", $3, $4 }' "$tmp/paho.cases" >> "$p_cases"
+    fi
+    if [ "$has_paho_mqtt" -eq 1 ] || [ -n "$PAHO_DIR" ]; then
+      if [ "$has_paho_mqtt" -eq 1 ]; then
+        pm_ver="$("$PYTHON" -B -c "import importlib.metadata as m; print(m.version('paho-mqtt'))" 2> /dev/null || echo unknown)"
+        clients="$clients, paho-mqtt $pm_ver"
+      fi
+      breport="$tmp/mqtt-binding.report"
+      CONF_HOST="$host" CONF_MQTT_PORT="$MQTT_PORT" CONFORMANCE_PAHO_TESTING="${PAHO_DIR:-}" \
+        run_to 120 "$PYTHON" -B - "$conformance_dir/mqtt_binding_test.py" "$breport" << 'PY' \
+        > "$tmp/mqtt-binding.out" 2> "$tmp/mqtt-binding.err"
+import importlib.util, sys, unittest
+
+spec = importlib.util.spec_from_file_location("mqtt_binding_test", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+with open(sys.argv[2], "w") as out:
+    result = unittest.TextTestRunner(stream=out, verbosity=2).run(suite)
+sys.exit(0 if result.wasSuccessful() else 1)
+PY
+      brc=$?
+      "$PYTHON" -I "$conformance_dir/unittest_report.py" "$breport" "$brc" "MQTT 3.1.1 binding" \
+        > "$tmp/mqtt-binding.cases" 2> "$tmp/mqtt-binding-parse.err" || true
+      awk -F '|' '$1 == "pass" { printf "pass|mqtt binding %s (%s cases)|\n", $3, $2 }
+                  $1 == "fail" { printf "fail|mqtt binding %s|%s\n", $3, $4 }' "$tmp/mqtt-binding.cases" >> "$p_cases"
+    fi
   fi
 
   p_end "$clients"

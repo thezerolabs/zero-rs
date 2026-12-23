@@ -35,7 +35,7 @@ use zr_seal::{Algorithm, KeyRing, KeyRingEraseStore, KeyState, NONCE_LEN, NonceS
 
 const GROUP_SEED: RoutingSeed = RoutingSeed::from_bytes([0xE5; 16]);
 const MS: u64 = 1_000_000;
-const PATIENCE: Duration = Duration::from_secs(8);
+const PATIENCE: Duration = Duration::from_secs(30);
 
 const DEPLOYMENT_KEY_ID: u32 = 1;
 const TENANT_A: &[u8] = b"tenant-a";

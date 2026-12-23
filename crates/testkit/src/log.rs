@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use zr_base::Rng;
 use zr_core::record::put_group_record;
 use zr_core::{Log, LogError, LogReader, Lsn, Nanos, Records, Timestamp};
-use zr_io::{Dir, Faults, SimClock, SimDisk};
+use zr_io::{Dir, Faults, SimClock, SimDisk, SimStats};
 
 struct Inner {
     records: VecDeque<Vec<u8>>,
@@ -745,14 +745,22 @@ enum Unsynced {
     Mixed,
 }
 
-/// The faults of the suite's disk. No write and no sync fails by chance:
-/// the one sync the suite wants to fail, it fails by name.
+/// Maximum retries of a read/open call after an injected transient fault
+/// before falling back to clean I/O (keeping `short_read` enabled).
+const MAX_TRANSIENT_RETRIES: usize = 4;
+
+/// The faults of the suite's disk during one round.
+///
+/// Always exercises `short_read`, `read_fail`, `dir_sync_fail`, and
+/// `crash_lose_dir`. Enables `crash_tear_block` when the log pads its files
+/// to `dir.write_unit()` (4 KiB on the simulated disk). No write and no sync
+/// fails by chance: the one sync the suite wants to fail, it fails by name.
 ///
 /// A torn write leaves no sector scrambled. Whether a log lives through
 /// that depends on whether it pads its batches to the sectors of the device
 /// it is on, which is a matter of how it is set up and not of this
 /// interface.
-fn faults(unsynced: Unsynced) -> Faults {
+fn faults_for(unsynced: Unsynced, tear_block: bool, transient: bool) -> Faults {
     let (crash_keep, crash_tear) = match unsynced {
         Unsynced::Lost => ((0, 1), (0, 1)),
         Unsynced::Torn => ((0, 1), (1, 1)),
@@ -766,6 +774,11 @@ fn faults(unsynced: Unsynced) -> Faults {
         crash_tear,
         crash_scramble: (0, 1),
         flush_fail: (0, 1),
+        short_read: (1, 3),
+        read_fail: if transient { (1, 25) } else { (0, 1) },
+        dir_sync_fail: if transient { (1, 8) } else { (0, 1) },
+        crash_lose_dir: (1, 2),
+        crash_tear_block: if tear_block { (1, 2) } else { (0, 1) },
         ..Faults::default()
     }
 }
@@ -785,7 +798,17 @@ type Opener<'a> = &'a mut dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn Log>, LogErr
 ///
 /// The suite cuts the power with the log at rest and with an append in
 /// flight, lets the process die with an append in flight, fails a sync,
-/// releases and closes, and after each opens the log again. It panics with
+/// releases and closes, and after each opens the log again. During the power-
+/// cut rounds it also injects `short_read`, `read_fail`, `dir_sync_fail`,
+/// `crash_lose_dir` (with the parent root synced once before opening so only
+/// subdirectories created by the log are at risk), and `crash_tear_block` when
+/// non-empty files produced by the log are aligned to `dir.write_unit()`
+/// (4 KiB on the simulated disk). Transient `LogError::Io` returns are
+/// accepted only when a matching disk fault counter increased during the call;
+/// `open` and `holds` retry briefly before falling back to clean I/O (with
+/// `short_read` still enabled) to guarantee forward progress.
+///
+/// It panics with
 /// the rule that was broken, the seed of the round and what that round's
 /// power cuts do to writes that were not synced:
 ///
@@ -806,7 +829,7 @@ type Opener<'a> = &'a mut dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn Log>, LogErr
 pub fn check_log_on_disk(open: &mut dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn Log>, LogError>) {
     let clock = SimClock::new(0);
     let disk = SimDisk::new(0, clock.clone());
-    disk.set_faults(faults(Unsynced::Mixed));
+    disk.set_faults(faults_for(Unsynced::Mixed, false, false));
     rules(
         &mut || open(disk.dir(DIR)).unwrap_or_else(|e| panic!("the log did not open: {e}")),
         &mut || clock.advance(TICK),
@@ -826,38 +849,22 @@ fn run_round(opener: Opener<'_>, seed: u64) {
         2 => Unsynced::Torn,
         _ => Unsynced::Mixed,
     };
-    let clock = SimClock::new(0);
-    let disk = SimDisk::new(seed, clock.clone());
-    disk.set_faults(faults(unsynced));
-    let mut round = Round {
-        opener,
-        disk,
-        clock,
-        // Not the sequence the disk draws from.
-        rng: Rng::new(!seed),
-        seed,
-        unsynced,
-        held: Vec::new(),
-        keep_from: 1,
-        made: 0,
-    };
+    let mut round = Round::new(opener, seed, unsynced);
     let mut log = round.open(EMPTY);
     round.recovered(log.as_mut(), None, EMPTY);
 
     // Every round begins with the same three events, with no chance in
     // them, so that a log with one of the plain faults fails in the first
     // round and on the rule that names its fault.
-    round.append(log.as_mut());
+    log = round.append(log);
+    round.detect_tear_block();
     log = round.power_cut(log, None, None, STAYS);
     log = round.cut_in_flight(log, 3, 0);
     log = round.death_in_flight(log, 0, true);
 
     for _ in 0..EVENTS {
         log = match round.rng.below(12) {
-            0..=4 => {
-                round.append(log.as_mut());
-                log
-            }
+            0..=4 => round.append(log),
             5 => round.power_cut(log, None, None, STAYS),
             6 | 7 => {
                 let polls = round.rng.below(4);
@@ -885,6 +892,8 @@ struct Round<'a> {
     rng: Rng,
     seed: u64,
     unsynced: Unsynced,
+    /// Whether `crash_tear_block` is enabled for this round.
+    tear_block: bool,
     /// The payloads of the records reported durable, by position.
     held: Vec<Vec<u8>>,
     /// The position the log was last asked to keep its records from.
@@ -893,7 +902,89 @@ struct Round<'a> {
     made: u64,
 }
 
-impl Round<'_> {
+enum FlyOutcome {
+    Flying(Vec<Vec<u8>>),
+    Reported,
+    TransientFailed(Vec<Vec<u8>>),
+}
+
+impl<'a> Round<'a> {
+    fn new(opener: Opener<'a>, seed: u64, unsynced: Unsynced) -> Round<'a> {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(seed, clock.clone());
+        // Sync the root once after creating DIR so crash_lose_dir only puts
+        // subdirectories created by the Log inside DIR at risk, never DIR itself.
+        let _ = disk.dir(DIR);
+        disk.undisturbed(|| {
+            disk.dir("").sync().expect("sync root directory");
+        });
+        disk.set_faults(faults_for(unsynced, false, true));
+        Round {
+            opener,
+            disk,
+            clock,
+            // Not the sequence the disk draws from.
+            rng: Rng::new(!seed),
+            seed,
+            unsynced,
+            tear_block: false,
+            held: Vec::new(),
+            keep_from: 1,
+            made: 0,
+        }
+    }
+
+    fn transient_increased(&self, before: &SimStats) -> bool {
+        let after = self.disk.stats();
+        after.failed_reads > before.failed_reads
+            || after.failed_dir_syncs > before.failed_dir_syncs
+            || after.failed_syncs > before.failed_syncs
+            || after.failed_writes > before.failed_writes
+            || after.no_room > before.no_room
+    }
+
+    fn with_clean_io<T>(&self, f: impl FnOnce() -> T) -> T {
+        let prev = self.disk.faults();
+        self.disk
+            .set_faults(faults_for(self.unsynced, self.tear_block, false));
+        let out = f();
+        self.disk.set_faults(prev);
+        out
+    }
+
+    fn detect_tear_block(&mut self) {
+        let unit = self.disk.dir(DIR).write_unit() as u64;
+        if unit < 4096 {
+            return;
+        }
+        let aligned = self.disk.undisturbed(|| {
+            let dir = self.disk.dir(DIR);
+            let Ok(names) = dir.list() else {
+                return false;
+            };
+            let mut saw_non_empty = false;
+            for name in names {
+                let Ok(file) = dir.open(&name) else {
+                    return false;
+                };
+                let Ok(len) = file.len() else {
+                    return false;
+                };
+                if len > 0 {
+                    saw_non_empty = true;
+                    if !len.is_multiple_of(unit) {
+                        return false;
+                    }
+                }
+            }
+            saw_non_empty
+        });
+        if aligned {
+            self.tear_block = true;
+            self.disk.set_faults(faults_for(self.unsynced, true, true));
+        }
+    }
+
     /// Panics with the rule that was broken, what was seen, and what it
     /// takes to see it again.
     fn broke(&self, rule: &str, seen: &str) -> ! {
@@ -909,14 +1000,43 @@ impl Round<'_> {
     }
 
     fn open(&mut self, rule: &str) -> Box<dyn Log> {
-        match (self.opener)(self.disk.dir(DIR)) {
+        for _ in 0..MAX_TRANSIENT_RETRIES {
+            let before = self.disk.stats();
+            match (self.opener)(self.disk.dir(DIR)) {
+                Ok(log) => return log,
+                Err(LogError::Io(_)) if self.transient_increased(&before) => {
+                    if self.disk.stats().failed_dir_syncs > before.failed_dir_syncs {
+                        // A failed directory sync leaves directory changes in
+                        // doubt; a later sync cannot save them, so settle via
+                        // crash before reopening.
+                        self.disk.crash();
+                    }
+                    continue;
+                }
+                Err(e) => self.broke(rule, &format!("the log did not open: {e}")),
+            }
+        }
+        let prev = self.disk.faults();
+        self.disk
+            .set_faults(faults_for(self.unsynced, self.tear_block, false));
+        let res = (self.opener)(self.disk.dir(DIR));
+        self.disk.set_faults(prev);
+        match res {
             Ok(log) => log,
             Err(e) => self.broke(rule, &format!("the log did not open: {e}")),
         }
     }
 
     fn reader(&self, log: &dyn Log, rule: &str) -> Box<dyn LogReader> {
-        match log.reader() {
+        for _ in 0..MAX_TRANSIENT_RETRIES {
+            let before = self.disk.stats();
+            match log.reader() {
+                Ok(reader) => return reader,
+                Err(LogError::Io(_)) if self.transient_increased(&before) => continue,
+                Err(e) => self.broke(rule, &format!("the log gave no reader: {e}")),
+            }
+        }
+        match self.with_clean_io(|| log.reader()) {
             Ok(reader) => reader,
             Err(e) => self.broke(rule, &format!("the log gave no reader: {e}")),
         }
@@ -989,15 +1109,30 @@ impl Round<'_> {
         }
     }
 
-    /// One append, from its beginning to its report.
-    fn append(&mut self, log: &mut dyn Log) {
+    /// One append, from its beginning to its report. If a transient disk fault
+    /// causes an `Io` error, reopens and checks recovery invariants.
+    fn append(&mut self, mut log: Box<dyn Log>) -> Box<dyn Log> {
         let rule = CARRIES_ON;
-        let payloads = self.payloads(log, 1);
-        if let Err(e) = self.begin(log, &payloads) {
-            self.broke(rule, &format!("an append was turned down: {e}"));
-        }
-        match self.finish(log, rule) {
-            Ok(lsn) => self.reported(log, payloads, lsn, rule),
+        let payloads = self.payloads(log.as_ref(), 1);
+        let before = self.disk.stats();
+        let outcome = match self.begin(log.as_mut(), &payloads) {
+            Ok(()) => self.finish(log.as_mut(), rule),
+            Err(e) => Err(e),
+        };
+        match outcome {
+            Ok(lsn) => {
+                self.reported(log.as_ref(), payloads, lsn, rule);
+                log
+            }
+            Err(LogError::Io(_)) if self.transient_increased(&before) => {
+                if self.disk.stats().failed_dir_syncs > before.failed_dir_syncs {
+                    self.disk.crash();
+                }
+                drop(log);
+                let mut log = self.open(rule);
+                self.recovered(log.as_mut(), Some(payloads), rule);
+                log
+            }
             Err(e) => self.broke(rule, &format!("an append failed: {e}")),
         }
     }
@@ -1018,10 +1153,23 @@ impl Round<'_> {
             );
         }
         let mut seen = 0u64;
+        let before = self.disk.stats();
         let read = reader.read(Lsn(last + 1), usize::MAX, &mut |_, _| {
             seen += 1;
             Ok(())
         });
+        let read = match read {
+            Err(LogError::Io(_)) if self.transient_increased(&before) => {
+                seen = 0;
+                self.with_clean_io(|| {
+                    reader.read(Lsn(last + 1), usize::MAX, &mut |_, _| {
+                        seen += 1;
+                        Ok(())
+                    })
+                })
+            }
+            other => other,
+        };
         match read {
             Ok(next) if next == Lsn(last + 1) && seen == 0 => {}
             Ok(next) => self.broke(
@@ -1037,8 +1185,7 @@ impl Round<'_> {
 
     /// Begins an append of at least `least` records and leaves it in
     /// flight, after `polls` polls that come too early for a write to have
-    /// ended. Returns the batch if it is still in flight. A log that
-    /// reports it durable that early is taken at its word.
+    /// ended. A log that reports it durable that early is taken at its word.
     fn fly(
         &mut self,
         log: &mut dyn Log,
@@ -1046,24 +1193,32 @@ impl Round<'_> {
         least: u64,
         polls: u64,
         rule: &str,
-    ) -> Option<Vec<Vec<u8>>> {
+    ) -> FlyOutcome {
         let payloads = self.payloads(log, least);
+        let before = self.disk.stats();
         if let Err(e) = self.begin(log, &payloads) {
+            if matches!(e, LogError::Io(_)) && self.transient_increased(&before) {
+                return FlyOutcome::TransientFailed(payloads);
+            }
             self.broke(rule, &format!("an append was turned down: {e}"));
         }
         self.unseen(log, reader);
         for _ in 0..polls {
             self.clock.advance(STEP);
+            let before = self.disk.stats();
             match log.poll_append() {
                 None => self.unseen(log, reader),
                 Some(Ok(lsn)) => {
                     self.reported(log, payloads, lsn, rule);
-                    return None;
+                    return FlyOutcome::Reported;
+                }
+                Some(Err(LogError::Io(_))) if self.transient_increased(&before) => {
+                    return FlyOutcome::TransientFailed(payloads);
                 }
                 Some(Err(e)) => self.broke(rule, &format!("an append failed: {e}")),
             }
         }
-        Some(payloads)
+        FlyOutcome::Flying(payloads)
     }
 
     /// Checks a log that was just opened. It ends with the records reported
@@ -1116,11 +1271,32 @@ impl Round<'_> {
             );
         }
         let mut seen = Vec::new();
-        if let Err(e) = log.replay(Lsn(first), &mut |lsn, bytes| {
-            seen.push((lsn, bytes.to_vec()));
-            Ok(())
-        }) {
-            self.broke(rule, &format!("replay from {first} failed: {e}"));
+        let mut replay_ok = false;
+        for _ in 0..MAX_TRANSIENT_RETRIES {
+            seen.clear();
+            let before = self.disk.stats();
+            match log.replay(Lsn(first), &mut |lsn, bytes| {
+                seen.push((lsn, bytes.to_vec()));
+                Ok(())
+            }) {
+                Ok(()) => {
+                    replay_ok = true;
+                    break;
+                }
+                Err(LogError::Io(_)) if self.transient_increased(&before) => continue,
+                Err(e) => self.broke(rule, &format!("replay from {first} failed: {e}")),
+            }
+        }
+        if !replay_ok {
+            seen.clear();
+            if let Err(e) = self.with_clean_io(|| {
+                log.replay(Lsn(first), &mut |lsn, bytes| {
+                    seen.push((lsn, bytes.to_vec()));
+                    Ok(())
+                })
+            }) {
+                self.broke(rule, &format!("replay from {first} failed: {e}"));
+            }
         }
         self.same(&seen, first, "replay", rule);
 
@@ -1135,16 +1311,42 @@ impl Round<'_> {
             );
         }
         let mut seen = Vec::new();
-        match reader.read(Lsn(first), usize::MAX, &mut |lsn, bytes| {
-            seen.push((lsn, bytes.to_vec()));
-            Ok(())
-        }) {
-            Ok(next) if next == Lsn(last + 1) => {}
-            Ok(next) => self.broke(
+        let mut read_next = None;
+        for _ in 0..MAX_TRANSIENT_RETRIES {
+            seen.clear();
+            let before = self.disk.stats();
+            match reader.read(Lsn(first), usize::MAX, &mut |lsn, bytes| {
+                seen.push((lsn, bytes.to_vec()));
+                Ok(())
+            }) {
+                Ok(next) => {
+                    read_next = Some(next);
+                    break;
+                }
+                Err(LogError::Io(_)) if self.transient_increased(&before) => continue,
+                Err(e) => self.broke(rule, &format!("a read from {first} failed: {e}")),
+            }
+        }
+        let next = match read_next {
+            Some(next) => next,
+            None => {
+                seen.clear();
+                match self.with_clean_io(|| {
+                    reader.read(Lsn(first), usize::MAX, &mut |lsn, bytes| {
+                        seen.push((lsn, bytes.to_vec()));
+                        Ok(())
+                    })
+                }) {
+                    Ok(next) => next,
+                    Err(e) => self.broke(rule, &format!("a read from {first} failed: {e}")),
+                }
+            }
+        };
+        if next != Lsn(last + 1) {
+            self.broke(
                 rule,
                 &format!("a read of everything from {first} returned {next}"),
-            ),
-            Err(e) => self.broke(rule, &format!("a read from {first} failed: {e}")),
+            );
         }
         self.same(&seen, first, "a reader", rule);
     }
@@ -1200,7 +1402,13 @@ impl Round<'_> {
     /// Cuts the power with an append in flight.
     fn cut_in_flight(&mut self, mut log: Box<dyn Log>, least: u64, polls: u64) -> Box<dyn Log> {
         let mut reader = self.reader(log.as_ref(), WHOLE);
-        let flying = self.fly(log.as_mut(), reader.as_mut(), least, polls, WHOLE);
+        let flying = match self.fly(log.as_mut(), reader.as_mut(), least, polls, WHOLE) {
+            FlyOutcome::Flying(batch) => Some(batch),
+            FlyOutcome::Reported => None,
+            FlyOutcome::TransientFailed(batch) => {
+                return self.power_cut(log, Some(reader), Some(batch), WHOLE);
+            }
+        };
         if flying.is_some() && self.rng.chance(1, 3) {
             // The write and its sync end, and the power goes before anyone
             // has looked.
@@ -1215,7 +1423,11 @@ impl Round<'_> {
     /// The log is opened again, and then, if `cut`, the power goes.
     fn death_in_flight(&mut self, mut log: Box<dyn Log>, polls: u64, cut: bool) -> Box<dyn Log> {
         let mut reader = self.reader(log.as_ref(), RESTARTED);
-        let flying = self.fly(log.as_mut(), reader.as_mut(), 1, polls, RESTARTED);
+        let flying = match self.fly(log.as_mut(), reader.as_mut(), 1, polls, RESTARTED) {
+            FlyOutcome::Flying(batch) => Some(batch),
+            FlyOutcome::Reported => None,
+            FlyOutcome::TransientFailed(batch) => Some(batch),
+        };
         drop(reader);
         drop(log);
         let mut log = self.open(RESTARTED);
@@ -1234,6 +1446,7 @@ impl Round<'_> {
             return log;
         }
         let keep = self.rng.range(self.keep_from, last);
+        let before = self.disk.stats();
         let released = if self.rng.chance(1, 2) {
             log.release_before(Lsn(keep))
         } else {
@@ -1241,6 +1454,16 @@ impl Round<'_> {
                 .release_before(Lsn(keep))
         };
         if let Err(e) = released {
+            if matches!(e, LogError::Io(_)) && self.transient_increased(&before) {
+                self.keep_from = self.keep_from.max(keep);
+                if self.disk.stats().failed_dir_syncs > before.failed_dir_syncs {
+                    self.disk.crash();
+                }
+                drop(log);
+                let mut log = self.open(RELEASED);
+                self.recovered(log.as_mut(), None, RELEASED);
+                return log;
+            }
             self.broke(RELEASED, &format!("a release before {keep} failed: {e}"));
         }
         self.keep_from = keep;
@@ -1298,7 +1521,10 @@ impl Round<'_> {
     /// Closes the log, as a shutdown in order does, and then cuts the
     /// power or opens the log again.
     fn close(&mut self, mut log: Box<dyn Log>) -> Box<dyn Log> {
-        if let Err(e) = log.close() {
+        let before = self.disk.stats();
+        if let Err(e) = log.close()
+            && !(matches!(e, LogError::Io(_)) && self.transient_increased(&before))
+        {
             self.broke(
                 CLOSED,
                 &format!("closing the log with nothing in flight failed: {e}"),
@@ -1340,9 +1566,9 @@ mod tests {
         crc32c(&covered)
     }
 
-    /// One batch as it goes into the file: its header, and each record with
-    /// its length in front.
-    fn frame<'a>(first: u64, payloads: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    /// One batch as it goes into the file: its header, each record with its
+    /// length in front, and zero padding up to a multiple of `unit`.
+    fn frame<'a>(first: u64, payloads: impl Iterator<Item = &'a [u8]>, unit: usize) -> Vec<u8> {
         let mut body = Vec::new();
         let mut count = 0u32;
         for payload in payloads {
@@ -1350,18 +1576,25 @@ mod tests {
             body.extend_from_slice(payload);
             count += 1;
         }
-        let mut bytes = Vec::with_capacity(HEADER + body.len());
+        let raw_len = HEADER + body.len();
+        let padded_len = if unit > 1 {
+            raw_len.next_multiple_of(unit)
+        } else {
+            raw_len
+        };
+        let mut bytes = Vec::with_capacity(padded_len);
         bytes.extend_from_slice(&first.to_le_bytes());
         bytes.extend_from_slice(&count.to_le_bytes());
         bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&checksum(first, count, &body).to_le_bytes());
         bytes.extend_from_slice(&body);
+        bytes.resize(padded_len, 0);
         bytes
     }
 
     /// The records of the batches of a file, as far as the batches are
     /// whole and in order, and the offset after the last of those.
-    fn whole_batches(bytes: &[u8]) -> (Vec<&[u8]>, usize) {
+    fn whole_batches(bytes: &[u8], unit: usize) -> (Vec<&[u8]>, usize) {
         let mut records = Vec::new();
         let mut at = 0;
         'batches: while bytes.len() - at >= HEADER {
@@ -1369,7 +1602,12 @@ mod tests {
             let first = u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
             let count = word(at + 8);
             let end = at + HEADER + word(at + 12) as usize;
-            if first != records.len() as u64 + 1 || end > bytes.len() {
+            let padded_end = if unit > 1 {
+                at + (end - at).next_multiple_of(unit)
+            } else {
+                end
+            };
+            if first != records.len() as u64 + 1 || padded_end > bytes.len() {
                 break;
             }
             let body = &bytes[at + HEADER..end];
@@ -1390,15 +1628,24 @@ mod tests {
                 rest = &tail[len..];
             }
             records.extend(batch);
-            at = end;
+            at = padded_end;
         }
         (records, at)
     }
 
     fn content(file: &dyn File) -> Result<Vec<u8>, LogError> {
-        let mut bytes = vec![0; file.len().map_err(LogError::Io)? as usize];
-        let n = file.read_at(0, &mut bytes).map_err(LogError::Io)?;
-        bytes.truncate(n);
+        let len = file.len().map_err(LogError::Io)? as usize;
+        let mut bytes = vec![0; len];
+        let mut at = 0;
+        while at < len {
+            match file.read_at(at as u64, &mut bytes[at..]) {
+                Ok(0) => break,
+                Ok(n) => at += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(LogError::Io(e)),
+            }
+        }
+        bytes.truncate(at);
         Ok(bytes)
     }
 
@@ -1421,17 +1668,22 @@ mod tests {
         /// it first, though a process that died may have left that in the
         /// cache only.
         OpensWithoutSyncing,
+        /// When reading the log file at open fails with an I/O error, it
+        /// treats the error as an empty file instead of failing open.
+        TreatsFailedReadAsEnd,
     }
 
-    /// A log in one file. Each batch goes into the file in one write, with
-    /// a header that holds its checksum, and is synced before it is
-    /// reported. Opening the log cuts off what does not read back as whole
-    /// batches. It does everything a log should, but for the flaw it is
-    /// given.
+    /// A log in one file. Each batch goes into the file in one write, padded
+    /// to `file.write_unit()`, with a header that holds its checksum, and is
+    /// synced before it is reported. Opening the log cuts off what does not
+    /// read back as whole batches. It does everything a log should, but for
+    /// the flaw it is given.
     struct FileLog {
         flaw: Option<Flaw>,
         dir: Arc<dyn Dir>,
         file: Box<dyn File>,
+        /// Padding granularity reported by `file.write_unit()`.
+        unit: usize,
         /// Where the next batch is written.
         end: u64,
         /// The last record shown, to the log's readers too.
@@ -1449,13 +1701,18 @@ mod tests {
             } else {
                 dir.create(FILE).map_err(LogError::Io)?
             };
+            let unit = file.write_unit().max(1);
             // Whether or not this open made the file: the process that did
             // may have died before it synced the directory.
             if syncs && flaw != Some(Flaw::NeverSyncsItsDirectory) {
                 dir.sync().map_err(LogError::Io)?;
             }
-            let bytes = content(file.as_ref())?;
-            let (records, end) = whole_batches(&bytes);
+            let bytes = match content(file.as_ref()) {
+                Ok(b) => b,
+                Err(LogError::Io(_)) if flaw == Some(Flaw::TreatsFailedReadAsEnd) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            let (records, end) = whole_batches(&bytes, unit);
             let last = records.len() as u64;
             if syncs && flaw != Some(Flaw::OpensWithoutSyncing) {
                 // What the file holds may be in the cache only: left by a
@@ -1472,6 +1729,7 @@ mod tests {
                 flaw,
                 dir,
                 file,
+                unit,
                 end: end as u64,
                 last: Arc::new(AtomicU64::new(last)),
                 flying: None,
@@ -1507,8 +1765,9 @@ mod tests {
         visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
     ) -> Result<Lsn, LogError> {
         let file = dir.open(FILE).map_err(LogError::Io)?;
+        let unit = file.write_unit().max(1);
         let bytes = content(file.as_ref())?;
-        let (records, _) = whole_batches(&bytes);
+        let (records, _) = whole_batches(&bytes, unit);
         let mut at = from.0;
         while at <= upto {
             let Some(payload) = at.checked_sub(1).and_then(|i| records.get(i as usize)) else {
@@ -1543,15 +1802,15 @@ mod tests {
             let first = self.last().0 + 1;
             let mut written = 0;
             if count > 1 && self.flaw == Some(Flaw::SyncsABatchInTwoParts) {
-                let head = frame(first, records.iter().take(1));
+                let head = frame(first, records.iter().take(1), self.unit);
                 self.write(0, &head)?;
                 self.sync()?;
                 written = head.len() as u64;
-                let rest = frame(first + 1, records.iter().skip(1));
+                let rest = frame(first + 1, records.iter().skip(1), self.unit);
                 self.write(written, &rest)?;
                 written += rest.len() as u64;
             } else if count > 0 {
-                let bytes = frame(first, records.iter());
+                let bytes = frame(first, records.iter(), self.unit);
                 self.write(0, &bytes)?;
                 written = bytes.len() as u64;
             }
@@ -1679,6 +1938,12 @@ mod tests {
     #[should_panic(expected = "what a log shows when it is opened survives a power cut")]
     fn the_suite_fails_a_log_that_shows_what_it_has_not_synced_when_it_is_opened() {
         check_log_on_disk(&mut |dir| opened(Some(Flaw::OpensWithoutSyncing), dir));
+    }
+
+    #[test]
+    #[should_panic]
+    fn the_suite_fails_a_log_that_takes_a_failed_read_at_open_for_the_end() {
+        check_log_on_disk(&mut |dir| opened(Some(Flaw::TreatsFailedReadAsEnd), dir));
     }
 
     #[test]

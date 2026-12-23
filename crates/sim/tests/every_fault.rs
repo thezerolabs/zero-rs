@@ -15,17 +15,17 @@
 //! on the disks of at most f replicas. A group has to keep every rule:
 //! what one disk loses, the others hold.
 //!
-//! Some faults are out of the set that is on by default, because a rule
-//! breaks or a start is refused under them today. Each test says which and
-//! why. `ZR_SIM_ALSO` turns such faults on as well, `ZR_SIM_ONLY` runs
-//! with the named faults and no others, and `ZR_SIM_NOT` turns the named
-//! faults off; all three take the names of the fields
-//! of `Faults`, separated by commas, and four names more: `unpadded` (one
-//! node: the log does not pad its appends), `released` (groups: bits rot
-//! also where logs are released),
-//! `damage_snapshot` (groups: snapshot files of the damaged
-//! replicas are damaged) and `tear_block_everywhere` (groups: every disk
-//! tears by blocks, not only those of the damaged replicas).
+//! Some faults are out of the set that is on by default for the single-node
+//! test, because a single disk without replicas cannot tell a lost or rotted
+//! tail write from one never made. Each test says which and why. `ZR_SIM_ALSO`
+//! turns such faults on as well, `ZR_SIM_ONLY` runs with the named faults and
+//! no others, and `ZR_SIM_NOT` turns the named faults off; all three take the
+//! names of the fields of `Faults`, separated by commas, and four names more:
+//! `unpadded` (one node: the log does not pad its appends), `released` (groups:
+//! retained alias for rot with released logs, now on by default),
+//! `damage_snapshot` (groups: snapshot files of the damaged replicas are
+//! damaged) and `tear_block_everywhere` (groups: every disk tears by blocks,
+//! now on by default).
 //!
 //! `ZR_SIM_SEEDS` sets how many seeds each test runs and `ZR_SIM_STEPS`
 //! how many steps each takes. `ZR_SIM_SEED` runs one seed alone.
@@ -268,6 +268,7 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
             Followers::new().disk_view(|| Box::new(SoakAccounts), soak_disk_view_config(seed));
         let mut world = World::with_followers(Ledger, node(seed), followers)
             .unwrap_or_else(|e| panic!("seed {seed}: the world could not start: {e}"));
+        world.disk().set_async_prepare(true);
         world
             .disk()
             .set_faults(faults_of_a_node(world.disk().faults()));
@@ -304,6 +305,7 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
             halted,
             disk.crashes,
             disk.process_crashes,
+            disk.crashes_during_prepare,
             disk.failed_dir_syncs,
             disk.failed_creates + disk.failed_renames + disk.failed_removes + disk.failed_set_lens,
             disk.no_room,
@@ -327,6 +329,7 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
         halted,
         crashes,
         process_crashes,
+        crashes_during_prepare,
         dir_syncs,
         calls,
         no_room,
@@ -347,7 +350,7 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
         "one node, {count} seeds of {steps} steps: {kept} kept every rule, {halted} halted and said the disk damaged what they held"
     );
     println!(
-        "  {crashes} crashes of the machine and {process_crashes} of the process alone; failed: {dir_syncs} directory syncs, {calls} creations, renames, removals and resizes, {reads} reads; {no_room} calls found the disk full; {short_reads} reads cut short"
+        "  {crashes} crashes of the machine ({crashes_during_prepare} during segment preparation) and {process_crashes} of the process alone; failed: {dir_syncs} directory syncs, {calls} creations, renames, removals and resizes, {reads} reads; {no_room} calls found the disk full; {short_reads} reads cut short"
     );
     println!(
         "  {scrambled} sectors and {torn_blocks} blocks left as noise, {stalls} calls stalled, {hung} write-and-syncs hung, {rotted} bits rotted, {lied} synced writes lost or misdirected"
@@ -360,6 +363,7 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
     }
     for (what, n) in [
         ("crashes of the process alone", process_crashes),
+        ("crashes during segment preparation", crashes_during_prepare),
         ("failed directory syncs", dir_syncs),
         ("failed creations, renames, removals and resizes", calls),
         ("calls that found the disk full", no_room),
@@ -396,18 +400,13 @@ fn keeps_its_logs(seed: u64) -> bool {
     (seed / 12).is_multiple_of(2)
 }
 
-/// The group of a seed. On every disk a crash can leave torn sectors as
-/// noise, lose a new directory or keep the cache, and by the seed it
-/// keeps, loses or tears what was not synced. One seed in four has a
-/// network that loses, repeats and holds back messages.
-///
-/// Out of the default set: `tear_block_everywhere`. A superblock keeps its
-/// two copies in the first 1024 bytes of one file, so a write of one copy
-/// that is torn by blocks of 4 KiB can leave both as noise. One replica
-/// that loses its superblock recovers from its peers; when a crash does it
-/// to more than f at a time, the group never settles (DX16023).
+/// The group of a seed. On every disk a crash can leave torn sectors and
+/// torn 4 KiB blocks as noise, lose a new directory or keep the cache, and by
+/// the seed it keeps, loses or tears what was not synced. One seed in four has
+/// a network that loses, repeats and holds back messages.
 fn group(seed: u64, replicas: u16) -> ClusterConfig {
     let mut cfg = ClusterConfig::new(seed, replicas);
+    cfg.async_prepare = true;
     if keeps_its_logs(seed) {
         cfg.snapshot_every = u64::MAX;
     }
@@ -428,7 +427,7 @@ fn group(seed: u64, replicas: u16) -> ClusterConfig {
     };
     cfg.disk = Faults {
         crash_scramble: when("crash_scramble", true, (1, 2)),
-        crash_tear_block: when("tear_block_everywhere", false, (1, 4)),
+        crash_tear_block: when("tear_block_everywhere", true, (1, 4)),
         crash_lose_dir: when("crash_lose_dir", true, (1, 2)),
         crash_keep_cache: when("crash_keep_cache", true, (1, 4)),
         ..crash
@@ -447,27 +446,11 @@ fn group(seed: u64, replicas: u16) -> ClusterConfig {
 /// The faults of the disks of the replicas that may be damaged, at most f
 /// of them, on top of the group's: writes torn by blocks of 4 KiB;
 /// resizes, creations, renamings, removals, directory syncs and reads that
-/// fail, and a disk that fills up; and, where the logs are kept whole
-/// (`kept`), bits that rot. A replica whose disk refuses a call stops and
-/// starts again, and the group goes on without it meanwhile.
-///
-/// Out of the default set (DX16023, DX16506):
-///
-/// - `lost_write` and `misdirected_write`: one write that a disk reported
-///   durable and then lost, or put in another place, on one replica of
-///   three can lose batches the group committed. A replica whose log shows
-///   such a write recovers from its peers, but its log does not always
-///   show it, and a log that lacks committed batches without showing it
-///   can be chosen in a view change. A group does not yet keep every rule
-///   under them on at most f replicas. `ZR_SIM_ALSO` and `ZR_SIM_ONLY` put
-///   them on the disks of the damaged replicas of every seed, also where
-///   logs are released.
-/// - `released`: where logs are released behind snapshots, nothing rots.
-///   Rot can take a snapshot, and a replica that released its log and
-///   finds no snapshot whole has nothing to start from and does not ask a
-///   peer for one.
-fn faults_of_a_damaged_replica(kept: bool, base: Faults) -> Faults {
-    let kept_or_asked = kept || on("released", false);
+/// fail, a disk that fills up, bits that rot (including where logs are
+/// released behind snapshots), and synced writes that are lost or
+/// misdirected. A replica whose disk refuses a call stops and starts again,
+/// and the group goes on without it meanwhile.
+fn faults_of_a_damaged_replica(_kept: bool, base: Faults) -> Faults {
     Faults {
         crash_tear_block: if on("crash_tear_block", true) {
             (1, 4)
@@ -475,9 +458,9 @@ fn faults_of_a_damaged_replica(kept: bool, base: Faults) -> Faults {
             base.crash_tear_block
         },
         set_len_fail: when("set_len_fail", true, (1, 20)),
-        rot: when("rot", kept_or_asked, (1, 2000)),
-        lost_write: when("lost_write", false, (1, 300)),
-        misdirected_write: when("misdirected_write", false, (1, 300)),
+        rot: when("rot", true, (1, 2000)),
+        lost_write: when("lost_write", true, (1, 300)),
+        misdirected_write: when("misdirected_write", true, (1, 300)),
         create_fail: when("create_fail", true, (1, 200)),
         rename_fail: when("rename_fail", true, (1, 100)),
         remove_fail: when("remove_fail", true, (1, 200)),

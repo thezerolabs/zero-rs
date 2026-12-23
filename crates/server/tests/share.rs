@@ -924,3 +924,138 @@ fn over_http2_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
     server.shutdown();
     runtime.shutdown();
 }
+
+const WINDOW_UPDATE: u8 = 0x8;
+const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4;
+
+impl H2 {
+    fn new_with_initial_window(addr: SocketAddr, initial_window: u32) -> H2 {
+        let mut io = connect(addr);
+        io.write_all(PREFACE).unwrap();
+        let mut payload = [0u8; 6];
+        payload[..2].copy_from_slice(&SETTINGS_INITIAL_WINDOW_SIZE.to_be_bytes());
+        payload[2..].copy_from_slice(&initial_window.to_be_bytes());
+        frame(&mut io, SETTINGS, 0, 0, &payload);
+        H2 {
+            io,
+            encoder: Encoder::new(),
+            decoder: Decoder::new(4096, 64 << 10),
+        }
+    }
+
+    fn window_update(&mut self, stream: u32, increment: u32) -> std::io::Result<()> {
+        let len = 4u32;
+        let mut head = [0u8; 9];
+        head[..3].copy_from_slice(&len.to_be_bytes()[1..]);
+        head[3] = WINDOW_UPDATE;
+        head[4] = 0;
+        head[5..].copy_from_slice(&stream.to_be_bytes());
+        self.io.write_all(&head)?;
+        self.io.write_all(&increment.to_be_bytes())?;
+        self.io.flush()
+    }
+}
+
+#[test]
+fn slow_readers_holding_every_share_of_the_budget_drain_or_drop_so_an_upload_in_pieces_completes() {
+    const K: usize = 4;
+    const SHARE: usize = 128 * 1024;
+    const BUDGET: usize = K * SHARE;
+    let runtime = runtime();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+        .configure(|c| {
+            c.memory_budget = BUDGET;
+            c.memory_reserve = Some(0);
+            c.connection_share = Some(SHARE);
+            c.h2.min_rate = 1024;
+            c.h2.stream_timeout = 150 * 1_000_000;
+            c.h2.drain_time = 300 * 1_000_000;
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+
+    // Seed a blob of exactly one connection share so GET /blobs/<id> fills each reader's share.
+    let mut seeder = H2::new(addr);
+    seeder.upload(1);
+    seeder.body(1, SHARE, true);
+    let seeded = seeder.response(1);
+    assert_eq!(seeded.status, 201, "{seeded:?}");
+    let seed_json: Value = serde_json::from_slice(&seeded.body).unwrap();
+    let blob_id = seed_json["id"].as_str().unwrap().to_string();
+    drop(seeder);
+    wait_for("seed upload released", || server.memory_held() == 0);
+
+    // Open K HTTP/2 zero-window readers that hold every share of the budget.
+    let mut readers = Vec::with_capacity(K);
+    for _ in 0..K {
+        let mut h2 = H2::new_with_initial_window(addr, 0);
+        let path = format!("/blobs/{blob_id}");
+        h2.open(
+            1,
+            &[
+                (b":method", b"GET"),
+                (b":scheme", b"http"),
+                (b":path", path.as_bytes()),
+                (b":authority", b"test"),
+            ],
+            true,
+        );
+        readers.push(h2);
+    }
+    wait_for("slow readers holding all shares", || {
+        server.memory_held() >= BUDGET - 4096
+    });
+
+    // Trickle WINDOW_UPDATE(1024) every 80 ms on each slow reader while reading
+    // incoming frames so they stay reset/drained by drain_time rather than TCP stall.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut handles = Vec::with_capacity(K);
+    for mut h2 in readers {
+        let stop = stop.clone();
+        handles.push(std::thread::spawn(move || {
+            let _ = h2.io.set_read_timeout(Some(Duration::from_millis(20)));
+            let mut buf = [0u8; 4096];
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if h2.window_update(1, 1024).is_err() || h2.window_update(0, 1024).is_err() {
+                    break;
+                }
+                if let Ok(0) = h2.io.read(&mut buf) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }));
+    }
+
+    // Attempt a 2-piece 128 KiB upload; once slow readers drain/drop it completes 201 Created.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut completed = false;
+    while Instant::now() < deadline {
+        let mut uploader = H2::new(addr);
+        uploader.upload(1);
+        uploader.body(1, SHARE / 2, false);
+        std::thread::sleep(Duration::from_millis(40));
+        uploader.body(1, SHARE / 2, true);
+        let resp = uploader.response(1);
+        if resp.status == 201 {
+            completed = true;
+            break;
+        }
+        assert_eq!(resp.status, 503, "unexpected upload status: {resp:?}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in handles {
+        let _ = h.join();
+    }
+    assert!(
+        completed,
+        "2-piece 128 KiB upload did not complete 201 Created while slow readers trickled"
+    );
+
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
