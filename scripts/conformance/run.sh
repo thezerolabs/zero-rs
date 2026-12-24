@@ -51,6 +51,12 @@
 #   CONFORMANCE_COMMIT         the commit named in the results (default: that of the clone)
 #   CONFORMANCE_RESULTS        where the results go (default: scripts/conformance/results)
 set -u
+if [ -n "${HOME:-}" ] && [ -d "$HOME/.local/bin" ]; then
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) PATH="$PATH:$HOME/.local/bin"; export PATH ;;
+  esac
+fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 here="$root/scripts/conformance"
 PROTOCOLS="http1 http2 http3 websocket mqtt smtp jmap"

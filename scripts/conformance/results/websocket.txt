@@ -1,6 +1,6 @@
 protocol: websocket
-date: 2026-12-07T01:57:37Z
-commit: 744b1191
+date: 2026-12-23T23:19:16Z
+commit: 2b8f6f4a
 tool: wstest 25.10.1 (Autobahn|Testsuite)
 result: passed 277, failed 0
 note: cases run: 1.*,2.*,3.*,4.*,5.*,6.*,7.*,9.*,10.*
@@ -269,7 +269,7 @@ expected: 9.3.3 (a fragmented text message of 4 MiB, which the server closes wit
 expected: 9.3.4 (a fragmented text message of 4 MiB, which the server closes with 1009 once the fragments exceed 1 MiB (behaviour FAILED, close FAILED, the server's close code 1009))
 expected: 9.3.5 (a fragmented text message of 4 MiB, which the server closes with 1009 once the fragments exceed 1 MiB (behaviour FAILED, close FAILED, the server's close code 1009))
 expected: 9.3.6 (a fragmented text message of 4 MiB, which the server closes with 1009 once the fragments exceed 1 MiB (behaviour FAILED, close FAILED, the server's close code 1009))
-expected: 9.3.7 (a fragmented text message of 4 MiB, which the server closes with 1009 once the fragments exceed 1 MiB (behaviour FAILED, close FAILED, the server's close code None))
+expected: 9.3.7 (a fragmented text message of 4 MiB, which the server closes with 1009 once the fragments exceed 1 MiB (behaviour FAILED, close FAILED, the server's close code 1009))
 expected: 9.3.8 (a fragmented text message of 4 MiB, which the server closes with 1009 once the fragments exceed 1 MiB (behaviour FAILED, close FAILED, the server's close code 1009))
 expected: 9.3.9 (a fragmented text message of more than 1 MiB, which the server closes with 1009 once the fragments exceed 1 MiB (behaviour FAILED, close FAILED, the server's close code 1009))
 expected: 9.4.1 (a fragmented binary message of 4 MiB, which the server closes with 1009 once the fragments exceed 1 MiB (behaviour FAILED, close FAILED, the server's close code 1009))

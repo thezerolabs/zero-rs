@@ -1,10 +1,10 @@
 protocol: http1
-date: 2026-12-21T07:04:17Z
-commit: a97c3f90
+date: 2026-12-23T23:18:51Z
+commit: 2b8f6f4a
 tool: curl 8.2.1-DEV, python3 3.12.3
 result: passed 32, failed 0
 pass: curl: GET /healthz over HTTP/1.1
-pass: curl: GET /healthz advertises alt-svc h3=:47435
+pass: curl: GET /healthz advertises alt-svc h3=:43617
 pass: curl: POST /c/deposit returns balance and zr-position
 pass: curl: GET /q/balance?after= reads committed deposit
 pass: curl: POST /c/deposit with zr-key header and chunked body

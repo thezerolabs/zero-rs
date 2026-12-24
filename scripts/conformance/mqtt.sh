@@ -24,6 +24,9 @@
 . "$(dirname "$0")/lib.sh"
 conf_begin mqtt
 suite="${CONFORMANCE_PAHO_TESTING:-}"
+if [ -z "$suite" ] && [ -n "${HOME:-}" ] && [ -f "$HOME/.local/conformance/paho.mqtt.testing/interoperability/client_test.py" ]; then
+  suite="$HOME/.local/conformance/paho.mqtt.testing"
+fi
 command -v python3 > /dev/null 2>&1 || conf_skip python3
 has_paho_testing=0
 if [ -n "$suite" ] && [ -f "$suite/interoperability/client_test.py" ]; then
