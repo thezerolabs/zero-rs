@@ -1,0 +1,8 @@
+commit: 548e33d48f39d63f0c3a76a58b7a230ca6f439ed
+seeds: 20000
+steps: 600
+started: 2026-12-24T00:51:38Z
+finished: 2026-12-24T00:53:29Z
+result: ok
+20000 seeds of 600 steps:
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 55.33s
