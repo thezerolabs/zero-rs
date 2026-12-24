@@ -1,0 +1,184 @@
+started 2026-12-24 03:26:25 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+ulimit -n: 1048576
+commit: 9506dc51c73cf00c19238c0f90d59cf2c18ce32f
+
+=== hs-s1-p1-full ===
+load before: 0.92 1.96 2.45
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, as a client of zero-rs has, so that none resumes
+no handshake: server resident 33744 kB, 27112 kB of it anonymous, processor time 0 ms user and 10 ms system, 7 open files; holder resident 4240 kB; machine: 35786 MB available, Slab 2559464 kB, SUnreclaim 635096 kB, TCP sockets 6 in use and 9 allocated with 184 pages, load 0.92 1.96 2.45
+handshakes made: server resident 36316 kB, 29364 kB of it anonymous, processor time 1780 ms user and 1280 ms system, 7 open files; holder resident 6128 kB; machine: 35779 MB available, Slab 2559476 kB, SUnreclaim 635332 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 0.92 1.96 2.45
+handshakes: made 20000 of 20000 in 3.06 s, 6539 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1780 ms user and 1270 ms system in 3.06 s: 152.5 microseconds a handshake (89.0 user, 63.5 system)
+=== hs-s1-p1-resumed ===
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; they share one store of sessions, so that all but the first resume
+no handshake: server resident 36316 kB, 29364 kB of it anonymous, processor time 1780 ms user and 1280 ms system, 7 open files; holder resident 4508 kB; machine: 35779 MB available, Slab 2559476 kB, SUnreclaim 635332 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 0.92 1.96 2.45
+handshakes made: server resident 36316 kB, 29364 kB of it anonymous, processor time 3600 ms user and 2600 ms system, 7 open files; holder resident 6068 kB; machine: 35783 MB available, Slab 2559168 kB, SUnreclaim 635216 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.08 1.98 2.45
+handshakes: made 20000 of 20000 in 3.12 s, 6416 a second; 19996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1820 ms user and 1320 ms system in 3.12 s: 157.0 microseconds a handshake (91.0 user, 66.0 system)
+load after: 1.08 1.98 2.45
+
+=== hs-s1-p2-full ===
+load before: 1.08 1.98 2.45
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, as a client of zero-rs has, so that none resumes
+no handshake: server resident 36316 kB, 29364 kB of it anonymous, processor time 3600 ms user and 2600 ms system, 7 open files; holder resident 4104 kB; machine: 35783 MB available, Slab 2559168 kB, SUnreclaim 635216 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.08 1.98 2.45
+handshakes made: server resident 36316 kB, 29364 kB of it anonymous, processor time 5470 ms user and 3920 ms system, 7 open files; holder resident 5988 kB; machine: 35795 MB available, Slab 2558828 kB, SUnreclaim 634940 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.08 1.98 2.45
+handshakes: made 20000 of 20000 in 3.18 s, 6299 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1870 ms user and 1320 ms system in 3.18 s: 159.5 microseconds a handshake (93.5 user, 66.0 system)
+=== hs-s1-p2-resumed ===
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; they share one store of sessions, so that all but the first resume
+no handshake: server resident 36316 kB, 29364 kB of it anonymous, processor time 5470 ms user and 3920 ms system, 7 open files; holder resident 4416 kB; machine: 35795 MB available, Slab 2558828 kB, SUnreclaim 634940 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.08 1.98 2.45
+handshakes made: server resident 36316 kB, 29364 kB of it anonymous, processor time 7230 ms user and 5060 ms system, 7 open files; holder resident 5968 kB; machine: 35799 MB available, Slab 2558580 kB, SUnreclaim 634660 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.16 1.98 2.45
+handshakes: made 20000 of 20000 in 2.91 s, 6877 a second; 19996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1760 ms user and 1140 ms system in 2.91 s: 145.0 microseconds a handshake (88.0 user, 57.0 system)
+load after: 1.16 1.98 2.45
+
+=== hs-s1-p3-full ===
+load before: 1.16 1.98 2.45
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, as a client of zero-rs has, so that none resumes
+no handshake: server resident 36316 kB, 29364 kB of it anonymous, processor time 7230 ms user and 5060 ms system, 7 open files; holder resident 4104 kB; machine: 35799 MB available, Slab 2558580 kB, SUnreclaim 634660 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.16 1.98 2.45
+handshakes made: server resident 36316 kB, 29364 kB of it anonymous, processor time 9040 ms user and 6250 ms system, 7 open files; holder resident 5988 kB; machine: 35797 MB available, Slab 2558368 kB, SUnreclaim 634480 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.22 1.98 2.44
+handshakes: made 20000 of 20000 in 2.98 s, 6703 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1810 ms user and 1190 ms system in 2.98 s: 150.0 microseconds a handshake (90.5 user, 59.5 system)
+=== hs-s1-p3-resumed ===
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; they share one store of sessions, so that all but the first resume
+no handshake: server resident 36316 kB, 29364 kB of it anonymous, processor time 9040 ms user and 6250 ms system, 7 open files; holder resident 4500 kB; machine: 35797 MB available, Slab 2558368 kB, SUnreclaim 634480 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.22 1.98 2.44
+handshakes made: server resident 36316 kB, 29364 kB of it anonymous, processor time 10790 ms user and 7460 ms system, 7 open files; holder resident 6060 kB; machine: 35795 MB available, Slab 2558056 kB, SUnreclaim 634264 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.22 1.98 2.44
+handshakes: made 20000 of 20000 in 2.97 s, 6725 a second; 19996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1750 ms user and 1210 ms system in 2.97 s: 148.0 microseconds a handshake (87.5 user, 60.5 system)
+load after: 1.22 1.98 2.44
+
+=== hs-s2-p1-full ===
+load before: 1.22 1.98 2.44
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, as a client of zero-rs has, so that none resumes
+no handshake: server resident 33796 kB, 27116 kB of it anonymous, processor time 0 ms user and 10 ms system, 7 open files; holder resident 4400 kB; machine: 35783 MB available, Slab 2557952 kB, SUnreclaim 634160 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.22 1.98 2.44
+handshakes made: server resident 35980 kB, 28980 kB of it anonymous, processor time 2080 ms user and 1540 ms system, 7 open files; holder resident 6168 kB; machine: 35785 MB available, Slab 2557748 kB, SUnreclaim 633924 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.29 1.98 2.44
+handshakes: made 20000 of 20000 in 3.61 s, 5540 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 2080 ms user and 1530 ms system in 3.61 s: 180.5 microseconds a handshake (104.0 user, 76.5 system)
+=== hs-s2-p1-resumed ===
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; they share one store of sessions, so that all but the first resume
+no handshake: server resident 35980 kB, 28980 kB of it anonymous, processor time 2080 ms user and 1540 ms system, 7 open files; holder resident 4520 kB; machine: 35785 MB available, Slab 2557748 kB, SUnreclaim 633924 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.29 1.98 2.44
+handshakes made: server resident 36372 kB, 29372 kB of it anonymous, processor time 3990 ms user and 2740 ms system, 7 open files; holder resident 6116 kB; machine: 35784 MB available, Slab 2557820 kB, SUnreclaim 633836 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.26 1.97 2.43
+handshakes: made 20000 of 20000 in 3.08 s, 6490 a second; 19996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1910 ms user and 1200 ms system in 3.08 s: 155.5 microseconds a handshake (95.5 user, 60.0 system)
+load after: 1.26 1.97 2.43
+
+=== hs-s2-p2-full ===
+load before: 1.26 1.97 2.43
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, as a client of zero-rs has, so that none resumes
+no handshake: server resident 36372 kB, 29372 kB of it anonymous, processor time 3990 ms user and 2740 ms system, 7 open files; holder resident 4108 kB; machine: 35784 MB available, Slab 2557820 kB, SUnreclaim 633836 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.26 1.97 2.43
+handshakes made: server resident 36372 kB, 29372 kB of it anonymous, processor time 5780 ms user and 4020 ms system, 7 open files; holder resident 5936 kB; machine: 35790 MB available, Slab 2557732 kB, SUnreclaim 633812 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.26 1.97 2.43
+handshakes: made 20000 of 20000 in 3.08 s, 6496 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1790 ms user and 1280 ms system in 3.08 s: 153.5 microseconds a handshake (89.5 user, 64.0 system)
+=== hs-s2-p2-resumed ===
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; they share one store of sessions, so that all but the first resume
+no handshake: server resident 36372 kB, 29372 kB of it anonymous, processor time 5780 ms user and 4020 ms system, 7 open files; holder resident 4416 kB; machine: 35790 MB available, Slab 2557732 kB, SUnreclaim 633812 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.26 1.97 2.43
+handshakes made: server resident 36372 kB, 29372 kB of it anonymous, processor time 7530 ms user and 5260 ms system, 7 open files; holder resident 5980 kB; machine: 35804 MB available, Slab 2549676 kB, SUnreclaim 625788 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.32 1.97 2.43
+handshakes: made 20000 of 20000 in 2.99 s, 6700 a second; 19996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1750 ms user and 1240 ms system in 2.99 s: 149.5 microseconds a handshake (87.5 user, 62.0 system)
+load after: 1.32 1.97 2.43
+
+=== hs-s2-p3-full ===
+load before: 1.32 1.97 2.43
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, as a client of zero-rs has, so that none resumes
+no handshake: server resident 36372 kB, 29372 kB of it anonymous, processor time 7530 ms user and 5260 ms system, 7 open files; holder resident 4264 kB; machine: 35804 MB available, Slab 2549676 kB, SUnreclaim 625788 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.32 1.97 2.43
+handshakes made: server resident 36372 kB, 29372 kB of it anonymous, processor time 9360 ms user and 6490 ms system, 7 open files; holder resident 6084 kB; machine: 35815 MB available, Slab 2543268 kB, SUnreclaim 619412 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.46 1.98 2.43
+handshakes: made 20000 of 20000 in 3.06 s, 6529 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1830 ms user and 1230 ms system in 3.06 s: 153.0 microseconds a handshake (91.5 user, 61.5 system)
+=== hs-s2-p3-resumed ===
+zero-rs 0.2.0: connections: 20000 handshakes of TLS with 127.14.0.1:42000, from 4 threads, each on a connection that is ended when the handshake is over; they share one store of sessions, so that all but the first resume
+no handshake: server resident 36372 kB, 29372 kB of it anonymous, processor time 9360 ms user and 6490 ms system, 7 open files; holder resident 4412 kB; machine: 35815 MB available, Slab 2543268 kB, SUnreclaim 619412 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.46 1.98 2.43
+handshakes made: server resident 36372 kB, 29372 kB of it anonymous, processor time 11150 ms user and 7710 ms system, 7 open files; holder resident 6112 kB; machine: 35821 MB available, Slab 2540388 kB, SUnreclaim 616532 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.46 1.98 2.43
+handshakes: made 20000 of 20000 in 2.99 s, 6692 a second; 19996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 1790 ms user and 1220 ms system in 2.99 s: 150.5 microseconds a handshake (89.5 user, 61.0 system)
+load after: 1.46 1.98 2.43
+
+=== pings-10k-1: zr-bench connections --count 10000 --pings 20 --threads 4 --settle 5 --hold 10 (addrs=1 tls=no edges=1)
+load before: 1.46 1.98 2.43
+zero-rs 0.2.0: connections: the holder opens 10000 connections of the native protocol over plain TCP to 127.14.0.1:42000, from 4 threads
+no connection: server resident 32596 kB, 27088 kB of it anonymous, processor time 0 ms user and 10 ms system, 7 open files; holder resident 3988 kB; machine: 35795 MB available, Slab 2540188 kB, SUnreclaim 616300 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.46 1.98 2.43
+opened: server resident 48320 kB, 42688 kB of it anonymous, processor time 450 ms user and 400 ms system, 10007 open files; holder resident 93812 kB; machine: 35650 MB available, Slab 2616612 kB, SUnreclaim 671780 kB, TCP sockets 20006 in use and 20009 allocated with 1208 pages, load 1.42 1.97 2.43
+connections: made 10000 of 10000 in 0.54 s, 18619 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 450 ms user and 390 ms system in 0.54 s: 84.0 microseconds a connection made (45.0 user, 39.0 system)
+fresh: server resident 48320 kB, 42688 kB of it anonymous, processor time 480 ms user and 430 ms system, 10007 open files; holder resident 93944 kB; machine: 35641 MB available, Slab 2617532 kB, SUnreclaim 672236 kB, TCP sockets 20006 in use and 20009 allocated with 1208 pages, load 1.39 1.95 2.42
+bytes a connection, fresh: 1610 resident (1597 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 30 ms user and 30 ms system in 5.03 s
+held: server resident 48320 kB, 42688 kB of it anonymous, processor time 480 ms user and 430 ms system, 10007 open files; holder resident 93948 kB; machine: 35641 MB available, Slab 2617532 kB, SUnreclaim 672236 kB, TCP sockets 20006 in use and 20009 allocated with 1208 pages, load 1.39 1.95 2.42
+held longer: server resident 48320 kB, 42688 kB of it anonymous, processor time 520 ms user and 500 ms system, 10007 open files; holder resident 93952 kB; machine: 35634 MB available, Slab 2617488 kB, SUnreclaim 672192 kB, TCP sockets 20006 in use and 20009 allocated with 1208 pages, load 1.17 1.89 2.39
+bytes a connection, after 10s more with nothing said: 1610 resident (1597 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 40 ms user and 70 ms system in 10.01 s
+before the pings: server resident 48320 kB, 42688 kB of it anonymous, processor time 520 ms user and 500 ms system, 10007 open files; holder resident 93956 kB; machine: 35634 MB available, Slab 2617488 kB, SUnreclaim 672192 kB, TCP sockets 20006 in use and 20009 allocated with 1208 pages, load 1.17 1.89 2.39
+after the pings: server resident 48320 kB, 42688 kB of it anonymous, processor time 900 ms user and 3820 ms system, 10007 open files; holder resident 95596 kB; machine: 35642 MB available, Slab 2617496 kB, SUnreclaim 672200 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 1.17 1.89 2.39
+pings: 200000 sent and answered, one on each of 10000 connections in turn and that 20 times over, in 3.68 s, 54361 a second; an answer took, in microseconds: p50 70.5, p99 108.6; 0 failed
+server processor time, over the pings: 380 ms user and 3320 ms system in 3.68 s: 18.5 microseconds a ping (1.9 user, 16.6 system)
+at the end: 10000 of the 10000 connections are open with nothing from the server unasked; the lowest the machine had available was 35634 MB
+load after: 1.17 1.89 2.39
+
+=== pings-10k-2: zr-bench connections --count 10000 --pings 20 --threads 4 --settle 5 --hold 10 (addrs=1 tls=no edges=1)
+load before: 1.08 1.85 2.38
+zero-rs 0.2.0: connections: the holder opens 10000 connections of the native protocol over plain TCP to 127.14.0.1:42000, from 4 threads
+no connection: server resident 32692 kB, 27088 kB of it anonymous, processor time 0 ms user and 10 ms system, 7 open files; holder resident 3880 kB; machine: 35795 MB available, Slab 2544564 kB, SUnreclaim 620196 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.08 1.85 2.38
+opened: server resident 48420 kB, 42692 kB of it anonymous, processor time 440 ms user and 400 ms system, 10007 open files; holder resident 93768 kB; machine: 35654 MB available, Slab 2620340 kB, SUnreclaim 674964 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 1.08 1.85 2.38
+connections: made 10000 of 10000 in 0.52 s, 19177 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 440 ms user and 390 ms system in 0.52 s: 83.0 microseconds a connection made (44.0 user, 39.0 system)
+fresh: server resident 48420 kB, 42692 kB of it anonymous, processor time 450 ms user and 430 ms system, 10007 open files; holder resident 93832 kB; machine: 35639 MB available, Slab 2620468 kB, SUnreclaim 675060 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 0.99 1.82 2.37
+bytes a connection, fresh: 1611 resident (1598 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 10 ms user and 30 ms system in 5.03 s
+held: server resident 48420 kB, 42692 kB of it anonymous, processor time 450 ms user and 430 ms system, 10007 open files; holder resident 93836 kB; machine: 35639 MB available, Slab 2620468 kB, SUnreclaim 675060 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 0.99 1.82 2.37
+held longer: server resident 48420 kB, 42692 kB of it anonymous, processor time 500 ms user and 490 ms system, 10007 open files; holder resident 93840 kB; machine: 35631 MB available, Slab 2620472 kB, SUnreclaim 675064 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 0.84 1.76 2.34
+bytes a connection, after 10s more with nothing said: 1611 resident (1598 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 50 ms user and 60 ms system in 10.01 s
+before the pings: server resident 48420 kB, 42692 kB of it anonymous, processor time 500 ms user and 490 ms system, 10007 open files; holder resident 93844 kB; machine: 35631 MB available, Slab 2620472 kB, SUnreclaim 675064 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 0.84 1.76 2.34
+after the pings: server resident 48420 kB, 42692 kB of it anonymous, processor time 820 ms user and 4020 ms system, 10007 open files; holder resident 95476 kB; machine: 35644 MB available, Slab 2620464 kB, SUnreclaim 675056 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 1.01 1.78 2.34
+pings: 200000 sent and answered, one on each of 10000 connections in turn and that 20 times over, in 3.83 s, 52219 a second; an answer took, in microseconds: p50 73.4, p99 110.4; 0 failed
+server processor time, over the pings: 320 ms user and 3530 ms system in 3.83 s: 19.2 microseconds a ping (1.6 user, 17.6 system)
+at the end: 10000 of the 10000 connections are open with nothing from the server unasked; the lowest the machine had available was 35631 MB
+load after: 1.01 1.78 2.34
+
+=== pings-50k-1: zr-bench connections --count 50000 --pings 4 --threads 4 --settle 5 --hold 10 (addrs=4 tls=no edges=1)
+load before: 1.01 1.78 2.34
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 32560 kB, 27084 kB of it anonymous, processor time 0 ms user and 10 ms system, 10 open files; holder resident 4172 kB; machine: 35790 MB available, Slab 2545100 kB, SUnreclaim 620812 kB, TCP sockets 9 in use and 12 allocated with 0 pages, load 1.01 1.78 2.34
+opened: server resident 110728 kB, 105068 kB of it anonymous, processor time 2330 ms user and 2020 ms system, 50010 open files; holder resident 451304 kB; machine: 34971 MB available, Slab 2953016 kB, SUnreclaim 914632 kB, TCP sockets 100009 in use and 100012 allocated with 952 pages, load 1.01 1.78 2.34
+connections: made 50000 of 50000 in 2.34 s, 21393 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 2330 ms user and 2010 ms system in 2.34 s: 86.8 microseconds a connection made (46.6 user, 40.2 system)
+fresh: server resident 110728 kB, 105068 kB of it anonymous, processor time 2350 ms user and 2060 ms system, 50010 open files; holder resident 451368 kB; machine: 34958 MB available, Slab 2953388 kB, SUnreclaim 914700 kB, TCP sockets 100009 in use and 100012 allocated with 952 pages, load 0.93 1.75 2.33
+bytes a connection, fresh: 1601 resident (1597 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 20 ms user and 40 ms system in 5.13 s
+held: server resident 110728 kB, 105068 kB of it anonymous, processor time 2350 ms user and 2060 ms system, 50010 open files; holder resident 451372 kB; machine: 34958 MB available, Slab 2953388 kB, SUnreclaim 914700 kB, TCP sockets 100009 in use and 100012 allocated with 952 pages, load 0.93 1.75 2.33
+held longer: server resident 110728 kB, 105068 kB of it anonymous, processor time 2390 ms user and 2120 ms system, 50010 open files; holder resident 451376 kB; machine: 34956 MB available, Slab 2953340 kB, SUnreclaim 914652 kB, TCP sockets 100009 in use and 100012 allocated with 952 pages, load 0.79 1.70 2.31
+bytes a connection, after 10s more with nothing said: 1601 resident (1597 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 40 ms user and 60 ms system in 10.04 s
+before the pings: server resident 110728 kB, 105068 kB of it anonymous, processor time 2390 ms user and 2120 ms system, 50010 open files; holder resident 451376 kB; machine: 34956 MB available, Slab 2953340 kB, SUnreclaim 914652 kB, TCP sockets 100009 in use and 100012 allocated with 952 pages, load 0.79 1.70 2.31
+after the pings: server resident 110732 kB, 105072 kB of it anonymous, processor time 2810 ms user and 5530 ms system, 50010 open files; holder resident 453012 kB; machine: 34997 MB available, Slab 2953316 kB, SUnreclaim 914628 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 0.88 1.70 2.30
+pings: 200000 sent and answered, one on each of 50000 connections in turn and that 4 times over, in 3.83 s, 52229 a second; an answer took, in microseconds: p50 73.0, p99 114.3; 0 failed
+server processor time, over the pings: 420 ms user and 3410 ms system in 3.83 s: 19.1 microseconds a ping (2.1 user, 17.1 system)
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 34952 MB
+load after: 0.88 1.70 2.30
+
+=== pings-50k-2: zr-bench connections --count 50000 --pings 4 --threads 4 --settle 5 --hold 10 (addrs=4 tls=no edges=1)
+load before: 0.81 1.67 2.29
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 32668 kB, 27088 kB of it anonymous, processor time 0 ms user and 10 ms system, 10 open files; holder resident 3944 kB; machine: 35779 MB available, Slab 2562628 kB, SUnreclaim 638164 kB, TCP sockets 9 in use and 12 allocated with 0 pages, load 0.81 1.67 2.29
+opened: server resident 110772 kB, 105072 kB of it anonymous, processor time 2380 ms user and 2060 ms system, 50010 open files; holder resident 451188 kB; machine: 34958 MB available, Slab 2964176 kB, SUnreclaim 925616 kB, TCP sockets 100009 in use and 100012 allocated with 1464 pages, load 0.81 1.67 2.29
+connections: made 50000 of 50000 in 2.44 s, 20475 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 2380 ms user and 2050 ms system in 2.44 s: 88.6 microseconds a connection made (47.6 user, 41.0 system)
+fresh: server resident 110772 kB, 105072 kB of it anonymous, processor time 2400 ms user and 2090 ms system, 50010 open files; holder resident 451248 kB; machine: 34946 MB available, Slab 2964248 kB, SUnreclaim 925624 kB, TCP sockets 100009 in use and 100012 allocated with 1464 pages, load 0.75 1.65 2.28
+bytes a connection, fresh: 1600 resident (1597 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 20 ms user and 30 ms system in 5.14 s
+held: server resident 110772 kB, 105072 kB of it anonymous, processor time 2400 ms user and 2090 ms system, 50010 open files; holder resident 451252 kB; machine: 34946 MB available, Slab 2964248 kB, SUnreclaim 925624 kB, TCP sockets 100009 in use and 100012 allocated with 1464 pages, load 0.75 1.65 2.28
+held longer: server resident 110772 kB, 105072 kB of it anonymous, processor time 2450 ms user and 2140 ms system, 50010 open files; holder resident 451256 kB; machine: 34941 MB available, Slab 2964220 kB, SUnreclaim 925596 kB, TCP sockets 100009 in use and 100012 allocated with 1464 pages, load 0.63 1.59 2.25
+bytes a connection, after 10s more with nothing said: 1600 resident (1597 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 50 ms user and 50 ms system in 10.04 s
+before the pings: server resident 110772 kB, 105072 kB of it anonymous, processor time 2450 ms user and 2140 ms system, 50010 open files; holder resident 451256 kB; machine: 34941 MB available, Slab 2964220 kB, SUnreclaim 925596 kB, TCP sockets 100009 in use and 100012 allocated with 1464 pages, load 0.63 1.59 2.25
+after the pings: server resident 110776 kB, 105076 kB of it anonymous, processor time 2820 ms user and 5530 ms system, 50010 open files; holder resident 452892 kB; machine: 34987 MB available, Slab 2964256 kB, SUnreclaim 925632 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 0.74 1.60 2.25
+pings: 200000 sent and answered, one on each of 50000 connections in turn and that 4 times over, in 3.76 s, 53148 a second; an answer took, in microseconds: p50 71.6, p99 110.4; 0 failed
+server processor time, over the pings: 370 ms user and 3390 ms system in 3.76 s: 18.8 microseconds a ping (1.9 user, 16.9 system)
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 34941 MB
+load after: 0.74 1.60 2.25
+
+finished 2026-12-24 03:28:34 UTC

@@ -1,0 +1,62 @@
+started 2026-12-24 03:16:15 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back
+ulimit -n: 1048576
+commit: bceef336fffa594a40646ec88106087e7e0bfab9
+
+load before: 13.74 6.38 3.04
+=== drive-closed-16x256 ===
+zero-rs 0.4.0: a group of 3 in separate processes, 4 partitions, callers in this process over the native protocol to 127.0.0.1:41200, 127.0.0.1:41201, 127.0.0.1:41202
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster: a group of 3 in separate processes, callers over the native protocol, 16 threads x 256 on their way, 10000 keys
+  2587353 commands in 5.01 s: 516791/s, 0 failed
+  latency µs: min 2048.9  p50 7340.0  p90 9961.5  p99 26738.7  p99.9 33554.4  p99.99 34603.0  max 34608.1  mean 7917.2  samples 2587353
+  mean latency x rate: 4091.522 commands on their way at a time, of at most 4096
+cluster: a group of 3 in separate processes, callers over the native protocol, 1 threads x 1 on their way, 10000 keys
+  4562 commands in 5.00 s: 912/s, 0 failed
+  latency µs: min 566.3  p50 1048.6  p90 1409.0  p99 2031.6  p99.9 2687.0  p99.99 2931.3  max 2931.3  mean 1095.7  samples 4562
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+=== drive-open-20000 ===
+zero-rs 0.4.0: a group of 3 in separate processes, 4 partitions, callers in this process over the native protocol to 127.0.0.1:41200, 127.0.0.1:41201, 127.0.0.1:41202
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster open loop: a group of 3 in separate processes, callers over the native protocol, 20000/s from 16 threads, 10000 keys
+  100000 commands in 5.02 s: 19931/s, 0 failed
+  latency µs: min 1633.4  p50 15728.6  p90 29360.1  p99 45088.8  p99.9 61866.0  p99.99 73400.3  max 76160.4  mean 17204.6  samples 100000
+  mean latency x rate: 342.900 commands on their way at a time
+=== drive-open-40000 ===
+zero-rs 0.4.0: a group of 3 in separate processes, 4 partitions, callers in this process over the native protocol to 127.0.0.1:41200, 127.0.0.1:41201, 127.0.0.1:41202
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster open loop: a group of 3 in separate processes, callers over the native protocol, 40000/s from 16 threads, 10000 keys
+  200000 commands in 5.03 s: 39798/s, 0 failed
+  latency µs: min 1031.6  p50 17825.8  p90 34603.0  p99 62914.6  p99.9 92274.7  p99.99 109051.9  max 115034.5  mean 20164.9  samples 200000
+  mean latency x rate: 802.528 commands on their way at a time
+=== drive-open-60000 ===
+zero-rs 0.4.0: a group of 3 in separate processes, 4 partitions, callers in this process over the native protocol to 127.0.0.1:41200, 127.0.0.1:41201, 127.0.0.1:41202
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster open loop: a group of 3 in separate processes, callers over the native protocol, 60000/s from 16 threads, 10000 keys
+  300000 commands in 5.08 s: 59024/s, 0 failed
+  latency µs: min 1349.6  p50 20971.5  p90 171966.5  p99 754974.7  p99.9 889192.4  p99.99 922523.5  max 922523.5  mean 67413.9  samples 300000
+  mean latency x rate: 3979.068 commands on their way at a time
+waiting for nodes to stop...
+=== node0 stats ===
+zero-rs 0.4.0: node 0 of a group of 3 in separate processes, 4 partitions, storage DIR/n0, sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1, plain links at 127.0.0.1:41100
+node 0: takes the native protocol at 127.0.0.1:41200
+storage of node 0: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 0 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+links of node 0: 30076 messages sent, 30094 received, 0 dropped; 2 connections made, 0 refused; direct sends 28834/30076 (0 partial, 1242 fallback: 960 contended, 278 queued), 590 reader wakes coalesced
+=== node1 stats ===
+zero-rs 0.4.0: node 1 of a group of 3 in separate processes, 4 partitions, storage DIR/n1, sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1, plain links at 127.0.0.1:41101
+node 1: takes the native protocol at 127.0.0.1:41201
+storage of node 1: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 0 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+links of node 1: 59871 messages sent, 59860 received, 0 dropped; 2 connections made, 0 refused; direct sends 55619/59871 (0 partial, 4252 fallback: 3035 contended, 1209 queued), 928 reader wakes coalesced
+=== node2 stats ===
+zero-rs 0.4.0: node 2 of a group of 3 in separate processes, 4 partitions, storage DIR/n2, sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1, plain links at 127.0.0.1:41102
+node 2: takes the native protocol at 127.0.0.1:41202
+storage of node 2: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 0 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+links of node 2: 30086 messages sent, 30079 received, 0 dropped; 2 connections made, 0 refused; direct sends 28929/30086 (0 partial, 1157 fallback: 895 contended, 258 queued), 561 reader wakes coalesced
+load after: 7.21 6.87 3.57
+finished 2026-12-24 03:17:46 UTC

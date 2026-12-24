@@ -1,0 +1,679 @@
+=== uptime before hist-ab ===
+ 22:25:39 up 25 days,  6:05, 19 users,  load average: 1.32, 2.22, 1.94
+=== HIST SUITE A: closed memory ===
+--- [mem] r0 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  3162428 commands in 2.00 s: 1580709/s, 0 failed
+  latency µs: min 16.4  p50 96.3  p90 151.6  p99 4063.2  p99.9 4980.7  p99.99 5374.0  max 9998.6  mean 161.8  samples 3162428
+  mean latency x rate: 255.822 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  187985 commands in 2.00 s: 93921/s, 0 failed
+  latency µs: min 2.6  p50 4.9  p90 13.6  p99 34.8  p99.9 770.0  p99.99 4456.4  max 5059.2  mean 10.6  samples 187985
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 1968 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r0 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2821994 commands in 2.00 s: 1410649/s, 0 failed
+  latency µs: min 15.8  p50 110.6  p90 172.0  p99 4063.2  p99.9 4849.7  p99.99 7733.2  max 8326.9  mean 181.4  samples 2821994
+  mean latency x rate: 255.854 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  199181 commands in 2.00 s: 99551/s, 0 failed
+  latency µs: min 2.6  p50 4.5  p90 11.8  p99 35.8  p99.9 622.6  p99.99 4194.3  max 5086.8  mean 10.0  samples 199181
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2406 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r1 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2854186 commands in 2.00 s: 1426611/s, 0 failed
+  latency µs: min 18.0  p50 106.5  p90 167.9  p99 4063.2  p99.9 4456.4  p99.99 5374.0  max 7966.4  mean 179.3  samples 2854186
+  mean latency x rate: 255.831 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  165429 commands in 2.00 s: 82707/s, 0 failed
+  latency µs: min 2.5  p50 5.0  p90 17.4  p99 39.9  p99.9 933.9  p99.99 4849.7  max 5714.2  mean 12.0  samples 165429
+  mean latency x rate: 0.995 commands on their way at a time, of at most 1
+sleeps: 2778 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r1 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2731376 commands in 2.00 s: 1365280/s, 0 failed
+  latency µs: min 22.9  p50 114.7  p90 176.1  p99 4128.8  p99.9 5111.8  p99.99 8257.5  max 8899.8  mean 187.4  samples 2731376
+  mean latency x rate: 255.841 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  187262 commands in 2.00 s: 93514/s, 0 failed
+  latency µs: min 2.6  p50 4.7  p90 14.6  p99 36.9  p99.9 704.5  p99.99 4194.3  max 5371.6  mean 10.6  samples 187262
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2415 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r2 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2690777 commands in 2.00 s: 1342577/s, 0 failed
+  latency µs: min 17.8  p50 116.7  p90 180.2  p99 4128.8  p99.9 4980.7  p99.99 7995.4  max 8230.9  mean 190.6  samples 2690777
+  mean latency x rate: 255.865 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  183560 commands in 2.00 s: 91770/s, 0 failed
+  latency µs: min 2.6  p50 4.5  p90 15.9  p99 36.9  p99.9 901.1  p99.99 4587.5  max 5313.0  mean 10.8  samples 183560
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2315 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r2 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2868929 commands in 2.00 s: 1431366/s, 0 failed
+  latency µs: min 16.9  p50 106.5  p90 167.9  p99 4063.2  p99.9 4980.7  p99.99 8525.6  max 8525.6  mean 178.6  samples 2868929
+  mean latency x rate: 255.686 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  209917 commands in 2.00 s: 104792/s, 0 failed
+  latency µs: min 2.5  p50 4.2  p90 9.7  p99 32.3  p99.9 368.6  p99.99 4194.3  max 4952.5  mean 9.5  samples 209917
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2029 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r3 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2655131 commands in 2.00 s: 1325551/s, 0 failed
+  latency µs: min 19.7  p50 116.7  p90 184.3  p99 4128.8  p99.9 5111.8  p99.99 7602.2  max 8184.9  mean 193.0  samples 2655131
+  mean latency x rate: 255.835 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  193798 commands in 2.00 s: 96889/s, 0 failed
+  latency µs: min 2.5  p50 4.6  p90 14.1  p99 34.8  p99.9 573.4  p99.99 4194.3  max 4901.6  mean 10.3  samples 193798
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2250 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r3 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2911243 commands in 2.00 s: 1455111/s, 0 failed
+  latency µs: min 17.6  p50 104.4  p90 163.8  p99 4063.2  p99.9 4718.6  p99.99 5636.1  max 7876.4  mean 175.8  samples 2911243
+  mean latency x rate: 255.821 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  205998 commands in 2.00 s: 102987/s, 0 failed
+  latency µs: min 2.5  p50 4.2  p90 12.3  p99 31.7  p99.9 499.7  p99.99 4325.4  max 5204.2  mean 9.6  samples 205998
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 1712 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r4 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2822253 commands in 2.00 s: 1410766/s, 0 failed
+  latency µs: min 15.8  p50 108.5  p90 172.0  p99 4063.2  p99.9 5111.8  p99.99 8126.5  max 8384.7  mean 181.4  samples 2822253
+  mean latency x rate: 255.849 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  198265 commands in 2.00 s: 99123/s, 0 failed
+  latency µs: min 2.6  p50 4.5  p90 13.1  p99 33.8  p99.9 409.6  p99.99 4325.4  max 5277.2  mean 10.0  samples 198265
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2430 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r4 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2842546 commands in 2.00 s: 1419819/s, 0 failed
+  latency µs: min 18.1  p50 106.5  p90 167.9  p99 4063.2  p99.9 4718.6  p99.99 5505.0  max 8134.6  mean 180.2  samples 2842546
+  mean latency x rate: 255.832 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  193144 commands in 2.00 s: 96559/s, 0 failed
+  latency µs: min 2.5  p50 4.5  p90 14.8  p99 33.8  p99.9 786.4  p99.99 4325.4  max 5047.3  mean 10.3  samples 193144
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2457 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r5 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  3392448 commands in 2.00 s: 1695902/s, 0 failed
+  latency µs: min 15.3  p50 90.1  p90 139.3  p99 3932.2  p99.9 4456.4  p99.99 4980.7  max 8434.8  mean 150.9  samples 3392448
+  mean latency x rate: 255.851 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  192546 commands in 2.00 s: 96236/s, 0 failed
+  latency µs: min 2.5  p50 4.1  p90 14.1  p99 32.8  p99.9 1474.6  p99.99 4194.3  max 4806.8  mean 10.3  samples 192546
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 1931 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r5 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2922222 commands in 2.00 s: 1460632/s, 0 failed
+  latency µs: min 16.1  p50 104.4  p90 159.7  p99 3997.7  p99.9 4718.6  p99.99 5111.8  max 7751.1  mean 175.2  samples 2922222
+  mean latency x rate: 255.845 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  200627 commands in 2.00 s: 100242/s, 0 failed
+  latency µs: min 2.5  p50 4.4  p90 12.8  p99 32.8  p99.9 737.3  p99.99 4325.4  max 4977.5  mean 9.9  samples 200627
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2092 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r6 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2860739 commands in 2.00 s: 1429963/s, 0 failed
+  latency µs: min 20.2  p50 108.5  p90 167.9  p99 4063.2  p99.9 4849.7  p99.99 7995.4  max 9187.3  mean 178.9  samples 2860739
+  mean latency x rate: 255.840 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  187489 commands in 2.00 s: 93736/s, 0 failed
+  latency µs: min 2.5  p50 4.5  p90 15.1  p99 35.8  p99.9 1212.4  p99.99 4194.3  max 4703.1  mean 10.6  samples 187489
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2458 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r6 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2790373 commands in 2.00 s: 1394769/s, 0 failed
+  latency µs: min 18.6  p50 110.6  p90 172.0  p99 4063.2  p99.9 4849.7  p99.99 8388.6  max 10587.6  mean 183.4  samples 2790373
+  mean latency x rate: 255.838 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  185147 commands in 2.00 s: 92563/s, 0 failed
+  latency µs: min 2.5  p50 4.7  p90 14.6  p99 35.8  p99.9 655.4  p99.99 4325.4  max 4886.9  mean 10.7  samples 185147
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2418 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r7 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2648860 commands in 2.00 s: 1322347/s, 0 failed
+  latency µs: min 20.5  p50 116.7  p90 188.4  p99 4194.3  p99.9 4849.7  p99.99 5767.2  max 8516.9  mean 193.5  samples 2648860
+  mean latency x rate: 255.837 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  184169 commands in 2.00 s: 92071/s, 0 failed
+  latency µs: min 2.5  p50 4.7  p90 15.4  p99 36.9  p99.9 622.6  p99.99 4325.4  max 4769.0  mean 10.8  samples 184169
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2782 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [mem] r7 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2896556 commands in 2.00 s: 1444850/s, 0 failed
+  latency µs: min 16.0  p50 98.3  p90 180.2  p99 4063.2  p99.9 4718.6  p99.99 8126.5  max 8262.3  mean 177.0  samples 2896556
+  mean latency x rate: 255.700 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  224127 commands in 2.00 s: 111982/s, 0 failed
+  latency µs: min 2.5  p50 3.3  p90 9.5  p99 30.2  p99.9 737.3  p99.99 4194.3  max 5142.0  mean 8.9  samples 224127
+  mean latency x rate: 0.993 commands on their way at a time, of at most 1
+sleeps: 3061 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+=== HIST SUITE B: closed dir sync=full ===
+--- [dir] r0 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1850058 commands in 2.00 s: 924710/s, 0 failed
+  latency µs: min 102.2  p50 258.0  p90 327.7  p99 770.0  p99.9 2621.4  p99.99 7995.4  max 11701.9  mean 276.7  samples 1850058
+  mean latency x rate: 255.867 commands on their way at a time, of at most 256
+  storage in this loop: 65156 write-and-syncs; 193657642 bytes of padding, 104.7 a record for 1850058 records in 65156 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  14967 commands in 2.00 s: 7483/s, 0 failed
+  latency µs: min 75.7  p50 131.1  p90 167.9  p99 233.5  p99.9 450.6  p99.99 1212.4  max 1388.5  mean 133.5  samples 14967
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 14967 write-and-syncs; 60019887 bytes of padding, 4010.1 a record for 14967 records in 14967 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 285042130 bytes of padding in all; 88032 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 1882209 records in 88032 batches since the start
+sleeps: 9837 parked, 0 naps while a write was on its way, 1276 in the log, 0 in poller, 278 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r0 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1699540 commands in 2.00 s: 849529/s, 0 failed
+  latency µs: min 89.3  p50 278.5  p90 360.4  p99 884.7  p99.9 2162.7  p99.99 14155.8  max 16782.0  mean 301.2  samples 1699540
+  mean latency x rate: 255.883 commands on their way at a time, of at most 256
+  storage in this loop: 62633 write-and-syncs; 189146462 bytes of padding, 111.3 a record for 1699540 records in 62633 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  15298 commands in 2.00 s: 7648/s, 0 failed
+  latency µs: min 80.9  p50 127.0  p90 155.6  p99 213.0  p99.9 720.9  p99.99 3080.2  max 4024.6  mean 130.7  samples 15298
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 15298 write-and-syncs; 61347197 bytes of padding, 4010.1 a record for 15298 records in 15298 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 286277102 bytes of padding in all; 86954 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 1734407 records in 86954 batches since the start
+sleeps: 9868 parked, 0 naps while a write was on its way, 1060 in the log, 0 in poller, 243 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r1 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1675022 commands in 2.00 s: 837196/s, 0 failed
+  latency µs: min 102.2  p50 286.7  p90 360.4  p99 884.7  p99.9 2162.7  p99.99 15990.8  max 22645.4  mean 305.6  samples 1675022
+  mean latency x rate: 255.860 commands on their way at a time, of at most 256
+  storage in this loop: 59997 write-and-syncs; 179403178 bytes of padding, 107.1 a record for 1675022 records in 59997 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  14734 commands in 2.00 s: 7366/s, 0 failed
+  latency µs: min 79.3  p50 135.2  p90 163.8  p99 241.7  p99.9 491.5  p99.99 1212.4  max 1379.3  mean 135.7  samples 14734
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 14734 write-and-syncs; 59085557 bytes of padding, 4010.2 a record for 14734 records in 14734 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 269428884 bytes of padding in all; 82534 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 1706818 records in 82534 batches since the start
+sleeps: 10064 parked, 0 naps while a write was on its way, 1113 in the log, 0 in poller, 170 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r1 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1652106 commands in 2.00 s: 825802/s, 0 failed
+  latency µs: min 100.6  p50 278.5  p90 368.6  p99 1048.6  p99.9 2883.6  p99.99 10485.8  max 12849.5  mean 309.9  samples 1652106
+  mean latency x rate: 255.876 commands on their way at a time, of at most 256
+  storage in this loop: 60306 write-and-syncs; 181524818 bytes of padding, 109.9 a record for 1652106 records in 60306 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  16789 commands in 2.00 s: 8394/s, 0 failed
+  latency µs: min 74.6  p50 114.7  p90 147.5  p99 249.9  p99.9 434.2  p99.99 999.4  max 1041.0  mean 119.1  samples 16789
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 16789 write-and-syncs; 67326107 bytes of padding, 4010.1 a record for 16789 records in 16789 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 281740186 bytes of padding in all; 85389 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 1686969 records in 85389 batches since the start
+sleeps: 10874 parked, 0 naps while a write was on its way, 1119 in the log, 0 in poller, 237 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r2 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1647642 commands in 2.00 s: 823461/s, 0 failed
+  latency µs: min 96.7  p50 286.7  p90 376.8  p99 1032.2  p99.9 3014.7  p99.99 7077.9  max 7591.7  mean 310.7  samples 1647642
+  mean latency x rate: 255.851 commands on their way at a time, of at most 256
+  storage in this loop: 62387 write-and-syncs; 190117951 bytes of padding, 115.4 a record for 1647642 records in 62387 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  16205 commands in 2.00 s: 8102/s, 0 failed
+  latency µs: min 72.8  p50 120.8  p90 151.6  p99 200.7  p99.9 360.4  p99.99 1278.0  max 1517.5  mean 123.3  samples 16205
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 16205 write-and-syncs; 64984267 bytes of padding, 4010.1 a record for 16205 records in 16205 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 291727439 bytes of padding in all; 87826 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 1683741 records in 87826 batches since the start
+sleeps: 9931 parked, 0 naps while a write was on its way, 825 in the log, 0 in poller, 240 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r2 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  364475 commands in 2.00 s: 182140/s, 0 failed
+  latency µs: min 108.1  p50 1376.3  p90 1540.1  p99 2490.4  p99.9 3145.7  p99.99 3223.7  max 3223.7  mean 1405.0  samples 364475
+  mean latency x rate: 255.909 commands on their way at a time, of at most 256
+  storage in this loop: 12005 write-and-syncs; 34790524 bytes of padding, 95.5 a record for 364475 records in 12005 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11990 commands in 2.00 s: 5994/s, 0 failed
+  latency µs: min 74.1  p50 127.0  p90 167.9  p99 1179.6  p99.9 1245.2  p99.99 3014.7  max 4759.1  mean 166.7  samples 11990
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11990 write-and-syncs; 48082117 bytes of padding, 4010.2 a record for 11990 records in 11990 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 101711443 bytes of padding in all; 28746 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 386849 records in 28746 batches since the start
+sleeps: 7534 parked, 0 naps while a write was on its way, 7175 in the log, 0 in poller, 601 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r3 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  347549 commands in 2.00 s: 173685/s, 0 failed
+  latency µs: min 106.6  p50 1376.3  p90 1802.2  p99 3014.7  p99.9 3538.9  p99.99 3866.6  max 3905.9  mean 1473.5  samples 347549
+  mean latency x rate: 255.929 commands on their way at a time, of at most 256
+  storage in this loop: 12009 write-and-syncs; 35445464 bytes of padding, 102.0 a record for 347549 records in 12009 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11998 commands in 2.00 s: 5999/s, 0 failed
+  latency µs: min 82.2  p50 118.8  p90 159.7  p99 1179.6  p99.9 1245.2  p99.99 1540.1  max 1574.2  mean 166.6  samples 11998
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11998 write-and-syncs; 48114197 bytes of padding, 4010.2 a record for 11998 records in 11998 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 96222816 bytes of padding in all; 27200 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 366467 records in 27200 batches since the start
+sleeps: 7448 parked, 0 naps while a write was on its way, 7866 in the log, 0 in poller, 797 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r3 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  367324 commands in 2.00 s: 183511/s, 0 failed
+  latency µs: min 110.3  p50 1376.3  p90 1540.1  p99 2490.4  p99.9 3538.9  p99.99 5981.6  max 5981.6  mean 1394.6  samples 367324
+  mean latency x rate: 255.925 commands on their way at a time, of at most 256
+  storage in this loop: 12011 write-and-syncs; 34706550 bytes of padding, 94.5 a record for 367324 records in 12011 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11999 commands in 2.00 s: 5998/s, 0 failed
+  latency µs: min 77.4  p50 131.1  p90 176.1  p99 1212.4  p99.9 1245.2  p99.99 1540.1  max 1909.6  mean 166.6  samples 11999
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11999 write-and-syncs; 48118207 bytes of padding, 4010.2 a record for 11999 records in 11999 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 95405794 bytes of padding in all; 27184 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 386380 records in 27184 batches since the start
+sleeps: 7784 parked, 0 naps while a write was on its way, 7318 in the log, 0 in poller, 596 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r4 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  356674 commands in 2.00 s: 178277/s, 0 failed
+  latency µs: min 122.4  p50 1409.0  p90 1540.1  p99 2687.0  p99.9 3276.8  p99.99 3735.6  max 4078.4  mean 1435.6  samples 356674
+  mean latency x rate: 255.926 commands on their way at a time, of at most 256
+  storage in this loop: 12005 write-and-syncs; 35082522 bytes of padding, 98.4 a record for 356674 records in 12005 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12001 commands in 2.00 s: 6000/s, 0 failed
+  latency µs: min 72.9  p50 124.9  p90 167.9  p99 1179.6  p99.9 1245.2  p99.99 3604.5  max 15141.8  mean 166.6  samples 12001
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12001 write-and-syncs; 48126227 bytes of padding, 4010.2 a record for 12001 records in 12001 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 96306944 bytes of padding in all; 27310 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 375971 records in 27310 batches since the start
+sleeps: 7656 parked, 0 naps while a write was on its way, 7283 in the log, 0 in poller, 483 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r4 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  357662 commands in 2.00 s: 178725/s, 0 failed
+  latency µs: min 118.3  p50 1409.0  p90 1572.9  p99 2687.0  p99.9 3407.9  p99.99 3801.1  max 3967.0  mean 1431.9  samples 357662
+  mean latency x rate: 255.922 commands on their way at a time, of at most 256
+  storage in this loop: 12009 write-and-syncs; 35061170 bytes of padding, 98.0 a record for 357662 records in 12009 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12002 commands in 2.00 s: 6000/s, 0 failed
+  latency µs: min 73.7  p50 122.9  p90 167.9  p99 1179.6  p99.9 1245.2  p99.99 5111.8  max 8413.8  mean 166.6  samples 12002
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12002 write-and-syncs; 48130237 bytes of padding, 4010.2 a record for 12002 records in 12002 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 95435678 bytes of padding in all; 27099 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 376422 records in 27099 batches since the start
+sleeps: 7649 parked, 0 naps while a write was on its way, 7425 in the log, 0 in poller, 617 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r5 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  363296 commands in 2.00 s: 181433/s, 0 failed
+  latency µs: min 127.2  p50 1376.3  p90 1507.3  p99 2687.0  p99.9 4587.5  p99.99 13781.0  max 13781.0  mean 1410.2  samples 363296
+  mean latency x rate: 255.853 commands on their way at a time, of at most 256
+  storage in this loop: 11933 write-and-syncs; 34543188 bytes of padding, 95.1 a record for 363296 records in 11933 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12005 commands in 2.00 s: 6002/s, 0 failed
+  latency µs: min 72.5  p50 120.8  p90 155.6  p99 1179.6  p99.9 1212.4  p99.99 1310.7  max 1386.6  mean 166.5  samples 12005
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12005 write-and-syncs; 48142267 bytes of padding, 4010.2 a record for 12005 records in 12005 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 95753774 bytes of padding in all; 27234 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 382531 records in 27234 batches since the start
+sleeps: 7428 parked, 0 naps while a write was on its way, 7337 in the log, 0 in poller, 515 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r5 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  366036 commands in 2.00 s: 182933/s, 0 failed
+  latency µs: min 114.6  p50 1376.3  p90 1507.3  p99 2687.0  p99.9 3604.5  p99.99 4456.4  max 4771.2  mean 1399.0  samples 366036
+  mean latency x rate: 255.928 commands on their way at a time, of at most 256
+  storage in this loop: 12007 write-and-syncs; 34739302 bytes of padding, 94.9 a record for 366036 records in 12007 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12001 commands in 2.00 s: 5999/s, 0 failed
+  latency µs: min 69.6  p50 114.7  p90 163.8  p99 1179.6  p99.9 1245.2  p99.99 1671.2  max 1751.5  mean 166.6  samples 12001
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12001 write-and-syncs; 48126227 bytes of padding, 4010.2 a record for 12001 records in 12001 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 96217856 bytes of padding in all; 27376 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 385463 records in 27376 batches since the start
+sleeps: 7412 parked, 0 naps while a write was on its way, 7636 in the log, 0 in poller, 519 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r6 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  355446 commands in 2.00 s: 177581/s, 0 failed
+  latency µs: min 109.4  p50 1376.3  p90 1638.4  p99 2949.1  p99.9 3473.4  p99.99 4678.2  max 4678.2  mean 1440.5  samples 355446
+  mean latency x rate: 255.801 commands on their way at a time, of at most 256
+  storage in this loop: 12007 write-and-syncs; 35137282 bytes of padding, 98.9 a record for 355446 records in 12007 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12003 commands in 2.00 s: 6001/s, 0 failed
+  latency µs: min 74.8  p50 118.8  p90 155.6  p99 1179.6  p99.9 1245.2  p99.99 1474.6  max 1866.3  mean 166.6  samples 12003
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12003 write-and-syncs; 48134247 bytes of padding, 4010.2 a record for 12003 records in 12003 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 96123328 bytes of padding in all; 27253 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 374731 records in 27253 batches since the start
+sleeps: 7608 parked, 0 naps while a write was on its way, 7656 in the log, 0 in poller, 623 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r6 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  367932 commands in 2.00 s: 183799/s, 0 failed
+  latency µs: min 115.6  p50 1376.3  p90 1507.3  p99 2228.2  p99.9 3080.2  p99.99 3434.6  max 3434.6  mean 1392.1  samples 367932
+  mean latency x rate: 255.875 commands on their way at a time, of at most 256
+  storage in this loop: 12014 write-and-syncs; 34695590 bytes of padding, 94.3 a record for 367932 records in 12014 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11998 commands in 2.00 s: 5998/s, 0 failed
+  latency µs: min 72.9  p50 124.9  p90 172.0  p99 1179.6  p99.9 1245.2  p99.99 3014.7  max 3861.2  mean 166.6  samples 11998
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11998 write-and-syncs; 48114197 bytes of padding, 4010.2 a record for 11998 records in 11998 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 95683762 bytes of padding in all; 27258 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 386948 records in 27258 batches since the start
+sleeps: 7472 parked, 0 naps while a write was on its way, 7425 in the log, 0 in poller, 427 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r7 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  360162 commands in 2.00 s: 179922/s, 0 failed
+  latency µs: min 111.6  p50 1376.3  p90 1540.1  p99 2752.5  p99.9 4325.4  p99.99 16539.1  max 16539.1  mean 1421.9  samples 360162
+  mean latency x rate: 255.827 commands on their way at a time, of at most 256
+  storage in this loop: 11909 write-and-syncs; 34561739 bytes of padding, 96.0 a record for 360162 records in 11909 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12004 commands in 2.00 s: 6001/s, 0 failed
+  latency µs: min 73.1  p50 118.8  p90 159.7  p99 1179.6  p99.9 1245.2  p99.99 2949.1  max 7370.9  mean 166.5  samples 12004
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12004 write-and-syncs; 48138257 bytes of padding, 4010.2 a record for 12004 records in 12004 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 95857581 bytes of padding in all; 27232 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 379497 records in 27232 batches since the start
+sleeps: 7514 parked, 0 naps while a write was on its way, 7503 in the log, 0 in poller, 518 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [dir] r7 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  362924 commands in 2.00 s: 181312/s, 0 failed
+  latency µs: min 94.0  p50 1376.3  p90 1540.1  p99 2818.0  p99.9 3342.3  p99.99 3537.1  max 3537.1  mean 1411.4  samples 362924
+  mean latency x rate: 255.904 commands on their way at a time, of at most 256
+  storage in this loop: 12012 write-and-syncs; 34876744 bytes of padding, 96.1 a record for 362924 records in 12012 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12001 commands in 2.00 s: 6000/s, 0 failed
+  latency µs: min 71.9  p50 122.9  p90 172.0  p99 1179.6  p99.9 1245.2  p99.99 2752.5  max 3125.2  mean 166.6  samples 12001
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12001 write-and-syncs; 48126227 bytes of padding, 4010.2 a record for 12001 records in 12001 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 95529388 bytes of padding in all; 27173 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 381928 records in 27173 batches since the start
+sleeps: 7646 parked, 0 naps while a write was on its way, 7504 in the log, 0 in poller, 477 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+=== HIST SUITE C: network ===
+--- [net] r0 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  32902 commands in 2.00 s: 16441/s, 0 failed
+  latency µs: min 32.5  p50 55.3  p90 73.7  p99 102.4  p99.9 3735.6  p99.99 4325.4  max 4502.7  mean 60.7  samples 32902
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 65804 hand-offs (32902 req, 32902 ans; 2.000/cmd), 48969 wake-ups (16087 partition, 32882 edge; 1.488/cmd)
+  partition sleeps: 16087 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.489 sleeps/cmd)
+  server thread cpu: partitions 4299.13 ms (4030 ms user, 270 ms sys, 4 threads, 130.66 µs/cmd), edges 878.48 ms (160 ms user, 700 ms sys, 4 threads, 26.70 µs/cmd), total 5177.60 ms (157.36 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  174602 commands in 2.00 s: 87275/s, 0 failed
+  latency µs: min 30.9  p50 102.4  p90 241.7  p99 3932.2  p99.9 4587.5  p99.99 5111.8  max 5447.4  mean 183.1  samples 174602
+  mean latency x rate: 15.980 commands on their way at a time, of at most 16
+  path counts: 349204 hand-offs (174602 req, 174602 ans; 2.000/cmd), 52979 wake-ups (3229 partition, 49750 edge; 0.303/cmd)
+  partition sleeps: 1544 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.009 sleeps/cmd)
+  server thread cpu: partitions 4956.54 ms (4010 ms user, 950 ms sys, 4 threads, 28.39 µs/cmd), edges 3667.09 ms (610 ms user, 3040 ms sys, 4 threads, 21.00 µs/cmd), total 8623.64 ms (49.39 µs/cmd) [schedstat]
+sleeps: 20145 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r0 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  32299 commands in 2.00 s: 16149/s, 0 failed
+  latency µs: min 34.3  p50 55.3  p90 73.7  p99 120.8  p99.9 2424.8  p99.99 4456.4  max 4977.7  mean 61.8  samples 32299
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 64598 hand-offs (32299 req, 32299 ans; 2.000/cmd), 48032 wake-ups (15763 partition, 32269 edge; 1.487/cmd)
+  partition sleeps: 15763 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.488 sleeps/cmd)
+  server thread cpu: partitions 4254.95 ms (3960 ms user, 290 ms sys, 4 threads, 131.74 µs/cmd), edges 876.52 ms (180 ms user, 690 ms sys, 4 threads, 27.14 µs/cmd), total 5131.47 ms (158.87 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  167490 commands in 2.00 s: 83647/s, 0 failed
+  latency µs: min 29.6  p50 116.7  p90 229.4  p99 3997.7  p99.9 4980.7  p99.99 5767.2  max 9173.7  mean 191.0  samples 167490
+  mean latency x rate: 15.980 commands on their way at a time, of at most 16
+  path counts: 334980 hand-offs (167490 req, 167490 ans; 2.000/cmd), 46233 wake-ups (2815 partition, 43418 edge; 0.276/cmd)
+  partition sleeps: 1495 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.009 sleeps/cmd)
+  server thread cpu: partitions 5101.13 ms (4140 ms user, 960 ms sys, 4 threads, 30.46 µs/cmd), edges 3612.76 ms (640 ms user, 2960 ms sys, 4 threads, 21.57 µs/cmd), total 8713.89 ms (52.03 µs/cmd) [schedstat]
+sleeps: 19853 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r1 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  32846 commands in 2.00 s: 16423/s, 0 failed
+  latency µs: min 30.6  p50 54.3  p90 71.7  p99 112.6  p99.9 3670.0  p99.99 4456.4  max 4716.5  mean 60.8  samples 32846
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 65692 hand-offs (32846 req, 32846 ans; 2.000/cmd), 48738 wake-ups (15934 partition, 32804 edge; 1.484/cmd)
+  partition sleeps: 15934 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.485 sleeps/cmd)
+  server thread cpu: partitions 4304.33 ms (4030 ms user, 270 ms sys, 4 threads, 131.05 µs/cmd), edges 863.62 ms (150 ms user, 700 ms sys, 4 threads, 26.29 µs/cmd), total 5167.95 ms (157.34 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  176939 commands in 2.00 s: 88347/s, 0 failed
+  latency µs: min 29.6  p50 104.4  p90 225.3  p99 3932.2  p99.9 4718.6  p99.99 5242.9  max 8568.5  mean 180.9  samples 176939
+  mean latency x rate: 15.981 commands on their way at a time, of at most 16
+  path counts: 353878 hand-offs (176939 req, 176939 ans; 2.000/cmd), 49842 wake-ups (2461 partition, 47381 edge; 0.282/cmd)
+  partition sleeps: 1319 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 5004.77 ms (4050 ms user, 950 ms sys, 4 threads, 28.29 µs/cmd), edges 3644.59 ms (650 ms user, 2990 ms sys, 4 threads, 20.60 µs/cmd), total 8649.36 ms (48.88 µs/cmd) [schedstat]
+sleeps: 19718 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r1 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  33101 commands in 2.00 s: 16550/s, 0 failed
+  latency µs: min 33.9  p50 54.3  p90 71.7  p99 102.4  p99.9 2097.2  p99.99 4456.4  max 4556.8  mean 60.3  samples 33101
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 66202 hand-offs (33101 req, 33101 ans; 2.000/cmd), 48517 wake-ups (15448 partition, 33069 edge; 1.466/cmd)
+  partition sleeps: 15448 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.467 sleeps/cmd)
+  server thread cpu: partitions 4380.17 ms (4130 ms user, 260 ms sys, 4 threads, 132.33 µs/cmd), edges 867.16 ms (150 ms user, 710 ms sys, 4 threads, 26.20 µs/cmd), total 5247.33 ms (158.52 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  174268 commands in 2.00 s: 87123/s, 0 failed
+  latency µs: min 28.4  p50 110.6  p90 225.3  p99 3932.2  p99.9 4587.5  p99.99 5767.2  max 8062.6  mean 183.4  samples 174268
+  mean latency x rate: 15.981 commands on their way at a time, of at most 16
+  path counts: 348536 hand-offs (174268 req, 174268 ans; 2.000/cmd), 51417 wake-ups (2537 partition, 48880 edge; 0.295/cmd)
+  partition sleeps: 1297 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 5070.72 ms (4100 ms user, 970 ms sys, 4 threads, 29.10 µs/cmd), edges 3622.02 ms (670 ms user, 2950 ms sys, 4 threads, 20.78 µs/cmd), total 8692.74 ms (49.88 µs/cmd) [schedstat]
+sleeps: 18974 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r2 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  32001 commands in 2.00 s: 16000/s, 0 failed
+  latency µs: min 34.2  p50 56.3  p90 73.7  p99 106.5  p99.9 1703.9  p99.99 4980.7  max 5534.9  mean 62.4  samples 32001
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 64002 hand-offs (32001 req, 32001 ans; 2.000/cmd), 47478 wake-ups (15507 partition, 31971 edge; 1.484/cmd)
+  partition sleeps: 15507 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.485 sleeps/cmd)
+  server thread cpu: partitions 4305.29 ms (4040 ms user, 250 ms sys, 4 threads, 134.54 µs/cmd), edges 845.02 ms (170 ms user, 680 ms sys, 4 threads, 26.41 µs/cmd), total 5150.31 ms (160.94 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  174800 commands in 2.00 s: 87383/s, 0 failed
+  latency µs: min 32.7  p50 100.4  p90 241.7  p99 3932.2  p99.9 4718.6  p99.99 5374.0  max 7970.7  mean 182.9  samples 174800
+  mean latency x rate: 15.980 commands on their way at a time, of at most 16
+  path counts: 349600 hand-offs (174800 req, 174800 ans; 2.000/cmd), 54956 wake-ups (2445 partition, 52511 edge; 0.314/cmd)
+  partition sleeps: 1389 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.008 sleeps/cmd)
+  server thread cpu: partitions 4978.39 ms (3950 ms user, 1040 ms sys, 4 threads, 28.48 µs/cmd), edges 3780.84 ms (660 ms user, 3080 ms sys, 4 threads, 21.63 µs/cmd), total 8759.22 ms (50.11 µs/cmd) [schedstat]
+sleeps: 19417 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r2 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  31746 commands in 2.00 s: 15872/s, 0 failed
+  latency µs: min 32.6  p50 56.3  p90 75.8  p99 112.6  p99.9 1638.4  p99.99 4587.5  max 5119.2  mean 62.9  samples 31746
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 63492 hand-offs (31746 req, 31746 ans; 2.000/cmd), 47551 wake-ups (15850 partition, 31701 edge; 1.498/cmd)
+  partition sleeps: 15850 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.499 sleeps/cmd)
+  server thread cpu: partitions 4219.19 ms (3960 ms user, 250 ms sys, 4 threads, 132.90 µs/cmd), edges 872.83 ms (150 ms user, 710 ms sys, 4 threads, 27.49 µs/cmd), total 5092.01 ms (160.40 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  168864 commands in 2.00 s: 84405/s, 0 failed
+  latency µs: min 31.9  p50 110.6  p90 237.6  p99 3997.7  p99.9 5111.8  p99.99 6029.3  max 6304.9  mean 189.3  samples 168864
+  mean latency x rate: 15.982 commands on their way at a time, of at most 16
+  path counts: 337728 hand-offs (168864 req, 168864 ans; 2.000/cmd), 51456 wake-ups (2264 partition, 49192 edge; 0.305/cmd)
+  partition sleeps: 1243 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 4993.22 ms (3990 ms user, 1010 ms sys, 4 threads, 29.57 µs/cmd), edges 3616.14 ms (630 ms user, 2970 ms sys, 4 threads, 21.41 µs/cmd), total 8609.36 ms (50.98 µs/cmd) [schedstat]
+sleeps: 19306 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r3 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  36563 commands in 2.00 s: 18281/s, 0 failed
+  latency µs: min 32.3  p50 47.1  p90 65.5  p99 100.4  p99.9 3080.2  p99.99 4587.5  max 5421.9  mean 54.6  samples 36563
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 73126 hand-offs (36563 req, 36563 ans; 2.000/cmd), 52046 wake-ups (15505 partition, 36541 edge; 1.423/cmd)
+  partition sleeps: 15505 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.424 sleeps/cmd)
+  server thread cpu: partitions 4631.60 ms (4360 ms user, 280 ms sys, 4 threads, 126.67 µs/cmd), edges 884.41 ms (170 ms user, 710 ms sys, 4 threads, 24.19 µs/cmd), total 5516.01 ms (150.86 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  175673 commands in 2.00 s: 87823/s, 0 failed
+  latency µs: min 30.9  p50 100.4  p90 245.8  p99 3932.2  p99.9 4587.5  p99.99 5374.0  max 6486.2  mean 182.0  samples 175673
+  mean latency x rate: 15.981 commands on their way at a time, of at most 16
+  path counts: 351346 hand-offs (175673 req, 175673 ans; 2.000/cmd), 55295 wake-ups (3352 partition, 51943 edge; 0.315/cmd)
+  partition sleeps: 1588 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.009 sleeps/cmd)
+  server thread cpu: partitions 4896.80 ms (3910 ms user, 960 ms sys, 4 threads, 27.87 µs/cmd), edges 3720.50 ms (650 ms user, 3050 ms sys, 4 threads, 21.18 µs/cmd), total 8617.29 ms (49.05 µs/cmd) [schedstat]
+sleeps: 19547 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r3 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  33875 commands in 2.00 s: 16937/s, 0 failed
+  latency µs: min 32.9  p50 53.2  p90 71.7  p99 102.4  p99.9 1245.2  p99.99 4587.5  max 4740.9  mean 59.0  samples 33875
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 67750 hand-offs (33875 req, 33875 ans; 2.000/cmd), 49443 wake-ups (15603 partition, 33840 edge; 1.460/cmd)
+  partition sleeps: 15603 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.461 sleeps/cmd)
+  server thread cpu: partitions 4470.58 ms (4190 ms user, 280 ms sys, 4 threads, 131.97 µs/cmd), edges 871.82 ms (180 ms user, 690 ms sys, 4 threads, 25.74 µs/cmd), total 5342.40 ms (157.71 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  176215 commands in 2.00 s: 88082/s, 0 failed
+  latency µs: min 28.4  p50 100.4  p90 241.7  p99 3932.2  p99.9 4718.6  p99.99 5242.9  max 9363.6  mean 181.4  samples 176215
+  mean latency x rate: 15.980 commands on their way at a time, of at most 16
+  path counts: 352430 hand-offs (176215 req, 176215 ans; 2.000/cmd), 53218 wake-ups (3282 partition, 49936 edge; 0.302/cmd)
+  partition sleeps: 1588 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.009 sleeps/cmd)
+  server thread cpu: partitions 4924.36 ms (3920 ms user, 1000 ms sys, 4 threads, 27.95 µs/cmd), edges 3613.55 ms (640 ms user, 2960 ms sys, 4 threads, 20.51 µs/cmd), total 8537.92 ms (48.45 µs/cmd) [schedstat]
+sleeps: 19696 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r4 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  31335 commands in 2.00 s: 15667/s, 0 failed
+  latency µs: min 34.4  p50 57.3  p90 77.8  p99 124.9  p99.9 1245.2  p99.99 4587.5  max 5072.8  mean 63.7  samples 31335
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 62670 hand-offs (31335 req, 31335 ans; 2.000/cmd), 46445 wake-ups (15147 partition, 31298 edge; 1.482/cmd)
+  partition sleeps: 15147 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.483 sleeps/cmd)
+  server thread cpu: partitions 4308.84 ms (4060 ms user, 240 ms sys, 4 threads, 137.51 µs/cmd), edges 854.56 ms (180 ms user, 660 ms sys, 4 threads, 27.27 µs/cmd), total 5163.40 ms (164.78 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  167217 commands in 2.00 s: 83513/s, 0 failed
+  latency µs: min 30.4  p50 104.4  p90 270.3  p99 3997.7  p99.9 5111.8  p99.99 5636.1  max 6127.1  mean 191.3  samples 167217
+  mean latency x rate: 15.980 commands on their way at a time, of at most 16
+  path counts: 334434 hand-offs (167217 req, 167217 ans; 2.000/cmd), 54342 wake-ups (2936 partition, 51406 edge; 0.325/cmd)
+  partition sleeps: 1491 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.009 sleeps/cmd)
+  server thread cpu: partitions 4881.90 ms (3880 ms user, 990 ms sys, 4 threads, 29.20 µs/cmd), edges 3695.30 ms (670 ms user, 3010 ms sys, 4 threads, 22.10 µs/cmd), total 8577.20 ms (51.29 µs/cmd) [schedstat]
+sleeps: 18992 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r4 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  31082 commands in 2.00 s: 15541/s, 0 failed
+  latency µs: min 34.1  p50 57.3  p90 75.8  p99 143.4  p99.9 1278.0  p99.99 4980.7  max 7172.3  mean 64.3  samples 31082
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 62164 hand-offs (31082 req, 31082 ans; 2.000/cmd), 46015 wake-ups (14968 partition, 31047 edge; 1.480/cmd)
+  partition sleeps: 14968 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.482 sleeps/cmd)
+  server thread cpu: partitions 4257.43 ms (3990 ms user, 240 ms sys, 4 threads, 136.97 µs/cmd), edges 853.36 ms (160 ms user, 680 ms sys, 4 threads, 27.46 µs/cmd), total 5110.79 ms (164.43 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  172810 commands in 2.00 s: 86391/s, 0 failed
+  latency µs: min 31.4  p50 110.6  p90 225.3  p99 3932.2  p99.9 5242.9  p99.99 8126.5  max 9903.6  mean 185.0  samples 172810
+  mean latency x rate: 15.982 commands on their way at a time, of at most 16
+  path counts: 345620 hand-offs (172810 req, 172810 ans; 2.000/cmd), 49137 wake-ups (2104 partition, 47033 edge; 0.284/cmd)
+  partition sleeps: 1188 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 4968.95 ms (3940 ms user, 1040 ms sys, 4 threads, 28.75 µs/cmd), edges 3616.79 ms (690 ms user, 2920 ms sys, 4 threads, 20.93 µs/cmd), total 8585.73 ms (49.68 µs/cmd) [schedstat]
+sleeps: 18484 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r5 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  34649 commands in 2.00 s: 17324/s, 0 failed
+  latency µs: min 33.9  p50 48.1  p90 69.6  p99 129.0  p99.9 3604.5  p99.99 4718.6  max 5127.2  mean 57.6  samples 34649
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 69298 hand-offs (34649 req, 34649 ans; 2.000/cmd), 49356 wake-ups (14753 partition, 34603 edge; 1.424/cmd)
+  partition sleeps: 14753 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.426 sleeps/cmd)
+  server thread cpu: partitions 4549.66 ms (4310 ms user, 240 ms sys, 4 threads, 131.31 µs/cmd), edges 868.61 ms (170 ms user, 700 ms sys, 4 threads, 25.07 µs/cmd), total 5418.27 ms (156.38 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  183957 commands in 2.00 s: 91965/s, 0 failed
+  latency µs: min 28.3  p50 98.3  p90 221.2  p99 3932.2  p99.9 4718.6  p99.99 5374.0  max 8899.1  mean 173.8  samples 183957
+  mean latency x rate: 15.983 commands on their way at a time, of at most 16
+  path counts: 367914 hand-offs (183957 req, 183957 ans; 2.000/cmd), 56155 wake-ups (2410 partition, 53745 edge; 0.305/cmd)
+  partition sleeps: 1223 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 4939.64 ms (3930 ms user, 1000 ms sys, 4 threads, 26.85 µs/cmd), edges 3658.31 ms (640 ms user, 2970 ms sys, 4 threads, 19.89 µs/cmd), total 8597.95 ms (46.74 µs/cmd) [schedstat]
+sleeps: 18308 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r5 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  33954 commands in 2.00 s: 16976/s, 0 failed
+  latency µs: min 30.8  p50 52.2  p90 71.7  p99 106.5  p99.9 3735.6  p99.99 4587.5  max 5364.5  mean 58.8  samples 33954
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 67908 hand-offs (33954 req, 33954 ans; 2.000/cmd), 49314 wake-ups (15407 partition, 33907 edge; 1.452/cmd)
+  partition sleeps: 15407 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.454 sleeps/cmd)
+  server thread cpu: partitions 4466.16 ms (4200 ms user, 260 ms sys, 4 threads, 131.54 µs/cmd), edges 871.18 ms (160 ms user, 700 ms sys, 4 threads, 25.66 µs/cmd), total 5337.34 ms (157.19 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  177088 commands in 2.00 s: 88347/s, 0 failed
+  latency µs: min 30.7  p50 100.4  p90 233.5  p99 3997.7  p99.9 4980.7  p99.99 5767.2  max 9241.8  mean 180.8  samples 177088
+  mean latency x rate: 15.973 commands on their way at a time, of at most 16
+  path counts: 354176 hand-offs (177088 req, 177088 ans; 2.000/cmd), 54558 wake-ups (2285 partition, 52273 edge; 0.308/cmd)
+  partition sleeps: 1230 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 4972.15 ms (3960 ms user, 1020 ms sys, 4 threads, 28.08 µs/cmd), edges 3784.61 ms (700 ms user, 3070 ms sys, 4 threads, 21.37 µs/cmd), total 8756.76 ms (49.45 µs/cmd) [schedstat]
+sleeps: 18980 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r6 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  39534 commands in 2.00 s: 19767/s, 0 failed
+  latency µs: min 30.0  p50 44.0  p90 59.4  p99 84.0  p99.9 1114.1  p99.99 4325.4  max 4986.6  mean 50.5  samples 39534
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 79068 hand-offs (39534 req, 39534 ans; 2.000/cmd), 55143 wake-ups (15631 partition, 39512 edge; 1.395/cmd)
+  partition sleeps: 15631 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.395 sleeps/cmd)
+  server thread cpu: partitions 4877.21 ms (4600 ms user, 270 ms sys, 4 threads, 123.37 µs/cmd), edges 928.34 ms (160 ms user, 760 ms sys, 4 threads, 23.48 µs/cmd), total 5805.54 ms (146.85 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  193241 commands in 2.00 s: 96603/s, 0 failed
+  latency µs: min 28.1  p50 84.0  p90 225.3  p99 3866.6  p99.9 4718.6  p99.99 5374.0  max 6080.2  mean 165.5  samples 193241
+  mean latency x rate: 15.985 commands on their way at a time, of at most 16
+  path counts: 386482 hand-offs (193241 req, 193241 ans; 2.000/cmd), 64355 wake-ups (3194 partition, 61161 edge; 0.333/cmd)
+  partition sleeps: 1404 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 4738.43 ms (3740 ms user, 1000 ms sys, 4 threads, 24.52 µs/cmd), edges 3463.20 ms (650 ms user, 2790 ms sys, 4 threads, 17.92 µs/cmd), total 8201.63 ms (42.44 µs/cmd) [schedstat]
+sleeps: 19198 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r6 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  44429 commands in 2.00 s: 22214/s, 0 failed
+  latency µs: min 29.9  p50 39.9  p90 48.1  p99 64.5  p99.9 1048.6  p99.99 4325.4  max 4990.0  mean 44.9  samples 44429
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 88858 hand-offs (44429 req, 44429 ans; 2.000/cmd), 60656 wake-ups (16246 partition, 44410 edge; 1.365/cmd)
+  partition sleeps: 16246 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.366 sleeps/cmd)
+  server thread cpu: partitions 5093.80 ms (4830 ms user, 260 ms sys, 4 threads, 114.65 µs/cmd), edges 937.16 ms (170 ms user, 760 ms sys, 4 threads, 21.09 µs/cmd), total 6030.96 ms (135.74 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  190453 commands in 2.00 s: 95204/s, 0 failed
+  latency µs: min 27.4  p50 94.2  p90 204.8  p99 3866.6  p99.9 4587.5  p99.99 5111.8  max 9333.1  mean 167.9  samples 190453
+  mean latency x rate: 15.980 commands on their way at a time, of at most 16
+  path counts: 380906 hand-offs (190453 req, 190453 ans; 2.000/cmd), 51091 wake-ups (2386 partition, 48705 edge; 0.268/cmd)
+  partition sleeps: 1195 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.006 sleeps/cmd)
+  server thread cpu: partitions 4996.67 ms (4000 ms user, 990 ms sys, 4 threads, 26.24 µs/cmd), edges 3639.09 ms (610 ms user, 3000 ms sys, 4 threads, 19.11 µs/cmd), total 8635.76 ms (45.34 µs/cmd) [schedstat]
+sleeps: 20107 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r7 hist=off ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  38132 commands in 2.00 s: 19066/s, 0 failed
+  latency µs: min 31.2  p50 46.1  p90 63.5  p99 90.1  p99.9 852.0  p99.99 4587.5  max 5146.5  mean 52.4  samples 38132
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 76264 hand-offs (38132 req, 38132 ans; 2.000/cmd), 53335 wake-ups (15225 partition, 38110 edge; 1.399/cmd)
+  partition sleeps: 15225 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.399 sleeps/cmd)
+  server thread cpu: partitions 4844.42 ms (4560 ms user, 270 ms sys, 4 threads, 127.04 µs/cmd), edges 901.34 ms (160 ms user, 730 ms sys, 4 threads, 23.64 µs/cmd), total 5745.76 ms (150.68 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  186871 commands in 2.00 s: 93419/s, 0 failed
+  latency µs: min 28.4  p50 94.2  p90 217.1  p99 3932.2  p99.9 4980.7  p99.99 6029.3  max 8109.4  mean 171.1  samples 186871
+  mean latency x rate: 15.984 commands on their way at a time, of at most 16
+  path counts: 373742 hand-offs (186871 req, 186871 ans; 2.000/cmd), 53352 wake-ups (2679 partition, 50673 edge; 0.286/cmd)
+  partition sleeps: 1229 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 4831.84 ms (3870 ms user, 980 ms sys, 4 threads, 25.86 µs/cmd), edges 3522.28 ms (650 ms user, 2850 ms sys, 4 threads, 18.85 µs/cmd), total 8354.11 ms (44.71 µs/cmd) [schedstat]
+sleeps: 18946 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [net] r7 hist=on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  34378 commands in 2.00 s: 17188/s, 0 failed
+  latency µs: min 33.5  p50 52.2  p90 69.6  p99 102.4  p99.9 1245.2  p99.99 4980.7  max 5169.5  mean 58.1  samples 34378
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 68756 hand-offs (34378 req, 34378 ans; 2.000/cmd), 49863 wake-ups (15508 partition, 34355 edge; 1.450/cmd)
+  partition sleeps: 15508 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.451 sleeps/cmd)
+  server thread cpu: partitions 4512.17 ms (4240 ms user, 290 ms sys, 4 threads, 131.25 µs/cmd), edges 889.60 ms (160 ms user, 720 ms sys, 4 threads, 25.88 µs/cmd), total 5401.77 ms (157.13 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  180181 commands in 2.00 s: 90077/s, 0 failed
+  latency µs: min 27.6  p50 96.3  p90 237.6  p99 3932.2  p99.9 4980.7  p99.99 5636.1  max 8254.3  mean 177.4  samples 180181
+  mean latency x rate: 15.981 commands on their way at a time, of at most 16
+  path counts: 360362 hand-offs (180181 req, 180181 ans; 2.000/cmd), 56926 wake-ups (2962 partition, 53964 edge; 0.316/cmd)
+  partition sleeps: 1444 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.008 sleeps/cmd)
+  server thread cpu: partitions 4900.14 ms (3950 ms user, 930 ms sys, 4 threads, 27.20 µs/cmd), edges 3632.98 ms (700 ms user, 2910 ms sys, 4 threads, 20.16 µs/cmd), total 8533.12 ms (47.36 µs/cmd) [schedstat]
+sleeps: 19233 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+=== uptime after hist-ab ===
+ 22:29:28 up 25 days,  6:08, 19 users,  load average: 3.01, 2.96, 2.33

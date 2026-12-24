@@ -1,0 +1,539 @@
+started 2026-12-24 03:15:19 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back
+ulimit -n: 1048576
+commit: bceef336fffa594a40646ec88106087e7e0bfab9
+
+=== cluster-mem-closed-16x1024: zr-bench cluster --partitions 4 --threads 16 --depth 1024 --seconds 5
+load before: 3.95 3.60 1.99
+zero-rs 0.4.0: a group of 3 on the loopback interface, 4 partitions, links over plain TCP, storage memory
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster: a group of 3 on the loopback interface, 16 threads x 1024 on their way, 10000 keys
+  14542110 commands in 5.01 s: 2903827/s, 0 failed
+  latency µs: min 395.1  p50 5374.0  p90 7733.2  p99 11272.2  p99.9 15990.8  p99.99 17301.5  max 19386.4  mean 5634.5  samples 14542110
+  mean latency x rate: 16361.534 commands on their way at a time, of at most 16384
+cluster: a group of 3 on the loopback interface, 1 threads x 1 on their way, 10000 keys
+  17685 commands in 5.00 s: 3537/s, 0 failed
+  latency µs: min 57.9  p50 155.6  p90 655.4  p99 1114.1  p99.9 1736.7  p99.99 3596.0  max 3596.0  mean 282.5  samples 17685
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+links: 153376 messages sent, 153376 received, 0 dropped; 6 connections made, 0 refused; direct sends 135406/153376 (0 partial, 17970 fallback: 9217 contended, 8740 queued), 11331 reader wakes coalesced
+replicas' disk work in loop 1 (1 threads x 16 on their way, 0.30 s): 6618 batches appended on the 3 nodes; for each, 1.80 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.80 waits for the device, 1.80 writes that sync themselves)
+  an append, start to end µs: mean 96.9  p50 20.5  p99 1179.6  samples 6618
+    1st write-and-sync µs: mean 16.8  p50 6.1  p99 114.7  samples 5870
+    2nd write-and-sync µs: mean 9.5  p50 2.6  p99 57.3  samples 5870
+    3rd write-and-sync µs: mean 40.3  p50 5.1  p99 122.9  samples 130
+    4th write-and-sync µs: mean 8.5  p50 3.8  p99 114.7  samples 43
+    5th write-and-sync µs: mean 1449.9  p50 2.6  p99 9437.2  samples 6
+    6th write-and-sync µs: mean 2.8  p50 3.1  p99 3.1  samples 1
+    outside those calls µs: mean 71.5
+  other disk operations (the superblock, reads, releases, snapshots): 697, with 408 durable writes, 408 file syncs, 408 directory syncs, 816 creations; µs: mean 139.9  p50 24.6  p99 4718.6
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 6000 groups (6618 grouped batches, max group 8, 91 shared marks); per group: 1.99 durable writes, 1.99 data syncs, 0.00 dir syncs, 0.00 waits; per batch: 1.80 durable writes, 1.80 data syncs, 0.00 append dir syncs, 0.00 waits
+  segment counters: frame_writes=6000 frames=6618 marks_at_head=6000 marks_alone=5920 append_syncs=11920 durable_writes=11920 direct_writes=0 data_syncs=11944 dir_syncs=24 append_dir_syncs=0 prepared=24 waited_for_segment=0 segments_zeroed=24 segments_reused=0 write_through_bytes=100663296 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=0
+replicas' hand-offs in loop 1 (1 threads x 16 on their way, 0.30 s): 2206 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.04 messages handed to sender threads, 4.04 delivered by reader threads, 3.32 operations given to disk threads, 3.32 reports handed back by them
+  wake-ups of partition threads for each round: 4.04 by reader threads, 0.56 of them found the thread asleep; 3.32 by disk threads, 0.16 of them found it asleep; the threads went to sleep 0.66 times
+  wake-ups of disk threads for each round: 3.32, 2.75 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 169.2  p50 12.3  p99 2883.6  samples 7315
+    those that found the thread waiting µs: mean 69.7  p50 11.3  p99 983.0  samples 6061
+  a report waiting for its partition thread µs: mean 28.4  p50 3.3  p99 655.4  samples 7315
+  a partition thread found asleep, until it ran again µs: mean 82.2  p50 14.3  p99 1179.6  samples 1374
+  cpu in loop 1 (1 threads x 16 on their way, 0.30 s): replica threads 2790.27 ms (596.47 µs/cmd), whole process 2845.73 ms (608.32 µs/cmd; 2480 ms user, 380 ms sys) [schedstat]
+replicas' disk work in loop 2 (16 threads x 1024 on their way, 5.01 s): 52752 batches appended on the 3 nodes; for each, 1.79 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.79 waits for the device, 1.79 writes that sync themselves)
+  an append, start to end µs: mean 123.7  p50 41.0  p99 2097.2  samples 52752
+    1st write-and-sync µs: mean 37.9  p50 20.5  p99 458.8  samples 46260
+    2nd write-and-sync µs: mean 9.7  p50 2.6  p99 98.3  samples 46260
+    3rd write-and-sync µs: mean 27.7  p50 3.6  p99 245.8  samples 1712
+    4th write-and-sync µs: mean 14.9  p50 3.1  p99 245.8  samples 267
+    5th write-and-sync µs: mean 20.6  p50 2.8  p99 458.8  samples 39
+    6th write-and-sync µs: mean 10.8  p50 2.6  p99 53.2  samples 6
+    7th write-and-sync µs: mean 5.7  p50 6.1  p99 6.1  samples 1
+    8th write-and-sync µs: mean 2.3  p50 2.3  p99 2.3  samples 1
+    outside those calls µs: mean 81.0
+  other disk operations (the superblock, reads, releases, snapshots): 8618, with 4450 durable writes, 4450 file syncs, 3611 directory syncs, 6616 creations; µs: mean 312.0  p50 20.5  p99 7340.0
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 47592 groups (52752 grouped batches, max group 13, 1119 shared marks); per group: 1.99 durable writes, 2.00 data syncs, 0.02 dir syncs, 0.00 waits; per batch: 1.79 durable writes, 1.80 data syncs, 0.00 append dir syncs, 0.00 waits
+  segment counters: frame_writes=47592 frames=52752 marks_at_head=47592 marks_alone=46954 append_syncs=94546 durable_writes=94546 direct_writes=0 data_syncs=95079 dir_syncs=1029 append_dir_syncs=0 prepared=520 waited_for_segment=0 segments_zeroed=533 segments_reused=496 write_through_bytes=2235564032 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=0
+replicas' hand-offs in loop 2 (16 threads x 1024 on their way, 5.01 s): 17584 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.09 messages handed to sender threads, 4.09 delivered by reader threads, 3.49 operations given to disk threads, 3.49 reports handed back by them
+  wake-ups of partition threads for each round: 4.09 by reader threads, 0.92 of them found the thread asleep; 3.49 by disk threads, 0.47 of them found it asleep; the threads went to sleep 1.06 times
+  wake-ups of disk threads for each round: 3.49, 2.74 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 328.3  p50 18.4  p99 3670.0  samples 61372
+    those that found the thread waiting µs: mean 197.9  p50 13.3  p99 2097.2  samples 48228
+  a report waiting for its partition thread µs: mean 265.1  p50 16.4  p99 2883.6  samples 61370
+  a partition thread found asleep, until it ran again µs: mean 492.7  p50 163.8  p99 3407.9  samples 17306
+  cpu in loop 2 (16 threads x 1024 on their way, 5.01 s): replica threads 35686.03 ms (2.45 µs/cmd), whole process 44340.90 ms (3.05 µs/cmd; 51010 ms user, 3750 ms sys) [schedstat]
+replicas' disk work in loop 3 (1 threads x 1 on their way, 5.00 s): 53055 batches appended on the 3 nodes; for each, 1.91 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.91 waits for the device, 1.91 writes that sync themselves)
+  an append, start to end µs: mean 52.2  p50 18.4  p99 426.0  samples 53055
+    1st write-and-sync µs: mean 7.6  p50 6.7  p99 24.6  samples 50219
+    2nd write-and-sync µs: mean 3.6  p50 2.8  p99 15.4  samples 50219
+    3rd write-and-sync µs: mean 32.6  p50 6.1  p99 360.4  samples 542
+    4th write-and-sync µs: mean 15.2  p50 10.2  p99 122.9  samples 155
+    5th write-and-sync µs: mean 7.0  p50 2.8  p99 65.5  samples 108
+    6th write-and-sync µs: mean 18.9  p50 9.2  p99 45.1  samples 3
+    outside those calls µs: mean 41.3
+  other disk operations (the superblock, reads, releases, snapshots): 8105, with 3316 durable writes, 3316 file syncs, 3316 directory syncs, 6632 creations; µs: mean 54.4  p50 20.5  p99 426.0
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 50727 groups (53055 grouped batches, max group 13, 359 shared marks); per group: 2.00 durable writes, 2.00 data syncs, 0.00 dir syncs, 0.00 waits; per batch: 1.91 durable writes, 1.91 data syncs, 0.00 append dir syncs, 0.00 waits
+  segment counters: frame_writes=50727 frames=53055 marks_at_head=50727 marks_alone=50519 append_syncs=101246 durable_writes=101246 direct_writes=0 data_syncs=101384 dir_syncs=155 append_dir_syncs=0 prepared=151 waited_for_segment=0 segments_zeroed=138 segments_reused=17 write_through_bytes=578813952 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=0
+replicas' hand-offs in loop 3 (1 threads x 1 on their way, 5.00 s): 17685 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.09 messages handed to sender threads, 4.09 delivered by reader threads, 3.46 operations given to disk threads, 3.46 reports handed back by them
+  wake-ups of partition threads for each round: 4.09 by reader threads, 1.27 of them found the thread asleep; 3.46 by disk threads, 0.19 of them found it asleep; the threads went to sleep 1.82 times
+  wake-ups of disk threads for each round: 3.46, 3.09 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 100.7  p50 13.3  p99 1835.0  samples 61158
+    those that found the thread waiting µs: mean 59.1  p50 13.3  p99 720.9  samples 54588
+  a report waiting for its partition thread µs: mean 6.3  p50 1.0  p99 53.2  samples 61160
+  a partition thread found asleep, until it ran again µs: mean 28.7  p50 12.3  p99 491.5  samples 25277
+  cpu in loop 3 (1 threads x 1 on their way, 5.00 s): replica threads 36133.62 ms (2043.18 µs/cmd), whole process 36823.70 ms (2082.20 µs/cmd; 33880 ms user, 3160 ms sys) [schedstat]
+load after: 5.72 4.04 2.16
+
+=== cluster-full-closed-16x1024: zr-bench cluster --partitions 4 --threads 16 --depth 1024 --seconds 5 --dir DIR --sync full
+load before: 5.72 4.04 2.16
+zero-rs 0.4.0: a group of 3 on the loopback interface, 4 partitions, links over plain TCP, storage DIR sync Full: each replica's log is a file for each batch, written and synced by plain calls of its disk thread
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster: a group of 3 on the loopback interface, 16 threads x 1024 on their way, 10000 keys
+  9272052 commands in 5.01 s: 1852010/s, 0 failed
+  latency µs: min 1001.4  p50 8257.5  p90 12582.9  p99 18350.1  p99.9 33030.1  p99.99 35087.6  max 35087.6  mean 8840.0  samples 9272052
+  mean latency x rate: 16371.785 commands on their way at a time, of at most 16384
+cluster: a group of 3 on the loopback interface, 1 threads x 1 on their way, 10000 keys
+  7100 commands in 5.00 s: 1420/s, 0 failed
+  latency µs: min 294.3  p50 606.2  p90 1146.9  p99 1835.0  p99.9 2687.0  p99.99 11026.6  max 11026.6  mean 704.1  samples 7100
+  mean latency x rate: 1.000 commands on their way at a time, of at most 1
+storage of node 0: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 30750 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 130; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+storage of node 1: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 31970 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 130; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+storage of node 2: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 30332 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 129; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+links: 68340 messages sent, 68340 received, 0 dropped; 6 connections made, 0 refused; direct sends 61613/68340 (0 partial, 6727 fallback: 4065 contended, 2651 queued), 2228 reader wakes coalesced
+replicas' disk work in loop 1 (1 threads x 16 on their way, 0.30 s): 2103 batches appended on the 3 nodes; for each, 1.90 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.90 waits for the device, 1.90 writes that sync themselves, 0.00 creations ahead)
+  an append, start to end µs: mean 716.2  p50 491.5  p99 3407.9  samples 2103
+    1st write-and-sync µs: mean 365.5  p50 213.0  p99 2097.2  samples 1882
+    2nd write-and-sync µs: mean 265.8  p50 163.8  p99 1835.0  samples 1882
+    3rd write-and-sync µs: mean 282.8  p50 180.2  p99 1310.7  samples 129
+    4th write-and-sync µs: mean 222.9  p50 163.8  p99 1179.6  samples 79
+    5th write-and-sync µs: mean 390.7  p50 180.2  p99 1310.7  samples 13
+    6th write-and-sync µs: mean 152.8  p50 147.5  p99 229.4  samples 3
+    1st creation ahead µs: mean 26325.8  p50 27263.0  p99 27263.0  samples 4
+    outside those calls µs: mean 72.9
+  other disk operations (the superblock, reads, releases, snapshots): 415, with 126 durable writes, 126 file syncs, 126 directory syncs, 252 creations; µs: mean 767.8  p50 22.5  p99 4718.6
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 2027 groups (2103 grouped batches, max group 3, 66 shared marks); per group: 1.97 durable writes, 1.98 data syncs, 0.01 dir syncs, 15.95 waits; per batch: 1.90 durable writes, 1.90 data syncs, 0.00 append dir syncs, 15.37 waits
+  segment counters: frame_writes=2027 frames=2103 marks_at_head=2027 marks_alone=1961 append_syncs=3988 durable_writes=3988 direct_writes=0 data_syncs=4004 dir_syncs=16 append_dir_syncs=0 prepared=16 waited_for_segment=0 segments_zeroed=16 segments_reused=0 write_through_bytes=67108864 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=32325
+  the journals under the nodes' directories committed 187 transactions, 0.09 for each batch appended
+replicas' hand-offs in loop 1 (1 threads x 16 on their way, 0.30 s): 701 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.14 messages handed to sender threads, 4.14 delivered by reader threads, 3.59 operations given to disk threads, 3.59 reports handed back by them
+  wake-ups of partition threads for each round: 4.14 by reader threads, 1.65 of them found the thread asleep; 3.59 by disk threads, 1.41 of them found it asleep; the threads went to sleep 3.05 times
+  wake-ups of disk threads for each round: 3.59, 2.67 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 310.7  p50 20.5  p99 3407.9  samples 2518
+    those that found the thread waiting µs: mean 131.1  p50 14.3  p99 1179.6  samples 1874
+  a report waiting for its partition thread µs: mean 76.0  p50 6.7  p99 1179.6  samples 2518
+  a partition thread found asleep, until it ran again µs: mean 127.8  p50 14.3  p99 1572.9  samples 1975
+  cpu in loop 1 (1 threads x 16 on their way, 0.30 s): replica threads 2262.26 ms (1437.27 µs/cmd), whole process 2601.30 ms (1652.67 µs/cmd; 1880 ms user, 730 ms sys) [schedstat]
+replicas' disk work in loop 2 (16 threads x 1024 on their way, 5.01 s): 25257 batches appended on the 3 nodes; for each, 1.87 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.87 waits for the device, 1.87 writes that sync themselves)
+  an append, start to end µs: mean 1022.7  p50 720.9  p99 4718.6  samples 25257
+    1st write-and-sync µs: mean 536.1  p50 294.9  p99 3407.9  samples 22170
+    2nd write-and-sync µs: mean 339.8  p50 180.2  p99 2359.3  samples 22170
+    3rd write-and-sync µs: mean 448.1  p50 229.4  p99 2883.6  samples 1908
+    4th write-and-sync µs: mean 348.0  p50 180.2  p99 2359.3  samples 778
+    5th write-and-sync µs: mean 439.8  p50 213.0  p99 2883.6  samples 162
+    6th write-and-sync µs: mean 377.7  p50 180.2  p99 4194.3  samples 56
+    7th write-and-sync µs: mean 0.0  p50 655.4  p99 1441.8  samples 7
+    8th write-and-sync µs: mean 530.5  p50 147.5  p99 1441.8  samples 3
+    outside those calls µs: mean 205.6
+    7 more calls of appends, timed with no step of their own
+  other disk operations (the superblock, reads, releases, snapshots): 6657, with 2276 durable writes, 2276 file syncs, 1760 directory syncs, 3190 creations; µs: mean 855.1  p50 45.1  p99 9437.2
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 24042 groups (25257 grouped batches, max group 6, 1119 shared marks); per group: 1.97 durable writes, 1.98 data syncs, 0.03 dir syncs, 17.38 waits; per batch: 1.87 durable writes, 1.88 data syncs, 0.00 append dir syncs, 16.54 waits
+  segment counters: frame_writes=24042 frames=25257 marks_at_head=24042 marks_alone=23219 append_syncs=47261 durable_writes=47261 direct_writes=0 data_syncs=47591 dir_syncs=609 append_dir_syncs=0 prepared=315 waited_for_segment=0 segments_zeroed=330 segments_reused=279 write_through_bytes=1384120320 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=417771
+  the journals under the nodes' directories committed 3955 transactions, 0.16 for each batch appended
+replicas' hand-offs in loop 2 (16 threads x 1024 on their way, 5.01 s): 8419 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.18 messages handed to sender threads, 4.18 delivered by reader threads, 3.79 operations given to disk threads, 3.79 reports handed back by them
+  wake-ups of partition threads for each round: 4.18 by reader threads, 1.35 of them found the thread asleep; 3.79 by disk threads, 1.25 of them found it asleep; the threads went to sleep 2.39 times
+  wake-ups of disk threads for each round: 3.79, 2.66 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 543.2  p50 24.6  p99 7340.0  samples 31914
+    those that found the thread waiting µs: mean 171.0  p50 12.3  p99 2097.2  samples 22411
+  a report waiting for its partition thread µs: mean 273.1  p50 20.5  p99 2883.6  samples 31914
+  a partition thread found asleep, until it ran again µs: mean 303.5  p50 24.6  p99 3145.7  samples 18498
+  cpu in loop 2 (16 threads x 1024 on their way, 5.01 s): replica threads 32945.70 ms (3.55 µs/cmd), whole process 42392.78 ms (4.57 µs/cmd; 38110 ms user, 10100 ms sys) [schedstat]
+replicas' disk work in loop 3 (1 threads x 1 on their way, 5.00 s): 21300 batches appended on the 3 nodes; for each, 1.96 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.96 waits for the device, 1.96 writes that sync themselves)
+  an append, start to end µs: mean 442.6  p50 360.4  p99 1572.9  samples 21300
+    1st write-and-sync µs: mean 229.4  p50 180.2  p99 1179.6  samples 20349
+    2nd write-and-sync µs: mean 175.5  p50 147.5  p99 917.5  samples 20349
+    3rd write-and-sync µs: mean 186.3  p50 163.8  p99 983.0  samples 682
+    4th write-and-sync µs: mean 164.0  p50 147.5  p99 655.4  samples 365
+    5th write-and-sync µs: mean 170.9  p50 147.5  p99 655.4  samples 38
+    6th write-and-sync µs: mean 143.0  p50 147.5  p99 213.0  samples 18
+    7th write-and-sync µs: mean 155.0  p50 147.5  p99 180.2  samples 2
+    outside those calls µs: mean 46.6
+  other disk operations (the superblock, reads, releases, snapshots): 6116, with 1329 durable writes, 1329 file syncs, 1329 directory syncs, 2658 creations; µs: mean 270.3  p50 26.6  p99 2097.2
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 21017 groups (21300 grouped batches, max group 6, 292 shared marks); per group: 1.99 durable writes, 1.99 data syncs, 0.00 dir syncs, 14.39 waits; per batch: 1.96 durable writes, 1.96 data syncs, 0.00 append dir syncs, 14.20 waits
+  segment counters: frame_writes=21017 frames=21300 marks_at_head=21017 marks_alone=20786 append_syncs=41803 durable_writes=41803 direct_writes=0 data_syncs=41850 dir_syncs=62 append_dir_syncs=0 prepared=62 waited_for_segment=0 segments_zeroed=47 segments_reused=15 write_through_bytes=197132288 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=302525
+  the journals under the nodes' directories committed 2526 transactions, 0.12 for each batch appended
+replicas' hand-offs in loop 3 (1 threads x 1 on their way, 5.00 s): 7100 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.23 messages handed to sender threads, 4.23 delivered by reader threads, 3.86 operations given to disk threads, 3.86 reports handed back by them
+  wake-ups of partition threads for each round: 4.23 by reader threads, 1.64 of them found the thread asleep; 3.86 by disk threads, 1.01 of them found it asleep; the threads went to sleep 3.48 times
+  wake-ups of disk threads for each round: 3.86, 3.34 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 111.0  p50 14.3  p99 1310.7  samples 27416
+    those that found the thread waiting µs: mean 63.7  p50 13.3  p99 720.9  samples 23740
+  a report waiting for its partition thread µs: mean 10.2  p50 1.0  p99 196.6  samples 27416
+  a partition thread found asleep, until it ran again µs: mean 28.2  p50 12.3  p99 491.5  samples 18568
+  cpu in loop 3 (1 threads x 1 on their way, 5.00 s): replica threads 29258.06 ms (4120.85 µs/cmd), whole process 31640.24 ms (4456.37 µs/cmd; 26380 ms user, 5880 ms sys) [schedstat]
+load after: 8.16 4.62 2.37
+
+=== cluster-mem-open-100000: zr-bench cluster --partitions 4 --seconds 5 --rate 100000
+load before: 8.16 4.62 2.37
+zero-rs 0.4.0: a group of 3 on the loopback interface, 4 partitions, links over plain TCP, storage memory
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster open loop: a group of 3 on the loopback interface, 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 99928/s, 0 failed
+  latency µs: min 53.5  p50 1081.3  p90 2752.5  p99 5111.8  p99.9 7602.2  p99.99 11272.2  max 12172.4  mean 1331.3  samples 500000
+  mean latency x rate: 133.033 commands on their way at a time
+links: 182667 messages sent, 182667 received, 0 dropped; 6 connections made, 0 refused; direct sends 123737/182667 (0 partial, 58930 fallback: 26343 contended, 32576 queued), 32583 reader wakes coalesced
+replicas' disk work in loop 1 (1 threads x 16 on their way, 0.30 s): 6231 batches appended on the 3 nodes; for each, 1.77 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.77 waits for the device, 1.77 writes that sync themselves)
+  an append, start to end µs: mean 109.2  p50 18.4  p99 2883.6  samples 6231
+    1st write-and-sync µs: mean 18.5  p50 7.7  p99 147.5  samples 5421
+    2nd write-and-sync µs: mean 6.8  p50 2.8  p99 53.2  samples 5421
+    3rd write-and-sync µs: mean 22.0  p50 5.1  p99 655.4  samples 134
+    4th write-and-sync µs: mean 15.4  p50 4.1  p99 229.4  samples 48
+    5th write-and-sync µs: mean 155.1  p50 3.1  p99 1310.7  samples 11
+    6th write-and-sync µs: mean 3.6  p50 3.3  p99 4.1  samples 2
+    outside those calls µs: mean 86.3
+  other disk operations (the superblock, reads, releases, snapshots): 673, with 384 durable writes, 384 file syncs, 384 directory syncs, 768 creations; µs: mean 89.3  p50 18.4  p99 1572.9
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 5559 groups (6231 grouped batches, max group 8, 92 shared marks); per group: 1.99 durable writes, 1.99 data syncs, 0.00 dir syncs, 0.00 waits; per batch: 1.77 durable writes, 1.78 data syncs, 0.00 append dir syncs, 0.00 waits
+  segment counters: frame_writes=5559 frames=6231 marks_at_head=5559 marks_alone=5478 append_syncs=11037 durable_writes=11037 direct_writes=0 data_syncs=11061 dir_syncs=24 append_dir_syncs=0 prepared=24 waited_for_segment=0 segments_zeroed=24 segments_reused=0 write_through_bytes=100663296 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=0
+replicas' hand-offs in loop 1 (1 threads x 16 on their way, 0.30 s): 2077 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.04 messages handed to sender threads, 4.04 delivered by reader threads, 3.32 operations given to disk threads, 3.32 reports handed back by them
+  wake-ups of partition threads for each round: 4.04 by reader threads, 0.76 of them found the thread asleep; 3.32 by disk threads, 0.16 of them found it asleep; the threads went to sleep 0.90 times
+  wake-ups of disk threads for each round: 3.32, 2.70 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 182.0  p50 14.3  p99 3407.9  samples 6904
+    those that found the thread waiting µs: mean 76.5  p50 12.3  p99 983.0  samples 5602
+  a report waiting for its partition thread µs: mean 26.1  p50 1.2  p99 589.8  samples 6904
+  a partition thread found asleep, until it ran again µs: mean 78.8  p50 12.3  p99 1179.6  samples 1730
+  cpu in loop 1 (1 threads x 16 on their way, 0.30 s): replica threads 2630.54 ms (592.46 µs/cmd), whole process 2678.95 ms (603.37 µs/cmd; 2360 ms user, 330 ms sys) [schedstat]
+replicas' disk work in loop 2 (open loop 100000/s from 2 threads, 5.00 s): 129398 batches appended on the 3 nodes; for each, 1.66 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.66 waits for the device, 1.66 writes that sync themselves)
+  an append, start to end µs: mean 109.6  p50 18.4  p99 3670.0  samples 129398
+    1st write-and-sync µs: mean 11.8  p50 5.1  p99 106.5  samples 105306
+    2nd write-and-sync µs: mean 5.9  p50 2.6  p99 49.2  samples 105306
+    3rd write-and-sync µs: mean 23.0  p50 4.6  p99 360.4  samples 2813
+    4th write-and-sync µs: mean 27.1  p50 4.6  p99 655.4  samples 833
+    5th write-and-sync µs: mean 15.3  p50 2.8  p99 163.8  samples 357
+    6th write-and-sync µs: mean 48.7  p50 3.3  p99 1048.6  samples 47
+    7th write-and-sync µs: mean 168.2  p50 4.1  p99 786.4  samples 6
+    8th write-and-sync µs: mean 5.0  p50 2.6  p99 10.2  samples 3
+    outside those calls µs: mean 94.4
+    1 more calls of appends, timed with no step of their own
+  other disk operations (the superblock, reads, releases, snapshots): 12840, with 8086 durable writes, 8086 file syncs, 8086 directory syncs, 16172 creations; µs: mean 64.2  p50 22.5  p99 852.0
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 108304 groups (129398 grouped batches, max group 16, 2249 shared marks); per group: 1.98 durable writes, 1.99 data syncs, 0.00 dir syncs, 0.00 waits; per batch: 1.66 durable writes, 1.66 data syncs, 0.00 append dir syncs, 0.00 waits
+  segment counters: frame_writes=108304 frames=129398 marks_at_head=108304 marks_alone=106366 append_syncs=214670 durable_writes=214670 direct_writes=0 data_syncs=215004 dir_syncs=334 append_dir_syncs=0 prepared=334 waited_for_segment=0 segments_zeroed=334 segments_reused=0 write_through_bytes=1400897536 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=0
+replicas' hand-offs in loop 2 (open loop 100000/s from 2 threads, 5.00 s): 43135 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.04 messages handed to sender threads, 4.04 delivered by reader threads, 3.30 operations given to disk threads, 3.30 reports handed back by them
+  wake-ups of partition threads for each round: 4.04 by reader threads, 0.47 of them found the thread asleep; 3.30 by disk threads, 0.14 of them found it asleep; the threads went to sleep 0.49 times
+  wake-ups of disk threads for each round: 3.30, 2.46 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 273.1  p50 16.4  p99 5242.9  samples 142245
+    those that found the thread waiting µs: mean 75.3  p50 12.3  p99 1048.6  samples 106293
+  a report waiting for its partition thread µs: mean 58.0  p50 2.0  p99 1048.6  samples 142238
+  a partition thread found asleep, until it ran again µs: mean 211.0  p50 18.4  p99 1966.1  samples 20329
+  cpu in loop 2 (open loop 100000/s from 2 threads, 5.00 s): replica threads 42736.32 ms (85.47 µs/cmd), whole process 43778.48 ms (87.56 µs/cmd; 47540 ms user, 6000 ms sys) [schedstat]
+load after: 8.95 4.85 2.45
+
+=== cluster-mem-open-200000: zr-bench cluster --partitions 4 --seconds 5 --rate 200000
+load before: 8.95 4.85 2.45
+zero-rs 0.4.0: a group of 3 on the loopback interface, 4 partitions, links over plain TCP, storage memory
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster open loop: a group of 3 on the loopback interface, 200000/s from 2 threads, 10000 keys
+  1000000 commands in 5.00 s: 199953/s, 0 failed
+  latency µs: min 47.6  p50 999.4  p90 2621.4  p99 5111.8  p99.9 14680.1  p99.99 22544.4  max 23493.0  mean 1278.2  samples 1000000
+  mean latency x rate: 255.587 commands on their way at a time
+links: 195576 messages sent, 195576 received, 0 dropped; 6 connections made, 0 refused; direct sends 134061/195576 (0 partial, 61515 fallback: 28220 contended, 33284 queued), 34288 reader wakes coalesced
+replicas' disk work in loop 1 (1 threads x 16 on their way, 0.30 s): 5310 batches appended on the 3 nodes; for each, 1.78 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.78 waits for the device, 1.78 writes that sync themselves)
+  an append, start to end µs: mean 127.9  p50 22.5  p99 4194.3  samples 5310
+    1st write-and-sync µs: mean 15.1  p50 7.7  p99 122.9  samples 4637
+    2nd write-and-sync µs: mean 9.0  p50 2.8  p99 57.3  samples 4637
+    3rd write-and-sync µs: mean 63.6  p50 5.1  p99 1703.9  samples 119
+    4th write-and-sync µs: mean 288.9  p50 3.1  p99 5242.9  samples 40
+    5th write-and-sync µs: mean 4.2  p50 2.8  p99 11.3  samples 8
+    6th write-and-sync µs: mean 5.2  p50 2.3  p99 11.3  samples 3
+    7th write-and-sync µs: mean 2.3  p50 2.3  p99 2.3  samples 1
+    outside those calls µs: mean 103.2
+  other disk operations (the superblock, reads, releases, snapshots): 616, with 327 durable writes, 327 file syncs, 327 directory syncs, 654 creations; µs: mean 113.0  p50 20.5  p99 2621.4
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 4755 groups (5310 grouped batches, max group 9, 76 shared marks); per group: 1.99 durable writes, 1.99 data syncs, 0.01 dir syncs, 0.00 waits; per batch: 1.78 durable writes, 1.78 data syncs, 0.00 append dir syncs, 0.00 waits
+  segment counters: frame_writes=4755 frames=5310 marks_at_head=4755 marks_alone=4690 append_syncs=9445 durable_writes=9445 direct_writes=0 data_syncs=9469 dir_syncs=24 append_dir_syncs=0 prepared=24 waited_for_segment=0 segments_zeroed=24 segments_reused=0 write_through_bytes=100663296 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=0
+replicas' hand-offs in loop 1 (1 threads x 16 on their way, 0.30 s): 1770 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.05 messages handed to sender threads, 4.05 delivered by reader threads, 3.35 operations given to disk threads, 3.35 reports handed back by them
+  wake-ups of partition threads for each round: 4.05 by reader threads, 0.79 of them found the thread asleep; 3.35 by disk threads, 0.21 of them found it asleep; the threads went to sleep 0.95 times
+  wake-ups of disk threads for each round: 3.35, 2.73 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 202.7  p50 14.3  p99 3407.9  samples 5926
+    those that found the thread waiting µs: mean 83.3  p50 12.3  p99 983.0  samples 4824
+  a report waiting for its partition thread µs: mean 23.4  p50 1.4  p99 589.8  samples 5926
+  a partition thread found asleep, until it ran again µs: mean 96.1  p50 14.3  p99 1048.6  samples 1569
+  cpu in loop 1 (1 threads x 16 on their way, 0.30 s): replica threads 2708.98 ms (721.24 µs/cmd), whole process 2759.70 ms (734.74 µs/cmd; 2420 ms user, 350 ms sys) [schedstat]
+replicas' disk work in loop 2 (open loop 200000/s from 2 threads, 5.00 s): 139989 batches appended on the 3 nodes; for each, 1.67 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.67 waits for the device, 1.67 writes that sync themselves)
+  an append, start to end µs: mean 102.2  p50 18.4  p99 3145.7  samples 139989
+    1st write-and-sync µs: mean 11.5  p50 5.6  p99 98.3  samples 114512
+    2nd write-and-sync µs: mean 5.4  p50 2.6  p99 45.1  samples 114512
+    3rd write-and-sync µs: mean 18.3  p50 4.6  p99 262.1  samples 3156
+    4th write-and-sync µs: mean 22.5  p50 4.1  p99 426.0  samples 892
+    5th write-and-sync µs: mean 17.3  p50 2.6  p99 426.0  samples 342
+    6th write-and-sync µs: mean 9.1  p50 4.1  p99 53.2  samples 44
+    7th write-and-sync µs: mean 87.3  p50 4.1  p99 720.9  samples 8
+    8th write-and-sync µs: mean 15.3  p50 9.2  p99 22.5  samples 2
+    outside those calls µs: mean 87.8
+    2 more calls of appends, timed with no step of their own
+  other disk operations (the superblock, reads, releases, snapshots): 13539, with 8929 durable writes, 8929 file syncs, 8809 directory syncs, 17498 creations; µs: mean 73.3  p50 20.5  p99 852.0
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 117839 groups (139989 grouped batches, max group 16, 2549 shared marks); per group: 1.98 durable writes, 1.99 data syncs, 0.00 dir syncs, 0.00 waits; per batch: 1.67 durable writes, 1.67 data syncs, 0.00 append dir syncs, 0.00 waits
+  segment counters: frame_writes=117839 frames=139989 marks_at_head=117839 marks_alone=115631 append_syncs=233470 durable_writes=233470 direct_writes=0 data_syncs=233931 dir_syncs=437 append_dir_syncs=0 prepared=365 waited_for_segment=0 segments_zeroed=365 segments_reused=48 write_through_bytes=1530920960 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=0
+replicas' hand-offs in loop 2 (open loop 200000/s from 2 threads, 5.00 s): 46663 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.03 messages handed to sender threads, 4.03 delivered by reader threads, 3.29 operations given to disk threads, 3.29 reports handed back by them
+  wake-ups of partition threads for each round: 4.03 by reader threads, 0.44 of them found the thread asleep; 3.29 by disk threads, 0.15 of them found it asleep; the threads went to sleep 0.45 times
+  wake-ups of disk threads for each round: 3.29, 2.48 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 258.3  p50 13.3  p99 4718.6  samples 153528
+    those that found the thread waiting µs: mean 68.5  p50 11.3  p99 983.0  samples 115802
+  a report waiting for its partition thread µs: mean 61.5  p50 3.1  p99 1179.6  samples 153528
+  a partition thread found asleep, until it ran again µs: mean 214.6  p50 20.5  p99 1966.1  samples 20457
+  cpu in loop 2 (open loop 200000/s from 2 threads, 5.00 s): replica threads 42558.17 ms (42.56 µs/cmd), whole process 43850.41 ms (43.85 µs/cmd; 47580 ms user, 5990 ms sys) [schedstat]
+load after: 9.68 5.07 2.54
+
+=== cluster-mem-open-320000: zr-bench cluster --partitions 4 --seconds 5 --rate 320000
+load before: 9.68 5.07 2.54
+zero-rs 0.4.0: a group of 3 on the loopback interface, 4 partitions, links over plain TCP, storage memory
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster open loop: a group of 3 on the loopback interface, 320000/s from 2 threads, 10000 keys
+  1600000 commands in 5.00 s: 319863/s, 0 failed
+  latency µs: min 60.1  p50 1048.6  p90 2949.1  p99 6553.6  p99.9 16777.2  p99.99 31981.6  max 33959.5  mean 1429.5  samples 1600000
+  mean latency x rate: 457.253 commands on their way at a time
+links: 187903 messages sent, 187903 received, 0 dropped; 6 connections made, 0 refused; direct sends 130399/187903 (0 partial, 57504 fallback: 26533 contended, 30959 queued), 32529 reader wakes coalesced
+replicas' disk work in loop 1 (1 threads x 16 on their way, 0.30 s): 6435 batches appended on the 3 nodes; for each, 1.79 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.79 waits for the device, 1.79 writes that sync themselves)
+  an append, start to end µs: mean 114.2  p50 22.5  p99 3670.0  samples 6435
+    1st write-and-sync µs: mean 17.0  p50 8.2  p99 114.7  samples 5640
+    2nd write-and-sync µs: mean 9.3  p50 4.1  p99 73.7  samples 5640
+    3rd write-and-sync µs: mean 10.6  p50 5.6  p99 106.5  samples 152
+    4th write-and-sync µs: mean 31.7  p50 4.6  p99 786.4  samples 57
+    5th write-and-sync µs: mean 14.0  p50 2.6  p99 114.7  samples 12
+    6th write-and-sync µs: mean 106.0  p50 106.5  p99 106.5  samples 1
+    7th write-and-sync µs: mean 9.7  p50 10.2  p99 10.2  samples 1
+    8th write-and-sync µs: mean 403.5  p50 426.0  p99 426.0  samples 1
+    outside those calls µs: mean 90.5
+  other disk operations (the superblock, reads, releases, snapshots): 685, with 396 durable writes, 396 file syncs, 396 directory syncs, 792 creations; µs: mean 79.0  p50 22.5  p99 3670.0
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 5797 groups (6435 grouped batches, max group 9, 100 shared marks); per group: 1.98 durable writes, 1.99 data syncs, 0.00 dir syncs, 0.00 waits; per batch: 1.79 durable writes, 1.79 data syncs, 0.00 append dir syncs, 0.00 waits
+  segment counters: frame_writes=5797 frames=6435 marks_at_head=5797 marks_alone=5707 append_syncs=11504 durable_writes=11504 direct_writes=0 data_syncs=11528 dir_syncs=24 append_dir_syncs=0 prepared=24 waited_for_segment=0 segments_zeroed=24 segments_reused=0 write_through_bytes=100663296 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=0
+replicas' hand-offs in loop 1 (1 threads x 16 on their way, 0.30 s): 2145 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.04 messages handed to sender threads, 4.04 delivered by reader threads, 3.32 operations given to disk threads, 3.32 reports handed back by them
+  wake-ups of partition threads for each round: 4.04 by reader threads, 0.83 of them found the thread asleep; 3.32 by disk threads, 0.24 of them found it asleep; the threads went to sleep 1.01 times
+  wake-ups of disk threads for each round: 3.32, 2.72 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 159.7  p50 12.3  p99 2883.6  samples 7120
+    those that found the thread waiting µs: mean 74.0  p50 10.2  p99 917.5  samples 5825
+  a report waiting for its partition thread µs: mean 17.6  p50 1.3  p99 393.2  samples 7120
+  a partition thread found asleep, until it ran again µs: mean 56.6  p50 11.3  p99 786.4  samples 2058
+  cpu in loop 1 (1 threads x 16 on their way, 0.30 s): replica threads 2743.32 ms (592.77 µs/cmd), whole process 2794.50 ms (603.82 µs/cmd; 2460 ms user, 340 ms sys) [schedstat]
+replicas' disk work in loop 2 (open loop 320000/s from 2 threads, 5.00 s): 133101 batches appended on the 3 nodes; for each, 1.66 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.66 waits for the device, 1.66 writes that sync themselves)
+  an append, start to end µs: mean 101.8  p50 18.4  p99 2883.6  samples 133101
+    1st write-and-sync µs: mean 12.2  p50 5.6  p99 106.5  samples 108658
+    2nd write-and-sync µs: mean 6.1  p50 2.6  p99 53.2  samples 108658
+    3rd write-and-sync µs: mean 21.0  p50 4.6  p99 393.2  samples 2777
+    4th write-and-sync µs: mean 28.2  p50 4.6  p99 655.4  samples 784
+    5th write-and-sync µs: mean 33.4  p50 2.8  p99 1572.9  samples 297
+    6th write-and-sync µs: mean 4.3  p50 3.1  p99 45.1  samples 47
+    7th write-and-sync µs: mean 3.7  p50 2.8  p99 9.2  samples 5
+    outside those calls µs: mean 86.3
+  other disk operations (the superblock, reads, releases, snapshots): 13118, with 8594 durable writes, 8594 file syncs, 8457 directory syncs, 16644 creations; µs: mean 98.6  p50 20.5  p99 1048.6
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 111562 groups (133101 grouped batches, max group 16, 2234 shared marks); per group: 1.98 durable writes, 1.99 data syncs, 0.00 dir syncs, 0.00 waits; per batch: 1.66 durable writes, 1.67 data syncs, 0.00 append dir syncs, 0.00 waits
+  segment counters: frame_writes=111562 frames=133101 marks_at_head=111562 marks_alone=109664 append_syncs=221226 durable_writes=221226 direct_writes=0 data_syncs=221709 dir_syncs=507 append_dir_syncs=0 prepared=357 waited_for_segment=0 segments_zeroed=376 segments_reused=101 write_through_bytes=1577058304 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=0
+replicas' hand-offs in loop 2 (open loop 320000/s from 2 threads, 5.00 s): 44367 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.04 messages handed to sender threads, 4.04 delivered by reader threads, 3.30 operations given to disk threads, 3.30 reports handed back by them
+  wake-ups of partition threads for each round: 4.04 by reader threads, 0.42 of them found the thread asleep; 3.30 by disk threads, 0.14 of them found it asleep; the threads went to sleep 0.42 times
+  wake-ups of disk threads for each round: 3.30, 2.47 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 272.6  p50 15.4  p99 5242.9  samples 146219
+    those that found the thread waiting µs: mean 76.7  p50 11.3  p99 1179.6  samples 109763
+  a report waiting for its partition thread µs: mean 69.9  p50 3.1  p99 1310.7  samples 146219
+  a partition thread found asleep, until it ran again µs: mean 250.8  p50 22.5  p99 2359.3  samples 18060
+  cpu in loop 2 (open loop 320000/s from 2 threads, 5.00 s): replica threads 42761.26 ms (26.73 µs/cmd), whole process 44452.33 ms (27.78 µs/cmd; 48230 ms user, 5810 ms sys) [schedstat]
+load after: 10.42 5.30 2.63
+
+=== cluster-full-open-80000: zr-bench cluster --partitions 4 --seconds 5 --dir DIR --sync full --rate 80000
+load before: 10.42 5.30 2.63
+zero-rs 0.4.0: a group of 3 on the loopback interface, 4 partitions, links over plain TCP, storage DIR sync Full: each replica's log is a file for each batch, written and synced by plain calls of its disk thread
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster open loop: a group of 3 on the loopback interface, 80000/s from 2 threads, 10000 keys
+  400000 commands in 5.00 s: 79932/s, 0 failed
+  latency µs: min 352.4  p50 3080.2  p90 6160.4  p99 11272.2  p99.9 18350.1  p99.99 25690.1  max 26670.8  mean 3540.0  samples 400000
+  mean latency x rate: 282.964 commands on their way at a time
+storage of node 0: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 23697 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 39; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+storage of node 1: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 25500 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 40; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+storage of node 2: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 22709 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 36; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+links: 54526 messages sent, 54526 received, 0 dropped; 6 connections made, 0 refused; direct sends 42632/54526 (0 partial, 11894 fallback: 6328 contended, 5554 queued), 4137 reader wakes coalesced
+replicas' disk work in loop 1 (1 threads x 16 on their way, 0.30 s): 2112 batches appended on the 3 nodes; for each, 1.89 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.89 waits for the device, 1.89 writes that sync themselves, 0.00 creations ahead)
+  an append, start to end µs: mean 664.8  p50 458.8  p99 2621.4  samples 2112
+    1st write-and-sync µs: mean 341.7  p50 196.6  p99 1835.0  samples 1883
+    2nd write-and-sync µs: mean 252.6  p50 163.8  p99 1441.8  samples 1883
+    3rd write-and-sync µs: mean 252.5  p50 180.2  p99 1179.6  samples 145
+    4th write-and-sync µs: mean 267.3  p50 196.6  p99 1966.1  samples 77
+    5th write-and-sync µs: mean 558.0  p50 147.5  p99 2359.3  samples 5
+    6th write-and-sync µs: mean 173.8  p50 147.5  p99 262.1  samples 3
+    7th write-and-sync µs: mean 214.2  p50 163.8  p99 294.9  samples 2
+    8th write-and-sync µs: mean 155.5  p50 163.8  p99 163.8  samples 1
+    outside those calls µs: mean 106.0
+    4 more calls of appends, timed with no step of their own
+  other disk operations (the superblock, reads, releases, snapshots): 417, with 129 durable writes, 129 file syncs, 129 directory syncs, 258 creations; µs: mean 600.0  p50 24.6  p99 3932.2
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 2037 groups (2112 grouped batches, max group 3, 75 shared marks); per group: 1.96 durable writes, 1.97 data syncs, 0.01 dir syncs, 14.17 waits; per batch: 1.89 durable writes, 1.90 data syncs, 0.00 append dir syncs, 13.67 waits
+  segment counters: frame_writes=2037 frames=2112 marks_at_head=2037 marks_alone=1962 append_syncs=3999 durable_writes=3999 direct_writes=0 data_syncs=4015 dir_syncs=16 append_dir_syncs=0 prepared=16 waited_for_segment=0 segments_zeroed=16 segments_reused=0 write_through_bytes=67108864 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=28873
+  the journals under the nodes' directories committed 202 transactions, 0.10 for each batch appended
+replicas' hand-offs in loop 1 (1 threads x 16 on their way, 0.30 s): 704 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.14 messages handed to sender threads, 4.14 delivered by reader threads, 3.59 operations given to disk threads, 3.59 reports handed back by them
+  wake-ups of partition threads for each round: 4.14 by reader threads, 1.47 of them found the thread asleep; 3.59 by disk threads, 1.15 of them found it asleep; the threads went to sleep 2.63 times
+  wake-ups of disk threads for each round: 3.59, 2.74 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 262.0  p50 20.5  p99 2621.4  samples 2529
+    those that found the thread waiting µs: mean 135.0  p50 14.3  p99 1310.7  samples 1926
+  a report waiting for its partition thread µs: mean 75.4  p50 6.1  p99 1048.6  samples 2529
+  a partition thread found asleep, until it ran again µs: mean 137.5  p50 16.4  p99 1966.1  samples 1686
+  cpu in loop 1 (1 threads x 16 on their way, 0.30 s): replica threads 2271.04 ms (1478.54 µs/cmd), whole process 2617.01 ms (1703.78 µs/cmd; 1900 ms user, 720 ms sys) [schedstat]
+replicas' disk work in loop 2 (open loop 80000/s from 2 threads, 5.00 s): 37419 batches appended on the 3 nodes; for each, 1.81 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.81 waits for the device, 1.81 writes that sync themselves)
+  an append, start to end µs: mean 760.2  p50 458.8  p99 4194.3  samples 37419
+    1st write-and-sync µs: mean 368.6  p50 196.6  p99 2883.6  samples 31710
+    2nd write-and-sync µs: mean 268.3  p50 163.8  p99 1835.0  samples 31710
+    3rd write-and-sync µs: mean 368.3  p50 196.6  p99 2359.3  samples 2725
+    4th write-and-sync µs: mean 301.2  p50 180.2  p99 1966.1  samples 1322
+    5th write-and-sync µs: mean 340.0  p50 196.6  p99 3145.7  samples 283
+    6th write-and-sync µs: mean 390.1  p50 180.2  p99 3407.9  samples 110
+    7th write-and-sync µs: mean 437.4  p50 245.8  p99 1572.9  samples 28
+    8th write-and-sync µs: mean 538.5  p50 180.2  p99 1703.9  samples 4
+    outside those calls µs: mean 178.9
+    15 more calls of appends, timed with no step of their own
+  other disk operations (the superblock, reads, releases, snapshots): 7056, with 2334 durable writes, 2334 file syncs, 2334 directory syncs, 4668 creations; µs: mean 629.7  p50 24.6  p99 5242.9
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 34806 groups (37419 grouped batches, max group 9, 1803 shared marks); per group: 1.95 durable writes, 1.95 data syncs, 0.00 dir syncs, 14.76 waits; per batch: 1.81 durable writes, 1.82 data syncs, 0.00 append dir syncs, 13.72 waits
+  segment counters: frame_writes=34806 frames=37419 marks_at_head=34806 marks_alone=33101 append_syncs=67907 durable_writes=67907 direct_writes=0 data_syncs=68010 dir_syncs=103 append_dir_syncs=0 prepared=103 waited_for_segment=0 segments_zeroed=103 segments_reused=0 write_through_bytes=432013312 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=513567
+  the journals under the nodes' directories committed 3959 transactions, 0.11 for each batch appended
+replicas' hand-offs in loop 2 (open loop 80000/s from 2 threads, 5.00 s): 12473 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.13 messages handed to sender threads, 4.13 delivered by reader threads, 3.57 operations given to disk threads, 3.57 reports handed back by them
+  wake-ups of partition threads for each round: 4.13 by reader threads, 1.06 of them found the thread asleep; 3.57 by disk threads, 0.93 of them found it asleep; the threads went to sleep 1.77 times
+  wake-ups of disk threads for each round: 3.57, 2.54 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 334.4  p50 16.4  p99 3670.0  samples 44475
+    those that found the thread waiting µs: mean 128.6  p50 10.2  p99 1703.9  samples 31635
+  a report waiting for its partition thread µs: mean 153.7  p50 8.2  p99 2097.2  samples 44475
+  a partition thread found asleep, until it ran again µs: mean 240.8  p50 20.5  p99 2883.6  samples 21152
+  cpu in loop 2 (open loop 80000/s from 2 threads, 5.00 s): replica threads 35111.29 ms (87.78 µs/cmd), whole process 39651.41 ms (99.13 µs/cmd; 38400 ms user, 10300 ms sys) [schedstat]
+load after: 11.35 5.57 2.73
+
+=== cluster-full-open-160000: zr-bench cluster --partitions 4 --seconds 5 --dir DIR --sync full --rate 160000
+load before: 11.35 5.57 2.73
+zero-rs 0.4.0: a group of 3 on the loopback interface, 4 partitions, links over plain TCP, storage DIR sync Full: each replica's log is a file for each batch, written and synced by plain calls of its disk thread
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster open loop: a group of 3 on the loopback interface, 160000/s from 2 threads, 10000 keys
+  800000 commands in 5.00 s: 159928/s, 0 failed
+  latency µs: min 351.4  p50 3014.7  p90 6029.3  p99 11010.0  p99.9 29884.4  p99.99 37748.7  max 37856.6  mean 3492.7  samples 800000
+  mean latency x rate: 558.580 commands on their way at a time
+storage of node 0: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 24217 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 40; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+storage of node 1: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 26452 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 44; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+storage of node 2: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 23824 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 40; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+links: 56446 messages sent, 56446 received, 0 dropped; 6 connections made, 0 refused; direct sends 44635/56446 (0 partial, 11811 fallback: 6312 contended, 5487 queued), 4179 reader wakes coalesced
+replicas' disk work in loop 1 (1 threads x 16 on their way, 0.30 s): 2118 batches appended on the 3 nodes; for each, 1.88 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.88 waits for the device, 1.88 writes that sync themselves, 0.00 creations ahead)
+  an append, start to end µs: mean 631.8  p50 426.0  p99 3145.7  samples 2118
+    1st write-and-sync µs: mean 333.5  p50 196.6  p99 2359.3  samples 1878
+    2nd write-and-sync µs: mean 241.2  p50 163.8  p99 1572.9  samples 1878
+    3rd write-and-sync µs: mean 288.7  p50 163.8  p99 2621.4  samples 142
+    4th write-and-sync µs: mean 207.4  p50 147.5  p99 1835.0  samples 70
+    5th write-and-sync µs: mean 196.6  p50 180.2  p99 327.7  samples 10
+    6th write-and-sync µs: mean 174.0  p50 180.2  p99 229.4  samples 4
+    1st creation ahead µs: mean 38005.1  p50 27263.0  p99 58720.3  samples 7
+    outside those calls µs: mean 0.0
+  other disk operations (the superblock, reads, releases, snapshots): 418, with 129 durable writes, 129 file syncs, 129 directory syncs, 258 creations; µs: mean 487.0  p50 20.5  p99 3407.9
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 2033 groups (2118 grouped batches, max group 3, 84 shared marks); per group: 1.96 durable writes, 1.97 data syncs, 0.01 dir syncs, 13.92 waits; per batch: 1.88 durable writes, 1.89 data syncs, 0.00 append dir syncs, 13.36 waits
+  segment counters: frame_writes=2033 frames=2118 marks_at_head=2033 marks_alone=1949 append_syncs=3982 durable_writes=3982 direct_writes=0 data_syncs=4001 dir_syncs=19 append_dir_syncs=0 prepared=19 waited_for_segment=0 segments_zeroed=19 segments_reused=0 write_through_bytes=79691776 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=28292
+  the journals under the nodes' directories committed 223 transactions, 0.11 for each batch appended
+replicas' hand-offs in loop 1 (1 threads x 16 on their way, 0.30 s): 706 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.13 messages handed to sender threads, 4.13 delivered by reader threads, 3.59 operations given to disk threads, 3.59 reports handed back by them
+  wake-ups of partition threads for each round: 4.13 by reader threads, 1.55 of them found the thread asleep; 3.59 by disk threads, 1.05 of them found it asleep; the threads went to sleep 2.64 times
+  wake-ups of disk threads for each round: 3.59, 2.75 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 262.6  p50 15.4  p99 2621.4  samples 2536
+    those that found the thread waiting µs: mean 130.7  p50 12.3  p99 1572.9  samples 1945
+  a report waiting for its partition thread µs: mean 74.8  p50 4.6  p99 1179.6  samples 2536
+  a partition thread found asleep, until it ran again µs: mean 132.5  p50 14.3  p99 1572.9  samples 1681
+  cpu in loop 1 (1 threads x 16 on their way, 0.30 s): replica threads 2196.05 ms (1374.25 µs/cmd), whole process 2523.89 ms (1579.40 µs/cmd; 1870 ms user, 660 ms sys) [schedstat]
+replicas' disk work in loop 2 (open loop 160000/s from 2 threads, 5.00 s): 38835 batches appended on the 3 nodes; for each, 1.82 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.82 waits for the device, 1.82 writes that sync themselves)
+  an append, start to end µs: mean 728.7  p50 426.0  p99 4194.3  samples 38835
+    1st write-and-sync µs: mean 346.9  p50 196.6  p99 2621.4  samples 32873
+    2nd write-and-sync µs: mean 262.7  p50 163.8  p99 1966.1  samples 32873
+    3rd write-and-sync µs: mean 343.3  p50 180.2  p99 2621.4  samples 2869
+    4th write-and-sync µs: mean 296.3  p50 180.2  p99 2359.3  samples 1400
+    5th write-and-sync µs: mean 314.2  p50 180.2  p99 2097.2  samples 326
+    6th write-and-sync µs: mean 341.6  p50 180.2  p99 2359.3  samples 125
+    7th write-and-sync µs: mean 0.0  p50 163.8  p99 1835.0  samples 27
+    8th write-and-sync µs: mean 327.8  p50 180.2  p99 720.9  samples 3
+    outside those calls µs: mean 172.9
+    15 more calls of appends, timed with no step of their own
+  other disk operations (the superblock, reads, releases, snapshots): 7155, with 2465 durable writes, 2465 file syncs, 2453 directory syncs, 4854 creations; µs: mean 630.7  p50 22.5  p99 4718.6
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 36175 groups (38835 grouped batches, max group 13, 1943 shared marks); per group: 1.95 durable writes, 1.95 data syncs, 0.00 dir syncs, 14.35 waits; per batch: 1.82 durable writes, 1.82 data syncs, 0.00 append dir syncs, 13.37 waits
+  segment counters: frame_writes=36175 frames=38835 marks_at_head=36175 marks_alone=34336 append_syncs=70511 durable_writes=70511 direct_writes=0 data_syncs=70652 dir_syncs=141 append_dir_syncs=0 prepared=112 waited_for_segment=0 segments_zeroed=136 segments_reused=0 write_through_bytes=570425344 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=519183
+  the journals under the nodes' directories committed 4179 transactions, 0.11 for each batch appended
+replicas' hand-offs in loop 2 (open loop 160000/s from 2 threads, 5.00 s): 12945 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.12 messages handed to sender threads, 4.12 delivered by reader threads, 3.55 operations given to disk threads, 3.55 reports handed back by them
+  wake-ups of partition threads for each round: 4.12 by reader threads, 1.03 of them found the thread asleep; 3.55 by disk threads, 0.90 of them found it asleep; the threads went to sleep 1.71 times
+  wake-ups of disk threads for each round: 3.55, 2.53 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 331.7  p50 14.3  p99 3670.0  samples 45990
+    those that found the thread waiting µs: mean 127.0  p50 9.2  p99 1703.9  samples 32751
+  a report waiting for its partition thread µs: mean 154.1  p50 9.2  p99 2097.2  samples 45990
+  a partition thread found asleep, until it ran again µs: mean 236.8  p50 18.4  p99 2883.6  samples 21235
+  cpu in loop 2 (open loop 160000/s from 2 threads, 5.00 s): replica threads 34654.08 ms (43.32 µs/cmd), whole process 39431.47 ms (49.29 µs/cmd; 38230 ms user, 10270 ms sys) [schedstat]
+load after: 12.28 5.86 2.84
+
+=== cluster-full-open-240000: zr-bench cluster --partitions 4 --seconds 5 --dir DIR --sync full --rate 240000
+load before: 12.28 5.86 2.84
+zero-rs 0.4.0: a group of 3 on the loopback interface, 4 partitions, links over plain TCP, storage DIR sync Full: each replica's log is a file for each batch, written and synced by plain calls of its disk thread
+primaries of the partitions, by node: [1, 1, 1, 1]
+cluster open loop: a group of 3 on the loopback interface, 240000/s from 2 threads, 10000 keys
+  1200000 commands in 5.00 s: 239866/s, 0 failed
+  latency µs: min 333.3  p50 3276.8  p90 6815.7  p99 15204.4  p99.9 39845.9  p99.99 53477.4  max 54290.0  mean 3925.3  samples 1200000
+  mean latency x rate: 941.551 commands on their way at a time
+storage of node 0: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 22704 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 42; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+storage of node 1: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 25338 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 44; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+storage of node 2: 0 writes past the page cache, 0 of them from a copy, with 0 bytes of padding in all; 22786 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 42; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0
+links: 53995 messages sent, 53995 received, 0 dropped; 6 connections made, 0 refused; direct sends 42874/53995 (0 partial, 11121 fallback: 5849 contended, 5260 queued), 4482 reader wakes coalesced
+replicas' disk work in loop 1 (1 threads x 16 on their way, 0.30 s): 2100 batches appended on the 3 nodes; for each, 1.89 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.89 waits for the device, 1.89 writes that sync themselves, 0.00 creations ahead)
+  an append, start to end µs: mean 660.4  p50 426.0  p99 3670.0  samples 2100
+    1st write-and-sync µs: mean 333.3  p50 196.6  p99 1966.1  samples 1884
+    2nd write-and-sync µs: mean 251.4  p50 163.8  p99 1703.9  samples 1884
+    3rd write-and-sync µs: mean 296.1  p50 180.2  p99 1572.9  samples 133
+    4th write-and-sync µs: mean 250.8  p50 163.8  p99 1572.9  samples 67
+    5th write-and-sync µs: mean 172.6  p50 163.8  p99 294.9  samples 7
+    6th write-and-sync µs: mean 147.1  p50 147.5  p99 229.4  samples 3
+    1st creation ahead µs: mean 39622.4  p50 27263.0  p99 54526.0  samples 8
+    7th write-and-sync µs: mean 169.7  p50 180.2  p99 180.2  samples 1
+    outside those calls µs: mean 0.0
+  other disk operations (the superblock, reads, releases, snapshots): 415, with 123 durable writes, 123 file syncs, 123 directory syncs, 246 creations; µs: mean 571.5  p50 22.5  p99 4194.3
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 2032 groups (2100 grouped batches, max group 3, 85 shared marks); per group: 1.96 durable writes, 1.97 data syncs, 0.01 dir syncs, 14.60 waits; per batch: 1.89 durable writes, 1.90 data syncs, 0.00 append dir syncs, 14.13 waits
+  segment counters: frame_writes=2032 frames=2100 marks_at_head=2032 marks_alone=1947 append_syncs=3979 durable_writes=3979 direct_writes=0 data_syncs=3999 dir_syncs=20 append_dir_syncs=0 prepared=20 waited_for_segment=0 segments_zeroed=20 segments_reused=0 write_through_bytes=83886080 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=29666
+  the journals under the nodes' directories committed 193 transactions, 0.09 for each batch appended
+replicas' hand-offs in loop 1 (1 threads x 16 on their way, 0.30 s): 700 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.13 messages handed to sender threads, 4.13 delivered by reader threads, 3.59 operations given to disk threads, 3.59 reports handed back by them
+  wake-ups of partition threads for each round: 4.13 by reader threads, 1.59 of them found the thread asleep; 3.59 by disk threads, 1.12 of them found it asleep; the threads went to sleep 2.65 times
+  wake-ups of disk threads for each round: 3.59, 2.75 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 269.4  p50 15.4  p99 2883.6  samples 2515
+    those that found the thread waiting µs: mean 128.5  p50 12.3  p99 1441.8  samples 1927
+  a report waiting for its partition thread µs: mean 87.5  p50 5.6  p99 1179.6  samples 2515
+  a partition thread found asleep, until it ran again µs: mean 150.8  p50 15.4  p99 1703.9  samples 1687
+  cpu in loop 1 (1 threads x 16 on their way, 0.30 s): replica threads 2186.46 ms (1411.53 µs/cmd), whole process 2515.88 ms (1624.19 µs/cmd; 1860 ms user, 670 ms sys) [schedstat]
+replicas' disk work in loop 2 (open loop 240000/s from 2 threads, 5.00 s): 37032 batches appended on the 3 nodes; for each, 1.81 durable writes, 0.00 file syncs, 0.00 directory syncs, 0.00 creations (0.00 writes, 1.81 waits for the device, 1.81 writes that sync themselves)
+  an append, start to end µs: mean 735.2  p50 458.8  p99 4194.3  samples 37032
+    1st write-and-sync µs: mean 359.2  p50 196.6  p99 2883.6  samples 31427
+    2nd write-and-sync µs: mean 259.3  p50 163.8  p99 1835.0  samples 31427
+    3rd write-and-sync µs: mean 360.8  p50 180.2  p99 2621.4  samples 2460
+    4th write-and-sync µs: mean 305.9  p50 180.2  p99 2097.2  samples 1135
+    5th write-and-sync µs: mean 336.9  p50 180.2  p99 2883.6  samples 256
+    6th write-and-sync µs: mean 373.8  p50 180.2  p99 4718.6  samples 98
+    7th write-and-sync µs: mean 0.0  p50 196.6  p99 2097.2  samples 27
+    8th write-and-sync µs: mean 204.2  p50 163.8  p99 426.0  samples 5
+    outside those calls µs: mean 173.6
+    14 more calls of appends, timed with no step of their own
+  other disk operations (the superblock, reads, releases, snapshots): 7051, with 2400 durable writes, 2400 file syncs, 2364 directory syncs, 4632 creations; µs: mean 634.2  p50 24.6  p99 4718.6
+  directory listings: 0 by the stores' own operations, 0 by readers of the log
+  segment store: 34216 groups (37032 grouped batches, max group 10, 1695 shared marks); per group: 1.95 durable writes, 1.96 data syncs, 0.01 dir syncs, 14.45 waits; per batch: 1.81 durable writes, 1.81 data syncs, 0.00 append dir syncs, 13.35 waits
+  segment counters: frame_writes=34216 frames=37032 marks_at_head=34216 marks_alone=32633 append_syncs=66849 durable_writes=66849 direct_writes=0 data_syncs=66986 dir_syncs=173 append_dir_syncs=0 prepared=116 waited_for_segment=0 segments_zeroed=137 segments_reused=36 write_through_bytes=574619648 start_steps=0 park_entries=0 park_bytes=0 park_oldest_age=0 step_waits=494257
+  the journals under the nodes' directories committed 4105 transactions, 0.11 for each batch appended
+replicas' hand-offs in loop 2 (open loop 240000/s from 2 threads, 5.00 s): 12344 rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, 4.13 messages handed to sender threads, 4.13 delivered by reader threads, 3.57 operations given to disk threads, 3.57 reports handed back by them
+  wake-ups of partition threads for each round: 4.13 by reader threads, 1.00 of them found the thread asleep; 3.57 by disk threads, 0.86 of them found it asleep; the threads went to sleep 1.63 times
+  wake-ups of disk threads for each round: 3.57, 2.54 of them found the thread waiting
+  an operation waiting for its disk thread µs: mean 362.8  p50 15.4  p99 3932.2  samples 44083
+    those that found the thread waiting µs: mean 132.9  p50 10.2  p99 1835.0  samples 31340
+  a report waiting for its partition thread µs: mean 173.9  p50 10.2  p99 2359.3  samples 44083
+  a partition thread found asleep, until it ran again µs: mean 274.5  p50 20.5  p99 3145.7  samples 19325
+  cpu in loop 2 (open loop 240000/s from 2 threads, 5.00 s): replica threads 34730.74 ms (28.94 µs/cmd), whole process 39603.85 ms (33.00 µs/cmd; 38470 ms user, 9940 ms sys) [schedstat]
+load after: 13.74 6.38 3.04
+
+finished 2026-12-24 03:16:15 UTC

@@ -1,0 +1,19 @@
+started 2026-12-24 03:37:18 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back
+/dev/sda1 ext4   rw,relatime,discard,errors=remount-ro,commit=30
+ulimit -n: 1048576
+ulimit -l: 6166320
+
+batch allocs: 2026-12-24 03:37:18 UTC -> 2026-12-24 03:37:37 UTC | load start=5.83 end=5.77
+batch core-ab: 2026-12-24 03:37:37 UTC -> 2026-12-24 03:45:16 UTC | load start=5.77 end=5.16
+batch profiles: 2026-12-24 03:45:16 UTC -> 2026-12-24 03:49:56 UTC | load start=5.16 end=4.69
+batch network-variants: 2026-12-24 03:49:56 UTC -> 2026-12-24 03:56:16 UTC | load start=4.69 end=5.50
+batch cluster-ab: 2026-12-24 03:56:16 UTC -> 2026-12-24 04:28:07 UTC | load start=5.50 end=1.75
+batch connections: 2026-12-24 04:28:07 UTC -> 2026-12-24 04:35:22 UTC | load start=1.75 end=15.85
+batch storage-rdma-blob-view-scoped-fleet: 2026-12-24 04:35:22 UTC -> 2026-12-24 04:37:23 UTC | load start=15.85 end=17.04

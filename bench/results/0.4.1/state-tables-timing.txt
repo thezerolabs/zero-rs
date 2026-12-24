@@ -1,0 +1,76 @@
+Finished `release` profile [optimized + debuginfo] target(s) in 1m 19s
+     Running unittests src/lib.rs (target/release/build/zero-rs-state/76752a97a2a5f7af/out/zero_rs_state-76752a97a2a5f7af)
+
+running 1 test
+store_write_cost, round 0, new keys: 5318 ns a write over 1000000 writes, 1699 ns of it publishing; then 1631 ns a read
+store_write_cost, round 0, overwrites: 4534 ns a write over 1000000 writes, 1503 ns of it publishing; then 1241 ns a read
+store_write_cost, round 1, overwrites: 4204 ns a write over 1000000 writes, 1405 ns of it publishing; then 1246 ns a read
+store_write_cost, round 1, new keys: 4972 ns a write over 1000000 writes, 1625 ns of it publishing; then 1435 ns a read
+store_write_cost, round 2, new keys: 5335 ns a write over 1000000 writes, 1749 ns of it publishing; then 1441 ns a read
+store_write_cost, round 2, overwrites: 4765 ns a write over 1000000 writes, 1571 ns of it publishing; then 1197 ns a read
+store_write_cost, round 3, overwrites: 4307 ns a write over 1000000 writes, 1427 ns of it publishing; then 1223 ns a read
+test mem::tests::store_write_cost has been running for over 60 seconds
+store_write_cost, round 3, new keys: 5453 ns a write over 1000000 writes, 1772 ns of it publishing; then 1534 ns a read
+store_write_cost, round 4, new keys: 5523 ns a write over 1000000 writes, 1741 ns of it publishing; then 1505 ns a read
+store_write_cost, round 4, overwrites: 4656 ns a write over 1000000 writes, 1572 ns of it publishing; then 1192 ns a read
+store_write_cost: 5335 ns a write of a new key (4972 to 5523), 4534 ns an overwrite (4204 to 4765), at the median of 5 rounds of 1000000 writes into 1000000 records; a read of each key written 1505 ns
+store_write_cost, its parts (new keys, one pass each): never published 2049 ns; into an empty table, never published 1098 ns; values of 16 bytes 5011 ns (1633 publishing); a table of 62500 records 1234 ns (234 publishing)
+test mem::tests::store_write_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 72 filtered out; finished in 90.43s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 16s
+     Running tests/timing.rs (target/release/build/zero-rs-engine/a380b5a69a068314/out/timing-a380b5a69a068314)
+
+running 1 test
+timing: path 1 alone, round 0: no table 2336963/s, five operations 641053/s, inside the window 486133/s
+timing: path 1 alone one at a time, round 0, over 200000 each: no table p50 0.50, p99 1.20, p99.9 8.64 us; five operations p50 1.74, p99 5.75, p99.9 26.14 us
+timing: path 1 alone, round 1: no table 2283137/s, five operations 652122/s, inside the window 491317/s
+timing: path 1 alone one at a time, round 1, over 200000 each: no table p50 0.48, p99 1.05, p99.9 5.51 us; five operations p50 1.70, p99 5.76, p99.9 26.66 us
+timing: path 1 alone, round 2: no table 2518735/s, five operations 641852/s, inside the window 497656/s
+timing: path 1 alone one at a time, round 2, over 200000 each: no table p50 0.47, p99 0.98, p99.9 7.42 us; five operations p50 1.65, p99 4.35, p99.9 25.81 us
+timing: path 1 alone, round 3: no table 2287131/s, five operations 611468/s, inside the window 518087/s
+timing: path 1 alone one at a time, round 3, over 200000 each: no table p50 0.45, p99 1.04, p99.9 7.32 us; five operations p50 1.73, p99 5.75, p99.9 63.12 us
+timing: path 1 alone, round 4: no table 2247708/s, five operations 583822/s, inside the window 553584/s
+timing: path 1 alone one at a time, round 4, over 200000 each: no table p50 0.51, p99 1.05, p99.9 6.77 us; five operations p50 1.78, p99 5.39, p99.9 27.31 us
+timing: path 1, the engine alone, one thread, 256 on their way, median of 5 rounds: no table 2287131 decided a second (2247708 to 2518735), 437 ns a command; the store's five operations 641053 (583822 to 652122), 1560 ns a command, the store adding 1123 ns; inside the window 497656 (486133 to 553584), 0.775 of outside it (0.753 to 0.948)
+timing: path 1, the engine alone one at a time, the store adds at the median of 5 rounds: p50 1.24 us (1.18 to 1.28), p99 4.55 us (3.37 to 4.71), p99.9 20.54 us (17.50 to 55.79)
+test path_1_the_engine_alone_with_the_stores_five_operations ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 32.23s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.05s
+     Running tests/timing.rs (target/release/build/zero-rs-engine/a380b5a69a068314/out/timing-a380b5a69a068314)
+
+running 1 test
+timing: path 3, round 0: 101888 records a second, 9815 ns a record, 3272 ns a write
+timing: path 3, round 1: 98009 records a second, 10203 ns a record, 3401 ns a write
+timing: path 3, round 2: 98535 records a second, 10149 ns a record, 3383 ns a write
+test path_3_records_of_three_writes_a_second has been running for over 60 seconds
+timing: path 3, round 3: 101917 records a second, 9812 ns a record, 3271 ns a write
+timing: path 3, round 4: 98499 records a second, 10152 ns a record, 3384 ns a write
+timing: path 3: 98535 records of three writes a second at the median of 5 rounds (98009 to 101917), one thread
+test path_3_records_of_three_writes_a_second ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 73.29s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 3m 12s
+     Running tests/tables_timing.rs (target/release/build/zero-rs-runtime/33b401976a24de53/out/tables_timing-33b401976a24de53)
+
+running 1 test
+timing: path 1, no table, round 0: 533773 decided a second with 256 on their way; one at a time p50 10.97 µs, p99 521.07 µs, p99.9 5495.44 µs over 21849
+timing: path 1, five store operations, round 0: 234596 decided a second with 256 on their way; one at a time p50 15.95 µs, p99 497.37 µs, p99.9 4739.85 µs over 20092
+timing: path 1, five store operations, round 1: 184005 decided a second with 256 on their way; one at a time p50 18.99 µs, p99 868.00 µs, p99.9 5420.35 µs over 12114
+timing: path 1, no table, round 1: 628987 decided a second with 256 on their way; one at a time p50 5.64 µs, p99 265.05 µs, p99.9 4221.01 µs over 42686
+timing: path 1, no table, round 2: 665039 decided a second with 256 on their way; one at a time p50 5.54 µs, p99 361.29 µs, p99.9 4469.28 µs over 32414
+timing: path 1, five store operations, round 2: 255762 decided a second with 256 on their way; one at a time p50 13.82 µs, p99 443.13 µs, p99.9 4295.80 µs over 24431
+timing: path 1, five store operations, round 3: 161211 decided a second with 256 on their way; one at a time p50 16.75 µs, p99 672.25 µs, p99.9 9383.52 µs over 14430
+timing: path 1, no table, round 3: 399648 decided a second with 256 on their way; one at a time p50 6.80 µs, p99 527.62 µs, p99.9 8105.93 µs over 15607
+timing: path 1, no table, round 4: 489810 decided a second with 256 on their way; one at a time p50 5.78 µs, p99 365.67 µs, p99.9 6106.71 µs over 19350
+timing: path 1, five store operations, round 4: 267927 decided a second with 256 on their way; one at a time p50 16.26 µs, p99 391.30 µs, p99.9 8437.05 µs over 16525
+timing: path 1, no table: 533773 decided a second (399648 to 665039); p50 5.78, p99 365.67, p99.9 5495.44 µs
+timing: path 1, five store operations: 234596 decided a second (161211 to 267927); p50 16.26, p99 497.37, p99.9 5420.35 µs
+timing: path 1, the store adds at the median of the rounds: p50 9.95 µs (4.99 to 13.35), p99 81.84 µs (-23.70 to 602.95), p99.9 1199.34 µs (-755.59 to 2330.34)
+test path_1_with_the_stores_five_operations ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 20.83s

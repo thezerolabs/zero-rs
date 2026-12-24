@@ -1,0 +1,44 @@
+=== uptime before scoped-fast ===
+ 22:16:14 up 25 days,  5:55, 19 users,  load average: 1.74, 2.20, 1.54
+--- scoped hash ---
+zr-bench scoped: case Hash, seconds 1.00, partitions 4
+hash micro-benchmark (FNV-1a vs SipHash-1-3 vs SipHash-2-4-128):
+  hash             bytes     ns/key      Mkeys/s        ops
+  hash64              16       6.27       159.38   17709056
+  siphash13           16      14.19        70.47    7830528
+  siphash24_128       16      18.03        55.45    6161408
+  hash64              64      34.94        28.62    3180544
+  siphash13           64      21.46        46.59    5177344
+  siphash24_128       64      30.93        32.33    3593216
+  hash64             256     209.68         4.77     530432
+  siphash13          256      49.65        20.14    2238464
+  siphash24_128      256      81.38        12.29    1366016
+
+--- scoped admit ---
+zr-bench scoped: case Admit, seconds 1.00, partitions 4
+
+[6] subscribe admission check latency (App::admit):
+  admit         5807672 ops/s    172.2 ns/op  p50  0.17 µs  p99  0.22 µs  max  50.42 µs
+  refuse       10552786 ops/s     94.8 ns/op  p50  0.09 µs  p99  0.12 µs  max  20.83 µs
+
+--- scoped router ---
+zr-bench scoped: case Router, seconds 1.00, partitions 4
+router micro-benchmark (64 partitions, 32-entry exception map):
+  case                                  ns/op       Mops/s        ops
+  wholekey/default                      14.53        68.81   11468800
+  wholekey/exc-hit (32 pins)            10.26        97.51   16251904
+  wholekey/exc-miss (32 pins)           18.82        53.14    8857600
+  prefix/default                        14.79        67.63   11272192
+  prefix/exc-hit (32 pins)              11.79        84.79   14131200
+  prefix/exc-miss (32 pins)             20.32        49.20    8201216
+
+--- scoped parity ---
+zr-bench scoped: case Parity, seconds 1.00, partitions 4
+parity verification A/B (one-pass find_damage vs two-pass frame+mismatched, 8 interleaved rounds):
+  OneInSixteen (16.0 MiB): one-pass med 1.019 ms (15.35 GiB/s) vs two-pass med 1.006 ms (15.55 GiB/s), delta +1.35%, one-pass wins 5/8
+  OneInSixteen (64.1 MiB): one-pass med 7.162 ms (8.74 GiB/s) vs two-pass med 9.477 ms (6.60 GiB/s), delta -24.43%, one-pass wins 8/8
+  FourteenPlusTwo (17.2 MiB): one-pass med 2.020 ms (8.30 GiB/s) vs two-pass med 2.208 ms (7.59 GiB/s), delta -8.51%, one-pass wins 8/8
+  FourteenPlusTwo (68.6 MiB): one-pass med 11.468 ms (5.85 GiB/s) vs two-pass med 14.989 ms (4.47 GiB/s), delta -23.49%, one-pass wins 8/8
+
+=== uptime after scoped-fast ===
+ 22:16:19 up 25 days,  5:55, 19 users,  load average: 1.68, 2.18, 1.53

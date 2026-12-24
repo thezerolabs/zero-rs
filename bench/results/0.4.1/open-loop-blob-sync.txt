@@ -1,0 +1,18 @@
+started 2026-12-24 03:12:40 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back
+ulimit -n: 1048576
+commit: bceef336fffa594a40646ec88106087e7e0bfab9
+
+=== blob-sync: zr-bench blob-sync --counts 1000000,10000000
+load before: 2.29 2.63 1.42
+blob-sync: count=1000000 elapsed_ms=1381.323 ns_per_blob=1381.3 list_pages=7811 dir_list_calls=256 shard_list_calls=256 root_list_calls=0 whole=true
+blob-sync: count=10000000 elapsed_ms=14431.424 ns_per_blob=1443.1 list_pages=78123 dir_list_calls=256 shard_list_calls=256 root_list_calls=0 whole=true
+load after: 2.07 2.56 1.42
+
+finished 2026-12-24 03:12:56 UTC

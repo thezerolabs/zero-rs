@@ -1,0 +1,107 @@
+started 2026-12-24 03:37:18 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back
+/dev/sda1 ext4   rw,relatime,discard,errors=remount-ro,commit=30
+ulimit -n: 1048576
+ulimit -l: 6166320
+
+=== allocs-memory-1: zr-bench-d7934849 allocs
+time: 2026-12-24 03:37:18 UTC
+load before: 5.83 2.98 2.47
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+allocations: one caller x 64 on their way, 10000 keys
+  6312 allocations for 1160171 commands: 0.01 per command
+sleeps: 757 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.60 2.99 2.47
+
+=== allocs-full-1: zr-bench-d7934849 allocs --dir DIR --sync full
+time: 2026-12-24 03:37:21 UTC
+load before: 5.60 2.99 2.47
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  269 allocations for 518411 commands: 0.00 per command
+storage: 0 writes past the page cache, 0 of them from a copy, with 368376444 bytes of padding in all; 97483 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 692419 records in 97483 batches since the start
+sleeps: 676 parked, 0 naps while a write was on its way, 1181 in the log, 0 in poller, 172 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.60 2.99 2.47
+
+=== allocs-os-1: zr-bench-d7934849 allocs --dir DIR --sync os
+time: 2026-12-24 03:37:24 UTC
+load before: 5.60 2.99 2.47
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  272 allocations for 504452 commands: 0.00 per command
+storage: 0 writes past the page cache, 0 of them from a copy, with 351297126 bytes of padding in all; 92995 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 663697 records in 92995 batches since the start
+sleeps: 880 parked, 0 naps while a write was on its way, 1047 in the log, 0 in poller, 175 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.80 3.07 2.50
+
+=== allocs-memory-2: zr-bench-d7934849 allocs
+time: 2026-12-24 03:37:28 UTC
+load before: 5.80 3.07 2.50
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+allocations: one caller x 64 on their way, 10000 keys
+  5605 allocations for 1006274 commands: 0.01 per command
+sleeps: 455 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.57 3.07 2.50
+
+=== allocs-full-2: zr-bench-d7934849 allocs --dir DIR --sync full
+time: 2026-12-24 03:37:31 UTC
+load before: 5.57 3.07 2.50
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  268 allocations for 512795 commands: 0.00 per command
+storage: 0 writes past the page cache, 0 of them from a copy, with 358396830 bytes of padding in all; 94766 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 665550 records in 94766 batches since the start
+sleeps: 1039 parked, 0 naps while a write was on its way, 1174 in the log, 0 in poller, 161 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.57 3.07 2.50
+
+=== allocs-os-2: zr-bench-d7934849 allocs --dir DIR --sync os
+time: 2026-12-24 03:37:34 UTC
+load before: 5.57 3.07 2.50
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  265 allocations for 528913 commands: 0.00 per command
+storage: 0 writes past the page cache, 0 of them from a copy, with 363527746 bytes of padding in all; 96225 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 685977 records in 96225 batches since the start
+sleeps: 782 parked, 0 naps while a write was on its way, 1169 in the log, 0 in poller, 212 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.77 3.15 2.53
+
+finished 2026-12-24 03:37:37 UTC
+
+=== group_allocs ===
+   Compiling getrandom v0.4.3
+   Compiling zero-rs-io v0.2.0 (DIR)
+   Compiling zero-rs-wal v0.2.0 (DIR)
+   Compiling zero-rs-state v0.2.0 (DIR)
+   Compiling zero-rs-blob v0.2.0 (DIR)
+   Compiling zero-rs-archive v0.2.0 (DIR)
+   Compiling zero-rs-testkit v0.2.0 (DIR)
+   Compiling zero-rs-cluster v0.2.0 (DIR)
+   Compiling zero-rs-store v0.2.0 (DIR)
+   Compiling zero-rs-engine v0.2.0 (DIR)
+   Compiling zero-rs-runtime v0.2.0 (DIR)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 05s
+     Running tests/group_allocs.rs (DIR)
+
+running 1 test
+group_allocs [role=primary] short(1500 batches)=2165 (2.165/cmd) long(20000 batches)=2163 (2.163/cmd) post_release=2164 (2.164/cmd)
+group_allocs [role=backup]  short(1500 batches)=165 (0.165/cmd) long(20000 batches)=163 (0.163/cmd) post_release=164 (0.164/cmd)
+group_allocs [3-node runtime] short=4018 (2.009/cmd, 63 rounds, 63.78/round, live_bytes=61835554->62143058, appends=189 others=0 rlists=0 sent=252 deliv=252 seg_zero=0 seg_reuse=0 waits=0)
+group_allocs [3-node runtime] long=4002 (2.001/cmd, 63 rounds, 63.52/round, live_bytes=100769194->100770358, appends=189 others=0 rlists=0 sent=252 deliv=252 seg_zero=0 seg_reuse=0 waits=0)
+group_allocs [3-node links] primary_sent=1200 primary_dropped=0
+test replicated_commands_allocate_constantly_across_short_and_long_logs ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+=== batch_allocs ===
+   Compiling zero-rs-cluster v0.2.0 (DIR)
+    Finished `release` profile [optimized + debuginfo] target(s) in 5.05s
+     Running tests/batch_allocs.rs (DIR)
+
+running 1 test
+2342 allocations for 1000 batches at a primary and a backup
+test a_batch_from_its_prepare_to_its_commit_allocates_no_more_than_the_count_pinned_here ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

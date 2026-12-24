@@ -1,0 +1,33 @@
+started 2026-12-24 05:41:53 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+commit: bceef336fffa594a40646ec88106087e7e0bfab9
+
+=== snapshot-memory-1000000-off: zr-bench snapshot-memory --snapshots off --entries 1000000 --value-bytes 256 --dir DIR
+load before: 0.10 0.21 0.27
+snapshot-memory: snapshots off (snapshot_every 0); 1000000 entries of 256 B held (0 refused); filled in 0.9 s; 0 snapshot files, 0.0 MiB
+resident before 4.0 MiB, after 345.8 MiB, grew 341.8 MiB; payload 251.8 MiB; grew/payload 1.36; peak resident 356.8 MiB
+load after: 0.10 0.21 0.27
+
+=== snapshot-memory-1000000-on: zr-bench snapshot-memory --snapshots on --entries 1000000 --value-bytes 256 --dir DIR
+load before: 0.10 0.21 0.27
+snapshot-memory: snapshots on (snapshot_every 100000); 1000000 entries of 256 B held (0 refused); filled in 0.7 s; 3 snapshot files, 485.6 MiB
+resident before 4.0 MiB, after 690.8 MiB, grew 686.7 MiB; payload 251.8 MiB; grew/payload 2.73; peak resident 945.8 MiB
+load after: 0.23 0.23 0.28
+
+=== snapshot-memory-2000000-off: zr-bench snapshot-memory --snapshots off --entries 2000000 --value-bytes 256 --dir DIR
+load before: 0.23 0.23 0.28
+snapshot-memory: snapshots off (snapshot_every 0); 2000000 entries of 256 B held (0 refused); filled in 1.5 s; 0 snapshot files, 0.0 MiB
+resident before 4.1 MiB, after 671.4 MiB, grew 667.3 MiB; payload 503.5 MiB; grew/payload 1.33; peak resident 694.1 MiB
+load after: 0.21 0.23 0.28
+
+=== snapshot-memory-2000000-on: zr-bench snapshot-memory --snapshots on --entries 2000000 --value-bytes 256 --dir DIR
+load before: 0.21 0.23 0.28
+snapshot-memory: snapshots on (snapshot_every 100000); 2000000 entries of 256 B held (0 refused); filled in 2.2 s; 3 snapshot files, 996.8 MiB
+resident before 4.0 MiB, after 1341.9 MiB, grew 1337.8 MiB; payload 503.5 MiB; grew/payload 2.66; peak resident 1852.3 MiB
+load after: 0.44 0.28 0.29
+
+finished 2026-12-24 05:42:26 UTC

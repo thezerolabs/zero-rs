@@ -1,0 +1,49 @@
+started 2026-12-24 03:18:05 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back
+ulimit -n: 1048576
+commit: bceef336fffa594a40646ec88106087e7e0bfab9
+
+=== blob-pins: zr-bench blob-pins --count 1000000 --batch 1024 --windows 4
+load before: 7.22 6.89 3.65
+blob-pins: window=1/4 end_pin=250000 pins=250000 elapsed_ms=193.060 pins_per_sec=1294934 ns_per_pin=772.2 bytes_per_pin=72.02 writes_per_step=1.00 syncs_per_step=1.00
+blob-pins: window=2/4 end_pin=500000 pins=250000 elapsed_ms=219.927 pins_per_sec=1136743 ns_per_pin=879.7 bytes_per_pin=72.01 writes_per_step=1.00 syncs_per_step=1.00
+blob-pins: window=3/4 end_pin=750000 pins=250000 elapsed_ms=192.262 pins_per_sec=1300311 ns_per_pin=769.0 bytes_per_pin=72.01 writes_per_step=1.00 syncs_per_step=1.00
+blob-pins: window=4/4 end_pin=1000000 pins=250000 elapsed_ms=292.701 pins_per_sec=854114 ns_per_pin=1170.8 bytes_per_pin=72.01 writes_per_step=1.00 syncs_per_step=1.00
+blob-pins: count=1000000 batch=1024 elapsed_ms=897.956 pins_per_sec=1113641 bytes_per_pin=72.01 last_vs_first_bytes_ratio=0.9998 pin_writes=980 pin_syncs=980 pin_creates=1 pin_renames=1 dir_syncs=1
+load after: 7.22 6.89 3.65
+
+=== eventsink-closed-1: zr-bench closed --partitions 4 --threads 4 --depth 64 --seconds 3
+load before: 7.22 6.89 3.65
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4289627 commands in 3.00 s: 1427720/s, 0 failed
+  latency µs: min 15.2  p50 102.4  p90 159.7  p99 4128.8  p99.9 6422.5  p99.99 19398.7  max 20985.4  mean 179.2  samples 4289627
+  mean latency x rate: 255.870 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  278834 commands in 3.00 s: 92927/s, 0 failed
+  latency µs: min 2.6  p50 4.6  p90 14.6  p99 34.8  p99.9 852.0  p99.99 4325.4  max 5893.7  mean 10.7  samples 278834
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 3286 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 6.73 6.80 3.64
+
+=== eventsink-closed-2: zr-bench closed --partitions 4 --threads 4 --depth 64 --seconds 2
+load before: 6.73 6.80 3.64
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2813395 commands in 2.00 s: 1404464/s, 0 failed
+  latency µs: min 20.3  p50 108.5  p90 172.0  p99 4128.8  p99.9 4980.7  p99.99 5242.9  max 8802.3  mean 182.2  samples 2813395
+  mean latency x rate: 255.835 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  200870 commands in 2.00 s: 100410/s, 0 failed
+  latency µs: min 2.6  p50 4.4  p90 11.8  p99 30.7  p99.9 852.0  p99.99 4587.5  max 5115.6  mean 9.9  samples 200870
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 2007 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 6.27 6.70 3.62
+
+finished 2026-12-24 03:18:18 UTC

@@ -1,0 +1,146 @@
+started 2026-12-24 03:34:57 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+ulimit -n: 1048576
+commit: 9506dc51c73cf00c19238c0f90d59cf2c18ce32f
+
+=== storm-plain-1e-1: zr-bench connections --count 50000 --storm 32 --threads 4 --settle 5 (addrs=4 tls=no edges=1)
+load before: 1.79 1.70 2.07
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 32712 kB, 27084 kB of it anonymous, processor time 0 ms user and 10 ms system, 10 open files; holder resident 4024 kB; machine: 35763 MB available, Slab 2595700 kB, SUnreclaim 670884 kB, TCP sockets 9 in use and 12 allocated with 440 pages, load 1.79 1.70 2.07
+opened: server resident 110760 kB, 105068 kB of it anonymous, processor time 2640 ms user and 2220 ms system, 50010 open files; holder resident 451216 kB; machine: 34923 MB available, Slab 2994652 kB, SUnreclaim 956220 kB, TCP sockets 100009 in use and 100012 allocated with 952 pages, load 1.72 1.69 2.06
+connections: made 50000 of 50000 in 2.63 s, 19014 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 2640 ms user and 2210 ms system in 2.63 s: 97.0 microseconds a connection made (52.8 user, 44.2 system)
+fresh: server resident 110760 kB, 105068 kB of it anonymous, processor time 2670 ms user and 2260 ms system, 50010 open files; holder resident 451280 kB; machine: 34912 MB available, Slab 2995016 kB, SUnreclaim 956280 kB, TCP sockets 100009 in use and 100012 allocated with 952 pages, load 1.59 1.66 2.05
+bytes a connection, fresh: 1598 resident (1597 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 30 ms user and 40 ms system in 5.13 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 34912 MB
+before the storm: server resident 110760 kB, 105068 kB of it anonymous, processor time 2670 ms user and 2260 ms system, 50010 open files; holder resident 451284 kB; machine: 34912 MB available, Slab 2995012 kB, SUnreclaim 956276 kB, TCP sockets 100009 in use and 100012 allocated with 952 pages, load 1.59 1.66 2.05
+after the storm: server resident 110784 kB, 105092 kB of it anonymous, processor time 3430 ms user and 5160 ms system, 50010 open files; holder resident 1025360 kB; machine: 34361 MB available, Slab 2994696 kB, SUnreclaim 956056 kB, TCP sockets 100009 in use and 100012 allocated with 952 pages, load 1.59 1.66 2.05
+storm: 50000 connections were ended at once, which took 0.13 s, and 50000 of them were made again by 32 threads, each with one request of 4 bytes answered: all were back 3.28 s after the first was ended, 15864 a second while they were made; the holder used 5730 ms of processor time
+server processor time, over the storm: 760 ms user and 2900 ms system in 3.32 s: 73.2 microseconds a connection made again (15.2 user, 58.0 system)
+load after: 1.59 1.66 2.05
+
+=== storm-plain-4e-1: zr-bench connections --count 50000 --storm 32 --threads 4 --settle 5 (addrs=4 tls=no edges=4)
+load before: 1.46 1.63 2.04
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 54408 kB, 48852 kB of it anonymous, processor time 0 ms user and 20 ms system, 28 open files; holder resident 3948 kB; machine: 35724 MB available, Slab 2594344 kB, SUnreclaim 670008 kB, TCP sockets 21 in use and 24 allocated with 1143 pages, load 1.46 1.63 2.04
+opened: server resident 132528 kB, 126908 kB of it anonymous, processor time 2100 ms user and 2610 ms system, 50028 open files; holder resident 451136 kB; machine: 34919 MB available, Slab 2994220 kB, SUnreclaim 955804 kB, TCP sockets 100021 in use and 100024 allocated with 119 pages, load 1.46 1.63 2.04
+connections: made 50000 of 50000 in 1.98 s, 25306 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 2100 ms user and 2590 ms system in 1.98 s: 93.8 microseconds a connection made (42.0 user, 51.8 system)
+fresh: server resident 132528 kB, 126908 kB of it anonymous, processor time 2120 ms user and 2640 ms system, 50028 open files; holder resident 451196 kB; machine: 34902 MB available, Slab 2994532 kB, SUnreclaim 955876 kB, TCP sockets 100022 in use and 100025 allocated with 119 pages, load 1.34 1.61 2.03
+bytes a connection, fresh: 1600 resident (1599 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 20 ms user and 30 ms system in 5.13 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 34902 MB
+before the storm: server resident 132528 kB, 126908 kB of it anonymous, processor time 2120 ms user and 2640 ms system, 50028 open files; holder resident 451200 kB; machine: 34902 MB available, Slab 2994532 kB, SUnreclaim 955876 kB, TCP sockets 100022 in use and 100025 allocated with 119 pages, load 1.34 1.61 2.03
+after the storm: server resident 132916 kB, 127296 kB of it anonymous, processor time 3350 ms user and 5880 ms system, 50028 open files; holder resident 1026064 kB; machine: 34316 MB available, Slab 2993972 kB, SUnreclaim 955572 kB, TCP sockets 100021 in use and 100024 allocated with 375 pages, load 1.34 1.61 2.03
+storm: 50000 connections were ended at once, which took 0.14 s, and 50000 of them were made again by 32 threads, each with one request of 4 bytes answered: all were back 1.44 s after the first was ended, 38540 a second while they were made; the holder used 7900 ms of processor time
+server processor time, over the storm: 1230 ms user and 3240 ms system in 1.48 s: 89.4 microseconds a connection made again (24.6 user, 64.8 system)
+load after: 1.56 1.65 2.04
+
+=== storm-tls-1e-1: zr-bench connections --count 50000 --storm 32 --threads 4 --settle 5 (addrs=4 tls=yes edges=1)
+load before: 1.56 1.65 2.04
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over TLS to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 33952 kB, 27120 kB of it anonymous, processor time 0 ms user and 10 ms system, 10 open files; holder resident 4204 kB; machine: 35734 MB available, Slab 2595700 kB, SUnreclaim 670980 kB, TCP sockets 9 in use and 12 allocated with 1399 pages, load 1.56 1.65 2.04
+opened: server resident 531148 kB, 524064 kB of it anonymous, processor time 8820 ms user and 3880 ms system, 50010 open files; holder resident 1447500 kB; machine: 33557 MB available, Slab 2994392 kB, SUnreclaim 956120 kB, TCP sockets 100009 in use and 100012 allocated with 1143 pages, load 1.86 1.71 2.05
+connections: made 50000 of 50000 in 9.37 s, 5336 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 8820 ms user and 3870 ms system in 9.37 s: 253.8 microseconds a connection made (176.4 user, 77.4 system)
+fresh: server resident 531148 kB, 524064 kB of it anonymous, processor time 8850 ms user and 3910 ms system, 50010 open files; holder resident 1447560 kB; machine: 33538 MB available, Slab 2994692 kB, SUnreclaim 956180 kB, TCP sockets 100009 in use and 100012 allocated with 1143 pages, load 1.71 1.68 2.04
+bytes a connection, fresh: 10183 resident (10177 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 30 ms user and 30 ms system in 5.14 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 33538 MB
+before the storm: server resident 531148 kB, 524064 kB of it anonymous, processor time 8850 ms user and 3910 ms system, 50010 open files; holder resident 1447564 kB; machine: 33538 MB available, Slab 2994692 kB, SUnreclaim 956180 kB, TCP sockets 100009 in use and 100012 allocated with 1143 pages, load 1.71 1.68 2.04
+after the storm: server resident 532280 kB, 525196 kB of it anonymous, processor time 15470 ms user and 7740 ms system, 50010 open files; holder resident 1870836 kB; machine: 33155 MB available, Slab 2994124 kB, SUnreclaim 955676 kB, TCP sockets 100009 in use and 100012 allocated with 631 pages, load 1.99 1.74 2.06
+storm: 50000 connections were ended at once, which took 0.32 s, and 50000 of them were made again by 32 threads, each with one request of 4 bytes answered: all were back 9.01 s after the first was ended, 5747 a second while they were made; the holder used 19950 ms of processor time
+server processor time, over the storm: 6620 ms user and 3830 ms system in 9.05 s: 209.0 microseconds a connection made again (132.4 user, 76.6 system)
+load after: 1.99 1.74 2.06
+
+=== storm-tls-4e-1: zr-bench connections --count 50000 --storm 32 --threads 4 --settle 5 (addrs=4 tls=yes edges=4)
+load before: 1.99 1.74 2.06
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over TLS to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 55360 kB, 48880 kB of it anonymous, processor time 0 ms user and 20 ms system, 28 open files; holder resident 4276 kB; machine: 35670 MB available, Slab 2595560 kB, SUnreclaim 671272 kB, TCP sockets 21 in use and 24 allocated with 1143 pages, load 1.99 1.74 2.06
+opened: server resident 552900 kB, 546104 kB of it anonymous, processor time 10380 ms user and 4630 ms system, 50028 open files; holder resident 1446972 kB; machine: 33576 MB available, Slab 2976052 kB, SUnreclaim 937300 kB, TCP sockets 100021 in use and 100024 allocated with 375 pages, load 2.53 1.86 2.10
+connections: made 50000 of 50000 in 6.94 s, 7202 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 10380 ms user and 4610 ms system in 6.94 s: 299.8 microseconds a connection made (207.6 user, 92.2 system)
+fresh: server resident 552900 kB, 546104 kB of it anonymous, processor time 10400 ms user and 4670 ms system, 50028 open files; holder resident 1447036 kB; machine: 33568 MB available, Slab 2967564 kB, SUnreclaim 928812 kB, TCP sockets 100021 in use and 100024 allocated with 375 pages, load 2.33 1.83 2.08
+bytes a connection, fresh: 10190 resident (10183 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 20 ms user and 40 ms system in 5.14 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 33559 MB
+before the storm: server resident 552900 kB, 546104 kB of it anonymous, processor time 10410 ms user and 4670 ms system, 50028 open files; holder resident 1447040 kB; machine: 33568 MB available, Slab 2967560 kB, SUnreclaim 928808 kB, TCP sockets 100021 in use and 100024 allocated with 375 pages, load 2.33 1.83 2.08
+after the storm: server resident 553992 kB, 547196 kB of it anonymous, processor time 19260 ms user and 10190 ms system, 50028 open files; holder resident 1916332 kB; machine: 33122 MB available, Slab 2966324 kB, SUnreclaim 927764 kB, TCP sockets 100021 in use and 100024 allocated with 119 pages, load 3.74 2.14 2.18
+storm: 50000 connections were ended at once, which took 0.38 s, and 50000 of them were made again by 32 threads, each with one request of 4 bytes answered: all were back 4.00 s after the first was ended, 13815 a second while they were made; the holder used 21440 ms of processor time
+server processor time, over the storm: 8850 ms user and 5520 ms system in 4.04 s: 287.4 microseconds a connection made again (177.0 user, 110.4 system)
+load after: 3.74 2.14 2.18
+
+=== storm-plain-1e-2: zr-bench connections --count 50000 --storm 32 --threads 4 --settle 5 (addrs=4 tls=no edges=1)
+load before: 3.74 2.14 2.18
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 32524 kB, 27092 kB of it anonymous, processor time 0 ms user and 10 ms system, 10 open files; holder resident 4020 kB; machine: 35782 MB available, Slab 2566876 kB, SUnreclaim 641804 kB, TCP sockets 10 in use and 13 allocated with 887 pages, load 3.74 2.14 2.18
+opened: server resident 110692 kB, 105076 kB of it anonymous, processor time 2200 ms user and 1910 ms system, 50010 open files; holder resident 451144 kB; machine: 34955 MB available, Slab 2967020 kB, SUnreclaim 928460 kB, TCP sockets 100009 in use and 100012 allocated with 887 pages, load 3.76 2.17 2.19
+connections: made 50000 of 50000 in 2.22 s, 22479 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 2200 ms user and 1900 ms system in 2.22 s: 82.0 microseconds a connection made (44.0 user, 38.0 system)
+fresh: server resident 110692 kB, 105076 kB of it anonymous, processor time 2220 ms user and 1940 ms system, 50010 open files; holder resident 451268 kB; machine: 34928 MB available, Slab 2967296 kB, SUnreclaim 928528 kB, TCP sockets 100009 in use and 100012 allocated with 887 pages, load 3.46 2.13 2.18
+bytes a connection, fresh: 1601 resident (1597 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 20 ms user and 30 ms system in 5.17 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 34928 MB
+before the storm: server resident 110692 kB, 105076 kB of it anonymous, processor time 2220 ms user and 1940 ms system, 50010 open files; holder resident 451272 kB; machine: 34928 MB available, Slab 2967296 kB, SUnreclaim 928528 kB, TCP sockets 100009 in use and 100012 allocated with 887 pages, load 3.46 2.13 2.18
+after the storm: server resident 110716 kB, 105100 kB of it anonymous, processor time 2950 ms user and 4820 ms system, 50010 open files; holder resident 957548 kB; machine: 34489 MB available, Slab 2978612 kB, SUnreclaim 940132 kB, TCP sockets 100009 in use and 100012 allocated with 1655 pages, load 3.46 2.13 2.18
+storm: 50000 connections were ended at once, which took 0.14 s, and 50000 of them were made again by 32 threads, each with one request of 4 bytes answered: all were back 3.25 s after the first was ended, 16045 a second while they were made; the holder used 5810 ms of processor time
+server processor time, over the storm: 730 ms user and 2880 ms system in 3.29 s: 72.2 microseconds a connection made again (14.6 user, 57.6 system)
+load after: 3.34 2.13 2.18
+
+=== storm-plain-4e-2: zr-bench connections --count 50000 --storm 32 --threads 4 --settle 5 (addrs=4 tls=no edges=4)
+load before: 3.34 2.13 2.18
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 54324 kB, 48856 kB of it anonymous, processor time 0 ms user and 20 ms system, 28 open files; holder resident 4144 kB; machine: 35744 MB available, Slab 2581884 kB, SUnreclaim 657708 kB, TCP sockets 21 in use and 24 allocated with 1911 pages, load 3.34 2.13 2.18
+opened: server resident 132560 kB, 126908 kB of it anonymous, processor time 1930 ms user and 2460 ms system, 50028 open files; holder resident 451336 kB; machine: 34953 MB available, Slab 2979380 kB, SUnreclaim 940964 kB, TCP sockets 100021 in use and 100024 allocated with 375 pages, load 3.34 2.13 2.18
+connections: made 50000 of 50000 in 1.82 s, 27485 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 1930 ms user and 2440 ms system in 1.82 s: 87.4 microseconds a connection made (38.6 user, 48.8 system)
+fresh: server resident 132560 kB, 126908 kB of it anonymous, processor time 1960 ms user and 2490 ms system, 50028 open files; holder resident 451400 kB; machine: 34923 MB available, Slab 2979756 kB, SUnreclaim 941084 kB, TCP sockets 100021 in use and 100024 allocated with 375 pages, load 3.08 2.09 2.17
+bytes a connection, fresh: 1602 resident (1599 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 30 ms user and 30 ms system in 5.13 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 34923 MB
+before the storm: server resident 132560 kB, 126908 kB of it anonymous, processor time 1960 ms user and 2490 ms system, 50028 open files; holder resident 451404 kB; machine: 34923 MB available, Slab 2979748 kB, SUnreclaim 941076 kB, TCP sockets 100021 in use and 100024 allocated with 375 pages, load 3.08 2.09 2.17
+after the storm: server resident 133700 kB, 128048 kB of it anonymous, processor time 3150 ms user and 5630 ms system, 50028 open files; holder resident 955200 kB; machine: 34453 MB available, Slab 2971400 kB, SUnreclaim 932536 kB, TCP sockets 100021 in use and 100024 allocated with 887 pages, load 5.15 2.54 2.31
+storm: 50000 connections were ended at once, which took 0.13 s, and 50000 of them were made again by 32 threads, each with one request of 4 bytes answered: all were back 1.42 s after the first was ended, 38819 a second while they were made; the holder used 7800 ms of processor time
+server processor time, over the storm: 1190 ms user and 3140 ms system in 1.46 s: 86.6 microseconds a connection made again (23.8 user, 62.8 system)
+load after: 5.15 2.54 2.31
+
+=== storm-tls-1e-2: zr-bench connections --count 50000 --storm 32 --threads 4 --settle 5 (addrs=4 tls=yes edges=1)
+load before: 5.15 2.54 2.31
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over TLS to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 33980 kB, 27120 kB of it anonymous, processor time 0 ms user and 10 ms system, 10 open files; holder resident 4128 kB; machine: 35770 MB available, Slab 2583264 kB, SUnreclaim 658528 kB, TCP sockets 9 in use and 12 allocated with 1143 pages, load 5.15 2.54 2.31
+opened: server resident 531156 kB, 524048 kB of it anonymous, processor time 8610 ms user and 3770 ms system, 50010 open files; holder resident 1447544 kB; machine: 33568 MB available, Slab 2979764 kB, SUnreclaim 941412 kB, TCP sockets 100010 in use and 100013 allocated with 887 pages, load 4.67 2.52 2.31
+connections: made 50000 of 50000 in 9.09 s, 5500 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 8610 ms user and 3760 ms system in 9.09 s: 247.4 microseconds a connection made (172.2 user, 75.2 system)
+fresh: server resident 531156 kB, 524048 kB of it anonymous, processor time 8640 ms user and 3800 ms system, 50010 open files; holder resident 1447604 kB; machine: 33552 MB available, Slab 2979992 kB, SUnreclaim 941448 kB, TCP sockets 100009 in use and 100012 allocated with 887 pages, load 4.29 2.48 2.29
+bytes a connection, fresh: 10182 resident (10177 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 30 ms user and 30 ms system in 5.13 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 33552 MB
+before the storm: server resident 531156 kB, 524048 kB of it anonymous, processor time 8640 ms user and 3800 ms system, 50010 open files; holder resident 1447608 kB; machine: 33552 MB available, Slab 2979996 kB, SUnreclaim 941452 kB, TCP sockets 100009 in use and 100012 allocated with 887 pages, load 4.29 2.48 2.29
+after the storm: server resident 532216 kB, 525108 kB of it anonymous, processor time 15260 ms user and 7660 ms system, 50010 open files; holder resident 1639092 kB; machine: 33421 MB available, Slab 2970776 kB, SUnreclaim 932584 kB, TCP sockets 100010 in use and 100013 allocated with 887 pages, load 4.74 2.63 2.34
+storm: 50000 connections were ended at once, which took 0.34 s, and 50000 of them were made again by 32 threads, each with one request of 4 bytes answered: all were back 9.05 s after the first was ended, 5745 a second while they were made; the holder used 19690 ms of processor time
+server processor time, over the storm: 6620 ms user and 3860 ms system in 9.08 s: 209.6 microseconds a connection made again (132.4 user, 77.2 system)
+load after: 4.74 2.63 2.34
+
+=== storm-tls-4e-2: zr-bench connections --count 50000 --storm 32 --threads 4 --settle 5 (addrs=4 tls=yes edges=4)
+load before: 4.74 2.63 2.34
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over TLS to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 55548 kB, 48880 kB of it anonymous, processor time 0 ms user and 30 ms system, 28 open files; holder resident 4204 kB; machine: 35657 MB available, Slab 2570904 kB, SUnreclaim 646600 kB, TCP sockets 21 in use and 24 allocated with 887 pages, load 4.74 2.63 2.34
+opened: server resident 553168 kB, 546124 kB of it anonymous, processor time 10120 ms user and 4760 ms system, 50028 open files; holder resident 1446660 kB; machine: 33583 MB available, Slab 2967404 kB, SUnreclaim 928796 kB, TCP sockets 100021 in use and 100024 allocated with 0 pages, load 4.71 2.69 2.37
+connections: made 50000 of 50000 in 6.97 s, 7173 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 10120 ms user and 4730 ms system in 6.97 s: 297.0 microseconds a connection made (202.4 user, 94.6 system)
+fresh: server resident 553168 kB, 546124 kB of it anonymous, processor time 10150 ms user and 4800 ms system, 50028 open files; holder resident 1446720 kB; machine: 33555 MB available, Slab 2967576 kB, SUnreclaim 928904 kB, TCP sockets 100021 in use and 100024 allocated with 0 pages, load 4.34 2.65 2.35
+bytes a connection, fresh: 10191 resident (10184 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 30 ms user and 40 ms system in 5.15 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 33555 MB
+before the storm: server resident 553168 kB, 546124 kB of it anonymous, processor time 10150 ms user and 4800 ms system, 50028 open files; holder resident 1446724 kB; machine: 33554 MB available, Slab 2967576 kB, SUnreclaim 928904 kB, TCP sockets 100021 in use and 100024 allocated with 0 pages, load 4.34 2.65 2.35
+after the storm: server resident 554300 kB, 547256 kB of it anonymous, processor time 18380 ms user and 9850 ms system, 50028 open files; holder resident 1653476 kB; machine: 33387 MB available, Slab 2967172 kB, SUnreclaim 928468 kB, TCP sockets 100021 in use and 100024 allocated with 0 pages, load 5.83 2.98 2.47
+storm: 50000 connections were ended at once, which took 0.37 s, and 50000 of them were made again by 32 threads, each with one request of 4 bytes answered: all were back 3.71 s after the first was ended, 14992 a second while they were made; the holder used 19510 ms of processor time
+server processor time, over the storm: 8230 ms user and 5050 ms system in 3.75 s: 265.6 microseconds a connection made again (164.6 user, 101.0 system)
+load after: 5.83 2.98 2.47
+
+finished 2026-12-24 03:37:18 UTC

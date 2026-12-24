@@ -1,0 +1,142 @@
+started 2026-12-24 03:18:18 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+ulimit -n: 1048576
+commit: 9506dc51c73cf00c19238c0f90d59cf2c18ce32f
+
+=== plain-10k-ex65536: zr-bench connections --count 10000 --exchange 65536 --threads 4 --settle 5 --hold 20 (addrs=1 tls=no edges=1)
+load before: 6.27 6.70 3.62
+zero-rs 0.2.0: connections: the holder opens 10000 connections of the native protocol over plain TCP to 127.14.0.1:42000, from 4 threads
+no connection: server resident 32440 kB, 27088 kB of it anonymous, processor time 0 ms user and 20 ms system, 7 open files; holder resident 3940 kB; machine: 35338 MB available, Slab 2531692 kB, SUnreclaim 607788 kB, TCP sockets 6 in use and 9 allocated with 160 pages, load 6.27 6.70 3.62
+opened: server resident 48228 kB, 42692 kB of it anonymous, processor time 430 ms user and 380 ms system, 10007 open files; holder resident 93768 kB; machine: 35236 MB available, Slab 2613356 kB, SUnreclaim 667952 kB, TCP sockets 20006 in use and 20009 allocated with 672 pages, load 6.27 6.70 3.62
+connections: made 10000 of 10000 in 0.53 s, 18706 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 430 ms user and 360 ms system in 0.53 s: 79.0 microseconds a connection made (43.0 user, 36.0 system)
+fresh: server resident 48228 kB, 42692 kB of it anonymous, processor time 460 ms user and 410 ms system, 10007 open files; holder resident 93900 kB; machine: 35278 MB available, Slab 2613956 kB, SUnreclaim 668360 kB, TCP sockets 20006 in use and 20009 allocated with 672 pages, load 5.77 6.59 3.61
+bytes a connection, fresh: 1617 resident (1598 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 30 ms user and 30 ms system in 5.03 s
+exchanged: server resident 1330708 kB, 1325172 kB of it anonymous, processor time 1150 ms user and 1480 ms system, 10007 open files; holder resident 143420 kB; machine: 33616 MB available, Slab 2613924 kB, SUnreclaim 668328 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 5.46 6.51 3.60
+exchange: 10000 connections carried one request of 65536 bytes and its answer of as many, in 1.32 s; 0 failed
+server processor time, during the exchange: 690 ms user and 1070 ms system in 1.33 s: 176.0 microseconds an exchange (69.0 user, 107.0 system)
+after the exchange: server resident 1330708 kB, 1325172 kB of it anonymous, processor time 1170 ms user and 1530 ms system, 10007 open files; holder resident 143420 kB; machine: 33686 MB available, Slab 2613956 kB, SUnreclaim 668360 kB, TCP sockets 20007 in use and 20010 allocated with 0 pages, load 5.11 6.42 3.58
+bytes a connection, after one exchange of 65536 bytes each way: 132943 resident (132924 anonymous), over 10000 connections
+held: server resident 1330708 kB, 1325172 kB of it anonymous, processor time 1170 ms user and 1530 ms system, 10007 open files; holder resident 143420 kB; machine: 33686 MB available, Slab 2613956 kB, SUnreclaim 668360 kB, TCP sockets 20007 in use and 20010 allocated with 0 pages, load 5.11 6.42 3.58
+held longer: server resident 1330708 kB, 1325172 kB of it anonymous, processor time 1260 ms user and 1690 ms system, 10007 open files; holder resident 143420 kB; machine: 34241 MB available, Slab 2613852 kB, SUnreclaim 668320 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 3.66 6.00 3.51
+bytes a connection, after 20s more with nothing said: 132943 resident (132924 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 90 ms user and 160 ms system in 20.01 s
+at the end: 10000 of the 10000 connections are open with nothing from the server unasked; the lowest the machine had available was 33611 MB
+load after: 3.66 6.00 3.51
+
+=== plain-50k-ex65536: zr-bench connections --count 50000 --exchange 65536 --threads 4 --settle 5 --hold 20 (addrs=4 tls=no edges=1)
+load before: 3.66 6.00 3.51
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 32520 kB, 27088 kB of it anonymous, processor time 0 ms user and 10 ms system, 10 open files; holder resident 3840 kB; machine: 35764 MB available, Slab 2539328 kB, SUnreclaim 615268 kB, TCP sockets 9 in use and 12 allocated with 336 pages, load 3.66 6.00 3.51
+opened: server resident 110684 kB, 105072 kB of it anonymous, processor time 2370 ms user and 2080 ms system, 50010 open files; holder resident 451084 kB; machine: 34969 MB available, Slab 2952260 kB, SUnreclaim 913896 kB, TCP sockets 100009 in use and 100012 allocated with 848 pages, load 3.66 6.00 3.51
+connections: made 50000 of 50000 in 2.43 s, 20559 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 2370 ms user and 2070 ms system in 2.43 s: 88.8 microseconds a connection made (47.4 user, 41.4 system)
+fresh: server resident 110684 kB, 105072 kB of it anonymous, processor time 2380 ms user and 2130 ms system, 50010 open files; holder resident 451144 kB; machine: 34953 MB available, Slab 2952640 kB, SUnreclaim 913956 kB, TCP sockets 100009 in use and 100012 allocated with 848 pages, load 3.36 5.90 3.49
+bytes a connection, fresh: 1601 resident (1597 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 10 ms user and 50 ms system in 5.13 s
+exchanged: server resident 6517436 kB, 6511824 kB of it anonymous, processor time 5530 ms user and 7540 ms system, 50010 open files; holder resident 171396 kB; machine: 27886 MB available, Slab 2952612 kB, SUnreclaim 913928 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 3.00 5.74 3.46
+exchange: 50000 connections carried one request of 65536 bytes and its answer of as many, in 6.51 s; 0 failed
+server processor time, during the exchange: 3150 ms user and 5410 ms system in 6.55 s: 171.2 microseconds an exchange (63.0 user, 108.2 system)
+after the exchange: server resident 6517436 kB, 6511824 kB of it anonymous, processor time 5550 ms user and 7570 ms system, 50010 open files; holder resident 171400 kB; machine: 27998 MB available, Slab 2952592 kB, SUnreclaim 913908 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 2.76 5.65 3.44
+bytes a connection, after one exchange of 65536 bytes each way: 132811 resident (132807 anonymous), over 50000 connections
+held: server resident 6517436 kB, 6511824 kB of it anonymous, processor time 5550 ms user and 7570 ms system, 50010 open files; holder resident 171400 kB; machine: 27998 MB available, Slab 2952592 kB, SUnreclaim 913908 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 2.76 5.65 3.44
+held longer: server resident 6517436 kB, 6511824 kB of it anonymous, processor time 5630 ms user and 7730 ms system, 50010 open files; holder resident 171400 kB; machine: 28496 MB available, Slab 2952580 kB, SUnreclaim 913896 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 1.97 5.28 3.37
+bytes a connection, after 20s more with nothing said: 132811 resident (132807 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 80 ms user and 160 ms system in 20.04 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 26029 MB
+load after: 1.97 5.28 3.37
+
+=== plain-100k-ex65536: zr-bench connections --count 100000 --exchange 65536 --threads 4 --settle 5 --hold 20 (addrs=8 tls=no edges=1)
+load before: 1.97 5.28 3.37
+zero-rs 0.2.0: connections: the holder opens 100000 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, 127.14.0.1:42004, 127.14.0.1:42005, 127.14.0.1:42006, 127.14.0.1:42007, from 4 threads
+no connection: server resident 32680 kB, 27092 kB of it anonymous, processor time 0 ms user and 10 ms system, 14 open files; holder resident 3900 kB; machine: 35782 MB available, Slab 2562204 kB, SUnreclaim 637792 kB, TCP sockets 13 in use and 16 allocated with 118 pages, load 1.97 5.28 3.37
+opened: server resident 188708 kB, 183056 kB of it anonymous, processor time 4600 ms user and 4010 ms system, 100014 open files; holder resident 897416 kB; machine: 34138 MB available, Slab 3384616 kB, SUnreclaim 1229096 kB, TCP sockets 200013 in use and 200016 allocated with 1142 pages, load 2.14 5.26 3.37
+connections: made 100000 of 100000 in 4.56 s, 21950 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 4600 ms user and 4000 ms system in 4.56 s: 86.0 microseconds a connection made (46.0 user, 40.0 system)
+fresh: server resident 188708 kB, 183056 kB of it anonymous, processor time 4620 ms user and 4050 ms system, 100014 open files; holder resident 897468 kB; machine: 34105 MB available, Slab 3384624 kB, SUnreclaim 1229104 kB, TCP sockets 200013 in use and 200016 allocated with 1142 pages, load 1.97 5.17 3.35
+bytes a connection, fresh: 1598 resident (1597 anonymous), over 100000 connections
+server processor time, while they were held and said nothing: 20 ms user and 40 ms system in 5.28 s
+exchanged: server resident 13017668 kB, 13012016 kB of it anonymous, processor time 12530 ms user and 19220 ms system, 100014 open files; holder resident 345564 kB; machine: 21190 MB available, Slab 3384600 kB, SUnreclaim 1229080 kB, TCP sockets 200013 in use and 200016 allocated with 0 pages, load 2.10 5.00 3.33
+exchange: 100000 connections carried one request of 65536 bytes and its answer of as many, in 18.27 s; 0 failed
+server processor time, during the exchange: 7910 ms user and 15170 ms system in 18.35 s: 230.8 microseconds an exchange (79.1 user, 151.7 system)
+after the exchange: server resident 13017668 kB, 13012016 kB of it anonymous, processor time 12550 ms user and 19260 ms system, 100014 open files; holder resident 345564 kB; machine: 21367 MB available, Slab 3384604 kB, SUnreclaim 1229084 kB, TCP sockets 200013 in use and 200016 allocated with 0 pages, load 1.94 4.91 3.31
+bytes a connection, after one exchange of 65536 bytes each way: 132966 resident (132966 anonymous), over 100000 connections
+held: server resident 13017668 kB, 13012016 kB of it anonymous, processor time 12550 ms user and 19260 ms system, 100014 open files; holder resident 345564 kB; machine: 21363 MB available, Slab 3384604 kB, SUnreclaim 1229084 kB, TCP sockets 200013 in use and 200016 allocated with 0 pages, load 1.94 4.91 3.31
+held longer: server resident 13017668 kB, 13012016 kB of it anonymous, processor time 12620 ms user and 19400 ms system, 100014 open files; holder resident 345564 kB; machine: 21912 MB available, Slab 3384600 kB, SUnreclaim 1229080 kB, TCP sockets 200014 in use and 200017 allocated with 0 pages, load 1.39 4.59 3.24
+bytes a connection, after 20s more with nothing said: 132966 resident (132966 anonymous), over 100000 connections
+server processor time, while they were held and said nothing: 70 ms user and 140 ms system in 20.08 s
+at the end: 100000 of the 100000 connections are open with nothing from the server unasked; the lowest the machine had available was 16069 MB
+load after: 1.43 4.55 3.24
+
+=== plain-10k-ex60000: zr-bench connections --count 10000 --exchange 60000 --threads 4 --settle 5 --hold 20 (addrs=1 tls=no edges=1)
+load before: 1.43 4.55 3.24
+zero-rs 0.2.0: connections: the holder opens 10000 connections of the native protocol over plain TCP to 127.14.0.1:42000, from 4 threads
+no connection: server resident 32584 kB, 27088 kB of it anonymous, processor time 0 ms user and 10 ms system, 7 open files; holder resident 4000 kB; machine: 35734 MB available, Slab 2590432 kB, SUnreclaim 665904 kB, TCP sockets 6 in use and 9 allocated with 548 pages, load 1.43 4.55 3.24
+opened: server resident 48308 kB, 42688 kB of it anonymous, processor time 480 ms user and 410 ms system, 10007 open files; holder resident 93892 kB; machine: 35589 MB available, Slab 2665812 kB, SUnreclaim 720532 kB, TCP sockets 20006 in use and 20009 allocated with 1060 pages, load 1.43 4.55 3.24
+connections: made 10000 of 10000 in 0.57 s, 17622 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 480 ms user and 400 ms system in 0.57 s: 88.0 microseconds a connection made (48.0 user, 40.0 system)
+fresh: server resident 48308 kB, 42688 kB of it anonymous, processor time 500 ms user and 440 ms system, 10007 open files; holder resident 93960 kB; machine: 35576 MB available, Slab 2665964 kB, SUnreclaim 720460 kB, TCP sockets 20006 in use and 20009 allocated with 1060 pages, load 1.32 4.47 3.22
+bytes a connection, fresh: 1610 resident (1597 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 20 ms user and 30 ms system in 5.03 s
+exchanged: server resident 2393880 kB, 2388260 kB of it anonymous, processor time 1170 ms user and 2110 ms system, 10007 open files; holder resident 269228 kB; machine: 32763 MB available, Slab 2665996 kB, SUnreclaim 720492 kB, TCP sockets 20006 in use and 20009 allocated with 803 pages, load 1.45 4.45 3.22
+exchange: 10000 connections carried one request of 60000 bytes and its answer of as many, in 1.88 s; 0 failed
+server processor time, during the exchange: 670 ms user and 1670 ms system in 1.88 s: 234.0 microseconds an exchange (67.0 user, 167.0 system)
+after the exchange: server resident 2393880 kB, 2388260 kB of it anonymous, processor time 1180 ms user and 2140 ms system, 10007 open files; holder resident 269228 kB; machine: 32779 MB available, Slab 2665964 kB, SUnreclaim 720460 kB, TCP sockets 20006 in use and 20009 allocated with 803 pages, load 1.34 4.38 3.20
+bytes a connection, after one exchange of 60000 bytes each way: 241797 resident (241784 anonymous), over 10000 connections
+held: server resident 2393880 kB, 2388260 kB of it anonymous, processor time 1180 ms user and 2140 ms system, 10007 open files; holder resident 269228 kB; machine: 32779 MB available, Slab 2665964 kB, SUnreclaim 720460 kB, TCP sockets 20006 in use and 20009 allocated with 803 pages, load 1.34 4.38 3.20
+held longer: server resident 2393880 kB, 2388260 kB of it anonymous, processor time 1250 ms user and 2290 ms system, 10007 open files; holder resident 269228 kB; machine: 33065 MB available, Slab 2665944 kB, SUnreclaim 720440 kB, TCP sockets 20006 in use and 20009 allocated with 803 pages, load 0.96 4.09 3.13
+bytes a connection, after 20s more with nothing said: 241797 resident (241784 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 70 ms user and 150 ms system in 20.01 s
+at the end: 10000 of the 10000 connections are open with nothing from the server unasked; the lowest the machine had available was 32763 MB
+load after: 0.96 4.09 3.13
+
+=== plain-10k-ex65000: zr-bench connections --count 10000 --exchange 65000 --threads 4 --settle 5 --hold 20 (addrs=1 tls=no edges=1)
+load before: 0.96 4.09 3.13
+zero-rs 0.2.0: connections: the holder opens 10000 connections of the native protocol over plain TCP to 127.14.0.1:42000, from 4 threads
+no connection: server resident 32524 kB, 27092 kB of it anonymous, processor time 0 ms user and 10 ms system, 7 open files; holder resident 3976 kB; machine: 35721 MB available, Slab 2589920 kB, SUnreclaim 665664 kB, TCP sockets 6 in use and 9 allocated with 1059 pages, load 0.96 4.09 3.13
+opened: server resident 48308 kB, 42696 kB of it anonymous, processor time 440 ms user and 380 ms system, 10007 open files; holder resident 93800 kB; machine: 35569 MB available, Slab 2665612 kB, SUnreclaim 720444 kB, TCP sockets 20006 in use and 20009 allocated with 547 pages, load 0.96 4.09 3.13
+connections: made 10000 of 10000 in 0.51 s, 19572 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 440 ms user and 370 ms system in 0.51 s: 81.0 microseconds a connection made (44.0 user, 37.0 system)
+fresh: server resident 48308 kB, 42696 kB of it anonymous, processor time 460 ms user and 410 ms system, 10007 open files; holder resident 93932 kB; machine: 35559 MB available, Slab 2665872 kB, SUnreclaim 720544 kB, TCP sockets 20006 in use and 20009 allocated with 547 pages, load 0.88 4.02 3.11
+bytes a connection, fresh: 1616 resident (1598 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 20 ms user and 30 ms system in 5.03 s
+exchanged: server resident 2589444 kB, 2583832 kB of it anonymous, processor time 1210 ms user and 2240 ms system, 10007 open files; holder resident 274336 kB; machine: 32697 MB available, Slab 2665872 kB, SUnreclaim 720544 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 0.89 3.97 3.10
+exchange: 10000 connections carried one request of 65000 bytes and its answer of as many, in 2.01 s; 0 failed
+server processor time, during the exchange: 750 ms user and 1830 ms system in 2.02 s: 258.0 microseconds an exchange (75.0 user, 183.0 system)
+after the exchange: server resident 2589444 kB, 2583832 kB of it anonymous, processor time 1230 ms user and 2260 ms system, 10007 open files; holder resident 274336 kB; machine: 32715 MB available, Slab 2665872 kB, SUnreclaim 720544 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 0.82 3.91 3.08
+bytes a connection, after one exchange of 65000 bytes each way: 261829 resident (261810 anonymous), over 10000 connections
+held: server resident 2589444 kB, 2583832 kB of it anonymous, processor time 1230 ms user and 2260 ms system, 10007 open files; holder resident 274336 kB; machine: 32715 MB available, Slab 2665872 kB, SUnreclaim 720544 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 0.82 3.91 3.08
+held longer: server resident 2589444 kB, 2583832 kB of it anonymous, processor time 1300 ms user and 2390 ms system, 10007 open files; holder resident 274336 kB; machine: 32926 MB available, Slab 2651132 kB, SUnreclaim 705804 kB, TCP sockets 20006 in use and 20009 allocated with 0 pages, load 0.59 3.65 3.02
+bytes a connection, after 20s more with nothing said: 261829 resident (261810 anonymous), over 10000 connections
+server processor time, while they were held and said nothing: 70 ms user and 130 ms system in 20.01 s
+at the end: 10000 of the 10000 connections are open with nothing from the server unasked; the lowest the machine had available was 32634 MB
+load after: 0.59 3.65 3.02
+
+=== plain-50k-ex65000: zr-bench connections --count 50000 --exchange 65000 --threads 4 --settle 5 --hold 20 (addrs=4 tls=no edges=1)
+load before: 0.59 3.65 3.02
+zero-rs 0.2.0: connections: the holder opens 50000 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, from 4 threads
+no connection: server resident 32608 kB, 27092 kB of it anonymous, processor time 0 ms user and 10 ms system, 10 open files; holder resident 3900 kB; machine: 35748 MB available, Slab 2575552 kB, SUnreclaim 651072 kB, TCP sockets 10 in use and 13 allocated with 257 pages, load 0.59 3.65 3.02
+opened: server resident 110656 kB, 105076 kB of it anonymous, processor time 2360 ms user and 2020 ms system, 50010 open files; holder resident 451144 kB; machine: 34984 MB available, Slab 2967580 kB, SUnreclaim 929148 kB, TCP sockets 100009 in use and 100012 allocated with 769 pages, load 0.59 3.65 3.02
+connections: made 50000 of 50000 in 2.38 s, 21012 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 2360 ms user and 2010 ms system in 2.38 s: 87.4 microseconds a connection made (47.2 user, 40.2 system)
+fresh: server resident 110656 kB, 105076 kB of it anonymous, processor time 2400 ms user and 2060 ms system, 50010 open files; holder resident 451204 kB; machine: 34962 MB available, Slab 2967680 kB, SUnreclaim 929168 kB, TCP sockets 100009 in use and 100012 allocated with 769 pages, load 0.54 3.59 3.00
+bytes a connection, fresh: 1598 resident (1597 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 40 ms user and 40 ms system in 5.14 s
+exchanged: server resident 12815052 kB, 12809408 kB of it anonymous, processor time 7080 ms user and 14960 ms system, 50010 open files; holder resident 237036 kB; machine: 21604 MB available, Slab 2967676 kB, SUnreclaim 929164 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 0.65 3.46 2.97
+exchange: 50000 connections carried one request of 65000 bytes and its answer of as many, in 13.93 s; 0 failed
+server processor time, during the exchange: 4680 ms user and 12900 ms system in 13.98 s: 351.6 microseconds an exchange (93.6 user, 258.0 system)
+after the exchange: server resident 12815052 kB, 12809408 kB of it anonymous, processor time 7100 ms user and 15000 ms system, 50010 open files; holder resident 237040 kB; machine: 21717 MB available, Slab 2966080 kB, SUnreclaim 927568 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 0.59 3.41 2.95
+bytes a connection, after one exchange of 65000 bytes each way: 261784 resident (261782 anonymous), over 50000 connections
+held: server resident 12815052 kB, 12809408 kB of it anonymous, processor time 7100 ms user and 15000 ms system, 50010 open files; holder resident 237040 kB; machine: 21717 MB available, Slab 2966080 kB, SUnreclaim 927568 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 0.59 3.41 2.95
+held longer: server resident 12815052 kB, 12809408 kB of it anonymous, processor time 7160 ms user and 15160 ms system, 50010 open files; holder resident 237040 kB; machine: 22224 MB available, Slab 2966080 kB, SUnreclaim 927552 kB, TCP sockets 100009 in use and 100012 allocated with 0 pages, load 0.42 3.18 2.89
+bytes a connection, after 20s more with nothing said: 261784 resident (261782 anonymous), over 50000 connections
+server processor time, while they were held and said nothing: 60 ms user and 160 ms system in 20.04 s
+at the end: 50000 of the 50000 connections are open with nothing from the server unasked; the lowest the machine had available was 19918 MB
+load after: 0.42 3.18 2.89
+
+finished 2026-12-24 03:22:31 UTC

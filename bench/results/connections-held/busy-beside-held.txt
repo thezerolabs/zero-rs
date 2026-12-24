@@ -1,0 +1,189 @@
+started 2026-12-24 03:28:34 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+ulimit -n: 1048576
+commit: 9506dc51c73cf00c19238c0f90d59cf2c18ce32f
+
+=== busy-99996-wait15: zr-bench connections --count 99996 --busy 4 --busy-seconds 10 --pings 2 --threads 4 --settle 5 --hold 15 (addrs=8 tls=no edges=1)
+load before: 0.74 1.60 2.25
+zero-rs 0.2.0: connections: the holder opens 99996 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, 127.14.0.1:42004, 127.14.0.1:42005, 127.14.0.1:42006, 127.14.0.1:42007, from 4 threads
+before the busy ones, with none held: server resident 32788 kB, 27096 kB of it anonymous, processor time 0 ms user and 10 ms system, 18 open files; holder resident 4488 kB; machine: 35786 MB available, Slab 2565560 kB, SUnreclaim 640952 kB, TCP sockets 21 in use and 24 allocated with 184 pages, load 0.74 1.60 2.25
+after the busy ones, with none held: server resident 32792 kB, 27100 kB of it anonymous, processor time 11500 ms user and 8520 ms system, 18 open files; holder resident 11820 kB; machine: 35785 MB available, Slab 2565212 kB, SUnreclaim 640604 kB, TCP sockets 21 in use and 24 allocated with 184 pages, load 1.24 1.68 2.27
+busy, with none held: 4 connections sent 831904 requests of 4 bytes, each one at a time, in 10.00 s, 83187 a second; an answer took, in microseconds: p50 46.3, p90 55.2, p99 73.4, p99.9 161.4, the longest 3390.9; 0 failed
+server processor time, over the busy ones, with none held: 11500 ms user and 8510 ms system in 10.00 s: 24.1 microseconds a request (13.8 user, 10.2 system)
+no connection: server resident 32792 kB, 27100 kB of it anonymous, processor time 11500 ms user and 8520 ms system, 18 open files; holder resident 5384 kB; machine: 35791 MB available, Slab 2565212 kB, SUnreclaim 640604 kB, TCP sockets 21 in use and 24 allocated with 184 pages, load 1.24 1.68 2.27
+opened: server resident 188744 kB, 183052 kB of it anonymous, processor time 16120 ms user and 12490 ms system, 100014 open files; holder resident 897864 kB; machine: 34141 MB available, Slab 3385644 kB, SUnreclaim 1230236 kB, TCP sockets 200013 in use and 200016 allocated with 1464 pages, load 1.46 1.72 2.28
+connections: made 99996 of 99996 in 4.53 s, 22091 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 4620 ms user and 3970 ms system in 4.53 s: 85.9 microseconds a connection made (46.2 user, 39.7 system)
+fresh: server resident 188744 kB, 183052 kB of it anonymous, processor time 16150 ms user and 12510 ms system, 100014 open files; holder resident 897920 kB; machine: 34109 MB available, Slab 3385848 kB, SUnreclaim 1230296 kB, TCP sockets 200013 in use and 200016 allocated with 1464 pages, load 1.34 1.69 2.27
+bytes a connection, fresh: 1597 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 30 ms user and 20 ms system in 5.28 s
+held: server resident 188744 kB, 183052 kB of it anonymous, processor time 16150 ms user and 12510 ms system, 100014 open files; holder resident 897924 kB; machine: 34109 MB available, Slab 3385852 kB, SUnreclaim 1230300 kB, TCP sockets 200013 in use and 200016 allocated with 1464 pages, load 1.34 1.69 2.27
+held longer: server resident 188744 kB, 183052 kB of it anonymous, processor time 16220 ms user and 12600 ms system, 100014 open files; holder resident 897924 kB; machine: 34116 MB available, Slab 3385832 kB, SUnreclaim 1230280 kB, TCP sockets 200013 in use and 200016 allocated with 1464 pages, load 1.04 1.60 2.23
+bytes a connection, after 15s more with nothing said: 1597 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 70 ms user and 90 ms system in 15.08 s
+before the busy ones, with 99996 held: server resident 188744 kB, 183052 kB of it anonymous, processor time 16220 ms user and 12600 ms system, 100014 open files; holder resident 897924 kB; machine: 34116 MB available, Slab 3385832 kB, SUnreclaim 1230280 kB, TCP sockets 200013 in use and 200016 allocated with 1464 pages, load 1.04 1.60 2.23
+after the busy ones, with 99996 held: server resident 188744 kB, 183052 kB of it anonymous, processor time 27650 ms user and 21170 ms system, 100014 open files; holder resident 904140 kB; machine: 34155 MB available, Slab 3385664 kB, SUnreclaim 1230112 kB, TCP sockets 200013 in use and 200016 allocated with 1464 pages, load 1.35 1.65 2.24
+busy, with 99996 held: 4 connections sent 792086 requests of 4 bytes, each one at a time, in 10.08 s, 78618 a second; an answer took, in microseconds: p50 49.0, p90 58.8, p99 75.8, p99.9 129.7, the longest 5732.2; 0 failed
+server processor time, over the busy ones, with 99996 held: 11430 ms user and 8570 ms system in 10.08 s: 25.2 microseconds a request (14.4 user, 10.8 system)
+before the pings: server resident 188744 kB, 183052 kB of it anonymous, processor time 27650 ms user and 21170 ms system, 100014 open files; holder resident 910304 kB; machine: 34146 MB available, Slab 3385664 kB, SUnreclaim 1230112 kB, TCP sockets 200013 in use and 200016 allocated with 1464 pages, load 1.35 1.65 2.24
+after the pings: server resident 188744 kB, 183052 kB of it anonymous, processor time 28070 ms user and 24420 ms system, 100014 open files; holder resident 910368 kB; machine: 34161 MB available, Slab 3385684 kB, SUnreclaim 1230132 kB, TCP sockets 200013 in use and 200016 allocated with 0 pages, load 1.40 1.66 2.24
+pings: 199992 sent and answered, one on each of 99996 connections in turn and that 2 times over, in 3.72 s, 53744 a second; an answer took, in microseconds: p50 70.2, p99 109.5; 0 failed
+server processor time, over the pings: 420 ms user and 3250 ms system in 3.72 s: 18.4 microseconds a ping (2.1 user, 16.3 system)
+at the end: 99996 of the 99996 connections are open with nothing from the server unasked; the lowest the machine had available was 34101 MB
+load after: 1.45 1.66 2.24
+
+=== busy-99996-wait30: zr-bench connections --count 99996 --busy 4 --busy-seconds 10 --pings 2 --threads 4 --settle 5 --hold 30 (addrs=8 tls=no edges=1)
+load before: 1.45 1.66 2.24
+zero-rs 0.2.0: connections: the holder opens 99996 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, 127.14.0.1:42004, 127.14.0.1:42005, 127.14.0.1:42006, 127.14.0.1:42007, from 4 threads
+before the busy ones, with none held: server resident 32772 kB, 27104 kB of it anonymous, processor time 0 ms user and 10 ms system, 18 open files; holder resident 4324 kB; machine: 35759 MB available, Slab 2590808 kB, SUnreclaim 666328 kB, TCP sockets 21 in use and 24 allocated with 0 pages, load 1.45 1.66 2.24
+after the busy ones, with none held: server resident 32776 kB, 27108 kB of it anonymous, processor time 11370 ms user and 8650 ms system, 18 open files; holder resident 11528 kB; machine: 35760 MB available, Slab 2590504 kB, SUnreclaim 666024 kB, TCP sockets 21 in use and 24 allocated with 0 pages, load 1.84 1.74 2.26
+busy, with none held: 4 connections sent 815475 requests of 4 bytes, each one at a time, in 10.00 s, 81544 a second; an answer took, in microseconds: p50 47.2, p90 56.5, p99 73.0, p99.9 149.1, the longest 2008.8; 0 failed
+server processor time, over the busy ones, with none held: 11370 ms user and 8640 ms system in 10.00 s: 24.5 microseconds a request (13.9 user, 10.6 system)
+no connection: server resident 32776 kB, 27108 kB of it anonymous, processor time 11370 ms user and 8650 ms system, 18 open files; holder resident 5220 kB; machine: 35758 MB available, Slab 2590504 kB, SUnreclaim 666024 kB, TCP sockets 21 in use and 24 allocated with 0 pages, load 1.84 1.74 2.26
+opened: server resident 188728 kB, 183060 kB of it anonymous, processor time 15580 ms user and 12320 ms system, 100014 open files; holder resident 897700 kB; machine: 34135 MB available, Slab 3399352 kB, SUnreclaim 1243816 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 1.77 1.73 2.25
+connections: made 99996 of 99996 in 4.15 s, 24116 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 4210 ms user and 3670 ms system in 4.15 s: 78.8 microseconds a connection made (42.1 user, 36.7 system)
+fresh: server resident 188728 kB, 183060 kB of it anonymous, processor time 15600 ms user and 12350 ms system, 100014 open files; holder resident 897752 kB; machine: 34107 MB available, Slab 3399524 kB, SUnreclaim 1243828 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 1.63 1.70 2.24
+bytes a connection, fresh: 1597 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 20 ms user and 30 ms system in 5.26 s
+held: server resident 188728 kB, 183060 kB of it anonymous, processor time 15600 ms user and 12350 ms system, 100014 open files; holder resident 897756 kB; machine: 34107 MB available, Slab 3399524 kB, SUnreclaim 1243828 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 1.63 1.70 2.24
+held longer: server resident 188728 kB, 183060 kB of it anonymous, processor time 15740 ms user and 12540 ms system, 100014 open files; holder resident 897756 kB; machine: 34132 MB available, Slab 3399552 kB, SUnreclaim 1243856 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 0.99 1.53 2.17
+bytes a connection, after 30s more with nothing said: 1597 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 140 ms user and 190 ms system in 30.08 s
+before the busy ones, with 99996 held: server resident 188728 kB, 183060 kB of it anonymous, processor time 15740 ms user and 12540 ms system, 100014 open files; holder resident 897756 kB; machine: 34132 MB available, Slab 3399548 kB, SUnreclaim 1243852 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 0.99 1.53 2.17
+after the busy ones, with 99996 held: server resident 188728 kB, 183060 kB of it anonymous, processor time 27160 ms user and 21130 ms system, 100014 open files; holder resident 904156 kB; machine: 34165 MB available, Slab 3399524 kB, SUnreclaim 1243828 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 1.38 1.60 2.18
+busy, with 99996 held: 4 connections sent 815488 requests of 4 bytes, each one at a time, in 10.08 s, 80863 a second; an answer took, in microseconds: p50 47.4, p90 57.5, p99 75.7, p99.9 131.8, the longest 2693.3; 0 failed
+server processor time, over the busy ones, with 99996 held: 11420 ms user and 8590 ms system in 10.08 s: 24.5 microseconds a request (14.0 user, 10.5 system)
+before the pings: server resident 188728 kB, 183060 kB of it anonymous, processor time 27160 ms user and 21130 ms system, 100014 open files; holder resident 910496 kB; machine: 34157 MB available, Slab 3399532 kB, SUnreclaim 1243836 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 1.38 1.60 2.18
+after the pings: server resident 188728 kB, 183060 kB of it anonymous, processor time 27550 ms user and 24190 ms system, 100014 open files; holder resident 910556 kB; machine: 34183 MB available, Slab 3373632 kB, SUnreclaim 1217936 kB, TCP sockets 200013 in use and 200016 allocated with 0 pages, load 1.43 1.61 2.18
+pings: 199992 sent and answered, one on each of 99996 connections in turn and that 2 times over, in 3.51 s, 57017 a second; an answer took, in microseconds: p50 66.0, p99 101.8; 0 failed
+server processor time, over the pings: 390 ms user and 3060 ms system in 3.51 s: 17.3 microseconds a ping (2.0 user, 15.3 system)
+at the end: 99996 of the 99996 connections are open with nothing from the server unasked; the lowest the machine had available was 34104 MB
+load after: 1.43 1.61 2.18
+
+=== busy-99996-wait45: zr-bench connections --count 99996 --busy 4 --busy-seconds 10 --pings 2 --threads 4 --settle 5 --hold 45 (addrs=8 tls=no edges=1)
+load before: 1.43 1.61 2.18
+zero-rs 0.2.0: connections: the holder opens 99996 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, 127.14.0.1:42004, 127.14.0.1:42005, 127.14.0.1:42006, 127.14.0.1:42007, from 4 threads
+before the busy ones, with none held: server resident 32720 kB, 27100 kB of it anonymous, processor time 0 ms user and 10 ms system, 18 open files; holder resident 4488 kB; machine: 35759 MB available, Slab 2590808 kB, SUnreclaim 666248 kB, TCP sockets 21 in use and 24 allocated with 0 pages, load 1.43 1.61 2.18
+after the busy ones, with none held: server resident 32724 kB, 27104 kB of it anonymous, processor time 11340 ms user and 8680 ms system, 18 open files; holder resident 11884 kB; machine: 35753 MB available, Slab 2590484 kB, SUnreclaim 665924 kB, TCP sockets 21 in use and 24 allocated with 0 pages, load 1.67 1.65 2.19
+busy, with none held: 4 connections sent 839775 requests of 4 bytes, each one at a time, in 10.00 s, 83974 a second; an answer took, in microseconds: p50 45.4, p90 56.0, p99 74.8, p99.9 135.9, the longest 2047.7; 0 failed
+server processor time, over the busy ones, with none held: 11340 ms user and 8670 ms system in 10.00 s: 23.8 microseconds a request (13.5 user, 10.3 system)
+no connection: server resident 32724 kB, 27104 kB of it anonymous, processor time 11340 ms user and 8680 ms system, 18 open files; holder resident 5384 kB; machine: 35756 MB available, Slab 2590484 kB, SUnreclaim 665924 kB, TCP sockets 21 in use and 24 allocated with 0 pages, load 1.67 1.65 2.19
+opened: server resident 188676 kB, 183056 kB of it anonymous, processor time 15670 ms user and 12480 ms system, 100014 open files; holder resident 897864 kB; machine: 34137 MB available, Slab 3397772 kB, SUnreclaim 1242252 kB, TCP sockets 200013 in use and 200016 allocated with 184 pages, load 1.86 1.69 2.20
+connections: made 99996 of 99996 in 4.29 s, 23335 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 4330 ms user and 3800 ms system in 4.29 s: 81.3 microseconds a connection made (43.3 user, 38.0 system)
+fresh: server resident 188676 kB, 183056 kB of it anonymous, processor time 15690 ms user and 12520 ms system, 100014 open files; holder resident 897920 kB; machine: 34108 MB available, Slab 3398196 kB, SUnreclaim 1242580 kB, TCP sockets 200013 in use and 200016 allocated with 184 pages, load 1.71 1.66 2.19
+bytes a connection, fresh: 1597 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 20 ms user and 40 ms system in 5.26 s
+held: server resident 188676 kB, 183056 kB of it anonymous, processor time 15690 ms user and 12520 ms system, 100014 open files; holder resident 897924 kB; machine: 34108 MB available, Slab 3398196 kB, SUnreclaim 1242580 kB, TCP sockets 200013 in use and 200016 allocated with 184 pages, load 1.71 1.66 2.19
+held longer: server resident 188676 kB, 183056 kB of it anonymous, processor time 15890 ms user and 12810 ms system, 100014 open files; holder resident 897924 kB; machine: 34154 MB available, Slab 3373608 kB, SUnreclaim 1217992 kB, TCP sockets 200013 in use and 200016 allocated with 184 pages, load 0.80 1.43 2.08
+bytes a connection, after 45s more with nothing said: 1597 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 200 ms user and 290 ms system in 45.08 s
+before the busy ones, with 99996 held: server resident 188676 kB, 183056 kB of it anonymous, processor time 15890 ms user and 12810 ms system, 100014 open files; holder resident 897924 kB; machine: 34154 MB available, Slab 3373608 kB, SUnreclaim 1217992 kB, TCP sockets 200013 in use and 200016 allocated with 184 pages, load 0.80 1.43 2.08
+after the busy ones, with 99996 held: server resident 188676 kB, 183056 kB of it anonymous, processor time 27460 ms user and 21250 ms system, 100014 open files; holder resident 904100 kB; machine: 34182 MB available, Slab 3373620 kB, SUnreclaim 1218004 kB, TCP sockets 200013 in use and 200016 allocated with 184 pages, load 1.22 1.50 2.10
+busy, with 99996 held: 4 connections sent 785004 requests of 4 bytes, each one at a time, in 10.08 s, 77891 a second; an answer took, in microseconds: p50 49.1, p90 58.4, p99 77.9, p99.9 166.8, the longest 2620.2; 0 failed
+server processor time, over the busy ones, with 99996 held: 11570 ms user and 8440 ms system in 10.08 s: 25.5 microseconds a request (14.7 user, 10.8 system)
+before the pings: server resident 188676 kB, 183056 kB of it anonymous, processor time 27460 ms user and 21250 ms system, 100014 open files; holder resident 910208 kB; machine: 34174 MB available, Slab 3373620 kB, SUnreclaim 1218004 kB, TCP sockets 200013 in use and 200016 allocated with 184 pages, load 1.22 1.50 2.10
+after the pings: server resident 188676 kB, 183056 kB of it anonymous, processor time 27870 ms user and 24490 ms system, 100014 open files; holder resident 910272 kB; machine: 34171 MB available, Slab 3373616 kB, SUnreclaim 1218000 kB, TCP sockets 200013 in use and 200016 allocated with 0 pages, load 1.28 1.51 2.10
+pings: 199992 sent and answered, one on each of 99996 connections in turn and that 2 times over, in 3.69 s, 54213 a second; an answer took, in microseconds: p50 70.0, p99 110.2; 0 failed
+server processor time, over the pings: 410 ms user and 3240 ms system in 3.69 s: 18.3 microseconds a ping (2.1 user, 16.2 system)
+at the end: 99996 of the 99996 connections are open with nothing from the server unasked; the lowest the machine had available was 34101 MB
+load after: 1.34 1.51 2.09
+
+=== busy-99996-wait75: zr-bench connections --count 99996 --busy 4 --busy-seconds 10 --pings 2 --threads 4 --settle 5 --hold 75 (addrs=8 tls=no edges=1)
+load before: 1.34 1.51 2.09
+zero-rs 0.2.0: connections: the holder opens 99996 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, 127.14.0.1:42004, 127.14.0.1:42005, 127.14.0.1:42006, 127.14.0.1:42007, from 4 threads
+before the busy ones, with none held: server resident 32760 kB, 27100 kB of it anonymous, processor time 0 ms user and 10 ms system, 18 open files; holder resident 4396 kB; machine: 35758 MB available, Slab 2591728 kB, SUnreclaim 666960 kB, TCP sockets 21 in use and 24 allocated with 0 pages, load 1.34 1.51 2.09
+after the busy ones, with none held: server resident 32764 kB, 27104 kB of it anonymous, processor time 11440 ms user and 8580 ms system, 18 open files; holder resident 11516 kB; machine: 35752 MB available, Slab 2591492 kB, SUnreclaim 666724 kB, TCP sockets 21 in use and 24 allocated with 0 pages, load 2.47 1.75 2.16
+busy, with none held: 4 connections sent 805295 requests of 4 bytes, each one at a time, in 10.00 s, 80527 a second; an answer took, in microseconds: p50 47.5, p90 58.4, p99 76.6, p99.9 141.0, the longest 3859.1; 0 failed
+server processor time, over the busy ones, with none held: 11440 ms user and 8570 ms system in 10.00 s: 24.8 microseconds a request (14.2 user, 10.6 system)
+no connection: server resident 32764 kB, 27104 kB of it anonymous, processor time 11440 ms user and 8580 ms system, 18 open files; holder resident 5356 kB; machine: 35752 MB available, Slab 2591492 kB, SUnreclaim 666724 kB, TCP sockets 21 in use and 24 allocated with 0 pages, load 2.47 1.75 2.16
+opened: server resident 188716 kB, 183056 kB of it anonymous, processor time 15780 ms user and 12330 ms system, 100014 open files; holder resident 897836 kB; machine: 34134 MB available, Slab 3398400 kB, SUnreclaim 1242720 kB, TCP sockets 200014 in use and 200017 allocated with 696 pages, load 2.60 1.78 2.17
+connections: made 99996 of 99996 in 4.23 s, 23639 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 4340 ms user and 3750 ms system in 4.23 s: 80.9 microseconds a connection made (43.4 user, 37.5 system)
+fresh: server resident 188716 kB, 183056 kB of it anonymous, processor time 15810 ms user and 12370 ms system, 100014 open files; holder resident 897888 kB; machine: 34098 MB available, Slab 3398436 kB, SUnreclaim 1242740 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 2.39 1.75 2.16
+bytes a connection, fresh: 1597 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 30 ms user and 40 ms system in 5.29 s
+held: server resident 188716 kB, 183056 kB of it anonymous, processor time 15810 ms user and 12370 ms system, 100014 open files; holder resident 897892 kB; machine: 34098 MB available, Slab 3398436 kB, SUnreclaim 1242740 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 2.39 1.75 2.16
+held longer: server resident 188716 kB, 183056 kB of it anonymous, processor time 16140 ms user and 12840 ms system, 100014 open files; holder resident 897892 kB; machine: 34157 MB available, Slab 3373664 kB, SUnreclaim 1217968 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 1.10 1.50 2.04
+bytes a connection, after 75s more with nothing said: 1597 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 330 ms user and 470 ms system in 75.08 s
+before the busy ones, with 99996 held: server resident 188716 kB, 183056 kB of it anonymous, processor time 16150 ms user and 12840 ms system, 100014 open files; holder resident 897892 kB; machine: 34157 MB available, Slab 3373664 kB, SUnreclaim 1217968 kB, TCP sockets 200013 in use and 200016 allocated with 696 pages, load 1.10 1.50 2.04
+after the busy ones, with 99996 held: server resident 188716 kB, 183056 kB of it anonymous, processor time 27610 ms user and 21370 ms system, 100014 open files; holder resident 903560 kB; machine: 34182 MB available, Slab 3373664 kB, SUnreclaim 1217968 kB, TCP sockets 200014 in use and 200017 allocated with 952 pages, load 1.39 1.55 2.05
+busy, with 99996 held: 4 connections sent 719365 requests of 4 bytes, each one at a time, in 10.08 s, 71360 a second; an answer took, in microseconds: p50 51.6, p90 69.4, p99 113.3, p99.9 186.4, the longest 2748.0; 0 failed
+server processor time, over the busy ones, with 99996 held: 11460 ms user and 8530 ms system in 10.08 s: 27.8 microseconds a request (15.9 user, 11.9 system)
+before the pings: server resident 188716 kB, 183056 kB of it anonymous, processor time 27610 ms user and 21370 ms system, 100014 open files; holder resident 909148 kB; machine: 34171 MB available, Slab 3373664 kB, SUnreclaim 1217968 kB, TCP sockets 200014 in use and 200017 allocated with 952 pages, load 1.39 1.55 2.05
+after the pings: server resident 188716 kB, 183056 kB of it anonymous, processor time 28030 ms user and 24650 ms system, 100014 open files; holder resident 909212 kB; machine: 34161 MB available, Slab 3373636 kB, SUnreclaim 1217940 kB, TCP sockets 200014 in use and 200017 allocated with 0 pages, load 1.44 1.55 2.05
+pings: 199992 sent and answered, one on each of 99996 connections in turn and that 2 times over, in 3.74 s, 53404 a second; an answer took, in microseconds: p50 70.3, p99 111.0; 0 failed
+server processor time, over the pings: 420 ms user and 3280 ms system in 3.74 s: 18.5 microseconds a ping (2.1 user, 16.4 system)
+at the end: 99996 of the 99996 connections are open with nothing from the server unasked; the lowest the machine had available was 34091 MB
+load after: 1.44 1.55 2.05
+
+=== pings-99996-extra-1: zr-bench connections --count 99996 --pings 2 --threads 4 --settle 5 --hold 5 (addrs=8 tls=no edges=1)
+load before: 1.44 1.55 2.05
+zero-rs 0.2.0: connections: the holder opens 99996 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, 127.14.0.1:42004, 127.14.0.1:42005, 127.14.0.1:42006, 127.14.0.1:42007, from 4 threads
+no connection: server resident 32368 kB, 27092 kB of it anonymous, processor time 0 ms user and 10 ms system, 14 open files; holder resident 3880 kB; machine: 35746 MB available, Slab 2591164 kB, SUnreclaim 666588 kB, TCP sockets 13 in use and 16 allocated with 0 pages, load 1.44 1.55 2.05
+opened: server resident 188380 kB, 183044 kB of it anonymous, processor time 4670 ms user and 4050 ms system, 100010 open files; holder resident 897364 kB; machine: 34145 MB available, Slab 3398448 kB, SUnreclaim 1242800 kB, TCP sockets 200005 in use and 200008 allocated with 440 pages, load 1.73 1.61 2.06
+connections: made 99996 of 99996 in 4.63 s, 21600 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 4670 ms user and 4040 ms system in 4.63 s: 87.1 microseconds a connection made (46.7 user, 40.4 system)
+fresh: server resident 188380 kB, 183044 kB of it anonymous, processor time 4690 ms user and 4080 ms system, 100010 open files; holder resident 897416 kB; machine: 34113 MB available, Slab 3398644 kB, SUnreclaim 1242836 kB, TCP sockets 200005 in use and 200008 allocated with 440 pages, load 2.47 1.77 2.11
+bytes a connection, fresh: 1598 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 20 ms user and 30 ms system in 5.28 s
+held: server resident 188380 kB, 183044 kB of it anonymous, processor time 4690 ms user and 4080 ms system, 100010 open files; holder resident 897420 kB; machine: 34113 MB available, Slab 3398644 kB, SUnreclaim 1242836 kB, TCP sockets 200005 in use and 200008 allocated with 440 pages, load 2.47 1.77 2.11
+held longer: server resident 188380 kB, 183044 kB of it anonymous, processor time 4710 ms user and 4120 ms system, 100010 open files; holder resident 897424 kB; machine: 34107 MB available, Slab 3398636 kB, SUnreclaim 1242828 kB, TCP sockets 200005 in use and 200008 allocated with 440 pages, load 2.27 1.74 2.10
+bytes a connection, after 5s more with nothing said: 1598 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 20 ms user and 40 ms system in 5.07 s
+before the pings: server resident 188380 kB, 183044 kB of it anonymous, processor time 4710 ms user and 4120 ms system, 100010 open files; holder resident 897432 kB; machine: 34107 MB available, Slab 3398640 kB, SUnreclaim 1242832 kB, TCP sockets 200005 in use and 200008 allocated with 440 pages, load 2.27 1.74 2.10
+after the pings: server resident 188380 kB, 183044 kB of it anonymous, processor time 5140 ms user and 7460 ms system, 100010 open files; holder resident 899060 kB; machine: 34145 MB available, Slab 3398624 kB, SUnreclaim 1242816 kB, TCP sockets 200005 in use and 200008 allocated with 0 pages, load 2.25 1.74 2.10
+pings: 199992 sent and answered, one on each of 99996 connections in turn and that 2 times over, in 3.82 s, 52312 a second; an answer took, in microseconds: p50 71.9, p99 113.9; 0 failed
+server processor time, over the pings: 430 ms user and 3340 ms system in 3.82 s: 18.9 microseconds a ping (2.2 user, 16.7 system)
+at the end: 99996 of the 99996 connections are open with nothing from the server unasked; the lowest the machine had available was 34107 MB
+load after: 2.23 1.75 2.10
+
+=== pings-99996-extra-2: zr-bench connections --count 99996 --pings 2 --threads 4 --settle 5 --hold 5 (addrs=8 tls=no edges=1)
+load before: 2.23 1.75 2.10
+zero-rs 0.2.0: connections: the holder opens 99996 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, 127.14.0.1:42004, 127.14.0.1:42005, 127.14.0.1:42006, 127.14.0.1:42007, from 4 threads
+no connection: server resident 32572 kB, 27096 kB of it anonymous, processor time 0 ms user and 10 ms system, 14 open files; holder resident 3944 kB; machine: 35761 MB available, Slab 2594800 kB, SUnreclaim 670080 kB, TCP sockets 13 in use and 16 allocated with 696 pages, load 2.23 1.75 2.10
+opened: server resident 188712 kB, 183052 kB of it anonymous, processor time 4480 ms user and 3850 ms system, 100010 open files; holder resident 897428 kB; machine: 34150 MB available, Slab 3400908 kB, SUnreclaim 1245580 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 2.45 1.80 2.11
+connections: made 99996 of 99996 in 4.37 s, 22878 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 4480 ms user and 3840 ms system in 4.37 s: 83.2 microseconds a connection made (44.8 user, 38.4 system)
+fresh: server resident 188712 kB, 183052 kB of it anonymous, processor time 4500 ms user and 3880 ms system, 100010 open files; holder resident 897480 kB; machine: 34116 MB available, Slab 3401344 kB, SUnreclaim 1245840 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 2.25 1.77 2.10
+bytes a connection, fresh: 1599 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 20 ms user and 30 ms system in 5.27 s
+held: server resident 188712 kB, 183052 kB of it anonymous, processor time 4500 ms user and 3880 ms system, 100010 open files; holder resident 897484 kB; machine: 34116 MB available, Slab 3401348 kB, SUnreclaim 1245844 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 2.25 1.77 2.10
+held longer: server resident 188712 kB, 183052 kB of it anonymous, processor time 4530 ms user and 3910 ms system, 100010 open files; holder resident 897488 kB; machine: 34117 MB available, Slab 3401344 kB, SUnreclaim 1245840 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 2.07 1.74 2.09
+bytes a connection, after 5s more with nothing said: 1599 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 30 ms user and 30 ms system in 5.07 s
+before the pings: server resident 188712 kB, 183052 kB of it anonymous, processor time 4530 ms user and 3910 ms system, 100010 open files; holder resident 897492 kB; machine: 34117 MB available, Slab 3401344 kB, SUnreclaim 1245840 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 2.07 1.74 2.09
+after the pings: server resident 188712 kB, 183052 kB of it anonymous, processor time 4910 ms user and 7290 ms system, 100010 open files; holder resident 899184 kB; machine: 34135 MB available, Slab 3401336 kB, SUnreclaim 1245832 kB, TCP sockets 200005 in use and 200008 allocated with 0 pages, load 2.07 1.75 2.09
+pings: 199992 sent and answered, one on each of 99996 connections in turn and that 2 times over, in 3.81 s, 52492 a second; an answer took, in microseconds: p50 72.3, p99 114.1; 0 failed
+server processor time, over the pings: 380 ms user and 3380 ms system in 3.81 s: 18.8 microseconds a ping (1.9 user, 16.9 system)
+at the end: 99996 of the 99996 connections are open with nothing from the server unasked; the lowest the machine had available was 34114 MB
+load after: 2.07 1.75 2.09
+
+=== pings-99996-extra-3: zr-bench connections --count 99996 --pings 2 --threads 4 --settle 5 --hold 5 (addrs=8 tls=no edges=1)
+load before: 2.07 1.75 2.09
+zero-rs 0.2.0: connections: the holder opens 99996 connections of the native protocol over plain TCP to 127.14.0.1:42000, 127.14.0.1:42001, 127.14.0.1:42002, 127.14.0.1:42003, 127.14.0.1:42004, 127.14.0.1:42005, 127.14.0.1:42006, 127.14.0.1:42007, from 4 threads
+no connection: server resident 32664 kB, 27088 kB of it anonymous, processor time 0 ms user and 10 ms system, 14 open files; holder resident 3928 kB; machine: 35733 MB available, Slab 2594896 kB, SUnreclaim 670400 kB, TCP sockets 13 in use and 16 allocated with 0 pages, load 2.07 1.75 2.09
+opened: server resident 188740 kB, 183044 kB of it anonymous, processor time 4840 ms user and 4180 ms system, 100010 open files; holder resident 897476 kB; machine: 34139 MB available, Slab 3401712 kB, SUnreclaim 1246320 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 1.98 1.73 2.08
+connections: made 99996 of 99996 in 4.72 s, 21176 a second, each with one request of 4 bytes answered
+server processor time, while they were made: 4840 ms user and 4170 ms system in 4.72 s: 90.1 microseconds a connection made (48.4 user, 41.7 system)
+fresh: server resident 188740 kB, 183044 kB of it anonymous, processor time 4860 ms user and 4210 ms system, 100010 open files; holder resident 897532 kB; machine: 34108 MB available, Slab 3401808 kB, SUnreclaim 1246368 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 1.90 1.72 2.08
+bytes a connection, fresh: 1598 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 20 ms user and 30 ms system in 5.27 s
+held: server resident 188740 kB, 183044 kB of it anonymous, processor time 4860 ms user and 4210 ms system, 100010 open files; holder resident 897536 kB; machine: 34108 MB available, Slab 3401808 kB, SUnreclaim 1246368 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 1.90 1.72 2.08
+held longer: server resident 188740 kB, 183044 kB of it anonymous, processor time 4880 ms user and 4250 ms system, 100010 open files; holder resident 897540 kB; machine: 34104 MB available, Slab 3401832 kB, SUnreclaim 1246392 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 1.75 1.69 2.07
+bytes a connection, after 5s more with nothing said: 1598 resident (1597 anonymous), over 99996 connections
+server processor time, while they were held and said nothing: 20 ms user and 40 ms system in 5.08 s
+before the pings: server resident 188740 kB, 183044 kB of it anonymous, processor time 4880 ms user and 4250 ms system, 100010 open files; holder resident 897544 kB; machine: 34103 MB available, Slab 3401808 kB, SUnreclaim 1246368 kB, TCP sockets 200005 in use and 200008 allocated with 1208 pages, load 1.75 1.69 2.07
+after the pings: server resident 188740 kB, 183044 kB of it anonymous, processor time 5290 ms user and 7520 ms system, 100010 open files; holder resident 899112 kB; machine: 34143 MB available, Slab 3401760 kB, SUnreclaim 1246320 kB, TCP sockets 200005 in use and 200008 allocated with 0 pages, load 1.77 1.70 2.07
+pings: 199992 sent and answered, one on each of 99996 connections in turn and that 2 times over, in 3.73 s, 53681 a second; an answer took, in microseconds: p50 71.0, p99 113.9; 0 failed
+server processor time, over the pings: 410 ms user and 3270 ms system in 3.73 s: 18.4 microseconds a ping (2.1 user, 16.4 system)
+at the end: 99996 of the 99996 connections are open with nothing from the server unasked; the lowest the machine had available was 34103 MB
+load after: 1.79 1.70 2.07
+
+finished 2026-12-24 03:34:57 UTC

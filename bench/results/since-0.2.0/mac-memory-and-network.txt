@@ -1,0 +1,365 @@
+started 2026-12-24 03:09:05 UTC
+ProductName:		macOS
+ProductVersion:		26.6.2
+BuildVersion:		25G83
+CPU: Apple M1 (8 cores)
+Memory bytes: 17179869184
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+sha256:
+3e5e2d464278352a40ee37cf89fa70f6762fb11446fb7eca580a3628018e4ff2  bins/zr-bench-975ab37
+b3643fec5fde9a82210879b676877e966503f68a08fd8522e17363df92c6bb60  bins/zr-bench-46f3cf3
+1a1e418dea002e9d39354dc0d654552b8b8a3407eb3cefe51474c1e13e125c9c  bins/zr-bench-eab2d4b
+
+=== mem-old-1: zr-bench-975ab37 closed
+load before: 21.27 16.44 11.61
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  8827851 commands in 5.00 s: 1765484/s, 0 failed
+  latency µs: min 15.1  p50 122.9  p90 225.3  p99 589.8  p99.9 1245.2  max 9835.8
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1394282 commands in 5.00 s: 278851/s, 0 failed
+  latency µs: min 0.1  p50 2.0  p90 2.2  p99 25.1  p99.9 90.1  max 1568.8
+load after: 19.22 16.16 11.57
+
+=== net1-old-1: zr-bench-975ab37 network --edges 4 --clients 16
+load before: 19.22 16.16 11.57
+zero-rs 0.2.0: 4 partitions, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  130837 commands in 5.00 s: 26167/s, 0 failed
+  latency µs: min 16.3  p50 32.8  p90 63.5  p99 100.4  p99.9 159.7  max 866.7
+network: 16 native clients, one command each on its way, 10000 keys
+  576266 commands in 5.00 s: 115246/s, 0 failed
+  latency µs: min 16.3  p50 118.8  p90 225.3  p99 655.4  p99.9 1867.8  max 11572.8
+load after: 17.13 15.84 11.54
+
+=== mem-new-1: zr-bench-46f3cf3 closed
+load before: 17.13 15.84 11.54
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  10420113 commands in 5.00 s: 2083931/s, 0 failed
+  latency µs: min 8.5  p50 112.6  p90 188.4  p99 368.6  p99.9 1032.2  max 6461.4
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1765136 commands in 5.00 s: 353009/s, 0 failed
+  latency µs: min 0.1  p50 1.6  p90 1.9  p99 24.1  p99.9 98.3  max 4857.6
+sleeps: 24000 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 15.95 15.63 11.51
+
+=== net1-new-1: zr-bench-46f3cf3 network --edges 4 --clients 16
+load before: 15.95 15.63 11.51
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  127627 commands in 5.00 s: 25525/s, 0 failed
+  latency µs: min 16.4  p50 33.8  p90 65.5  p99 104.4  p99.9 180.2  max 1451.7
+network: 16 native clients, one command each on its way, 10000 keys
+  544753 commands in 5.00 s: 108944/s, 0 failed
+  latency µs: min 16.5  p50 108.5  p90 258.0  p99 688.1  p99.9 1867.8  max 35451.0
+sleeps: 78136 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 14.98 15.43 11.49
+
+=== mem-new-2: zr-bench-46f3cf3 closed
+load before: 14.98 15.43 11.49
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  10364038 commands in 5.00 s: 2072721/s, 0 failed
+  latency µs: min 8.2  p50 110.6  p90 188.4  p99 417.8  p99.9 1032.2  max 6037.0
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1851746 commands in 5.00 s: 370343/s, 0 failed
+  latency µs: min 0.1  p50 1.6  p90 1.9  p99 23.0  p99.9 92.2  max 1536.0
+sleeps: 23306 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 14.14 15.23 11.46
+
+=== net1-new-2: zr-bench-46f3cf3 network --edges 4 --clients 16
+load before: 14.14 15.23 11.46
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  127211 commands in 5.00 s: 25442/s, 0 failed
+  latency µs: min 16.2  p50 33.8  p90 65.5  p99 110.6  p99.9 229.4  max 5766.4
+network: 16 native clients, one command each on its way, 10000 keys
+  509189 commands in 5.00 s: 101830/s, 0 failed
+  latency µs: min 19.0  p50 135.2  p90 270.3  p99 475.1  p99.9 933.9  max 4771.3
+sleeps: 96855 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 13.05 14.96 11.41
+
+=== mem-old-2: zr-bench-975ab37 closed
+load before: 13.05 14.96 11.41
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  8870939 commands in 5.00 s: 1774133/s, 0 failed
+  latency µs: min 14.8  p50 122.9  p90 221.2  p99 483.3  p99.9 1146.9  max 14162.9
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1372487 commands in 5.00 s: 274492/s, 0 failed
+  latency µs: min 0.2  p50 2.0  p90 2.3  p99 26.1  p99.9 88.1  max 1380.0
+load after: 12.50 14.78 11.39
+
+=== net1-old-2: zr-bench-975ab37 network --edges 4 --clients 16
+load before: 12.50 14.78 11.39
+zero-rs 0.2.0: 4 partitions, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  130179 commands in 5.00 s: 26035/s, 0 failed
+  latency µs: min 16.2  p50 32.8  p90 63.5  p99 102.4  p99.9 163.8  max 1761.5
+network: 16 native clients, one command each on its way, 10000 keys
+  589870 commands in 5.00 s: 117952/s, 0 failed
+  latency µs: min 16.4  p50 102.4  p90 233.5  p99 671.7  p99.9 2293.8  max 29168.1
+load after: 12.94 14.79 11.43
+
+=== mem-old-3: zr-bench-975ab37 closed
+load before: 12.94 14.79 11.43
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  8781231 commands in 5.00 s: 1756191/s, 0 failed
+  latency µs: min 15.2  p50 127.0  p90 225.3  p99 491.5  p99.9 1081.3  max 6169.8
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1294936 commands in 5.00 s: 258982/s, 0 failed
+  latency µs: min 0.2  p50 2.0  p90 2.3  p99 29.2  p99.9 96.3  max 13926.7
+load after: 12.25 14.58 11.40
+
+=== net1-old-3: zr-bench-975ab37 network --edges 4 --clients 16
+load before: 12.25 14.58 11.40
+zero-rs 0.2.0: 4 partitions, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  129722 commands in 5.00 s: 25944/s, 0 failed
+  latency µs: min 16.1  p50 32.8  p90 64.5  p99 102.4  p99.9 167.9  max 2009.9
+network: 16 native clients, one command each on its way, 10000 keys
+  511687 commands in 5.00 s: 102329/s, 0 failed
+  latency µs: min 16.9  p50 108.5  p90 294.9  p99 655.4  p99.9 1835.0  max 15019.8
+load after: 12.24 14.50 11.40
+
+=== mem-new-3: zr-bench-46f3cf3 closed
+load before: 12.24 14.50 11.40
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  10686704 commands in 5.00 s: 2137264/s, 0 failed
+  latency µs: min 8.3  p50 104.4  p90 184.3  p99 409.6  p99.9 1048.6  max 8942.8
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1265479 commands in 5.00 s: 253083/s, 0 failed
+  latency µs: min 0.0  p50 1.6  p90 2.6  p99 51.2  p99.9 147.5  max 9713.8
+sleeps: 36343 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 11.73 14.32 11.38
+
+=== net1-new-3: zr-bench-46f3cf3 network --edges 4 --clients 16
+load before: 11.73 14.32 11.38
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  61678 commands in 5.00 s: 12335/s, 0 failed
+  latency µs: min 18.4  p50 61.4  p90 129.0  p99 393.2  p99.9 2162.7  max 10722.0
+network: 16 native clients, one command each on its way, 10000 keys
+  593318 commands in 5.00 s: 118654/s, 0 failed
+  latency µs: min 16.8  p50 94.2  p90 237.6  p99 802.8  p99.9 2424.8  max 35643.7
+sleeps: 51450 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 12.19 14.27 11.41
+
+=== mem-new-4: zr-bench-46f3cf3 closed
+load before: 12.19 14.27 11.41
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  7801519 commands in 5.00 s: 1560236/s, 0 failed
+  latency µs: min 8.5  p50 139.3  p90 258.0  p99 639.0  p99.9 1671.2  max 39474.2
+closed loop: 1 threads x 1 on their way, 10000 keys
+  955908 commands in 5.00 s: 191178/s, 0 failed
+  latency µs: min 0.1  p50 2.0  p90 2.9  p99 84.0  p99.9 192.5  max 3182.6
+sleeps: 44416 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 13.87 14.57 11.55
+
+=== net1-new-4: zr-bench-46f3cf3 network --edges 4 --clients 16
+load before: 13.87 14.57 11.55
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  104663 commands in 5.00 s: 20932/s, 0 failed
+  latency µs: min 16.6  p50 44.0  p90 75.8  p99 127.0  p99.9 254.0  max 5005.0
+network: 16 native clients, one command each on its way, 10000 keys
+  482730 commands in 5.00 s: 96540/s, 0 failed
+  latency µs: min 16.7  p50 147.5  p90 270.3  p99 655.4  p99.9 1835.0  max 43539.4
+sleeps: 81750 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 13.37 14.44 11.54
+
+=== mem-old-4: zr-bench-975ab37 closed
+load before: 13.37 14.44 11.54
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  8078557 commands in 5.00 s: 1615652/s, 0 failed
+  latency µs: min 14.8  p50 135.2  p90 245.8  p99 557.1  p99.9 1409.0  max 11765.3
+closed loop: 1 threads x 1 on their way, 10000 keys
+  691741 commands in 5.00 s: 138339/s, 0 failed
+  latency µs: min 0.1  p50 2.0  p90 7.6  p99 98.3  p99.9 245.8  max 4075.5
+load after: 13.37 14.41 11.56
+
+=== net1-old-4: zr-bench-975ab37 network --edges 4 --clients 16
+load before: 13.37 14.41 11.56
+zero-rs 0.2.0: 4 partitions, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  87064 commands in 5.00 s: 17413/s, 0 failed
+  latency µs: min 16.3  p50 49.2  p90 94.2  p99 196.6  p99.9 720.9  max 7592.9
+network: 16 native clients, one command each on its way, 10000 keys
+  314524 commands in 5.00 s: 62900/s, 0 failed
+  latency µs: min 15.5  p50 116.7  p90 417.8  p99 1900.5  p99.9 13107.2  max 122652.8
+load after: 14.78 14.66 11.68
+
+=== net64-new-1: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 64
+load before: 14.78 14.66 11.68
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way, 10000 keys
+  1567389 commands in 5.00 s: 313470/s, 0 failed
+  latency µs: min 15.6  p50 163.8  p90 327.7  p99 999.4  p99.9 3670.0  max 22250.3
+network: 16 native clients, 64 commands each on their way, 10000 keys
+  5159907 commands in 5.00 s: 1031758/s, 0 failed
+  latency µs: min 17.6  p50 589.8  p90 1966.1  p99 7471.1  p99.9 31981.6  max 57609.6
+sleeps: 44632 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 17.27 15.20 11.91
+
+=== net64b-new-1: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 64 --batch 64
+load before: 17.27 15.20 11.91
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  1512448 commands in 5.00 s: 302483/s, 0 failed
+  latency µs: min 44.1  p50 151.6  p90 278.5  p99 819.2  p99.9 2621.4  max 10369.2
+network: 16 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  7883264 commands in 5.00 s: 1575812/s, 0 failed
+  latency µs: min 34.0  p50 401.4  p90 786.4  p99 2293.8  p99.9 7995.4  max 23156.0
+sleeps: 63662 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 18.52 15.52 12.06
+
+=== net64-new-2: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 64
+load before: 18.52 15.52 12.06
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way, 10000 keys
+  1640068 commands in 5.00 s: 327994/s, 0 failed
+  latency µs: min 17.5  p50 155.6  p90 335.9  p99 983.0  p99.9 2752.5  max 6790.3
+network: 16 native clients, 64 commands each on their way, 10000 keys
+  4731935 commands in 5.00 s: 946203/s, 0 failed
+  latency µs: min 17.5  p50 466.9  p90 2359.3  p99 8912.9  p99.9 25165.8  max 160909.4
+sleeps: 39193 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 18.22 15.56 12.11
+
+=== net64b-new-2: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 64 --batch 64
+load before: 18.22 15.56 12.11
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  1207040 commands in 5.00 s: 241399/s, 0 failed
+  latency µs: min 43.3  p50 163.8  p90 352.3  p99 1310.7  p99.9 5111.8  max 28790.2
+network: 16 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  7227328 commands in 5.00 s: 1445146/s, 0 failed
+  latency µs: min 33.7  p50 475.1  p90 1032.2  p99 2359.3  p99.9 6422.5  max 25997.0
+sleeps: 64280 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 19.46 15.92 12.28
+
+=== net64-new-3: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 64
+load before: 19.46 15.92 12.28
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way, 10000 keys
+  1795892 commands in 5.00 s: 359165/s, 0 failed
+  latency µs: min 19.2  p50 159.7  p90 258.0  p99 606.2  p99.9 1966.1  max 24435.0
+network: 16 native clients, 64 commands each on their way, 10000 keys
+  5829106 commands in 5.00 s: 1165661/s, 0 failed
+  latency µs: min 20.6  p50 639.0  p90 1507.3  p99 5242.9  p99.9 14417.9  max 57040.5
+sleeps: 44571 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 17.87 15.73 12.27
+
+=== net64b-new-3: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 64 --batch 64
+load before: 17.87 15.73 12.27
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  1199360 commands in 5.00 s: 239866/s, 0 failed
+  latency µs: min 42.4  p50 163.8  p90 360.4  p99 1343.5  p99.9 3538.9  max 7611.3
+network: 16 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  5750592 commands in 5.00 s: 1149948/s, 0 failed
+  latency µs: min 36.4  p50 573.4  p90 1278.0  p99 3670.0  p99.9 11534.3  max 33256.3
+sleeps: 64030 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 17.60 15.73 12.32
+
+=== net64-new-4: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 64
+load before: 17.60 15.73 12.32
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way, 10000 keys
+  1047583 commands in 5.00 s: 209460/s, 0 failed
+  latency µs: min 20.3  p50 151.6  p90 278.5  p99 1212.4  p99.9 42991.6  max 171388.9
+network: 16 native clients, 64 commands each on their way, 10000 keys
+  5302509 commands in 5.00 s: 1060366/s, 0 failed
+  latency µs: min 17.0  p50 606.2  p90 1867.8  p99 6946.8  p99.9 20447.2  max 60730.4
+sleeps: 25546 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 16.18 15.50 12.27
+
+=== net64b-new-4: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 64 --batch 64
+load before: 16.18 15.50 12.27
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  1962496 commands in 5.00 s: 392481/s, 0 failed
+  latency µs: min 43.2  p50 135.2  p90 192.5  p99 393.2  p99.9 917.5  max 2538.4
+network: 16 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  7509632 commands in 5.00 s: 1501541/s, 0 failed
+  latency µs: min 38.3  p50 499.7  p90 884.7  p99 2064.4  p99.9 6553.6  max 59635.6
+sleeps: 83770 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 16.56 15.59 12.34
+
+=== netd8-eab2d4b-1: zr-bench-eab2d4b network --edges 4 --clients 16 --depth 8 --batch 8
+load before: 16.56 15.59 12.34
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 8 commands each on their way in batches of 8, 10000 keys
+  300880 commands in 5.00 s: 60174/s, 0 failed
+  latency µs: min 21.3  p50 92.2  p90 176.1  p99 458.8  p99.9 1441.8  max 6858.7
+network: 16 native clients, 8 commands each on their way in batches of 8, 10000 keys
+  1777264 commands in 5.00 s: 355358/s, 0 failed
+  latency µs: min 18.8  p50 188.4  p90 442.4  p99 1474.6  p99.9 5505.0  max 24991.8
+sleeps: 58912 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 15.48 15.39 12.31
+
+=== netd8-eab2d4b-2: zr-bench-eab2d4b network --edges 4 --clients 16 --depth 8 --batch 8
+load before: 15.48 15.39 12.31
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 8 commands each on their way in batches of 8, 10000 keys
+  290960 commands in 5.00 s: 58190/s, 0 failed
+  latency µs: min 20.9  p50 110.6  p90 188.4  p99 417.8  p99.9 1605.6  max 6283.8
+network: 16 native clients, 8 commands each on their way in batches of 8, 10000 keys
+  1214408 commands in 5.01 s: 242357/s, 0 failed
+  latency µs: min 20.9  p50 368.6  p90 720.9  p99 2359.3  p99.9 8388.6  max 58869.8
+sleeps: 80071 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 15.54 15.41 12.35
+
+=== netd16-eab2d4b-1: zr-bench-eab2d4b network --edges 4 --clients 16 --depth 16 --batch 16
+load before: 15.54 15.41 12.35
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 16 commands each on their way in batches of 16, 10000 keys
+  586240 commands in 5.00 s: 117246/s, 0 failed
+  latency µs: min 26.2  p50 118.8  p90 176.1  p99 344.1  p99.9 835.6  max 6730.5
+network: 16 native clients, 16 commands each on their way in batches of 16, 10000 keys
+  2820032 commands in 5.00 s: 563955/s, 0 failed
+  latency µs: min 21.9  p50 294.9  p90 573.4  p99 1802.2  p99.9 6553.6  max 27605.2
+sleeps: 72464 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 15.17 15.33 12.36
+
+=== netd16-eab2d4b-2: zr-bench-eab2d4b network --edges 4 --clients 16 --depth 16 --batch 16
+load before: 15.17 15.33 12.36
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 16 commands each on their way in batches of 16, 10000 keys
+  422864 commands in 5.00 s: 84569/s, 0 failed
+  latency µs: min 25.7  p50 131.1  p90 258.0  p99 720.9  p99.9 2621.4  max 9318.8
+network: 16 native clients, 16 commands each on their way in batches of 16, 10000 keys
+  2137520 commands in 5.00 s: 427437/s, 0 failed
+  latency µs: min 20.2  p50 258.0  p90 671.7  p99 3211.3  p99.9 15204.4  max 102013.1
+sleeps: 65239 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 15.00 15.28 12.39
+
+=== netd32-eab2d4b-1: zr-bench-eab2d4b network --edges 4 --clients 16 --depth 32 --batch 32
+load before: 15.00 15.28 12.39
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 32 commands each on their way in batches of 32, 10000 keys
+  863456 commands in 5.00 s: 172684/s, 0 failed
+  latency µs: min 31.4  p50 129.0  p90 213.0  p99 655.4  p99.9 3801.1  max 34916.7
+network: 16 native clients, 32 commands each on their way in batches of 32, 10000 keys
+  4192864 commands in 5.00 s: 838477/s, 0 failed
+  latency µs: min 24.9  p50 434.2  p90 917.5  p99 2818.0  p99.9 7340.0  max 14041.5
+sleeps: 58980 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 15.55 15.39 12.46
+
+=== netd32-eab2d4b-2: zr-bench-eab2d4b network --edges 4 --clients 16 --depth 32 --batch 32
+load before: 15.55 15.39 12.46
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 32 commands each on their way in batches of 32, 10000 keys
+  1201120 commands in 5.00 s: 240218/s, 0 failed
+  latency µs: min 32.8  p50 114.7  p90 167.9  p99 241.7  p99.9 426.0  max 3700.7
+network: 16 native clients, 32 commands each on their way in batches of 32, 10000 keys
+  5373856 commands in 5.00 s: 1074656/s, 0 failed
+  latency µs: min 31.0  p50 352.3  p90 655.4  p99 1409.0  p99.9 2818.0  max 15542.7
+sleeps: 73965 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 14.99 15.26 12.45
+
+finished 2026-12-24 03:14:23 UTC

@@ -1,0 +1,486 @@
+=== uptime before wal-ab ===
+ 22:29:28 up 25 days,  6:08, 19 users,  load average: 3.01, 2.96, 2.33
+=== WAL SUITE A: writes-in-flight 1 vs 4 ===
+--- [wif] r0 k=1 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1745525 commands in 2.00 s: 872467/s, 0 failed
+  latency µs: min 88.8  p50 278.5  p90 352.3  p99 753.7  p99.9 2359.3  p99.99 7209.0  max 7783.4  mean 293.3  samples 1745525
+  mean latency x rate: 255.864 commands on their way at a time, of at most 256
+  storage in this loop: 63299 write-and-syncs; 190099440 bytes of padding, 108.9 a record for 1745525 records in 63299 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  16611 commands in 2.00 s: 8304/s, 0 failed
+  latency µs: min 76.9  p50 118.8  p90 147.5  p99 188.4  p99.9 368.6  p99.99 852.0  max 1226.3  mean 120.3  samples 16611
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 16611 write-and-syncs; 66612327 bytes of padding, 4010.1 a record for 16611 records in 16611 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 293741409 bytes of padding in all; 89248 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 1782478 records in 89248 batches since the start
+sleeps: 10194 parked, 0 naps while a write was on its way, 769 in the log, 0 in poller, 250 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r0 k=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 4
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1172220 commands in 2.00 s: 585898/s, 0 failed
+  latency µs: min 105.5  p50 385.0  p90 606.2  p99 1671.2  p99.9 3211.3  p99.99 4980.7  max 5215.2  mean 436.7  samples 1172220
+  mean latency x rate: 255.869 commands on their way at a time, of at most 256
+  storage in this loop: 131408 write-and-syncs; 486219232 bytes of padding, 414.8 a record for 1172220 records in 131085 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  17421 commands in 2.00 s: 8710/s, 0 failed
+  latency µs: min 81.1  p50 110.6  p90 139.3  p99 184.3  p99.9 409.6  p99.99 1966.1  max 2501.9  mean 114.7  samples 17421
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 17421 write-and-syncs; 69860427 bytes of padding, 4010.1 a record for 17421 records in 17421 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 611071055 bytes of padding in all; 162904 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 16; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 1210509 records in 162286 batches since the start
+sleeps: 10712 parked, 0 naps while a write was on its way, 1561 in the log, 0 in poller, 400 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r1 k=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 4
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1186797 commands in 2.00 s: 593062/s, 0 failed
+  latency µs: min 102.1  p50 376.8  p90 589.8  p99 1605.6  p99.9 3735.6  p99.99 12058.6  max 13337.9  mean 431.4  samples 1186797
+  mean latency x rate: 255.830 commands on their way at a time, of at most 256
+  storage in this loop: 132641 write-and-syncs; 490572592 bytes of padding, 413.4 a record for 1186797 records in 132297 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  15726 commands in 2.00 s: 7862/s, 0 failed
+  latency µs: min 82.2  p50 122.9  p90 155.6  p99 217.1  p99.9 671.7  p99.99 1114.1  max 1154.8  mean 127.1  samples 15726
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 15727 write-and-syncs; 63063477 bytes of padding, 4010.1 a record for 15726 records in 15726 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 603760890 bytes of padding in all; 161362 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 16; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 1221897 records in 160587 batches since the start
+sleeps: 10443 parked, 0 naps while a write was on its way, 1422 in the log, 0 in poller, 301 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r1 k=1 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1776565 commands in 2.00 s: 887992/s, 0 failed
+  latency µs: min 98.0  p50 270.3  p90 352.3  p99 819.2  p99.9 2293.8  p99.99 4718.6  max 4927.3  mean 288.1  samples 1776565
+  mean latency x rate: 255.864 commands on their way at a time, of at most 256
+  storage in this loop: 64708 write-and-syncs; 194627992 bytes of padding, 109.6 a record for 1776565 records in 64708 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12379 commands in 2.00 s: 6188/s, 0 failed
+  latency µs: min 72.3  p50 120.8  p90 163.8  p99 1179.6  p99.9 1212.4  p99.99 1343.5  max 1346.2  mean 161.5  samples 12379
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12379 write-and-syncs; 49642007 bytes of padding, 4010.2 a record for 12379 records in 12379 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 279341826 bytes of padding in all; 85930 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 1808065 records in 85930 batches since the start
+sleeps: 8050 parked, 0 naps while a write was on its way, 1308 in the log, 0 in poller, 197 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r2 k=1 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  370504 commands in 2.00 s: 185125/s, 0 failed
+  latency µs: min 117.2  p50 1343.5  p90 1474.6  p99 2555.9  p99.9 3473.4  p99.99 13642.9  max 13642.9  mean 1382.4  samples 370504
+  mean latency x rate: 255.922 commands on their way at a time, of at most 256
+  storage in this loop: 11936 write-and-syncs; 34282110 bytes of padding, 92.5 a record for 370504 records in 11936 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12001 commands in 2.00 s: 6000/s, 0 failed
+  latency µs: min 74.9  p50 122.9  p90 176.1  p99 1179.6  p99.9 1245.2  p99.99 1671.2  max 2223.2  mean 166.6  samples 12001
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12001 write-and-syncs; 48126227 bytes of padding, 4010.2 a record for 12001 records in 12001 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 95862642 bytes of padding in all; 27329 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 389804 records in 27329 batches since the start
+sleeps: 7426 parked, 0 naps while a write was on its way, 7610 in the log, 0 in poller, 589 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r2 k=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 4
+closed loop: 4 threads x 64 on their way, 10000 keys
+  196334 commands in 2.00 s: 98026/s, 0 failed
+  latency µs: min 144.2  p50 2752.5  p90 3407.9  p99 4325.4  p99.9 4587.5  p99.99 4915.0  max 4915.0  mean 2609.6  samples 196334
+  mean latency x rate: 255.811 commands on their way at a time, of at most 256
+  storage in this loop: 18343 write-and-syncs; 66749138 bytes of padding, 340.0 a record for 196334 records in 18327 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11996 commands in 2.00 s: 5997/s, 0 failed
+  latency µs: min 76.2  p50 122.9  p90 167.9  p99 1179.6  p99.9 1245.2  p99.99 1736.7  max 1755.5  mean 166.6  samples 11996
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12000 write-and-syncs; 48106177 bytes of padding, 4010.2 a record for 11996 records in 11996 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 132320602 bytes of padding in all; 34947 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 215964 records in 34709 batches since the start
+sleeps: 7486 parked, 0 naps while a write was on its way, 10102 in the log, 0 in poller, 2748 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r3 k=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 4
+closed loop: 4 threads x 64 on their way, 10000 keys
+  193264 commands in 2.00 s: 96538/s, 0 failed
+  latency µs: min 127.9  p50 2752.5  p90 3473.4  p99 4456.4  p99.9 4718.6  p99.99 4980.7  max 5685.9  mean 2649.7  samples 193264
+  mean latency x rate: 255.800 commands on their way at a time, of at most 256
+  storage in this loop: 17842 write-and-syncs; 64870134 bytes of padding, 335.7 a record for 193264 records in 17834 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11994 commands in 2.00 s: 5994/s, 0 failed
+  latency µs: min 78.9  p50 135.2  p90 180.2  p99 1179.6  p99.9 1278.0  p99.99 1867.8  max 1886.8  mean 166.7  samples 11994
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11995 write-and-syncs; 48098157 bytes of padding, 4010.2 a record for 11994 records in 11994 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 129754236 bytes of padding in all; 34303 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 212873 records in 34046 batches since the start
+sleeps: 7763 parked, 0 naps while a write was on its way, 9654 in the log, 0 in poller, 2517 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r3 k=1 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  362796 commands in 2.00 s: 181272/s, 0 failed
+  latency µs: min 105.4  p50 1376.3  p90 1540.1  p99 2555.9  p99.9 3407.9  p99.99 3678.4  max 3678.4  mean 1411.8  samples 362796
+  mean latency x rate: 255.912 commands on their way at a time, of at most 256
+  storage in this loop: 12008 write-and-syncs; 34865288 bytes of padding, 96.1 a record for 362796 records in 12008 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  12002 commands in 2.00 s: 6000/s, 0 failed
+  latency µs: min 75.0  p50 135.2  p90 180.2  p99 1179.6  p99.9 1245.2  p99.99 1376.3  max 1443.3  mean 166.6  samples 12002
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12002 write-and-syncs; 48130237 bytes of padding, 4010.2 a record for 12002 records in 12002 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 97427190 bytes of padding in all; 27649 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 382689 records in 27649 batches since the start
+sleeps: 7720 parked, 0 naps while a write was on its way, 7149 in the log, 0 in poller, 538 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r4 k=1 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  354915 commands in 2.00 s: 177334/s, 0 failed
+  latency µs: min 110.0  p50 1409.0  p90 1605.6  p99 2818.0  p99.9 3538.9  p99.99 7633.6  max 7633.6  mean 1443.2  samples 354915
+  mean latency x rate: 255.928 commands on their way at a time, of at most 256
+  storage in this loop: 11975 write-and-syncs; 35027924 bytes of padding, 98.7 a record for 354915 records in 11975 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11997 commands in 2.00 s: 5998/s, 0 failed
+  latency µs: min 73.6  p50 118.8  p90 155.6  p99 1179.6  p99.9 1245.2  p99.99 1802.2  max 2336.0  mean 166.6  samples 11997
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11997 write-and-syncs; 48110187 bytes of padding, 4010.2 a record for 11997 records in 11997 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 96180698 bytes of padding in all; 27262 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 374180 records in 27262 batches since the start
+sleeps: 7522 parked, 0 naps while a write was on its way, 7628 in the log, 0 in poller, 715 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r4 k=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 4
+closed loop: 4 threads x 64 on their way, 10000 keys
+  195046 commands in 2.00 s: 97399/s, 0 failed
+  latency µs: min 152.2  p50 2752.5  p90 3473.4  p99 4325.4  p99.9 12058.6  p99.99 12058.6  max 12152.9  mean 2626.7  samples 195046
+  mean latency x rate: 255.833 commands on their way at a time, of at most 256
+  storage in this loop: 18083 write-and-syncs; 65757746 bytes of padding, 337.1 a record for 195046 records in 18070 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11999 commands in 2.00 s: 5999/s, 0 failed
+  latency µs: min 71.5  p50 114.7  p90 159.7  p99 1179.6  p99.9 1212.4  p99.99 1769.5  max 2169.1  mean 166.6  samples 11999
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 12002 write-and-syncs; 48118207 bytes of padding, 4010.2 a record for 11999 records in 11999 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 131121870 bytes of padding in all; 34731 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 214806 records in 34402 batches since the start
+sleeps: 7361 parked, 0 naps while a write was on its way, 10104 in the log, 0 in poller, 2598 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r5 k=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 4
+closed loop: 4 threads x 64 on their way, 10000 keys
+  197502 commands in 2.00 s: 98539/s, 0 failed
+  latency µs: min 153.2  p50 2752.5  p90 3407.9  p99 4325.4  p99.9 4718.6  p99.99 6029.3  max 6260.5  mean 2594.5  samples 197502
+  mean latency x rate: 255.660 commands on their way at a time, of at most 256
+  storage in this loop: 18439 write-and-syncs; 67040738 bytes of padding, 339.4 a record for 197502 records in 18410 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11889 commands in 2.00 s: 5944/s, 0 failed
+  latency µs: min 75.1  p50 129.0  p90 176.1  p99 1179.6  p99.9 1245.2  p99.99 3538.9  max 15931.4  mean 168.1  samples 11889
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11890 write-and-syncs; 47677107 bytes of padding, 4010.2 a record for 11889 records in 11889 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 132219904 bytes of padding in all; 34981 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 216803 records in 34692 batches since the start
+sleeps: 7627 parked, 0 naps while a write was on its way, 9835 in the log, 0 in poller, 2584 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r5 k=1 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  360940 commands in 2.00 s: 180387/s, 0 failed
+  latency µs: min 119.0  p50 1376.3  p90 1540.1  p99 2687.0  p99.9 3342.3  p99.99 3538.9  max 3546.5  mean 1418.7  samples 360940
+  mean latency x rate: 255.913 commands on their way at a time, of at most 256
+  storage in this loop: 12006 write-and-syncs; 34925864 bytes of padding, 96.8 a record for 360940 records in 12006 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11999 commands in 2.00 s: 5997/s, 0 failed
+  latency µs: min 75.9  p50 122.9  p90 172.0  p99 1179.6  p99.9 1245.2  p99.99 1671.2  max 1824.1  mean 166.6  samples 11999
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11999 write-and-syncs; 48118207 bytes of padding, 4010.2 a record for 11999 records in 11999 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 96475040 bytes of padding in all; 27393 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 380426 records in 27393 batches since the start
+sleeps: 7524 parked, 0 naps while a write was on its way, 7490 in the log, 0 in poller, 714 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r6 k=1 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  368953 commands in 2.00 s: 184395/s, 0 failed
+  latency µs: min 125.3  p50 1376.3  p90 1507.3  p99 2424.8  p99.9 3211.3  p99.99 11516.6  max 11516.6  mean 1387.9  samples 368953
+  mean latency x rate: 255.922 commands on their way at a time, of at most 256
+  storage in this loop: 11951 write-and-syncs; 34401768 bytes of padding, 93.2 a record for 368953 records in 11951 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11998 commands in 2.00 s: 5998/s, 0 failed
+  latency µs: min 75.1  p50 122.9  p90 163.8  p99 1179.6  p99.9 1245.2  p99.99 1572.9  max 1782.9  mean 166.6  samples 11998
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11998 write-and-syncs; 48114197 bytes of padding, 4010.2 a record for 11998 records in 11998 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 95580444 bytes of padding in all; 27243 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 388069 records in 27243 batches since the start
+sleeps: 7368 parked, 0 naps while a write was on its way, 7383 in the log, 0 in poller, 467 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r6 k=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 4
+closed loop: 4 threads x 64 on their way, 10000 keys
+  197056 commands in 2.00 s: 98387/s, 0 failed
+  latency µs: min 142.9  p50 2752.5  p90 3407.9  p99 4194.3  p99.9 4718.6  p99.99 4990.4  max 4990.4  mean 2599.8  samples 197056
+  mean latency x rate: 255.784 commands on their way at a time, of at most 256
+  storage in this loop: 18399 write-and-syncs; 66976726 bytes of padding, 339.9 a record for 197056 records in 18390 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11997 commands in 2.00 s: 5998/s, 0 failed
+  latency µs: min 80.7  p50 135.2  p90 176.1  p99 1179.6  p99.9 1245.2  p99.99 1278.0  max 1497.7  mean 166.6  samples 11997
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11999 write-and-syncs; 48110187 bytes of padding, 4010.2 a record for 11997 records in 11997 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 131475960 bytes of padding in all; 34763 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 216247 records in 34503 batches since the start
+sleeps: 7930 parked, 0 naps while a write was on its way, 10003 in the log, 0 in poller, 2720 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r7 k=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 4
+closed loop: 4 threads x 64 on their way, 10000 keys
+  193766 commands in 2.00 s: 96738/s, 0 failed
+  latency µs: min 143.1  p50 2752.5  p90 3473.4  p99 4325.4  p99.9 4849.7  p99.99 4980.7  max 5042.4  mean 2644.3  samples 193766
+  mean latency x rate: 255.801 commands on their way at a time, of at most 256
+  storage in this loop: 18007 write-and-syncs; 65454210 bytes of padding, 337.8 a record for 193766 records in 17983 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11960 commands in 2.00 s: 5977/s, 0 failed
+  latency µs: min 74.0  p50 118.8  p90 159.7  p99 1179.6  p99.9 1212.4  p99.99 1769.5  max 5909.9  mean 167.2  samples 11960
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11961 write-and-syncs; 47961817 bytes of padding, 4010.2 a record for 11960 records in 11960 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 129639448 bytes of padding in all; 34285 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 212911 records in 34018 batches since the start
+sleeps: 7493 parked, 0 naps while a write was on its way, 10188 in the log, 0 in poller, 2793 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [wif] r7 k=1 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys
+  367789 commands in 2.00 s: 183772/s, 0 failed
+  latency µs: min 110.0  p50 1376.3  p90 1507.3  p99 2555.9  p99.9 3145.7  p99.99 3697.3  max 3697.3  mean 1392.7  samples 367789
+  mean latency x rate: 255.930 commands on their way at a time, of at most 256
+  storage in this loop: 12011 write-and-syncs; 34688880 bytes of padding, 94.3 a record for 367789 records in 12011 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  11999 commands in 2.00 s: 5999/s, 0 failed
+  latency µs: min 75.2  p50 129.0  p90 172.0  p99 1179.6  p99.9 1245.2  p99.99 1671.2  max 2000.2  mean 166.6  samples 11999
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 11999 write-and-syncs; 48118207 bytes of padding, 4010.2 a record for 11999 records in 11999 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 96095690 bytes of padding in all; 27361 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 4; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 387080 records in 27361 batches since the start
+sleeps: 7692 parked, 0 naps while a write was on its way, 7380 in the log, 0 in poller, 571 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+=== WAL SUITE B: reuse-segments 0 vs 4 (payload 512) ===
+--- [reuse] r0 n=0 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  478716 commands in 3.00 s: 159481/s, 0 failed
+  latency µs: min 114.5  p50 1540.1  p90 1835.0  p99 3145.7  p99.9 11534.3  p99.99 16252.9  max 16695.2  mean 1604.5  samples 478716
+  mean latency x rate: 255.894 commands on their way at a time, of at most 256
+  load in this loop: 478716 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17408 write-and-syncs; 38120842 bytes of padding, 79.6 a record for 478716 records in 17408 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17958 commands in 3.00 s: 5986/s, 0 failed
+  latency µs: min 79.6  p50 135.2  p90 184.3  p99 1212.4  p99.9 1245.2  p99.99 2359.3  max 7098.0  mean 167.0  samples 17958
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17958 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17958 write-and-syncs; 62729511 bytes of padding, 3493.1 a record for 17958 records in 17958 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 109902777 bytes of padding in all; 38547 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 503603 records in 38547 batches since the start
+sleeps: 11629 parked, 0 naps while a write was on its way, 10436 in the log, 0 in poller, 1574 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r0 n=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  478807 commands in 3.00 s: 159548/s, 0 failed
+  latency µs: min 118.5  p50 1540.1  p90 1900.5  p99 3276.8  p99.9 13893.6  p99.99 17087.5  max 17087.5  mean 1604.2  samples 478807
+  mean latency x rate: 255.948 commands on their way at a time, of at most 256
+  load in this loop: 478807 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17403 write-and-syncs; 37656923 bytes of padding, 78.6 a record for 478807 records in 17403 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17924 commands in 3.00 s: 5974/s, 0 failed
+  latency µs: min 74.0  p50 118.8  p90 163.8  p99 1179.6  p99.9 1212.4  p99.99 1769.5  max 12511.2  mean 167.3  samples 17924
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17924 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17924 write-and-syncs; 62610749 bytes of padding, 3493.1 a record for 17924 records in 17924 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110546325 bytes of padding in all; 38955 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 504733 records in 38955 batches since the start
+sleeps: 11119 parked, 0 naps while a write was on its way, 10856 in the log, 0 in poller, 1942 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r1 n=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  474490 commands in 3.00 s: 158074/s, 0 failed
+  latency µs: min 127.6  p50 1572.9  p90 1867.8  p99 2818.0  p99.9 20447.2  p99.99 24117.2  max 25599.8  mean 1618.7  samples 474490
+  mean latency x rate: 255.875 commands on their way at a time, of at most 256
+  load in this loop: 474490 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17405 write-and-syncs; 37857264 bytes of padding, 79.8 a record for 474490 records in 17405 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17901 commands in 3.00 s: 5967/s, 0 failed
+  latency µs: min 76.4  p50 122.9  p90 167.9  p99 1179.6  p99.9 1245.2  p99.99 2162.7  max 17078.8  mean 167.5  samples 17901
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17901 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17901 write-and-syncs; 62530410 bytes of padding, 3493.1 a record for 17901 records in 17901 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110611242 bytes of padding in all; 38920 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 500368 records in 38920 batches since the start
+sleeps: 11348 parked, 0 naps while a write was on its way, 10773 in the log, 0 in poller, 1869 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r1 n=0 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  478026 commands in 3.00 s: 159274/s, 0 failed
+  latency µs: min 97.0  p50 1540.1  p90 1835.0  p99 3014.7  p99.9 13631.5  p99.99 16515.1  max 17344.9  mean 1607.0  samples 478026
+  mean latency x rate: 255.946 commands on their way at a time, of at most 256
+  load in this loop: 478026 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17406 write-and-syncs; 37840336 bytes of padding, 79.2 a record for 478026 records in 17406 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17911 commands in 3.00 s: 5970/s, 0 failed
+  latency µs: min 76.0  p50 135.2  p90 180.2  p99 1179.6  p99.9 1245.2  p99.99 2162.7  max 14729.4  mean 167.4  samples 17911
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17911 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17911 write-and-syncs; 62565340 bytes of padding, 3493.1 a record for 17911 records in 17911 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110955832 bytes of padding in all; 39041 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 504150 records in 39041 batches since the start
+sleeps: 11611 parked, 0 naps while a write was on its way, 10190 in the log, 0 in poller, 1504 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r2 n=0 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  487225 commands in 3.00 s: 162355/s, 0 failed
+  latency µs: min 119.2  p50 1507.3  p90 1867.8  p99 3080.2  p99.9 13893.6  p99.99 25165.8  max 29593.4  mean 1576.5  samples 487225
+  mean latency x rate: 255.948 commands on their way at a time, of at most 256
+  load in this loop: 487225 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17400 write-and-syncs; 37650723 bytes of padding, 77.3 a record for 487225 records in 17400 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17918 commands in 3.00 s: 5972/s, 0 failed
+  latency µs: min 77.3  p50 129.0  p90 184.3  p99 1179.6  p99.9 1245.2  p99.99 5898.2  max 8923.7  mean 167.3  samples 17918
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17918 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17918 write-and-syncs; 62589791 bytes of padding, 3493.1 a record for 17918 records in 17918 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110850657 bytes of padding in all; 39035 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 513219 records in 39035 batches since the start
+sleeps: 11610 parked, 0 naps while a write was on its way, 10482 in the log, 0 in poller, 1557 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r2 n=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  488757 commands in 3.00 s: 162837/s, 0 failed
+  latency µs: min 118.4  p50 1507.3  p90 1769.5  p99 3211.3  p99.9 12845.1  p99.99 27185.6  max 27185.6  mean 1571.8  samples 488757
+  mean latency x rate: 255.943 commands on their way at a time, of at most 256
+  load in this loop: 488757 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17414 write-and-syncs; 37573935 bytes of padding, 76.9 a record for 488757 records in 17414 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17888 commands in 3.00 s: 5961/s, 0 failed
+  latency µs: min 71.1  p50 108.5  p90 151.6  p99 1179.6  p99.9 1212.4  p99.99 7340.0  max 12434.1  mean 167.7  samples 17888
+  mean latency x rate: 1.000 commands on their way at a time, of at most 1
+  load in this loop: 17888 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17888 write-and-syncs; 62485001 bytes of padding, 3493.1 a record for 17888 records in 17888 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 111183999 bytes of padding in all; 39218 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 515193 records in 39218 batches since the start
+sleeps: 10817 parked, 0 naps while a write was on its way, 10486 in the log, 0 in poller, 1178 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r3 n=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  478164 commands in 3.00 s: 159292/s, 0 failed
+  latency µs: min 122.8  p50 1572.9  p90 1900.5  p99 2949.1  p99.9 17825.8  p99.99 22544.4  max 22615.4  mean 1606.7  samples 478164
+  mean latency x rate: 255.927 commands on their way at a time, of at most 256
+  load in this loop: 478164 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17412 write-and-syncs; 37779842 bytes of padding, 79.0 a record for 478164 records in 17412 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17917 commands in 3.00 s: 5971/s, 0 failed
+  latency µs: min 74.0  p50 129.0  p90 176.1  p99 1179.6  p99.9 1245.2  p99.99 5898.2  max 8195.9  mean 167.4  samples 17917
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17917 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17917 write-and-syncs; 62586298 bytes of padding, 3493.1 a record for 17917 records in 17917 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110458986 bytes of padding in all; 38882 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 503856 records in 38882 batches since the start
+sleeps: 11336 parked, 0 naps while a write was on its way, 10607 in the log, 0 in poller, 1911 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r3 n=0 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  476779 commands in 3.00 s: 158860/s, 0 failed
+  latency µs: min 124.2  p50 1572.9  p90 1867.8  p99 2949.1  p99.9 19922.9  p99.99 23593.0  max 24994.8  mean 1611.1  samples 476779
+  mean latency x rate: 255.940 commands on their way at a time, of at most 256
+  load in this loop: 476779 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17380 write-and-syncs; 38418981 bytes of padding, 80.6 a record for 476779 records in 17380 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17919 commands in 3.00 s: 5973/s, 0 failed
+  latency µs: min 85.3  p50 135.2  p90 180.2  p99 1212.4  p99.9 1245.2  p99.99 3080.2  max 13756.2  mean 167.3  samples 17919
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17919 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17919 write-and-syncs; 62593284 bytes of padding, 3493.1 a record for 17919 records in 17919 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 111047285 bytes of padding in all; 38822 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 502351 records in 38822 batches since the start
+sleeps: 11782 parked, 0 naps while a write was on its way, 10587 in the log, 0 in poller, 1735 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r4 n=0 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  481497 commands in 3.00 s: 160445/s, 0 failed
+  latency µs: min 130.3  p50 1540.1  p90 1835.0  p99 2883.6  p99.9 18874.4  p99.99 25165.8  max 27340.5  mean 1595.2  samples 481497
+  mean latency x rate: 255.944 commands on their way at a time, of at most 256
+  load in this loop: 481497 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17406 write-and-syncs; 37816434 bytes of padding, 78.5 a record for 481497 records in 17406 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17900 commands in 3.00 s: 5966/s, 0 failed
+  latency µs: min 81.4  p50 124.9  p90 163.8  p99 1179.6  p99.9 1245.2  p99.99 6422.5  max 8424.1  mean 167.5  samples 17900
+  mean latency x rate: 1.000 commands on their way at a time, of at most 1
+  load in this loop: 17900 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17900 write-and-syncs; 62526917 bytes of padding, 3493.1 a record for 17900 records in 17900 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110635356 bytes of padding in all; 38947 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 507455 records in 38947 batches since the start
+sleeps: 11341 parked, 0 naps while a write was on its way, 10335 in the log, 0 in poller, 1435 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r4 n=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  479729 commands in 3.00 s: 159810/s, 0 failed
+  latency µs: min 120.0  p50 1540.1  p90 1867.8  p99 3145.7  p99.9 12845.1  p99.99 18350.1  max 18693.6  mean 1601.5  samples 479729
+  mean latency x rate: 255.935 commands on their way at a time, of at most 256
+  load in this loop: 479729 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17407 write-and-syncs; 37923570 bytes of padding, 79.1 a record for 479729 records in 17407 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17929 commands in 3.00 s: 5975/s, 0 failed
+  latency µs: min 71.9  p50 116.7  p90 163.8  p99 1179.6  p99.9 1245.2  p99.99 1441.8  max 12375.1  mean 167.3  samples 17929
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17929 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17929 write-and-syncs; 62628214 bytes of padding, 3493.1 a record for 17929 records in 17929 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110218787 bytes of padding in all; 38728 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 505026 records in 38728 batches since the start
+sleeps: 11091 parked, 0 naps while a write was on its way, 10758 in the log, 0 in poller, 1707 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r5 n=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  475493 commands in 3.00 s: 158384/s, 0 failed
+  latency µs: min 125.8  p50 1572.9  p90 1867.8  p99 2949.1  p99.9 21495.8  p99.99 26524.4  max 26524.4  mean 1615.4  samples 475493
+  mean latency x rate: 255.853 commands on their way at a time, of at most 256
+  load in this loop: 475493 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17411 write-and-syncs; 37959767 bytes of padding, 79.8 a record for 475493 records in 17411 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17928 commands in 3.00 s: 5976/s, 0 failed
+  latency µs: min 74.1  p50 118.8  p90 159.7  p99 1179.6  p99.9 1245.2  p99.99 1900.5  max 12647.1  mean 167.3  samples 17928
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17928 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17928 write-and-syncs; 62624721 bytes of padding, 3493.1 a record for 17928 records in 17928 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110965535 bytes of padding in all; 38987 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 501377 records in 38987 batches since the start
+sleeps: 10933 parked, 0 naps while a write was on its way, 10481 in the log, 0 in poller, 1527 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r5 n=0 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  483194 commands in 3.00 s: 160942/s, 0 failed
+  latency µs: min 121.7  p50 1540.1  p90 1867.8  p99 3080.2  p99.9 13893.6  p99.99 17440.7  max 17440.7  mean 1589.7  samples 483194
+  mean latency x rate: 255.848 commands on their way at a time, of at most 256
+  load in this loop: 483194 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17372 write-and-syncs; 37746280 bytes of padding, 78.1 a record for 483194 records in 17372 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17932 commands in 3.00 s: 5976/s, 0 failed
+  latency µs: min 81.2  p50 135.2  p90 176.1  p99 1179.6  p99.9 1245.2  p99.99 1835.0  max 11268.4  mean 167.3  samples 17932
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17932 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17932 write-and-syncs; 62638693 bytes of padding, 3493.1 a record for 17932 records in 17932 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110453869 bytes of padding in all; 38856 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 508959 records in 38856 batches since the start
+sleeps: 11609 parked, 0 naps while a write was on its way, 10437 in the log, 0 in poller, 1618 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r6 n=0 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  469800 commands in 3.00 s: 156497/s, 0 failed
+  latency µs: min 109.1  p50 1605.6  p90 1900.5  p99 3211.3  p99.9 11534.3  p99.99 15990.8  max 16579.2  mean 1634.9  samples 469800
+  mean latency x rate: 255.861 commands on their way at a time, of at most 256
+  load in this loop: 469800 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17412 write-and-syncs; 38264422 bytes of padding, 81.4 a record for 469800 records in 17412 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17937 commands in 3.00 s: 5977/s, 0 failed
+  latency µs: min 78.8  p50 135.2  p90 180.2  p99 1179.6  p99.9 1245.2  p99.99 3801.1  max 6037.2  mean 167.2  samples 17937
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17937 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17937 write-and-syncs; 62656158 bytes of padding, 3493.1 a record for 17937 records in 17937 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 111410074 bytes of padding in all; 39035 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 495760 records in 39035 batches since the start
+sleeps: 11584 parked, 0 naps while a write was on its way, 10330 in the log, 0 in poller, 1723 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r6 n=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  470321 commands in 3.00 s: 156680/s, 0 failed
+  latency µs: min 114.6  p50 1572.9  p90 1867.8  p99 3211.3  p99.9 12058.6  p99.99 13893.6  max 17683.9  mean 1633.1  samples 470321
+  mean latency x rate: 255.881 commands on their way at a time, of at most 256
+  load in this loop: 470321 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17400 write-and-syncs; 37459747 bytes of padding, 79.6 a record for 470321 records in 17400 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17936 commands in 3.00 s: 5978/s, 0 failed
+  latency µs: min 73.6  p50 122.9  p90 159.7  p99 1179.6  p99.9 1212.4  p99.99 1802.2  max 11112.8  mean 167.2  samples 17936
+  mean latency x rate: 1.000 commands on their way at a time, of at most 1
+  load in this loop: 17936 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17936 write-and-syncs; 62652665 bytes of padding, 3493.1 a record for 17936 records in 17936 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110913743 bytes of padding in all; 39119 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 496433 records in 39119 batches since the start
+sleeps: 10845 parked, 0 naps while a write was on its way, 10394 in the log, 0 in poller, 1515 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r7 n=4 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  478319 commands in 3.00 s: 159323/s, 0 failed
+  latency µs: min 114.8  p50 1540.1  p90 1867.8  p99 3538.9  p99.9 11272.2  p99.99 13893.6  max 14190.5  mean 1606.3  samples 478319
+  mean latency x rate: 255.921 commands on their way at a time, of at most 256
+  load in this loop: 478319 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17392 write-and-syncs; 37915961 bytes of padding, 79.3 a record for 478319 records in 17392 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17925 commands in 3.00 s: 5974/s, 0 failed
+  latency µs: min 76.8  p50 118.8  p90 159.7  p99 1179.6  p99.9 1212.4  p99.99 2359.3  max 11083.0  mean 167.3  samples 17925
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17925 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17925 write-and-syncs; 62614242 bytes of padding, 3493.1 a record for 17925 records in 17925 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110324894 bytes of padding in all; 38771 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 503812 records in 38771 batches since the start
+sleeps: 10943 parked, 0 naps while a write was on its way, 10740 in the log, 0 in poller, 1690 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- [reuse] r7 n=0 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off, writes in flight 1
+closed loop: 4 threads x 64 on their way, 10000 keys, payloads of 512 bytes
+  479509 commands in 3.00 s: 159762/s, 0 failed
+  latency µs: min 111.6  p50 1540.1  p90 1835.0  p99 3145.7  p99.9 12058.6  p99.99 16125.7  max 16125.7  mean 1602.1  samples 479509
+  mean latency x rate: 255.949 commands on their way at a time, of at most 256
+  load in this loop: 479509 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17409 write-and-syncs; 37951015 bytes of padding, 79.1 a record for 479509 records in 17409 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys, payloads of 512 bytes
+  17921 commands in 3.00 s: 5973/s, 0 failed
+  latency µs: min 72.2  p50 124.9  p90 167.9  p99 1179.6  p99.9 1245.2  p99.99 5374.0  max 12667.6  mean 167.3  samples 17921
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  load in this loop: 17921 records, 0 answered as duplicates, 0 remembered now
+  storage in this loop: 17921 write-and-syncs; 62600270 bytes of padding, 3493.1 a record for 17921 records in 17921 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 110507189 bytes of padding in all; 38820 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 505007 records in 38820 batches since the start
+sleeps: 11203 parked, 0 naps while a write was on its way, 10535 in the log, 0 in poller, 1589 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+=== uptime after wal-ab ===
+ 22:32:33 up 25 days,  6:11, 19 users,  load average: 3.73, 3.51, 2.68

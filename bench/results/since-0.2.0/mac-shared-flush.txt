@@ -1,0 +1,423 @@
+started 2026-12-24 03:14:23 UTC
+ProductName:		macOS
+ProductVersion:		26.6.2
+BuildVersion:		25G83
+CPU: Apple M1 (8 cores)
+Memory bytes: 17179869184
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+sha256:
+3e5e2d464278352a40ee37cf89fa70f6762fb11446fb7eca580a3628018e4ff2  bins/zr-bench-975ab37
+b3643fec5fde9a82210879b676877e966503f68a08fd8522e17363df92c6bb60  bins/zr-bench-46f3cf3
+1a1e418dea002e9d39354dc0d654552b8b8a3407eb3cefe51474c1e13e125c9c  bins/zr-bench-eab2d4b
+
+=== flush-46f3cf3-old-1: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 14.99 15.26 12.45
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  61660 commands in 5.02 s: 12292/s, 0 failed
+  latency µs: min 4078.8  p50 20971.5  p90 26738.7  p99 33030.1  p99.9 36700.2  max 41018.3
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1053 commands in 5.00 s: 211/s, 0 failed
+  latency µs: min 3651.0  p50 4849.7  p90 5374.0  p99 7340.0  p99.9 14942.2  max 15169.3
+load after: 12.84 14.79 12.32
+
+=== flush-46f3cf3-off-1: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 12.84 14.79 12.32
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  61769 commands in 5.02 s: 12313/s, 0 failed
+  latency µs: min 8245.5  p50 20971.5  p90 25690.1  p99 41943.0  p99.9 60776.2  max 60776.2
+  storage in this loop: 2016 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1089 commands in 5.00 s: 218/s, 0 failed
+  latency µs: min 3595.0  p50 4325.4  p90 5242.9  p99 7209.0  p99.9 16777.2  max 17018.2
+  storage in this loop: 1089 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 3193 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 245885 parked, 68003 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 11.79 14.50 12.24
+
+=== flush-46f3cf3-on-1: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 11.79 14.50 12.24
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  156099 commands in 5.01 s: 31157/s, 0 failed
+  latency µs: min 3753.5  p50 9175.0  p90 10485.8  p99 16777.2  p99.9 27787.3  max 28237.5
+  storage in this loop: 3836 write-and-syncs; 968 shared full flushes for 3836 of them, 3.96 each, 959 after waiting for others, 2 until the wait ran out; 3445 held back for more commands, 1039 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1026 commands in 5.01 s: 205/s, 0 failed
+  latency µs: min 3677.0  p50 4849.7  p90 5505.0  p99 10223.6  p99.9 16515.1  max 16922.4
+  storage in this loop: 1026 write-and-syncs; 1026 shared full flushes for 1026 of them, 1.00 each, 0 after waiting for others, 0 until the wait ran out; 4 held back for more commands, 4 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 5008 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 2039 shared full flushes for 5008 write-and-syncs, 1001 of them after waiting for others, 9 until the wait ran out
+sleeps: 195807 parked, 108117 naps while a write was on its way, 0 in the log, 0 bells rung; 3524 writes held back for more commands, 1088 of them until the wait ran out
+load after: 10.74 14.19 12.16
+
+=== flush-46f3cf3-off-2: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 10.74 14.19 12.16
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  53925 commands in 5.02 s: 10746/s, 0 failed
+  latency µs: min 7798.1  p50 22020.1  p90 32505.9  p99 50331.6  p99.9 79691.8  max 85627.2
+  storage in this loop: 1785 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1011 commands in 5.00 s: 202/s, 0 failed
+  latency µs: min 3694.8  p50 5111.8  p90 5636.1  p99 8388.6  p99.9 14417.9  max 35724.1
+  storage in this loop: 1011 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 2888 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 239291 parked, 66138 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 10.24 13.97 12.10
+
+=== flush-46f3cf3-on-2: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 10.24 13.97 12.10
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  149491 commands in 5.01 s: 29838/s, 0 failed
+  latency µs: min 3008.5  p50 10223.6  p90 11534.3  p99 15728.6  p99.9 21993.1  max 21993.1
+  storage in this loop: 3783 write-and-syncs; 946 shared full flushes for 3783 of them, 4.00 each, 946 after waiting for others, 1 until the wait ran out; 3467 held back for more commands, 932 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1049 commands in 5.00 s: 210/s, 0 failed
+  latency µs: min 3707.9  p50 5111.8  p90 5374.0  p99 7077.9  p99.9 13107.2  max 16408.7
+  storage in this loop: 1049 write-and-syncs; 1049 shared full flushes for 1049 of them, 1.00 each, 1 after waiting for others, 1 until the wait ran out; 4 held back for more commands, 4 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 4967 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 2040 shared full flushes for 4967 write-and-syncs, 988 of them after waiting for others, 10 until the wait ran out
+sleeps: 215586 parked, 105960 naps while a write was on its way, 0 in the log, 0 bells rung; 3550 writes held back for more commands, 977 of them until the wait ran out
+load after: 8.55 13.42 11.94
+
+=== flush-46f3cf3-old-2: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 8.55 13.42 11.94
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  40015 commands in 5.06 s: 7903/s, 0 failed
+  latency µs: min 8283.1  p50 21495.8  p90 57671.7  p99 188743.7  p99.9 461373.4  max 461952.9
+closed loop: 1 threads x 1 on their way, 10000 keys
+  918 commands in 5.00 s: 184/s, 0 failed
+  latency µs: min 3583.9  p50 5111.8  p90 6422.5  p99 20447.2  p99.9 44307.7  max 44307.7
+load after: 18.32 15.42 12.67
+
+=== flush-46f3cf3-on-3: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 18.32 15.42 12.67
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  159947 commands in 5.00 s: 31970/s, 0 failed
+  latency µs: min 3799.2  p50 9175.0  p90 10485.8  p99 14680.1  p99.9 20447.2  max 21632.6
+  storage in this loop: 4091 write-and-syncs; 1023 shared full flushes for 4091 of them, 4.00 each, 1023 after waiting for others, 1 until the wait ran out; 3697 held back for more commands, 961 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1015 commands in 5.00 s: 203/s, 0 failed
+  latency µs: min 3749.9  p50 4325.4  p90 5374.0  p99 13893.6  p99.9 42991.6  max 48818.5
+  storage in this loop: 1015 write-and-syncs; 1015 shared full flushes for 1015 of them, 1.00 each, 1 after waiting for others, 1 until the wait ran out; 4 held back for more commands, 4 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 5248 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 2078 shared full flushes for 5248 write-and-syncs, 1062 of them after waiting for others, 6 until the wait ran out
+sleeps: 243921 parked, 118445 naps while a write was on its way, 0 in the log, 0 bells rung; 3773 writes held back for more commands, 1010 of them until the wait ran out
+load after: 22.32 16.34 13.03
+
+=== flush-46f3cf3-old-3: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 22.32 16.34 13.03
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  63502 commands in 5.02 s: 12652/s, 0 failed
+  latency µs: min 8002.9  p50 19922.9  p90 24641.5  p99 30933.0  p99.9 40894.5  max 41030.2
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1099 commands in 5.00 s: 220/s, 0 failed
+  latency µs: min 3682.7  p50 4325.4  p90 5242.9  p99 7077.9  p99.9 15466.5  max 17457.9
+load after: 19.19 15.87 12.90
+
+=== flush-46f3cf3-off-3: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 19.19 15.87 12.90
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  61146 commands in 5.02 s: 12191/s, 0 failed
+  latency µs: min 4796.2  p50 20971.5  p90 26738.7  p99 30933.0  p99.9 35651.6  max 38512.0
+  storage in this loop: 2007 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1089 commands in 5.00 s: 218/s, 0 failed
+  latency µs: min 3525.5  p50 4325.4  p90 5242.9  p99 6815.7  p99.9 13369.3  max 13437.3
+  storage in this loop: 1089 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 3197 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 303245 parked, 81267 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 16.63 15.43 12.78
+
+=== flush-46f3cf3-old-4: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 16.63 15.43 12.78
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  63091 commands in 5.02 s: 12568/s, 0 failed
+  latency µs: min 4016.1  p50 20971.5  p90 25690.1  p99 30933.0  p99.9 38643.3  max 38643.3
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1087 commands in 5.01 s: 217/s, 0 failed
+  latency µs: min 3740.3  p50 4325.4  p90 5242.9  p99 6422.5  p99.9 12845.1  max 14703.7
+load after: 14.38 14.98 12.65
+
+=== flush-46f3cf3-off-4: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 14.38 14.98 12.65
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  62729 commands in 5.01 s: 12511/s, 0 failed
+  latency µs: min 4559.1  p50 20971.5  p90 26214.4  p99 31457.3  p99.9 37748.7  max 44630.7
+  storage in this loop: 2057 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1101 commands in 5.00 s: 220/s, 0 failed
+  latency µs: min 3732.1  p50 4194.3  p90 5242.9  p99 7209.0  p99.9 13893.6  max 14751.5
+  storage in this loop: 1101 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 3270 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 307599 parked, 79556 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 12.32 14.51 12.52
+
+=== flush-46f3cf3-on-4: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 12.32 14.51 12.52
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  160270 commands in 5.01 s: 32013/s, 0 failed
+  latency µs: min 3861.5  p50 9175.0  p90 10485.8  p99 14417.9  p99.9 27787.3  max 32742.2
+  storage in this loop: 4028 write-and-syncs; 1011 shared full flushes for 4028 of them, 3.98 each, 1007 after waiting for others, 1 until the wait ran out; 3687 held back for more commands, 942 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1104 commands in 5.00 s: 221/s, 0 failed
+  latency µs: min 3627.2  p50 4325.4  p90 5242.9  p99 6291.5  p99.9 13107.2  max 14126.0
+  storage in this loop: 1104 write-and-syncs; 1104 shared full flushes for 1104 of them, 1.00 each, 1 after waiting for others, 1 until the wait ran out; 4 held back for more commands, 4 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 5288 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 2167 shared full flushes for 5288 write-and-syncs, 1059 of them after waiting for others, 12 until the wait ran out
+sleeps: 251793 parked, 125004 naps while a write was on its way, 0 in the log, 0 bells rung; 3775 writes held back for more commands, 993 of them until the wait ran out
+load after: 10.67 14.08 12.39
+
+=== flush-46f3cf3-off-5: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 10.67 14.08 12.39
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  64783 commands in 5.02 s: 12906/s, 0 failed
+  latency µs: min 8095.6  p50 18874.4  p90 24641.5  p99 31981.6  p99.9 48234.5  max 52061.1
+  storage in this loop: 2102 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1117 commands in 5.00 s: 223/s, 0 failed
+  latency µs: min 3569.9  p50 4194.3  p90 5242.9  p99 6160.4  p99.9 11534.3  max 21983.3
+  storage in this loop: 1117 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 3316 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 302574 parked, 79417 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 9.11 13.63 12.25
+
+=== flush-46f3cf3-on-5: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 9.11 13.63 12.25
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  99875 commands in 5.01 s: 19950/s, 0 failed
+  latency µs: min 3856.1  p50 9437.2  p90 27263.0  p99 41943.0  p99.9 53477.4  max 55989.9
+  storage in this loop: 2653 write-and-syncs; 673 shared full flushes for 2653 of them, 3.94 each, 663 after waiting for others, 4 until the wait ran out; 2372 held back for more commands, 567 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1108 commands in 5.00 s: 222/s, 0 failed
+  latency µs: min 3849.2  p50 4194.3  p90 5242.9  p99 6422.5  p99.9 14282.0  max 14282.0
+  storage in this loop: 1108 write-and-syncs; 1108 shared full flushes for 1108 of them, 1.00 each, 1 after waiting for others, 1 until the wait ran out; 4 held back for more commands, 4 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 3821 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 1800 shared full flushes for 3821 write-and-syncs, 681 of them after waiting for others, 7 until the wait ran out
+sleeps: 264543 parked, 119811 naps while a write was on its way, 0 in the log, 0 bells rung; 2408 writes held back for more commands, 591 of them until the wait ran out
+load after: 8.27 13.30 12.15
+
+=== flush-46f3cf3-old-5: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 8.27 13.30 12.15
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  63268 commands in 5.03 s: 12589/s, 0 failed
+  latency µs: min 4844.3  p50 20447.2  p90 25165.8  p99 30933.0  p99.9 41910.0  max 41910.0
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1093 commands in 5.00 s: 219/s, 0 failed
+  latency µs: min 3866.0  p50 4325.4  p90 5242.9  p99 7209.0  p99.9 13893.6  max 14430.6
+load after: 7.16 12.89 12.02
+
+=== flush-46f3cf3-on-6: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 7.16 12.89 12.02
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  161605 commands in 5.01 s: 32263/s, 0 failed
+  latency µs: min 3825.1  p50 8650.8  p90 10485.8  p99 13107.2  p99.9 25690.1  max 25988.7
+  storage in this loop: 4228 write-and-syncs; 1058 shared full flushes for 4228 of them, 4.00 each, 1058 after waiting for others, 2 until the wait ran out; 3852 held back for more commands, 880 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1088 commands in 5.00 s: 217/s, 0 failed
+  latency µs: min 3843.5  p50 4325.4  p90 5242.9  p99 8126.5  p99.9 12845.1  max 12930.8
+  storage in this loop: 1088 write-and-syncs; 1088 shared full flushes for 1088 of them, 1.00 each, 1 after waiting for others, 1 until the wait ran out; 4 held back for more commands, 4 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 5482 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 2199 shared full flushes for 5482 write-and-syncs, 1110 of them after waiting for others, 14 until the wait ran out
+sleeps: 262677 parked, 114941 naps while a write was on its way, 0 in the log, 0 bells rung; 3938 writes held back for more commands, 929 of them until the wait ran out
+load after: 6.21 12.50 11.89
+
+=== flush-46f3cf3-old-6: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 6.21 12.50 11.89
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  63448 commands in 5.01 s: 12652/s, 0 failed
+  latency µs: min 4037.1  p50 19922.9  p90 25165.8  p99 31457.3  p99.9 53035.0  max 53035.0
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1084 commands in 5.01 s: 217/s, 0 failed
+  latency µs: min 3519.9  p50 4325.4  p90 5242.9  p99 10223.6  p99.9 13107.2  max 13325.2
+load after: 6.09 12.27 11.81
+
+=== flush-46f3cf3-off-6: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 6.09 12.27 11.81
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  63152 commands in 5.02 s: 12589/s, 0 failed
+  latency µs: min 4589.0  p50 19922.9  p90 25690.1  p99 31981.6  p99.9 34603.0  max 36008.9
+  storage in this loop: 2056 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1104 commands in 5.00 s: 221/s, 0 failed
+  latency µs: min 3828.9  p50 4325.4  p90 5242.9  p99 5505.0  p99.9 13369.3  max 20759.5
+  storage in this loop: 1104 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 3263 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 309088 parked, 81087 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.27 11.78 11.65
+
+=== flush-46f3cf3-old-7: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 5.27 11.78 11.65
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  64169 commands in 5.02 s: 12795/s, 0 failed
+  latency µs: min 6323.7  p50 18874.4  p90 26214.4  p99 34603.0  p99.9 40894.5  max 40999.4
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1100 commands in 5.00 s: 220/s, 0 failed
+  latency µs: min 3411.7  p50 4325.4  p90 5242.9  p99 6291.5  p99.9 12845.1  max 17329.4
+load after: 4.69 11.44 11.53
+
+=== flush-46f3cf3-off-7: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 4.69 11.44 11.53
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  61696 commands in 5.02 s: 12296/s, 0 failed
+  latency µs: min 4726.3  p50 20971.5  p90 26214.4  p99 35651.6  p99.9 39177.2  max 39177.2
+  storage in this loop: 2013 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1034 commands in 5.00 s: 207/s, 0 failed
+  latency µs: min 3693.7  p50 4980.7  p90 5374.0  p99 7733.2  p99.9 28835.8  max 29393.6
+  storage in this loop: 1034 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 3157 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 312189 parked, 78017 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.12 11.10 11.41
+
+=== flush-46f3cf3-on-7: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 4.12 11.10 11.41
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  164884 commands in 5.00 s: 32955/s, 0 failed
+  latency µs: min 3604.6  p50 8388.6  p90 10485.8  p99 18874.4  p99.9 27787.3  max 28366.8
+  storage in this loop: 3920 write-and-syncs; 998 shared full flushes for 3920 of them, 3.93 each, 976 after waiting for others, 8 until the wait ran out; 3477 held back for more commands, 1150 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1097 commands in 5.00 s: 219/s, 0 failed
+  latency µs: min 3758.9  p50 4325.4  p90 5242.9  p99 6291.5  p99.9 13107.2  max 14318.3
+  storage in this loop: 1097 write-and-syncs; 1097 shared full flushes for 1097 of them, 1.00 each, 1 after waiting for others, 1 until the wait ran out; 4 held back for more commands, 4 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 5179 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 2144 shared full flushes for 5179 write-and-syncs, 1023 of them after waiting for others, 16 until the wait ran out
+sleeps: 215625 parked, 143882 naps while a write was on its way, 0 in the log, 0 bells rung; 3572 writes held back for more commands, 1210 of them until the wait ran out
+load after: 3.63 10.77 11.28
+
+=== flush-46f3cf3-off-8: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 3.63 10.77 11.28
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  52084 commands in 5.02 s: 10379/s, 0 failed
+  latency µs: min 4164.4  p50 23068.7  p90 30933.0  p99 73400.3  p99.9 88080.4  max 88309.8
+  storage in this loop: 1710 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1061 commands in 5.00 s: 212/s, 0 failed
+  latency µs: min 3672.5  p50 4718.6  p90 5242.9  p99 7209.0  p99.9 14942.2  max 30357.7
+  storage in this loop: 1061 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 2808 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 309854 parked, 81733 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 3.15 10.43 11.16
+
+=== flush-46f3cf3-on-8: zr-bench-46f3cf3 closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 3.15 10.43 11.16
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  157019 commands in 5.01 s: 31351/s, 0 failed
+  latency µs: min 3798.6  p50 9437.2  p90 10485.8  p99 16777.2  p99.9 23593.0  max 29674.5
+  storage in this loop: 3960 write-and-syncs; 996 shared full flushes for 3960 of them, 3.98 each, 991 after waiting for others, 9 until the wait ran out; 3536 held back for more commands, 1071 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1108 commands in 5.00 s: 222/s, 0 failed
+  latency µs: min 3625.4  p50 4194.3  p90 5242.9  p99 6160.4  p99.9 13107.2  max 20805.1
+  storage in this loop: 1108 write-and-syncs; 1108 shared full flushes for 1108 of them, 1.00 each, 1 after waiting for others, 1 until the wait ran out; 4 held back for more commands, 4 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 5217 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 2151 shared full flushes for 5217 write-and-syncs, 1037 of them after waiting for others, 21 until the wait ran out
+sleeps: 233119 parked, 128114 naps while a write was on its way, 0 in the log, 0 bells rung; 3607 writes held back for more commands, 1124 of them until the wait ran out
+load after: 3.28 10.21 11.07
+
+=== flush-46f3cf3-old-8: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 3.28 10.21 11.07
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  60826 commands in 5.01 s: 12142/s, 0 failed
+  latency µs: min 4949.9  p50 20971.5  p90 26738.7  p99 30933.0  p99.9 36700.2  max 39864.8
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1052 commands in 5.00 s: 210/s, 0 failed
+  latency µs: min 3667.6  p50 4456.4  p90 5242.9  p99 9961.5  p99.9 15728.6  max 35632.3
+load after: 2.93 9.91 10.95
+
+=== flush-eab2d4b-old-1: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 2.93 9.91 10.95
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  64959 commands in 5.02 s: 12947/s, 0 failed
+  latency µs: min 3960.4  p50 18874.4  p90 23593.0  p99 30408.7  p99.9 33711.0  max 33711.0
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1095 commands in 5.00 s: 219/s, 0 failed
+  latency µs: min 3861.1  p50 4325.4  p90 5242.9  p99 7077.9  p99.9 13369.3  max 13870.8
+load after: 2.70 9.52 10.80
+
+=== flush-eab2d4b-off-1: zr-bench-eab2d4b closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 2.70 9.52 10.80
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  64200 commands in 5.02 s: 12792/s, 0 failed
+  latency µs: min 8232.4  p50 19398.7  p90 25165.8  p99 30933.0  p99.9 36700.2  max 38607.7
+  storage in this loop: 2108 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1109 commands in 5.00 s: 222/s, 0 failed
+  latency µs: min 3473.8  p50 4194.3  p90 5242.9  p99 6291.5  p99.9 12845.1  max 12948.6
+  storage in this loop: 1109 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 3327 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 310708 parked, 80086 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 3.08 9.37 10.73
+
+=== flush-eab2d4b-on-1: zr-bench-eab2d4b closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 3.08 9.37 10.73
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  161344 commands in 5.01 s: 32231/s, 0 failed
+  latency µs: min 3827.6  p50 8650.8  p90 10485.8  p99 11272.2  p99.9 20447.2  max 25259.6
+  storage in this loop: 4216 write-and-syncs; 1054 shared full flushes for 4216 of them, 4.00 each, 1054 after waiting for others, 0 until the wait ran out; 3870 held back for more commands, 813 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1083 commands in 5.00 s: 216/s, 0 failed
+  latency µs: min 3914.7  p50 4325.4  p90 5242.9  p99 7209.0  p99.9 13893.6  max 14325.7
+  storage in this loop: 1083 write-and-syncs; 1083 shared full flushes for 1083 of them, 1.00 each, 1 after waiting for others, 1 until the wait ran out; 3 held back for more commands, 3 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 5483 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 2192 shared full flushes for 5483 write-and-syncs, 1108 of them after waiting for others, 9 until the wait ran out
+sleeps: 270272 parked, 113886 naps while a write was on its way, 0 in the log, 0 bells rung; 3978 writes held back for more commands, 869 of them until the wait ran out
+load after: 2.77 9.10 10.62
+
+=== flush-eab2d4b-off-2: zr-bench-eab2d4b closed --partitions 4 --dir DIR --sync full --shared-flush off
+load before: 2.77 9.10 10.62
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  63648 commands in 5.01 s: 12697/s, 0 failed
+  latency µs: min 7177.6  p50 20447.2  p90 24641.5  p99 32505.9  p99.9 37748.7  max 44295.5
+  storage in this loop: 2077 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1094 commands in 5.00 s: 219/s, 0 failed
+  latency µs: min 3381.4  p50 4325.4  p90 5242.9  p99 7209.0  p99.9 13893.6  max 21498.2
+  storage in this loop: 1094 write-and-syncs; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 3253 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 305068 parked, 81352 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 2.57 8.85 10.51
+
+=== flush-eab2d4b-on-2: zr-bench-eab2d4b closed --partitions 4 --dir DIR --sync full --shared-flush on
+load before: 2.57 8.85 10.51
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes on
+closed loop: 4 threads x 64 on their way, 10000 keys
+  162875 commands in 5.01 s: 32505/s, 0 failed
+  latency µs: min 3682.3  p50 9175.0  p90 10485.8  p99 12320.8  p99.9 31981.6  max 32334.5
+  storage in this loop: 4082 write-and-syncs; 1021 shared full flushes for 4082 of them, 4.00 each, 1021 after waiting for others, 2 until the wait ran out; 3711 held back for more commands, 998 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1074 commands in 5.00 s: 215/s, 0 failed
+  latency µs: min 3699.2  p50 4456.4  p90 5242.9  p99 6291.5  p99.9 20447.2  max 20672.8
+  storage in this loop: 1074 write-and-syncs; 1074 shared full flushes for 1074 of them, 1.00 each, 1 after waiting for others, 1 until the wait ran out; 4 held back for more commands, 4 of them until the wait ran out
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 5343 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 2147 shared full flushes for 5343 write-and-syncs, 1072 of them after waiting for others, 9 until the wait ran out
+sleeps: 248730 parked, 131650 naps while a write was on its way, 0 in the log, 0 bells rung; 3823 writes held back for more commands, 1056 of them until the wait ran out
+load after: 2.33 8.59 10.40
+
+=== flush-eab2d4b-old-2: zr-bench-975ab37 closed --partitions 4 --dir DIR --sync full
+load before: 2.33 8.59 10.40
+zero-rs 0.2.0: 4 partitions, storage DIR sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  57590 commands in 5.02 s: 11466/s, 0 failed
+  latency µs: min 8230.6  p50 22020.1  p90 28311.6  p99 41943.0  p99.9 76404.3  max 76404.3
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1023 commands in 5.00 s: 204/s, 0 failed
+  latency µs: min 3757.3  p50 4849.7  p90 5505.0  p99 9699.3  p99.9 23068.7  max 27155.8
+load after: 4.13 8.77 10.44
+
+finished 2026-12-24 03:19:46 UTC

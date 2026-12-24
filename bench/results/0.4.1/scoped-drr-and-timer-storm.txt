@@ -1,0 +1,17 @@
+zr-bench scoped: case Drr, seconds 2.00, partitions 4
+[9] drr: Runtime 50-quiet-tenant latency under 1-tenant flood (1 partition)
+  drr=off (fifo)       quiet p50   94.21 us  p99  5242.88 us  worst-ns-p99  8545.38 us  max  8545.38 us  (quiet 1238/0 ok/refused; flood  102561/s attempt,  102561/s ok, 0 shed)
+  drr=on (q=2,cap=32)  quiet p50   58.37 us  p99  5111.81 us  worst-ns-p99  6019.48 us  max  6019.48 us  (quiet 1646/0 ok/refused; flood  102507/s attempt,   80921/s ok, 21610 shed)
+
+zr-bench scoped: case Drr, seconds 2.00, partitions 4
+[9] drr: Runtime 50-quiet-tenant latency under 1-tenant flood (1 partition)
+  drr=off (fifo)       quiet p50   75.78 us  p99  7208.96 us  worst-ns-p99 73248.56 us  max 73248.56 us  (quiet 1087/0 ok/refused; flood  102518/s attempt,  102518/s ok, 0 shed)
+  drr=on (q=2,cap=32)  quiet p50  120.83 us  p99  5373.95 us  worst-ns-p99  9647.99 us  max  9647.99 us  (quiet 1213/0 ok/refused; flood  102538/s attempt,   69144/s ok, 33492 shed)
+
+zr-bench scoped: case TimerStorm, seconds 1.00, partitions 4
+[10] timer-storm: Runtime live OLTP latency during 50000 simultaneous t_0 timers (200 us/tick budget)
+  storm   29.48 ms ( 1695917 timers/s, 50000/50000 fired, 0 dup)  oltp p50 458.75 us  p99 2233.20 us  max  2233.20 us  (48 oltp ops)
+
+zr-bench scoped: case TimerStorm, seconds 1.00, partitions 4
+[10] timer-storm: Runtime live OLTP latency during 50000 simultaneous t_0 timers (200 us/tick budget)
+  storm   29.78 ms ( 1679171 timers/s, 50000/50000 fired, 0 dup)  oltp p50 434.18 us  p99 1306.94 us  max  1306.94 us  (64 oltp ops)

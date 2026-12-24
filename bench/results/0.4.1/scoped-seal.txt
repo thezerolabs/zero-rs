@@ -1,0 +1,24 @@
+=== BEGIN bench_scoped_seal ===
+1656 | fn ensure_multishot_or_allow_skip(support: &MultishotRecvSupport, expect_uring: bool) -> bool {
+     |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+1667 | fn have_multishot_recv() -> bool {
+     |    ^^^^^^^^^^^^^^^^^^^
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 14m 17s
+     Running `target/release/zr-bench scoped --case seal`
+zr-bench scoped: case Seal, seconds 1.00, partitions 4
+[11] seal: MultiScopeKeyRing seal_record_into / open_record and 10-scope withholding ratio
+  seal_into 64B no-salt            2335.8 ns/op      428114 ops/s  0.00 allocs/op
+  open 64B no-salt                 1599.6 ns/op      625161 ops/s  1.00 allocs/op
+  seal_into 64B mem-salt           2184.2 ns/op      457837 ops/s  0.00 allocs/op
+  open 64B mem-salt                1624.7 ns/op      615493 ops/s  1.00 allocs/op
+  seal_into 256B no-salt           2962.3 ns/op      337570 ops/s  0.00 allocs/op
+  open 256B no-salt                2555.3 ns/op      391337 ops/s  1.00 allocs/op
+  seal_into 256B mem-salt          2274.9 ns/op      439581 ops/s  0.00 allocs/op
+  open 256B mem-salt               1817.2 ns/op      550304 ops/s  1.00 allocs/op
+  10-scope healthy ratio: baseline     401943 ops/s  withheld     442969 ops/s  ratio 1.102x
+
+=== PASS bench_scoped_seal ===
