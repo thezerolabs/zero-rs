@@ -749,7 +749,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "zero-rs-archive"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "sha2",
  "zero-rs-core",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-auth"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aws-lc-rs",
  "zero-rs-base",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-base"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-blob"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "sha2",
  "zero-rs-base",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-cluster"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -796,11 +796,11 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-core"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "zero-rs-engine"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-gateway"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "zero-rs-core",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-h1"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "httparse",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-h2"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "zero-rs-core",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-h3"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "zero-rs-core",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-hcodec"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "zero-rs-http",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-http"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "zero-rs-core",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-io"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "io-uring",
  "libc",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-jmap"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "serde",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-mqtt"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "zero-rs-core",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-runtime"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-seal"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aws-lc-rs",
  "zero-rs-base",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-smtp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64",
  "bytes",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-state"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "sha2",
  "zero-rs-base",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-store"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-testkit"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "zero-rs-base",
  "zero-rs-core",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-transport"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-wal"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "sha2",
  "zero-rs-base",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-web"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64",
  "bytes",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-wire"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",

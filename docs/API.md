@@ -39,7 +39,7 @@ Every public `enum` and every public `struct` with one or more public fields car
 
 1. Extracts every externally visible public item (resolving transitive local `pub use` re-exports), inherent `impl` method, inherent `pub const`, and external re-export of every published crate directly from the Rust source tree (`#[cfg(test)]`, `pub(crate)`, `pub(super)`, and `#[doc(hidden)]` excluded).
 2. Verifies 100% coverage and summary counts in this file and checks that every `non_exhaustive` and `private-constructor` decision matches the Rust source.
-3. Compares the public API against the checked-in baseline snapshot of the last release, `v0.3.1` (`docs/api-baseline-v0.3.1.json`, cross-verified against git tag `v0.3.1` whenever `.git` and the tag are present), and fails if any breaking change is missing from `## Unreleased`, or from the heading of the version being released, in `CHANGELOG.md`. Each release moves the baseline to itself (D644). Before `1.0.0`, a breaking change is allowed only when listed in `CHANGELOG.md`.
+3. Compares the public API against the checked-in baseline snapshot of the last release, `v0.4.0` (`docs/api-baseline-v0.4.0.json`, cross-verified against git tag `v0.4.0` whenever `.git` and the tag are present), and fails if any breaking change is missing from `## Unreleased`, or from the heading of the version being released, in `CHANGELOG.md`. Each release moves the baseline to itself (D644). Before `1.0.0`, a breaking change is allowed only when listed in `CHANGELOG.md`.
 
 ## `zero-rs`
 

@@ -3897,6 +3897,11 @@
               "sig": "const fn last(&self) -> HlcTimestamp"
             }
           ],
+          "max_drift_us": [
+            {
+              "sig": "const fn max_drift_us(&self) -> Option<u64>"
+            }
+          ],
           "new": [
             {
               "raw_sig": "const fn new(node_id: u64) -> HlcClock",
@@ -6029,7 +6034,7 @@
             {
               "name": "stashed",
               "pub": false,
-              "ty": "VecDeque<Outbound>"
+              "ty": "Inbox"
             }
           ],
           "kind": "struct",
@@ -7905,7 +7910,12 @@
         "DEFAULT_CHANGE_HOLD": "DEFAULT_CHANGE_HOLD",
         "DEFAULT_DELTA_BATCH_RECORDS": "DEFAULT_DELTA_BATCH_RECORDS",
         "DEFAULT_DELTA_DEDUP_CAPACITY": "DEFAULT_DELTA_DEDUP_CAPACITY",
+        "DEFAULT_DELTA_MAX_CLOCK_DRIFT_US": "DEFAULT_DELTA_MAX_CLOCK_DRIFT_US",
         "DEFAULT_DELTA_MAX_IN_FLIGHT": "DEFAULT_DELTA_MAX_IN_FLIGHT",
+        "DEFAULT_DELTA_MAX_ORIGINS": "DEFAULT_DELTA_MAX_ORIGINS",
+        "DEFAULT_DELTA_MAX_PEERS": "DEFAULT_DELTA_MAX_PEERS",
+        "DEFAULT_DELTA_MAX_PEER_CURSORS": "DEFAULT_DELTA_MAX_PEER_CURSORS",
+        "DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL": "DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL",
         "DEFAULT_DELTA_MAX_REORDER": "DEFAULT_DELTA_MAX_REORDER",
         "DEFAULT_DELTA_RETRY_INTERVAL_US": "DEFAULT_DELTA_RETRY_INTERVAL_US",
         "DEFAULT_ERASE_DEADLINE": "DEFAULT_ERASE_DEADLINE",
@@ -8002,7 +8012,12 @@
         "compute_first_view": "compute_first_view",
         "delta_sync::DEFAULT_DELTA_BATCH_RECORDS": "DEFAULT_DELTA_BATCH_RECORDS",
         "delta_sync::DEFAULT_DELTA_DEDUP_CAPACITY": "DEFAULT_DELTA_DEDUP_CAPACITY",
+        "delta_sync::DEFAULT_DELTA_MAX_CLOCK_DRIFT_US": "DEFAULT_DELTA_MAX_CLOCK_DRIFT_US",
         "delta_sync::DEFAULT_DELTA_MAX_IN_FLIGHT": "DEFAULT_DELTA_MAX_IN_FLIGHT",
+        "delta_sync::DEFAULT_DELTA_MAX_ORIGINS": "DEFAULT_DELTA_MAX_ORIGINS",
+        "delta_sync::DEFAULT_DELTA_MAX_PEERS": "DEFAULT_DELTA_MAX_PEERS",
+        "delta_sync::DEFAULT_DELTA_MAX_PEER_CURSORS": "DEFAULT_DELTA_MAX_PEER_CURSORS",
+        "delta_sync::DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL": "DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL",
         "delta_sync::DEFAULT_DELTA_MAX_REORDER": "DEFAULT_DELTA_MAX_REORDER",
         "delta_sync::DEFAULT_DELTA_RETRY_INTERVAL_US": "DEFAULT_DELTA_RETRY_INTERVAL_US",
         "delta_sync::DELTA_SYNC_MSG_MAGIC": "DELTA_SYNC_MSG_MAGIC",
@@ -9898,10 +9913,35 @@
           "name": "DEFAULT_DELTA_DEDUP_CAPACITY",
           "sig": "const DEFAULT_DELTA_DEDUP_CAPACITY: usize = 16_384"
         },
+        "DEFAULT_DELTA_MAX_CLOCK_DRIFT_US": {
+          "kind": "const",
+          "name": "DEFAULT_DELTA_MAX_CLOCK_DRIFT_US",
+          "sig": "const DEFAULT_DELTA_MAX_CLOCK_DRIFT_US: u64 = 300_000_000"
+        },
         "DEFAULT_DELTA_MAX_IN_FLIGHT": {
           "kind": "const",
           "name": "DEFAULT_DELTA_MAX_IN_FLIGHT",
           "sig": "const DEFAULT_DELTA_MAX_IN_FLIGHT: usize = 4"
+        },
+        "DEFAULT_DELTA_MAX_ORIGINS": {
+          "kind": "const",
+          "name": "DEFAULT_DELTA_MAX_ORIGINS",
+          "sig": "const DEFAULT_DELTA_MAX_ORIGINS: usize = 65_536"
+        },
+        "DEFAULT_DELTA_MAX_PEERS": {
+          "kind": "const",
+          "name": "DEFAULT_DELTA_MAX_PEERS",
+          "sig": "const DEFAULT_DELTA_MAX_PEERS: usize = 1_024"
+        },
+        "DEFAULT_DELTA_MAX_PEER_CURSORS": {
+          "kind": "const",
+          "name": "DEFAULT_DELTA_MAX_PEER_CURSORS",
+          "sig": "const DEFAULT_DELTA_MAX_PEER_CURSORS: usize = 65_536"
+        },
+        "DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL": {
+          "kind": "const",
+          "name": "DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL",
+          "sig": "const DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL: usize = 1_048_576"
         },
         "DEFAULT_DELTA_MAX_REORDER": {
           "kind": "const",
@@ -10061,6 +10101,31 @@
               "ty": "u64"
             },
             {
+              "name": "max_peer_cursors",
+              "pub": true,
+              "ty": "usize"
+            },
+            {
+              "name": "max_clock_drift_us",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "max_origins",
+              "pub": true,
+              "ty": "usize"
+            },
+            {
+              "name": "max_peers",
+              "pub": true,
+              "ty": "usize"
+            },
+            {
+              "name": "max_peer_cursors_total",
+              "pub": true,
+              "ty": "usize"
+            },
+            {
               "name": "compactor",
               "pub": true,
               "ty": "Option<Arc<dyn DeltaCompactor>>"
@@ -10202,6 +10267,21 @@
               "ty": "BTreeMap<NodeId, DeltaCursor>"
             },
             {
+              "name": "covered",
+              "pub": false,
+              "ty": "BTreeMap<NodeId, DeltaCursor>"
+            },
+            {
+              "name": "cursors_filter",
+              "pub": false,
+              "ty": "Option<DeltaScopeFilter>"
+            },
+            {
+              "name": "cursors_told_to",
+              "pub": false,
+              "ty": "Option<NodeId>"
+            },
+            {
               "name": "next_send_batch_seq",
               "pub": false,
               "ty": "u64"
@@ -10309,6 +10389,16 @@
               "ty": "BTreeMap<NodeId, DeltaSyncPeer>"
             },
             {
+              "name": "peer_cursors_kept",
+              "pub": false,
+              "ty": "usize"
+            },
+            {
+              "name": "scoped_cursors",
+              "pub": false,
+              "ty": "BTreeMap<NodeId, ScopedCursor>"
+            },
+            {
               "name": "stats",
               "pub": false,
               "ty": "DeltaSyncStats"
@@ -10390,6 +10480,36 @@
             },
             {
               "name": "refusals_received",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "cursors_unproven",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "peer_cursors_dropped",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "clock_drift_refused",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "origin_cursors_dropped",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "peers_refused",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "own_origin_refused",
               "pub": true,
               "ty": "u64"
             }
@@ -13788,10 +13908,40 @@
               "sig": "fn with_max_batch_records(self, usize) -> DeltaSyncConfig"
             }
           ],
+          "with_max_clock_drift_us": [
+            {
+              "raw_sig": "fn with_max_clock_drift_us(mut self, max_clock_drift_us: u64) -> DeltaSyncConfig",
+              "sig": "fn with_max_clock_drift_us(self, u64) -> DeltaSyncConfig"
+            }
+          ],
           "with_max_in_flight": [
             {
               "raw_sig": "fn with_max_in_flight(mut self, max_in_flight: usize) -> DeltaSyncConfig",
               "sig": "fn with_max_in_flight(self, usize) -> DeltaSyncConfig"
+            }
+          ],
+          "with_max_origins": [
+            {
+              "raw_sig": "fn with_max_origins(mut self, max_origins: usize) -> DeltaSyncConfig",
+              "sig": "fn with_max_origins(self, usize) -> DeltaSyncConfig"
+            }
+          ],
+          "with_max_peer_cursors": [
+            {
+              "raw_sig": "fn with_max_peer_cursors(mut self, max_peer_cursors: usize) -> DeltaSyncConfig",
+              "sig": "fn with_max_peer_cursors(self, usize) -> DeltaSyncConfig"
+            }
+          ],
+          "with_max_peer_cursors_total": [
+            {
+              "raw_sig": "fn with_max_peer_cursors_total(mut self, max_peer_cursors_total: usize) -> DeltaSyncConfig",
+              "sig": "fn with_max_peer_cursors_total(self, usize) -> DeltaSyncConfig"
+            }
+          ],
+          "with_max_peers": [
+            {
+              "raw_sig": "fn with_max_peers(mut self, max_peers: usize) -> DeltaSyncConfig",
+              "sig": "fn with_max_peers(self, usize) -> DeltaSyncConfig"
             }
           ],
           "with_retry_interval_us": [
@@ -13890,8 +14040,8 @@
         "DeltaSyncSession": {
           "append_local_record": [
             {
-              "raw_sig": "fn append_local_record(&mut self, record: DeltaRecord) -> bool",
-              "sig": "fn append_local_record(&mut self, DeltaRecord) -> bool"
+              "raw_sig": "fn append_local_record(&mut self, record: DeltaRecord, now_us: u64) -> bool",
+              "sig": "fn append_local_record(&mut self, DeltaRecord, u64) -> bool"
             }
           ],
           "config": [
@@ -13919,6 +14069,12 @@
             {
               "raw_sig": "fn emit_local_mutation(&mut self, namespace_id: NamespaceId, key_scope: KeyScopeId, key: Vec<u8>, payload: Vec<u8>, tombstone: bool, idempotency_key: [u8; 32], now_us: u64,) -> DeltaRecord",
               "sig": "fn emit_local_mutation(&mut self, NamespaceId, KeyScopeId, Vec<u8>, Vec<u8>, bool, [u8; 32], u64) -> DeltaRecord"
+            }
+          ],
+          "forget_peer": [
+            {
+              "raw_sig": "fn forget_peer(&mut self, peer_id: NodeId) -> bool",
+              "sig": "fn forget_peer(&mut self, NodeId) -> bool"
             }
           ],
           "hlc_clock": [
@@ -13982,10 +14138,16 @@
               "sig": "fn reconnect_peer(&mut self, NodeId, u64) -> Vec<DeltaSyncOutput>"
             }
           ],
+          "reset_peer_cursors": [
+            {
+              "raw_sig": "fn reset_peer_cursors(&mut self, peer_id: NodeId) -> bool",
+              "sig": "fn reset_peer_cursors(&mut self, NodeId) -> bool"
+            }
+          ],
           "restore_committed_record": [
             {
-              "raw_sig": "fn restore_committed_record(&mut self, record: DeltaRecord)",
-              "sig": "fn restore_committed_record(&mut self, DeltaRecord)"
+              "raw_sig": "fn restore_committed_record(&mut self, record: DeltaRecord, now_us: u64)",
+              "sig": "fn restore_committed_record(&mut self, DeltaRecord, u64)"
             }
           ],
           "set_compactor": [
@@ -15888,6 +16050,7 @@
         "Next": "Next",
         "NodeId": "NodeId",
         "NotLoaded": "NotLoaded",
+        "OpenCut": "OpenCut",
         "OpenDamage": "OpenDamage",
         "PartitionId": "PartitionId",
         "PartitionRule": "PartitionRule",
@@ -16528,6 +16691,12 @@
               "sig": "fn release_placement_key(&mut self, PartitionId, &[u8]) -> Result<usize, StoreError>"
             },
             {
+              "name": "release_placement_key_at",
+              "raw_sig": "fn release_placement_key_at(&mut self, partition: PartitionId, placement_key: &[u8], at: Timestamp,) -> Result<usize, StoreError>",
+              "required": false,
+              "sig": "fn release_placement_key_at(&mut self, PartitionId, &[u8], Timestamp) -> Result<usize, StoreError>"
+            },
+            {
               "name": "pin_entries_snapshot",
               "raw_sig": "fn pin_entries_snapshot(&self, partition: PartitionId) -> Result<Vec<u8>, StoreError>",
               "required": false,
@@ -17125,6 +17294,11 @@
               "sig": "fn damage_at_open(&self) -> Option<OpenDamage>"
             },
             {
+              "name": "cut_at_open",
+              "required": false,
+              "sig": "fn cut_at_open(&self) -> Option<OpenCut>"
+            },
+            {
               "name": "last_chain_hash",
               "required": false,
               "sig": "fn last_chain_hash(&self) -> Option<u64>"
@@ -17349,6 +17523,40 @@
           "kind": "struct",
           "name": "NotLoaded",
           "struct_kind": "unit"
+        },
+        "OpenCut": {
+          "derives": [
+            "Clone",
+            "Copy",
+            "Debug",
+            "Eq",
+            "PartialEq"
+          ],
+          "fields": [
+            {
+              "name": "at",
+              "pub": false,
+              "ty": "Lsn"
+            },
+            {
+              "name": "batches",
+              "pub": false,
+              "ty": "u64"
+            },
+            {
+              "name": "first",
+              "pub": false,
+              "ty": "Lsn"
+            },
+            {
+              "name": "last",
+              "pub": false,
+              "ty": "Lsn"
+            }
+          ],
+          "kind": "struct",
+          "name": "OpenCut",
+          "struct_kind": "named"
         },
         "OpenDamage": {
           "derives": [
@@ -20747,6 +20955,34 @@
             }
           ]
         },
+        "OpenCut": {
+          "at": [
+            {
+              "sig": "fn at(&self) -> Lsn"
+            }
+          ],
+          "batches": [
+            {
+              "sig": "fn batches(&self) -> u64"
+            }
+          ],
+          "first": [
+            {
+              "sig": "fn first(&self) -> Lsn"
+            }
+          ],
+          "last": [
+            {
+              "sig": "fn last(&self) -> Lsn"
+            }
+          ],
+          "new": [
+            {
+              "raw_sig": "fn new(at: Lsn, batches: u64, first: Lsn, last: Lsn) -> OpenCut",
+              "sig": "fn new(Lsn, u64, Lsn, Lsn) -> OpenCut"
+            }
+          ]
+        },
         "OpenDamage": {
           "covered": [
             {
@@ -22282,6 +22518,11 @@
               "sig": "fn node(&self, NodeId) -> Option<&NodeSlot>"
             }
           ],
+          "node_count": [
+            {
+              "sig": "fn node_count(&self) -> usize"
+            }
+          ],
           "nodes": [
             {
               "sig": "fn nodes(&self) -> impl Iterator<Item = &NodeSlot>"
@@ -22290,6 +22531,12 @@
           "partitions": [
             {
               "sig": "fn partitions(&self) -> u32"
+            }
+          ],
+          "retain_nodes": [
+            {
+              "raw_sig": "fn retain_nodes(&mut self, mut keep: impl FnMut(NodeId) -> bool) -> usize",
+              "sig": "fn retain_nodes(&mut self, impl FnMut(NodeId) -> bool) -> usize"
             }
           ],
           "take": [
@@ -22474,6 +22721,13 @@
             "leaf": "Error",
             "norm": "Error",
             "raw": "std::error::Error"
+          }
+        ],
+        "OpenCut": [
+          {
+            "leaf": "Display",
+            "norm": "Display",
+            "raw": "std::fmt::Display"
           }
         ],
         "PartitionRule": [
@@ -23695,6 +23949,11 @@
               "name": "stopped",
               "pub": false,
               "ty": "Option<Refusal>"
+            },
+            {
+              "name": "breach_stop",
+              "pub": false,
+              "ty": "Option<String>"
             },
             {
               "name": "inside",
@@ -28103,6 +28362,12 @@
               "sig": "fn store_blob(&mut self, Message, Bytes) -> Result<(), Refusal>"
             },
             {
+              "name": "store_blob_shared",
+              "raw_sig": "fn store_blob_shared(&mut self, ask: Message, data: Bytes, shared: &mut SharedCredential,) -> Result<(), Refusal>",
+              "required": false,
+              "sig": "fn store_blob_shared(&mut self, Message, Bytes, &mut SharedCredential) -> Result<(), Refusal>"
+            },
+            {
               "name": "load_blob",
               "raw_sig": "fn load_blob(&mut self, ask: Message, blob: BlobRef) -> Result<(), Refusal>",
               "required": true,
@@ -28129,6 +28394,12 @@
               "raw_sig": "fn judge_caller(&mut self, message: Message) -> Result<Option<Judged>, Refusal>",
               "required": false,
               "sig": "fn judge_caller(&mut self, Message) -> Result<Option<Judged>, Refusal>"
+            },
+            {
+              "name": "judge_head",
+              "raw_sig": "fn judge_head(&mut self, message: Message) -> Result<SharedCredential, Refusal>",
+              "required": false,
+              "sig": "fn judge_head(&mut self, Message) -> Result<SharedCredential, Refusal>"
             },
             {
               "name": "request_finished",
@@ -29565,6 +29836,12 @@
             {
               "sig": "fn used(&self) -> usize"
             }
+          ],
+          "with_reserve": [
+            {
+              "raw_sig": "fn with_reserve(limit: usize, reserve: usize) -> Budget",
+              "sig": "fn with_reserve(usize, usize) -> Budget"
+            }
           ]
         },
         "Charge": {
@@ -29577,6 +29854,12 @@
             {
               "raw_sig": "fn hold(&mut self, budget: &Budget, bytes: usize) -> bool",
               "sig": "fn hold(&mut self, &Budget, usize) -> bool"
+            }
+          ],
+          "hold_input": [
+            {
+              "raw_sig": "fn hold_input(&mut self, budget: &Budget, bytes: usize) -> bool",
+              "sig": "fn hold_input(&mut self, &Budget, usize) -> bool"
             }
           ],
           "new": [
@@ -30020,6 +30303,12 @@
               "sig": "fn moved(&mut self, Nanos, usize, u32, Nanos)"
             }
           ],
+          "rate_to_drain": [
+            {
+              "raw_sig": "fn rate_to_drain(min_rate: u32, held: usize, drain: Nanos) -> u32",
+              "sig": "fn rate_to_drain(u32, usize, Nanos) -> u32"
+            }
+          ],
           "start": [
             {
               "raw_sig": "const fn start(now: Nanos, grace: Nanos) -> Pace",
@@ -30429,6 +30718,11 @@
               "name": "charge",
               "pub": false,
               "ty": "Charge"
+            },
+            {
+              "name": "input",
+              "pub": false,
+              "ty": "Charge"
             }
           ],
           "generics": "<H: HttpHandler>",
@@ -30478,6 +30772,11 @@
               "name": "min_rate",
               "pub": true,
               "ty": "u32"
+            },
+            {
+              "name": "drain_time",
+              "pub": true,
+              "ty": "Nanos"
             },
             {
               "name": "max_pending_output",
@@ -30813,6 +31112,11 @@
               "ty": "Option<Pace>"
             },
             {
+              "name": "out_rate",
+              "pub": false,
+              "ty": "u32"
+            },
+            {
               "name": "scan_at",
               "pub": false,
               "ty": "Option<Nanos>"
@@ -30925,6 +31229,11 @@
               "name": "min_rate",
               "pub": true,
               "ty": "u32"
+            },
+            {
+              "name": "drain_time",
+              "pub": true,
+              "ty": "Nanos"
             },
             {
               "name": "alt_svc",
@@ -31453,6 +31762,11 @@
             },
             {
               "name": "request_idle_timeout",
+              "pub": true,
+              "ty": "Nanos"
+            },
+            {
+              "name": "drain_time",
               "pub": true,
               "ty": "Nanos"
             }
@@ -32734,6 +33048,12 @@
               "sig": "fn head(&self, &HttpRequest, &ConnInfo) -> Result<Option<Message>, HttpResponse>"
             },
             {
+              "name": "head_caller",
+              "raw_sig": "fn head_caller(&self, _head: &HttpRequest, _conn: &ConnInfo) -> Option<Message>",
+              "required": false,
+              "sig": "fn head_caller(&self, &HttpRequest, &ConnInfo) -> Option<Message>"
+            },
+            {
               "name": "too_large",
               "raw_sig": "fn too_large(&self, _head: &HttpRequest) -> Option<Message>",
               "required": false,
@@ -32811,6 +33131,12 @@
               "raw_sig": "fn too_large(&mut self, stream: u64, head: &HttpRequest, bytes: u64, gateway: &mut dyn Dispatch,) -> Option<HttpResponse>",
               "required": false,
               "sig": "fn too_large(&mut self, u64, &HttpRequest, u64, &mut dyn Dispatch) -> Option<HttpResponse>"
+            },
+            {
+              "name": "holding_body",
+              "raw_sig": "fn holding_body(&mut self, stream: u64, head: &HttpRequest, gateway: &mut dyn Dispatch,) -> Option<HttpResponse>",
+              "required": false,
+              "sig": "fn holding_body(&mut self, u64, &HttpRequest, &mut dyn Dispatch) -> Option<HttpResponse>"
             },
             {
               "name": "request",
@@ -33304,6 +33630,11 @@
           ]
         },
         "HttpRequest": {
+          "head_bytes": [
+            {
+              "sig": "fn head_bytes(&self) -> usize"
+            }
+          ],
           "method_str": [
             {
               "sig": "fn method_str(&self) -> &str"
@@ -33574,6 +33905,7 @@
         "rdma::stand_in::Context": "rdma::stand_in::Context",
         "rdma::stand_in::Cq": "rdma::stand_in::Cq",
         "rdma::stand_in::DeviceSpec": "rdma::stand_in::DeviceSpec",
+        "rdma::stand_in::EVENT_CQ_ERR": "rdma::stand_in::EVENT_CQ_ERR",
         "rdma::stand_in::Event": "rdma::stand_in::Event",
         "rdma::stand_in::Fabric": "rdma::stand_in::Fabric",
         "rdma::stand_in::Faults": "rdma::stand_in::Faults",
@@ -37554,6 +37886,12 @@
           "name": "DeviceSpec",
           "struct_kind": "named"
         },
+        "rdma::stand_in::EVENT_CQ_ERR": {
+          "cfg": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
+          "kind": "const",
+          "name": "EVENT_CQ_ERR",
+          "sig": "const EVENT_CQ_ERR: u32 = 0"
+        },
         "rdma::stand_in::Event": {
           "cfg": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
           "derives": [
@@ -40126,6 +40464,18 @@
               "name": "pending_events",
               "pub": false,
               "ty": "VecDeque<RecvCompletion>"
+            },
+            {
+              "cfg": "cfg(target_os = \"linux\")",
+              "name": "armed",
+              "pub": false,
+              "ty": "usize"
+            },
+            {
+              "cfg": "cfg(target_os = \"linux\")",
+              "name": "armer",
+              "pub": false,
+              "ty": "Option<ThreadId>"
             }
           ],
           "kind": "struct",
@@ -41471,6 +41821,13 @@
               "sig": "fn cq_capacity(&self, &Cq) -> u32"
             }
           ],
+          "cq_overrun": [
+            {
+              "cfg": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
+              "raw_sig": "fn cq_overrun(&self, cq: &Cq) -> bool",
+              "sig": "fn cq_overrun(&self, &Cq) -> bool"
+            }
+          ],
           "events": [
             {
               "cfg": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
@@ -41900,6 +42257,13 @@
             {
               "raw_sig": "fn try_write(&mut self, payload: &[u8]) -> Result<bool, ShmError>",
               "sig": "fn try_write(&mut self, &[u8]) -> Result<bool, ShmError>"
+            }
+          ]
+        },
+        "shm::ShmRawServerConfig": {
+          "check_peer_uid": [
+            {
+              "sig": "fn check_peer_uid(&self) -> Result<(), ShmError>"
             }
           ]
         },
@@ -42334,6 +42698,7 @@
         "rdma::stand_in::Context": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
         "rdma::stand_in::Cq": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
         "rdma::stand_in::DeviceSpec": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
+        "rdma::stand_in::EVENT_CQ_ERR": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
         "rdma::stand_in::Event": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
         "rdma::stand_in::Fabric": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
         "rdma::stand_in::Faults": "cfg(all(target_os = \"linux\", target_env = \"gnu\")); cfg(feature = \"rdma-stand-in\")",
@@ -42964,6 +43329,13 @@
             "norm": "Debug",
             "raw": "std::fmt::Debug"
           }
+        ],
+        "uring_buf_ring::UringRecvRing": [
+          {
+            "cfg": "cfg(target_os = \"linux\")",
+            "leaf": "Drop",
+            "norm": "Drop"
+          }
         ]
       }
     },
@@ -43498,6 +43870,11 @@
               "ty": "Charge"
             },
             {
+              "name": "input",
+              "pub": false,
+              "ty": "Charge"
+            },
+            {
               "name": "claim",
               "pub": false,
               "ty": "Option<Claim>"
@@ -43574,6 +43951,11 @@
               "name": "min_rate",
               "pub": true,
               "ty": "u32"
+            },
+            {
+              "name": "drain_time",
+              "pub": true,
+              "ty": "Nanos"
             },
             {
               "name": "idle_timeout",
@@ -44529,6 +44911,7 @@
         "fleet::seed_placement_table": "fleet::seed_placement_table",
         "fleet::write_fleet_block": "fleet::write_fleet_block",
         "gossip::DEFAULT_HINT_FLUSH_INTERVAL_NS": "gossip::DEFAULT_HINT_FLUSH_INTERVAL_NS",
+        "gossip::DEFAULT_MAX_NODES": "gossip::DEFAULT_MAX_NODES",
         "gossip::DEFAULT_PUSH_MAX_PAYLOAD_BYTES": "gossip::DEFAULT_PUSH_MAX_PAYLOAD_BYTES",
         "gossip::DEFAULT_TABLE_INTERVAL_NS": "gossip::DEFAULT_TABLE_INTERVAL_NS",
         "gossip::GossipConfig": "GossipConfig",
@@ -46917,6 +47300,11 @@
               "name": "push_max_payload_bytes",
               "pub": true,
               "ty": "usize"
+            },
+            {
+              "name": "max_nodes",
+              "pub": true,
+              "ty": "usize"
             }
           ],
           "kind": "struct",
@@ -47123,6 +47511,26 @@
             },
             {
               "name": "hint_save_errors",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "nodes_dropped_unknown",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "nodes_dropped_at_limit",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "nodes_pruned",
+              "pub": true,
+              "ty": "u64"
+            },
+            {
+              "name": "nodes_dropped_not_owner",
               "pub": true,
               "ty": "u64"
             }
@@ -47521,6 +47929,11 @@
               "name": "log_damage",
               "pub": true,
               "ty": "Vec<(PartitionId, ScrubDamage)>"
+            },
+            {
+              "name": "log_cut",
+              "pub": true,
+              "ty": "Vec<(PartitionId, OpenCut)>"
             },
             {
               "name": "blob_damage",
@@ -48653,6 +49066,11 @@
               "ty": "HlcClock"
             },
             {
+              "name": "max_clock_drift_us",
+              "pub": false,
+              "ty": "u64"
+            },
+            {
               "name": "logical_lsn",
               "pub": false,
               "ty": "u64"
@@ -49241,6 +49659,10 @@
             {
               "name": "Io",
               "shape": "tuple(io::Error)"
+            },
+            {
+              "name": "ClockDrift",
+              "shape": "tuple(HlcDriftError)"
             }
           ]
         },
@@ -49689,6 +50111,12 @@
               "sig": "fn versions(&self, &mut [u16])"
             },
             {
+              "name": "version",
+              "raw_sig": "fn version(&self, node: u16) -> u16",
+              "required": false,
+              "sig": "fn version(&self, u16) -> u16"
+            },
+            {
               "name": "peer",
               "raw_sig": "fn peer(&self, node: u16, address: Option<&str>)",
               "required": false,
@@ -49722,6 +50150,11 @@
               "name": "table",
               "pub": false,
               "ty": "Table"
+            },
+            {
+              "name": "named",
+              "pub": false,
+              "ty": "BTreeMap<NodeId, u32>"
             },
             {
               "name": "held_partitions",
@@ -49767,6 +50200,11 @@
               "name": "last_hint_flush_ns",
               "pub": false,
               "ty": "Option<Nanos>"
+            },
+            {
+              "name": "own_version_offered",
+              "pub": false,
+              "ty": "u64"
             }
           ],
           "kind": "struct",
@@ -52457,6 +52895,11 @@
           "kind": "const",
           "name": "DEFAULT_HINT_FLUSH_INTERVAL_NS",
           "sig": "const DEFAULT_HINT_FLUSH_INTERVAL_NS: Nanos = 10*DEFAULT_TABLE_INTERVAL_NS"
+        },
+        "gossip::DEFAULT_MAX_NODES": {
+          "kind": "const",
+          "name": "DEFAULT_MAX_NODES",
+          "sig": "const DEFAULT_MAX_NODES: usize = 4_096"
         },
         "gossip::DEFAULT_PUSH_MAX_PAYLOAD_BYTES": {
           "kind": "const",
@@ -57831,6 +58274,11 @@
               "sig": "fn list_timers(&self, NamespaceId, usize) -> Result<Vec<TimerRecord>, PartitionMigrationError>"
             }
           ],
+          "max_clock_drift_us": [
+            {
+              "sig": "const fn max_clock_drift_us(&self) -> u64"
+            }
+          ],
           "new": [
             {
               "raw_sig": "fn new(config: NamespacePartitionConfig, store: S) -> Self",
@@ -57937,6 +58385,12 @@
             {
               "raw_sig": "fn wal_delta_after(&self, namespace_id: NamespaceId, after_lsn: u64) -> Vec<WalDeltaEntry>",
               "sig": "fn wal_delta_after(&self, NamespaceId, u64) -> Vec<WalDeltaEntry>"
+            }
+          ],
+          "with_max_clock_drift_us": [
+            {
+              "raw_sig": "fn with_max_clock_drift_us(mut self, max_clock_drift_us: u64) -> Self",
+              "sig": "fn with_max_clock_drift_us(self, u64) -> Self"
             }
           ]
         },
@@ -58976,6 +59430,11 @@
               "sig": "fn on_link_up(&mut self, NodeId) -> GossipOutbound"
             }
           ],
+          "own_version_offered": [
+            {
+              "sig": "const fn own_version_offered(&self) -> u64"
+            }
+          ],
           "partitions": [
             {
               "sig": "fn partitions(&self) -> u32"
@@ -58996,6 +59455,12 @@
           "placement_snapshot_basic": [
             {
               "sig": "fn placement_snapshot_basic(&self) -> PlacementSnapshot"
+            }
+          ],
+          "prune_nodes": [
+            {
+              "raw_sig": "fn prune_nodes(&mut self, peers: &[NodeId]) -> usize",
+              "sig": "fn prune_nodes(&mut self, &[NodeId]) -> usize"
             }
           ],
           "refusal_for_legacy_client": [
@@ -64953,6 +65418,16 @@
               "ty": "usize"
             },
             {
+              "name": "memory_reserve",
+              "pub": true,
+              "ty": "Option<usize>"
+            },
+            {
+              "name": "quic_memory",
+              "pub": true,
+              "ty": "Option<usize>"
+            },
+            {
               "name": "connection_share",
               "pub": true,
               "ty": "Option<usize>"
@@ -65744,6 +66219,16 @@
           "largest_frame": [
             {
               "sig": "fn largest_frame(&self) -> usize"
+            }
+          ],
+          "quic_part": [
+            {
+              "sig": "fn quic_part(&self) -> usize"
+            }
+          ],
+          "reserve": [
+            {
+              "sig": "fn reserve(&self) -> usize"
             }
           ],
           "share": [
@@ -72569,6 +73054,11 @@
               "ty": "Charge"
             },
             {
+              "name": "input_charge",
+              "pub": false,
+              "ty": "Charge"
+            },
+            {
               "name": "leaving",
               "pub": false,
               "ty": "bool"
@@ -72615,6 +73105,11 @@
               "name": "min_rate",
               "pub": true,
               "ty": "u32"
+            },
+            {
+              "name": "drain_time",
+              "pub": true,
+              "ty": "Nanos"
             },
             {
               "name": "max_command_line",
@@ -73553,6 +74048,10 @@
             {
               "name": "BufferLength",
               "shape": "struct{expected: usize, actual: usize}"
+            },
+            {
+              "name": "ScopeMismatch",
+              "shape": "struct{expected: BlockScope, found: BlockScope}"
             }
           ]
         },
@@ -76577,44 +77076,14 @@
         "cache::BlockCache": {
           "fields": [
             {
-              "name": "parts",
+              "name": "shards",
               "pub": false,
-              "ty": "Box<[Part]>"
+              "ty": "Arc<Shards>"
             },
             {
-              "name": "limit",
+              "name": "store",
               "pub": false,
-              "ty": "AtomicU64"
-            },
-            {
-              "name": "pinned",
-              "pub": false,
-              "ty": "AtomicU64"
-            },
-            {
-              "name": "borrowed",
-              "pub": false,
-              "ty": "AtomicU64"
-            },
-            {
-              "name": "data",
-              "pub": false,
-              "ty": "AtomicU64"
-            },
-            {
-              "name": "live",
-              "pub": false,
-              "ty": "[AtomicU64; 3]"
-            },
-            {
-              "name": "ticks",
-              "pub": false,
-              "ty": "AtomicU64"
-            },
-            {
-              "name": "declared",
-              "pub": false,
-              "ty": "AtomicU64"
+              "ty": "u64"
             }
           ],
           "kind": "struct",
@@ -86659,6 +87128,11 @@
               "sig": "fn follow(&self, u64, Option<u64>, u64) -> u64"
             }
           ],
+          "for_store": [
+            {
+              "sig": "fn for_store(&self) -> BlockCache"
+            }
+          ],
           "get": [
             {
               "raw_sig": "fn get(&self, class: Class, file: FileId, slot: u32) -> Option<Arc<[u8]>>",
@@ -95513,19 +95987,19 @@
           ],
           "open": [
             {
-              "raw_sig": "fn open(dir: Arc<dyn Dir>, config: DiskViewConfig, back: &MemBackDisk,) -> Result<DiskViewStore, StoreError>",
+              "raw_sig": "fn open(dir: Arc<dyn Dir>, mut config: DiskViewConfig, back: &MemBackDisk,) -> Result<DiskViewStore, StoreError>",
               "sig": "fn open(Arc<dyn Dir>, DiskViewConfig, &MemBackDisk) -> Result<DiskViewStore, StoreError>"
             }
           ],
           "open_runs": [
             {
-              "raw_sig": "fn open_runs(dir: Arc<dyn Dir>, config: DiskViewConfig,) -> Result<DiskViewStore, StoreError>",
+              "raw_sig": "fn open_runs(dir: Arc<dyn Dir>, mut config: DiskViewConfig,) -> Result<DiskViewStore, StoreError>",
               "sig": "fn open_runs(Arc<dyn Dir>, DiskViewConfig) -> Result<DiskViewStore, StoreError>"
             }
           ],
           "open_runs_with_clock": [
             {
-              "raw_sig": "fn open_runs_with_clock(dir: Arc<dyn Dir>, config: DiskViewConfig, clock: Arc<dyn Clock>,) -> Result<DiskViewStore, StoreError>",
+              "raw_sig": "fn open_runs_with_clock(dir: Arc<dyn Dir>, mut config: DiskViewConfig, clock: Arc<dyn Clock>,) -> Result<DiskViewStore, StoreError>",
               "sig": "fn open_runs_with_clock(Arc<dyn Dir>, DiskViewConfig, Arc<dyn Clock>) -> Result<DiskViewStore, StoreError>"
             }
           ],
@@ -99370,8 +99844,10 @@
         "server_config": "server_config",
         "server_config_from": "server_config_from",
         "server_config_from_with_resumption": "server_config_from_with_resumption",
+        "server_config_from_with_resumption_clock": "server_config_from_with_resumption_clock",
         "server_config_from_with_session_cache": "server_config_from_with_session_cache",
         "server_config_with_resumption": "server_config_with_resumption",
+        "server_config_with_resumption_clock": "server_config_with_resumption_clock",
         "server_config_with_session_cache": "server_config_with_session_cache",
         "shm::ShmClientConfig": "ShmClientConfig",
         "shm::ShmHandshake": "ShmHandshake",
@@ -99454,6 +99930,21 @@
               "name": "max_ciphertext_len",
               "pub": false,
               "ty": "AtomicUsize"
+            },
+            {
+              "name": "entropy",
+              "pub": false,
+              "ty": "Arc<dyn Entropy>"
+            },
+            {
+              "name": "clock",
+              "pub": false,
+              "ty": "Arc<dyn Clock>"
+            },
+            {
+              "name": "period",
+              "pub": false,
+              "ty": "Nanos"
             }
           ],
           "kind": "struct",
@@ -100064,6 +100555,11 @@
               "name": "wake",
               "pub": false,
               "ty": "bool"
+            },
+            {
+              "name": "stream_charge",
+              "pub": false,
+              "ty": "Option<StreamCharge>"
             }
           ],
           "kind": "struct",
@@ -100186,6 +100682,11 @@
               "name": "client",
               "pub": false,
               "ty": "Option<(Arc<rustls::ClientConfig>, quinn::ClientConfig)>"
+            },
+            {
+              "name": "budget",
+              "pub": false,
+              "ty": "Option<(Budget, u64)>"
             }
           ],
           "kind": "struct",
@@ -100829,6 +101330,12 @@
           "raw_sig": "fn server_config_from_with_resumption(certs: Arc<ServerCerts>, clients: Option<Arc<dyn ClientCertVerifier>>, alpn: &[&[u8]], profile: TlsProfile, resumption: &TlsSessionResumptionConfig, entropy: &dyn Entropy,) -> Result<Arc<rustls::ServerConfig>, TransportError>",
           "sig": "fn server_config_from_with_resumption(Arc<ServerCerts>, Option<Arc<dyn ClientCertVerifier>>, &[&[u8]], TlsProfile, &TlsSessionResumptionConfig, &dyn Entropy) -> Result<Arc<rustls::ServerConfig>, TransportError>"
         },
+        "server_config_from_with_resumption_clock": {
+          "kind": "fn",
+          "name": "server_config_from_with_resumption_clock",
+          "raw_sig": "fn server_config_from_with_resumption_clock(certs: Arc<ServerCerts>, clients: Option<Arc<dyn ClientCertVerifier>>, alpn: &[&[u8]], profile: TlsProfile, resumption: &TlsSessionResumptionConfig, entropy: Arc<dyn Entropy>, clock: Arc<dyn Clock>,) -> Result<Arc<rustls::ServerConfig>, TransportError>",
+          "sig": "fn server_config_from_with_resumption_clock(Arc<ServerCerts>, Option<Arc<dyn ClientCertVerifier>>, &[&[u8]], TlsProfile, &TlsSessionResumptionConfig, Arc<dyn Entropy>, Arc<dyn Clock>) -> Result<Arc<rustls::ServerConfig>, TransportError>"
+        },
         "server_config_from_with_session_cache": {
           "kind": "fn",
           "name": "server_config_from_with_session_cache",
@@ -100840,6 +101347,12 @@
           "name": "server_config_with_resumption",
           "raw_sig": "fn server_config_with_resumption(cert_chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>, alpn: &[&[u8]], profile: TlsProfile, resumption: &TlsSessionResumptionConfig, entropy: &dyn Entropy,) -> Result<Arc<rustls::ServerConfig>, TransportError>",
           "sig": "fn server_config_with_resumption(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, &[&[u8]], TlsProfile, &TlsSessionResumptionConfig, &dyn Entropy) -> Result<Arc<rustls::ServerConfig>, TransportError>"
+        },
+        "server_config_with_resumption_clock": {
+          "kind": "fn",
+          "name": "server_config_with_resumption_clock",
+          "raw_sig": "fn server_config_with_resumption_clock(cert_chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>, alpn: &[&[u8]], profile: TlsProfile, resumption: &TlsSessionResumptionConfig, entropy: Arc<dyn Entropy>, clock: Arc<dyn Clock>,) -> Result<Arc<rustls::ServerConfig>, TransportError>",
+          "sig": "fn server_config_with_resumption_clock(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, &[&[u8]], TlsProfile, &TlsSessionResumptionConfig, Arc<dyn Entropy>, Arc<dyn Clock>) -> Result<Arc<rustls::ServerConfig>, TransportError>"
         },
         "server_config_with_session_cache": {
           "kind": "fn",
@@ -100865,6 +101378,12 @@
             {
               "raw_sig": "fn rotate(&self, entropy: &dyn Entropy) -> Result<(), TransportError>",
               "sig": "fn rotate(&self, &dyn Entropy) -> Result<(), TransportError>"
+            }
+          ],
+          "with_clock": [
+            {
+              "raw_sig": "fn with_clock(lifetime_secs: u32, entropy: Arc<dyn Entropy>, clock: Arc<dyn Clock>,) -> Result<Self, TransportError>",
+              "sig": "fn with_clock(u32, Arc<dyn Entropy>, Arc<dyn Clock>) -> Result<Self, TransportError>"
             }
           ]
         },
@@ -101086,6 +101605,18 @@
             }
           ]
         },
+        "QuicConfig": {
+          "connection_memory": [
+            {
+              "sig": "fn connection_memory(&self) -> usize"
+            }
+          ],
+          "stream_memory": [
+            {
+              "sig": "fn stream_memory(&self) -> usize"
+            }
+          ]
+        },
         "QuicConn": {
           "client_chain": [
             {
@@ -101199,6 +101730,12 @@
             {
               "raw_sig": "fn remove(&mut self, h: QuicHandle)",
               "sig": "fn remove(&mut self, QuicHandle)"
+            }
+          ],
+          "set_budget": [
+            {
+              "raw_sig": "fn set_budget(&mut self, budget: Budget, refuse: u64)",
+              "sig": "fn set_budget(&mut self, Budget, u64)"
             }
           ],
           "set_local_addr": [
@@ -102030,6 +102567,7 @@
         "mark_superblock_recovering": "mark_superblock_recovering",
         "merge_delta_cursor": "merge_delta_cursor",
         "read_segment_header": "read_segment_header",
+        "read_superblock_segment_secret": "read_superblock_segment_secret",
         "read_superblock_wire_versions": "read_superblock_wire_versions",
         "replay_archived_segments": "replay_archived_segments",
         "replay_archived_segments_up_to": "replay_archived_segments_up_to",
@@ -103459,6 +103997,11 @@
               "ty": "Option<SuperblockWireVersions>"
             },
             {
+              "name": "next_segment_secret",
+              "pub": false,
+              "ty": "Option<LogSecret>"
+            },
+            {
               "name": "both_whole",
               "pub": false,
               "ty": "bool"
@@ -103723,6 +104266,11 @@
               "name": "open_damage",
               "pub": false,
               "ty": "Option<(u64, OpenDamage)>"
+            },
+            {
+              "name": "open_cut",
+              "pub": false,
+              "ty": "Option<OpenCut>"
             },
             {
               "name": "watch_fd",
@@ -104290,6 +104838,12 @@
           "name": "read_segment_header",
           "raw_sig": "fn read_segment_header(file: &dyn File, seq: u64) -> io::Result<Option<SegmentSummary>>",
           "sig": "fn read_segment_header(&dyn File, u64) -> io::Result<Option<SegmentSummary>>"
+        },
+        "read_superblock_segment_secret": {
+          "kind": "fn",
+          "name": "read_superblock_segment_secret",
+          "raw_sig": "fn read_superblock_segment_secret(dir: &dyn Dir) -> io::Result<Option<LogSecret>>",
+          "sig": "fn read_superblock_segment_secret(&dyn Dir) -> io::Result<Option<LogSecret>>"
         },
         "read_superblock_wire_versions": {
           "kind": "fn",
@@ -105507,10 +106061,27 @@
               "sig": "fn open_with_area(Arc<dyn Dir>) -> Result<Superblock, LogError>"
             }
           ],
+          "record_untrusted_segment_secret": [
+            {
+              "raw_sig": "fn record_untrusted_segment_secret(dir: Arc<dyn Dir>, secret: LogSecret,) -> Result<(), LogError>",
+              "sig": "fn record_untrusted_segment_secret(Arc<dyn Dir>, LogSecret) -> Result<(), LogError>"
+            }
+          ],
           "remake": [
             {
               "raw_sig": "fn remake(dir: Arc<dyn Dir>) -> Result<Superblock, LogError>",
               "sig": "fn remake(Arc<dyn Dir>) -> Result<Superblock, LogError>"
+            }
+          ],
+          "segment_secret": [
+            {
+              "sig": "fn segment_secret(&self) -> Option<LogSecret>"
+            }
+          ],
+          "set_segment_secret": [
+            {
+              "raw_sig": "fn set_segment_secret(&mut self, secret: LogSecret)",
+              "sig": "fn set_segment_secret(&mut self, LogSecret)"
             }
           ],
           "set_store": [
@@ -108948,6 +109519,11 @@
               "ty": "Option<Nanos>"
             },
             {
+              "name": "blob_head",
+              "pub": false,
+              "ty": "Option<BlobHead>"
+            },
+            {
               "name": "out",
               "pub": false,
               "ty": "Vec<u8>"
@@ -109031,6 +109607,11 @@
               "name": "charge",
               "pub": false,
               "ty": "Charge"
+            },
+            {
+              "name": "input",
+              "pub": false,
+              "ty": "Charge"
             }
           ],
           "kind": "struct",
@@ -109099,6 +109680,11 @@
               "name": "min_rate",
               "pub": true,
               "ty": "u32"
+            },
+            {
+              "name": "drain_time",
+              "pub": true,
+              "ty": "Nanos"
             },
             {
               "name": "capabilities",

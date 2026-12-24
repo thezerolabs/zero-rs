@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 — 2026-12-25
+
+`0.4.1` hardens durability, replication, multi-scope sealing, QUIC memory accounting, and operational tooling, refreshes all seven protocol conformance stamps and the 20,000-seed soak stamp, and archives sanitized raw outputs for every benchmark table. Some defaults, CLI behaviours, and public API items change; see the lines marked "Behaviour change" and "Breaking API changes" below.
 
 ### Fixed
 
-- **Nightly `minver`, `class_log_with` open-tail invariants, and `fuzz_jmap` 0-RTT upload check (`Cargo.toml`, `zero-rs-io`, `zero-rs-wal`, `fuzz`, D911):** Raised workspace `libc` to `"0.2.191"` (for `libc::dlvsym`), `aws-lc-rs` to `"1.19.0"` (for `Clone` on signature key pairs in `zero-rs-wire`), and Linux `io-uring` to `"0.7.16"` (for `io_uring::EnterFlags`) to match `Cargo.lock` so `cargo update -Z direct-minimal-versions` checks cleanly; clamped `open_after` in `class_log_with` (`crates/wal/src/format.rs`) to `walk.pos.unwrap_or(walk.floor).max(walk.floor)` and called `walk.relabel()` after opening a withheld stray-frame tail so headerless open batches always start above `anchor.base`, and cleared `self.hash = None` in `Walk::lost_open` and `Walk::mark` when opening a headerless tail at `anchor.base` (with unit and `fuzz_replica_segment` regression tests); tightened `fuzz_replica_segment`'s `consistent` oracle for frames/marks after zero holes, open marks, or segment-closing marks; and updated `check_upload` in `fuzz/src/targets/jmap.rs` (plus an 86-byte regression test) to accept the `425 Too Early` head refusal added for 0-RTT uploads in `D796`.
+- **Recorded `20,000`-seed `600`-step release soak stamp (`scripts`, `docs`, D912, #386):** Refreshed `scripts/soak-result.txt` at `08e20c00` (`20,000` seeds, `600` steps, `157.85s`, `19,498,706` requests, `481,087` crashes, `156,293,835` records and `202,324,140` acknowledged commands checked, `result: ok`).
+- **Nightly `minver`, WAL/segment recovery, membership sim, driver, `dview`, fuzz, and debug `wake` fixes (`Cargo.toml`, `zero-rs-io`, `zero-rs-wal`, `zero-rs-store`, `zero-rs-cluster`, `zero-rs-runtime`, `zero-rs-sim`, `fuzz`, `scripts`, D911):** Raised workspace `libc` to `"0.2.191"` (`libc::dlvsym`), `aws-lc-rs` to `"1.19.0"` (`Clone` on signature key pairs in `zero-rs-wire`), and Linux `io-uring` to `"0.7.16"` (`io_uring::EnterFlags`) to match `Cargo.lock` for `minver`; fixed `class_log_with` open-tail floor and hash clearing (`crates/wal/src/format.rs`) and `fuzz_replica_segment`'s `consistent` oracle; accepted `425 Too Early` on 0-RTT uploads in `fuzz/src/targets/jmap.rs` (`D796`) and `D-041-P2-2` `StoreError::Invalid` unsupported-version refusals in `fuzz/src/targets/view_manifest.rs`; set `cfg.spin = 200` in `held_runtime` (`crates/runtime/tests/wake.rs`); fixed `SegmentStore::start_from` boot area preservation and `relax_incomplete_grouped_wave` (`crates/store/src/segments.rs`); fixed `Replica::new_with_incarnations` `boot.area` handling without `boot.superblock`, added `Replica::r4_mark_cap`, and gated `new_have` on `allow_r4` (`crates/cluster/src/replica.rs`, with `test26b` in `crates/cluster/tests/recovery_membership.rs`); fixed `durable_epoch` in `crates/runtime/src/group.rs`; fixed `ShippedClusterWorld` `OwnWrite` checks (`crates/sim/src/cluster/driver.rs`), `LostChangePlaced` fault-budget/operator settling, and replaced live `Superblock::open_with_area` with read-only `verify_superblock` under `undisturbed` (`crates/sim/src/cluster/operator.rs`); and passed `--features simulator` in `scripts/nightly.sh` `dview`.
 - **Archived sanitized benchmark raw outputs for all 77 tables in `docs/BENCHMARKS.md` (`bench/results`, `docs`, `scripts`, D910, #400):** Committed sanitized raw `.txt` outputs under `bench/results/{0.2.0,since-0.2.0,connections-held,0.3.0,0.4.1}/` (re-running all unarchived `since-0.2.0` macOS, `connections-held`, `0.3.0`, open-loop `0.4.1`, and `snapshot-memory` runs in `--release`), synced `docs/BENCHMARKS.md`, `docs/SIZING.md`, `README.md`, and `TODO.md` to those files, replaced the inline `0.2.0` verbatim dump under `## Output` with a directory index, and enforced raw-output citations in `scripts/readme-check.py`.
 - **Recorded `20,000`-seed `600`-step release soak stamp (`scripts`, `docs`, D909, #386):** Recorded `scripts/soak-result.txt` at `548e33d4` (`20,000` seeds, `600` steps, `55.33s`, `19,498,706` requests, `481,087` crashes, `156,293,835` records and `202,324,140` acknowledged commands checked, `result: ok`).
 - **All 7 `CONFORMANCE_REQUIRE=all` protocol conformance stamps and live segment backup tail-sanitization (`scripts`, `docs`, `zero-rs-runtime`, `zero-rs-server`, D908, #242):** Refreshed all seven `scripts/conformance/results/*.txt` files at `2b8f6f4a` (`http1` `32/0`, `http2` `291/0`, `http3` `51/0`, `websocket` `277/0`, `mqtt` `10/0`, `smtp` `26/0`, `jmap` `12/0`). Updated `scripts/conformance/http2.sh` to seed `key=h2spec`, target `-P '/q/balance?key=h2spec'` (since `/healthz` refuses `POST` bodies at head with `413`), and pass `GODEBUG=tls13=1` for Go 1.12 prebuilt `h2spec 2.6.0` against TLS 1.3-only listeners; added `$HOME/.local/bin` and `$HOME/.local/conformance/paho.mqtt.testing` fallbacks to `scripts/conformance/run.sh` and `mqtt.sh` for non-login nightly runs; synced `docs/PROTOCOLS.md` and `operations_doc.rs`. Also sanitized and verified copied `.rseg` files before copying `park/` in live `StoreKind::Segments` backups (`crates/runtime/src/dir_tools.rs`), trimming torn uncommitted tails caught by `live_runtime_backup_during_group_commits_and_snapshot_install_verifies`.
@@ -256,7 +259,9 @@
 - **`zero-rs-cluster`:**
   - `zero-rs-cluster::BlobCounters` gained `damaged_local`.
   - `zero-rs-cluster::BlobDone` is now `#[non_exhaustive]` and gained `Corrupt`.
+  - `zero-rs-cluster::BlobOp` is now `#[non_exhaustive]` and gained `Restage` (D843, #449).
   - `zero-rs-cluster::DeltaSyncStats` gained `coalesced_batches_received` (D847, #460).
+  - `zero-rs-cluster::plan_drain_transfers` now returns `Result<Vec<(u32, u16)>, DrainPlanError>` instead of `Vec<(u32, u16)>` (D841, #447).
 - **`zero-rs-core`:**
   - `zero-rs-core::LogError` is now `#[non_exhaustive]`.
   - `zero-rs-core::StoreError` is now `#[non_exhaustive]` and gained `NotHeld`.
@@ -281,6 +286,7 @@
   - `zero-rs-runtime::DEFAULT_MAX_BACKGROUND_QUEUE` changed from `4_096` to `16_384`.
   - `zero-rs-runtime::DEFAULT_MAX_ONLINE_QUEUE` changed from `4_096` to `16_384`.
   - `zero-rs-runtime::DEFAULT_TICK_BUDGET` changed from `64` to `1_024`.
+  - `zero-rs-runtime::DiskStats` gained `retried` (D835, #477).
   - `zero-rs-runtime::GroupConfig` gained `max_moves`.
   - `zero-rs-runtime::GroupStats` gained `incarnation_changes`, `incarnation_changes_auto`, and `incarnation_changes_operator`.
   - `zero-rs-runtime::LinkConfig` gained `protocol_max_bytes`.
@@ -290,7 +296,7 @@
   - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition`, `resync_events`, and `skipped_records`, and no longer implements `Copy`.
   - `zero-rs-runtime::ObserverStepOutcome` is now `#[non_exhaustive]`, gained `Resynced` and `SkippedRecord`, and gained `partition` on `zero-rs-runtime::ObserverStepOutcome::Delivered`, `zero-rs-runtime::ObserverStepOutcome::LagEntered` and `zero-rs-runtime::ObserverStepOutcome::CaughtUpBatch`.
   - `zero-rs-runtime::PartitionMigrationError` is now `#[non_exhaustive]` and gained `WalTailGap` and `PostImport`.
-  - `zero-rs-runtime::RuntimeConfig` gained `storage_watermark`, `erase_deadline`, `observer_pin_bytes`, `max_state_memory_bytes`, `max_view_lag_bytes`, `default_view_lag_bytes`, `default_sink_lag_bytes`, `view_cache_bytes`, `view_merge_write_rate_bps`, and `event_sink`.
+  - `zero-rs-runtime::RuntimeConfig` gained `storage_watermark`, `erase_deadline`, `observer_pin_bytes`, `max_state_memory_bytes`, `max_view_lag_bytes`, `default_view_lag_bytes`, `default_sink_lag_bytes`, `view_cache_bytes`, `view_merge_write_rate_bps`, `event_sink`, `log_reuse_segments`, and `latency_histograms`.
   - `zero-rs-runtime::RuntimeError` is now `#[non_exhaustive]`.
   - `zero-rs-runtime::rdma::ClassLimits` gained `protocol_bytes`.
 - **`zero-rs-seal`:**
@@ -298,8 +304,9 @@
 - **`zero-rs-server`:**
   - `AdminToken::from_file` now opens without following symlinks and refuses regular files with `mode & 0o077 != 0` on Unix (D873, #367).
   - `zero-rs-server::EdgeStats` gained `connection_panics` and `link_bytes`.
-  - `zero-rs-server::ServerConfig` gained `link_memory`, `event_sink`, and `health_listeners` (D885, #395).
+  - `zero-rs-server::ServerConfig` gained `link_memory`, `event_sink`, `health_listeners` (D885, #395), and `latency_histograms`.
 - **`zero-rs-sim`:**
+  - `zero-rs-sim::ClusterConfig` gained `async_prepare` (D894, #421).
   - `zero-rs-sim::fleet::FleetPlan` gained `lose_disk` (D824, #409).
   - `zero-rs-sim::fleet::FleetReport` gained `lost_disks` (D824, #409).
 - **`zero-rs-state`:**

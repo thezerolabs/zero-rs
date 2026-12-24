@@ -24,12 +24,21 @@ protocol into the same messages and puts them through the same checks.
 
 ## Status
 
-Version 0.4.0 is the current release.
+Version 0.4.1 is the current release.
 The API is not yet stable (`0.x`, documented in [docs/API.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/API.md) and
 tracked in [CHANGELOG.md](https://github.com/thezerolabs/zero-rs/blob/develop/CHANGELOG.md)). It needs Rust 1.100 or later.
 
 What each release brought, newest first:
 
+- **0.4.1:** dynamic QUIC/HTTP/3 memory charging, replicated `disk_state`
+  with streaming checkpoint catch-up, `StateBack` unified `DiskViewStore`,
+  append-only blob pin delta logs, structured operational `EventSink`,
+  envelope v3 intra-record fact-position binding and authenticated Layer-2
+  erased markers, lightweight `zero-rs-client` defaults (`["tls"]`), full
+  protocol conformance and 20,000-seed soak stamps, and archived raw
+  benchmark outputs. Some defaults and public API change; see
+  [CHANGELOG.md](https://github.com/thezerolabs/zero-rs/blob/develop/CHANGELOG.md)
+  and the [0.4.1 release notes](https://github.com/thezerolabs/zero-rs/releases/tag/v0.4.1).
 - **0.4.0:** fixes for security and data-integrity defects found in the review of
   0.3.1: bounds on the memory a client can hold, a block cache that keeps each
   store's blocks apart, and a reported log cut. Some defaults and public API
