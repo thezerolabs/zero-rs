@@ -339,6 +339,7 @@ fn relax_incomplete_grouped_wave(
     segment_units: u32,
     scans: &[Scanned],
     anchor: &Anchor,
+    expected_tail: u64,
     classed: Classed,
 ) -> Classed {
     if scans.is_empty() {
@@ -428,6 +429,7 @@ fn relax_incomplete_grouped_wave(
         if cut_at < uu
             && !has_mark_past
             && has_whole_inside
+            && cur_pos.max(anchor.base) >= expected_tail
             && anchor.commit.is_none_or(|(c, _)| c <= cur_pos)
             && let Some(clean) = zero_tail_clone(scans, ms, cut_at)
             && let Ok(mut reclassed) = class_log_with(layout, segment_units, &clean, anchor)
@@ -481,9 +483,35 @@ fn relax_incomplete_grouped_wave(
     if !reclassed.shown || reclassed.open {
         return classed;
     }
+    if mark.is_some() && !closes && uu > m_at.saturating_add(1) {
+        let mut expect_unit = m_at.saturating_add(1);
+        for it in &scans[ms].items {
+            if it.at < m_at.saturating_add(1) {
+                continue;
+            }
+            if it.at >= uu {
+                break;
+            }
+            match it.kind {
+                ItemKind::Frame { whole: true, .. }
+                    if it.at == expect_unit
+                        && reclassed
+                            .batches
+                            .iter()
+                            .any(|b| b.seg == ms && b.at == it.at && b.intact) =>
+                {
+                    expect_unit = it.at.saturating_add(it.units);
+                }
+                _ => return classed,
+            }
+        }
+        if expect_unit != uu {
+            return classed;
+        }
+    }
     let cur_pos = reclassed.last.unwrap_or(anchor.base);
     let cur_hash = reclassed.hash.or(anchor.base_hash);
-    if anchor.commit.is_some_and(|(c, _)| c > cur_pos) {
+    if cur_pos.max(anchor.base) < expected_tail || anchor.commit.is_some_and(|(c, _)| c > cur_pos) {
         return classed;
     }
     if us > ms
@@ -493,71 +521,70 @@ fn relax_incomplete_grouped_wave(
     {
         return classed;
     }
-    let Some(first_whole_at) = scans[us].items.iter().find_map(|it| match &it.kind {
-        ItemKind::Frame { whole: true, .. } if it.at >= uu.saturating_add(1) => Some(it.at),
-        _ => None,
-    }) else {
+    let Some((last_whole_at, last_whole_end)) =
+        scans[us].items.iter().rev().find_map(|it| match &it.kind {
+            ItemKind::Frame { whole: true, .. } if it.at >= uu.saturating_add(1) => {
+                Some((it.at, it.at.saturating_add(it.units)))
+            }
+            _ => None,
+        })
+    else {
         return classed;
     };
+    let mut prev_end = uu.saturating_add(1);
+    let mut prev_last = cur_pos;
+    let mut prev_hash = cur_hash;
+    let mut whole_count = 0usize;
+    let mut missing_frames = 0usize;
+    let mut saw_zero_after = false;
+    let mut tail_end = last_whole_end;
     for it in &scans[us].items {
         if it.at.saturating_add(it.units) <= uu.saturating_add(1) {
             continue;
         }
-        if it.at >= first_whole_at {
-            break;
-        }
-        if !matches!(
-            it.kind,
-            ItemKind::Zero | ItemKind::Other | ItemKind::Frame { whole: false, .. }
-        ) {
-            return classed;
-        }
-    }
-    let gap_units = first_whole_at - uu.saturating_add(1);
-    let min_missing = usize::from(gap_units > 0);
-    let mut expect_at = first_whole_at;
-    let mut chain_pos = cur_pos;
-    let mut chain_hash = cur_hash;
-    let mut count = 0usize;
-    let mut chain_ended = false;
-    let mut saw_zero_after_chain = false;
-    let mut saw_tail_torn = false;
-    for it in &scans[us].items {
-        if it.at.saturating_add(it.units) <= first_whole_at {
-            continue;
-        }
-        if !chain_ended
-            && it.at == expect_at
-            && let ItemKind::Frame {
-                header,
-                mark,
-                whole: true,
-            } = &it.kind
-            && if count == 0 && gap_units > 0 {
-                header.first.0 > cur_pos.saturating_add(1)
-            } else {
-                chain_pos.checked_add(1) == Some(header.first.0)
-                    && chain_hash.is_none_or(|h| h == header.parent)
+        if it.at < last_whole_end {
+            match &it.kind {
+                ItemKind::Frame {
+                    header,
+                    mark,
+                    whole: true,
+                } if it.at >= prev_end => {
+                    if it.at == prev_end {
+                        if prev_last.checked_add(1) != Some(header.first.0)
+                            || prev_hash.is_some_and(|h| h != header.parent)
+                        {
+                            return classed;
+                        }
+                    } else {
+                        if header.first.0 <= prev_last.saturating_add(1) {
+                            return classed;
+                        }
+                        missing_frames = missing_frames.saturating_add(1);
+                    }
+                    whole_count = whole_count.saturating_add(1);
+                    prev_end = it.at.saturating_add(it.units);
+                    prev_last = header.last().0;
+                    prev_hash = Some(batch_header_hash_for(header, *mark));
+                }
+                ItemKind::Zero | ItemKind::Other | ItemKind::Frame { whole: false, .. }
+                    if it.at.saturating_add(it.units) <= last_whole_at => {}
+                _ => return classed,
             }
-        {
-            count += 1;
-            expect_at = it.at.saturating_add(it.units);
-            chain_pos = header.last().0;
-            chain_hash = Some(batch_header_hash_for(header, *mark));
             continue;
         }
-        chain_ended = true;
         match it.kind {
-            ItemKind::Zero => saw_zero_after_chain = true,
+            ItemKind::Zero => saw_zero_after = true,
             ItemKind::Other | ItemKind::Frame { whole: false, .. }
-                if !saw_zero_after_chain && !saw_tail_torn && it.at == expect_at =>
+                if !saw_zero_after && it.at == tail_end =>
             {
-                saw_tail_torn = true;
+                tail_end = it.at.saturating_add(it.units);
             }
             _ => return classed,
         }
     }
-    if count >= 2 && count.saturating_add(min_missing) <= layout.copies() {
+    if whole_count >= 1
+        && (2..=layout.copies()).contains(&whole_count.saturating_add(missing_frames))
+    {
         ensure_fill_before_marks(&mut reclassed.steps, us, uu);
         return reclassed;
     }
@@ -2530,8 +2557,9 @@ impl SegmentStore {
         };
         let (expected_tail, tail_present) = read_tail_marker(&*meta)?;
         let mut classed = class_log_with(layout, n, &scans, &anchor).map_err(unsound)?;
-        if !classed.shown && !park_has_files {
-            classed = relax_incomplete_grouped_wave(layout, n, &scans, &anchor, classed);
+        if trusted && !state.recovering && !classed.shown && !park_has_files {
+            classed =
+                relax_incomplete_grouped_wave(layout, n, &scans, &anchor, expected_tail, classed);
         }
         let mut actual_tail = classed.last.unwrap_or(base).max(base);
         if park_has_files && actual_tail < expected_tail {
@@ -2622,6 +2650,7 @@ impl SegmentStore {
                 base: state.base,
                 base_chain_hash: state.base_chain_hash,
                 recovering: true,
+                read_only_fence: state.read_only_fence,
                 ..SuperblockState::default()
             };
             superblock.write(&recovering).map_err(log_io)?;
@@ -3073,7 +3102,7 @@ impl SegmentStore {
         store.disk.pool_file = None;
         store.disk.polled = config.data_sync_writes;
         let sb_trusted = trusted && classed.shown;
-        let area = sb_trusted
+        let area = trusted
             .then(|| store.superblock.area())
             .filter(|a| !a.is_empty())
             .map(Arc::from);

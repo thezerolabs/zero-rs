@@ -3587,7 +3587,7 @@ impl ClusterWorld {
                 self.report.untrusted += stats.untrusted;
                 self.report.leftovers += stats.leftovers;
                 let node_id = self.nodes[i].node_id;
-                if !self.nodes[i].is_formation && boot.superblock.is_none() {
+                if !self.nodes[i].is_formation && boot.superblock.is_none() && boot.area.is_none() {
                     add_stored(&mut self.nodes[i].stored, &store.counters());
                     self.nodes[i].slot_state = PartitionSlot::LostChangePlaced;
                     self.note(|| {
@@ -3678,6 +3678,9 @@ impl ClusterWorld {
                                 );
                             }
                             self.nodes[i].sb_relied = None;
+                            if snap_distrusted {
+                                self.nodes[i].last_durable_recovering = true;
+                            }
                         }
                         let open = store.opener();
                         let stint = r.stint();
@@ -3828,14 +3831,14 @@ impl ClusterWorld {
                     );
                 }
                 node.sb_relied = None;
-                node.last_durable_epoch = None;
-                node.last_durable_area = None;
+                node.last_durable_epoch = boot_area.as_ref().map(|a| a.record.epoch);
+                node.last_durable_area = boot_area;
                 node.last_durable_recovering = true;
             }
             Some(_) if stats.untrusted > 0 => {
                 node.sb_relied = None;
-                node.last_durable_epoch = None;
-                node.last_durable_area = None;
+                node.last_durable_epoch = boot_area.as_ref().map(|a| a.record.epoch);
+                node.last_durable_area = boot_area;
                 node.last_durable_recovering = true;
             }
             Some(sb) => {
@@ -5375,7 +5378,7 @@ impl ClusterWorld {
             let copy = self.rng.below(2);
             let at = self.rng.below(4096 + zr_wal::GROUP_AREA_MAX as u64);
             let mask = 1u8 << self.rng.below(8);
-            if plan.reconfigure.0 == 0 || self.can_lose_anchor(i) {
+            if self.can_lose_anchor(i) {
                 self.corrupt_superblock(i, copy, at, mask);
             }
         }
@@ -5403,19 +5406,11 @@ impl ClusterWorld {
         }
         if self.rng.chance(plan.lose_disk.0, plan.lose_disk.1)
             && let Some(i) = self.pick(&damaged)
+            && self.can_lose_anchor(i)
         {
-            let allowed = if plan.reconfigure.0 > 0 {
-                self.can_lose_anchor(i)
-            } else {
-                !self.active_record.as_ref().is_some_and(|rec| {
-                    rec.members.len() <= 1 && rec.members.contains_node(self.nodes[i].node_id)
-                })
-            };
-            if allowed {
-                self.lose_disk(i);
-                let after = self.rng.range(plan.down_for.0, plan.down_for.1);
-                self.restart_after(i, after);
-            }
+            self.lose_disk(i);
+            let after = self.rng.range(plan.down_for.0, plan.down_for.1);
+            self.restart_after(i, after);
         }
         // Drawn only when the plan asks for it, so that the seeds of a plan
         // without it run as they did.
@@ -6132,6 +6127,9 @@ impl ClusterWorld {
         if partition_until.is_some() {
             self.heal_links();
         }
+        if plan.reconfigure.0 > 0 {
+            self.drive_operator_to_settle(plan, plan.settle_within);
+        }
     }
 
     /// Lets a tenth of a second pass, a millisecond at a time, then holds
@@ -6615,7 +6613,49 @@ impl ClusterWorld {
                 })
             })
             .count();
-        anchored_others >= need
+        if anchored_others < need {
+            return false;
+        }
+        for list in self.in_flight_proposed_lists() {
+            if !list.contains_node(target) {
+                continue;
+            }
+            if list.len() <= 1 {
+                return false;
+            }
+            let have = list
+                .iter()
+                .filter(|m| m.node != target)
+                .filter(|m| {
+                    self.slot_of.get(&m.node).is_some_and(|&slot| {
+                        let node = &self.nodes[slot];
+                        if rec.members.contains_node(m.node) {
+                            matches!(node.slot_state, PartitionSlot::Running)
+                                && node.stint == m.stint
+                                && node.last_durable_epoch == Some(rec.epoch)
+                                && !node.last_durable_recovering
+                                && !node.sb_damaged
+                                && node.last_durable_area.as_ref().is_none_or(|a| {
+                                    a.role == MemberRole::Member && a.record.epoch == rec.epoch
+                                })
+                                && node
+                                    .replica
+                                    .as_ref()
+                                    .is_none_or(|r| r.role() != Role::Recovering)
+                        } else {
+                            matches!(node.slot_state, PartitionSlot::Running)
+                                && node.stint == m.stint
+                                && !node.damaged
+                                && !node.sb_damaged
+                        }
+                    })
+                })
+                .count();
+            if have < zr_cluster::quorum(list.len()) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether a quorum of [`Self::active_record`] currently reports durable
@@ -6895,6 +6935,12 @@ fn run_group(
         world.advance_wall_ms(step);
     }
     world.crash_all();
+    if plan.reconfigure.0 > 0 && world.has_lost_change_placed_member() {
+        world.drive_operator_to_settle(plan, plan.settle_within);
+        if world.served.is_some() {
+            world.answer_all();
+        }
+    }
     if mem_on && world.cfg.on_loss == OnLoss::Operator {
         // Under operator-only waiver, wait four election timeouts out of normal
         // status and authorize restart on all active members if any exposed
@@ -6921,19 +6967,23 @@ fn run_group(
     }
     match world.settle(plan.settle_within) {
         Ok(after) if after == settled => {}
-        Ok(after) if mem_on && after.starts_with(&settled) => {
+        Ok(after) if (mem_on || plan.reconfigure.0 > 0) && after.starts_with(&settled) => {
             // An all-node crash while exposed may append a single incarnation
-            // entry after the already-durable settled prefix; verify every
-            // appended batch is an incarnation entry.
+            // entry, and replacing a change-placed node that lost both
+            // superblock copies on crash may append a Group entry; verify every
+            // appended batch matches an allowed mark.
             if let Ok(full) = world.audit() {
-                let all_inc = full
-                    .get(settled.len()..)
-                    .is_some_and(|tail| tail.iter().all(|b| b.mark == BatchMark::Incarnation));
-                if !all_inc {
+                let all_allowed = full.get(settled.len()..).is_some_and(|tail| {
+                    tail.iter().all(|b| {
+                        (mem_on && b.mark == BatchMark::Incarnation)
+                            || (plan.reconfigure.0 > 0 && b.mark == BatchMark::Group)
+                    })
+                });
+                if !all_allowed {
                     world.history.broke(
                         ClusterRule::Durability,
                         format!(
-                            "after every machine crashed in memory mode, unexpected non-incarnation batch(es) appeared after settled prefix (before {}, after {})",
+                            "after every machine crashed, unexpected batch(es) appeared after settled prefix (before {}, after {})",
                             settled.len(),
                             after.len()
                         ),

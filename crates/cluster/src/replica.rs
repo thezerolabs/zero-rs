@@ -1779,11 +1779,6 @@ impl Replica {
         let (record, stint, member_role, mark, area_dirty) = match boot.area.as_deref() {
             Some(bytes) => {
                 config.check_common().map_err(BootError)?;
-                if boot.superblock.is_none() {
-                    return Err(BootError(
-                        "a group area was given without a trusted superblock",
-                    ));
-                }
                 let area = GroupArea::decode(bytes).map_err(BootError)?;
                 if area.node != config.replica {
                     return Err(BootError("the superblock group area is for another node"));
@@ -1958,7 +1953,8 @@ impl Replica {
         // be: the bytes a hold keeps for a peer are never under-counted.
         let headerless = config.max_batch_bytes as u64;
         let (log, open_end) = load(&found[..kept], base, base_hash, headerless, &inc_map)?;
-        let hint_only = boot.superblock.is_none();
+        let sb_untrusted = boot.superblock.is_none();
+        let hint_only = sb_untrusted && !has_durable_area;
         let mut init_fence = match boot.superblock {
             Some(sb) => ReadOnlyFence::from_persisted(
                 sb.read_only_fence.current_epoch,
@@ -1970,7 +1966,7 @@ impl Replica {
         let blank = SuperblockState {
             cluster_id: config.cluster_id,
             partition: config.partition,
-            recovering: hint_only,
+            recovering: sb_untrusted,
             read_only_fence: SuperblockReadOnlyFence::new(
                 init_fence.current_epoch(),
                 init_fence.is_fenced(),
@@ -3210,6 +3206,28 @@ impl Replica {
             Some(q) => pos.min(q.saturating_sub(1)),
             None => pos,
         }
+    }
+
+    fn r4_mark_cap(&self, pos: u64) -> u64 {
+        let Some(q) = self.log.first_marked_after(self.record.q) else {
+            return pos;
+        };
+        if pos < q {
+            return pos;
+        }
+        let passes = match self.mark {
+            AreaMark::None => true,
+            AreaMark::Healing => false,
+            AreaMark::Mark(m) => {
+                self.member_role == MemberRole::Member
+                    && self
+                        .log
+                        .starting(q)
+                        .and_then(|e| e.header)
+                        .is_some_and(|h| m.passes(h.view, q))
+            }
+        };
+        if passes { pos } else { q.saturating_sub(1) }
     }
 
     fn validate_marked_frame(
@@ -6990,10 +7008,15 @@ impl Replica {
             }
             let mut waiting_new = Vec::new();
             let mut new_have = 0usize;
+            let allow_r4 = match self.mark {
+                AreaMark::None => true,
+                AreaMark::Healing => false,
+                AreaMark::Mark(m) => m.passes(o.batch_view, o.q),
+            };
             for m in o.body.members.iter() {
                 let h = if let Some(j) = self.members.position_of(m.node, m.stint) {
                     if Some(j) == self.me_pos {
-                        self.held
+                        if allow_r4 { self.held } else { 0 }
                     } else {
                         self.acks[j]
                     }
@@ -10765,7 +10788,7 @@ impl Replica {
             } else {
                 self.local_replay_floor.0
             };
-            let point = self.held.min(s.matched);
+            let point = self.r4_mark_cap(self.held.min(s.matched));
             if point > self.sent_ack || self.echo {
                 let Some(hash) = self.log.hash_at(point) else {
                     return;
@@ -10802,7 +10825,11 @@ impl Replica {
         let matched = s.matched;
         let ready = self.sb_durable.view == self.view && self.sb_durable.voted_view == self.view;
         let mem_ready = self.mem_ready();
-        let point = if ready { self.held.min(matched) } else { 0 };
+        let point = if ready {
+            self.r4_mark_cap(self.held.min(matched))
+        } else {
+            0
+        };
         let mem_target = if mem_ready && self.memory_acks_active() {
             self.control_cap(matched.min(self.wanted_mem))
         } else {
@@ -16016,11 +16043,23 @@ impl Replica {
         if old_have < self.members.quorum() {
             return;
         }
+        let batch_view = open.batch_view;
+        let (allow_r4, clear_mark) = match self.mark {
+            AreaMark::None => (true, false),
+            AreaMark::Healing => (false, false),
+            AreaMark::Mark(m) => {
+                if m.passes(batch_view, q) {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+        };
         let mut new_have = 0usize;
         for m in open.body.members.iter() {
             let h = if let Some(j) = self.members.position_of(m.node, m.stint) {
                 if Some(j) == self.me_pos {
-                    self.held
+                    if allow_r4 { self.held } else { 0 }
                 } else {
                     self.acks[j]
                 }
@@ -16038,22 +16077,10 @@ impl Replica {
         if new_have < open.body.members.quorum() {
             return;
         }
-        let batch_view = open.batch_view;
         let hash = open.hash;
         let rec = open.body.clone().into_record(q, hash);
         let raw = rec.to_bytes();
         let new_role = self.role_in_record(&rec);
-        let (allow_r4, clear_mark) = match self.mark {
-            AreaMark::None => (true, false),
-            AreaMark::Healing => (false, false),
-            AreaMark::Mark(m) => {
-                if m.passes(batch_view, q) {
-                    (true, true)
-                } else {
-                    (false, false)
-                }
-            }
-        };
         if allow_r4 {
             self.begin_adoption(now, rec, raw, new_role, q, hash, clear_mark, None, out);
         } else if new_role == MemberRole::Retired {
@@ -18971,5 +18998,52 @@ mod tests {
         );
         assert_eq!(restarted.head(), Lsn(3));
         assert_eq!(restarted.commit(), Lsn(3));
+    }
+
+    #[test]
+    fn replica_boots_recovering_with_durable_area_when_superblock_withheld() {
+        let members = Members::from_vec(vec![
+            Member::new(0, 0, Vec::new()).expect("member 0"),
+            Member::new(1, 0, Vec::new()).expect("member 1"),
+            Member::new(4, 7, Vec::new()).expect("member 4"),
+        ])
+        .expect("members");
+        let record = GroupRecord {
+            epoch: 1,
+            first_view: 1,
+            q: 1,
+            hash: 1,
+            members,
+        };
+        let area = GroupArea {
+            role: MemberRole::Member,
+            mark: AreaMark::None,
+            node: 4,
+            stint: 7,
+            record,
+        };
+        let mut area_bytes = Vec::new();
+        area.encode(&mut area_bytes);
+        let cfg = Config::new(CLUSTER, 0, 4, 3, 404);
+        let mut out = Vec::new();
+        let r = Replica::new_with_incarnations(
+            cfg,
+            Boot {
+                superblock: None,
+                area: Some(Arc::from(area_bytes)),
+                batches: Vec::new(),
+                repairs: true,
+            },
+            &[],
+            0,
+            &mut out,
+        )
+        .expect("node 4 with durable area boots recovering even when superblock is withheld");
+        assert_eq!(r.role(), Role::Recovering);
+        assert_eq!(r.epoch(), 1);
+        assert_eq!(r.stint(), 7);
+        assert!(r.has_durable_area);
+        assert!(r.has_whole_record);
+        assert!(!r.hint_only);
     }
 }

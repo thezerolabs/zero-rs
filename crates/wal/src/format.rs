@@ -2720,6 +2720,7 @@ impl Walk {
                 return Err(Unsound("a batch lies after the last position there is"));
             }
             self.lost(pos + 1)?;
+            self.hash = None;
             self.open = true;
         }
         Ok(())
@@ -2794,6 +2795,7 @@ impl Walk {
                 if mark.through > pos {
                     let first = if self.open { pos } else { pos + 1 };
                     self.lost(mark.through)?;
+                    self.hash = None;
                     self.open = true;
                     self.merged = mark.through > first;
                 }
@@ -3415,6 +3417,7 @@ pub fn class_log_with(
         && let Some(open) = open_after(&mut walk, segs, end, true)
     {
         end = open;
+        walk.relabel();
     }
     let shown = !withheld && !walk.merged && shown_last(&walk, segs, by_head.map(|b| (b, ms, uu)));
     floored(&walk, &mut entered);
@@ -3807,15 +3810,15 @@ fn commit_claim(
 /// The units that are not zero after `from`, in its file or the first
 /// later one that holds any and whose header, if it has one, starts where
 /// the log reaches (any header where `any`), hold a batch without a header
-/// after the log's last position: it is kept, open, over those units in
-/// that file. Returns where they end.
+/// after the log's last position or the trusted floor, whichever is higher:
+/// it is kept, open, over those units in that file. Returns where they end.
 fn open_after(
     walk: &mut Walk,
     segs: &[Scanned],
     from: (usize, u32),
     any: bool,
 ) -> Option<(usize, u32)> {
-    let pos = walk.pos.unwrap_or(walk.floor);
+    let pos = walk.pos.unwrap_or(walk.floor).max(walk.floor);
     let first = pos.checked_add(1)?;
     for (s, scan) in segs.iter().enumerate().skip(from.0) {
         if scan.units == 0 {
@@ -4985,5 +4988,173 @@ mod tests {
         super::encode_frame(&mut bv3, v3, Lsn(13), 0, 0, &records, 0);
         f_v3.write_at(4096, &bv3).unwrap();
         assert!(super::hole_is_damage(&*f_v3, 4096, 16_384, Lsn(10), &[v3]).unwrap());
+    }
+
+    #[test]
+    fn class_log_with_open_after_stray_frame_starts_above_base() {
+        let unit = 4096u32;
+        let unit_u64 = u64::from(unit);
+        let seg_units = 6u32;
+        let layout = Layout::new(unit, SECRET).expect("valid layout");
+        let seg = Scanned {
+            seq: 1,
+            len: u64::from(seg_units) * unit_u64,
+            units: seg_units,
+            header: None,
+            blank: true,
+            items: vec![
+                Item {
+                    at: 1,
+                    units: 1,
+                    kind: ItemKind::Mark(Mark {
+                        through: 1,
+                        hash: 0,
+                        open: false,
+                        seq: 1,
+                        at: unit_u64,
+                        end: 2 * unit_u64,
+                        copies: Vec::new(),
+                    }),
+                },
+                Item {
+                    at: 2,
+                    units: 1,
+                    kind: ItemKind::Other,
+                },
+                Item {
+                    at: 3,
+                    units: 1,
+                    kind: ItemKind::Frame {
+                        header: BatchHeader {
+                            first: Lsn(1),
+                            count: 1,
+                            view: 1,
+                            parent: 99,
+                            body_len: 16,
+                            body_crc: 0,
+                        },
+                        mark: batch::BatchMark::Plain,
+                        whole: true,
+                    },
+                },
+                Item {
+                    at: 4,
+                    units: 2,
+                    kind: ItemKind::Zero,
+                },
+            ],
+        };
+        let anchor = Anchor {
+            base: 4,
+            base_hash: Some(0x1234),
+            commit: None,
+        };
+        let classed = class_log_with(layout, seg_units, &[seg], &anchor).expect("classed");
+        assert!(classed.open);
+        assert_eq!(classed.last, Some(anchor.base + 1));
+        assert_eq!(classed.batches.len(), 1);
+        assert_eq!(classed.batches[0].header, None);
+        assert_eq!(classed.batches[0].first, anchor.base + 1);
+    }
+
+    #[test]
+    fn open_tail_at_floor_clears_chain_hash() {
+        let unit = 4096u32;
+        let unit_u64 = u64::from(unit);
+        let seg_units = 6u32;
+        let layout = Layout::new(unit, SECRET).expect("valid layout");
+        let anchor = Anchor {
+            base: 2,
+            base_hash: Some(0x1234),
+            commit: None,
+        };
+        let header = ReplicaSegment {
+            seq: 1,
+            first: Lsn(2),
+            size: u64::from(seg_units) * unit_u64,
+            cluster_id: 1,
+            prev_chain_hash: 0x99,
+        };
+
+        // Path 1: open mark with `mark.through == anchor.base` (`> pos`).
+        let open_mark_seg = Scanned {
+            seq: 1,
+            len: u64::from(seg_units) * unit_u64,
+            units: seg_units,
+            header: Some(header),
+            blank: false,
+            items: vec![
+                Item {
+                    at: 1,
+                    units: 1,
+                    kind: ItemKind::Other,
+                },
+                Item {
+                    at: 2,
+                    units: 1,
+                    kind: ItemKind::Mark(Mark {
+                        through: 2,
+                        hash: 0,
+                        open: true,
+                        seq: 1,
+                        at: 2 * unit_u64,
+                        end: 3 * unit_u64,
+                        copies: Vec::new(),
+                    }),
+                },
+                Item {
+                    at: 3,
+                    units: 3,
+                    kind: ItemKind::Zero,
+                },
+            ],
+        };
+        let classed_mark =
+            class_log_with(layout, seg_units, &[open_mark_seg], &anchor).expect("classed");
+        assert!(classed_mark.open);
+        assert_eq!(classed_mark.hash, None);
+
+        // Path 2: unsealed frame between M and non-zero U where `pos + 1 == anchor.base`.
+        let lost_open_seg = Scanned {
+            seq: 1,
+            len: u64::from(seg_units) * unit_u64,
+            units: seg_units,
+            header: Some(header),
+            blank: false,
+            items: vec![
+                Item {
+                    at: 1,
+                    units: 1,
+                    kind: ItemKind::Mark(Mark {
+                        through: 1,
+                        hash: 0x99,
+                        open: false,
+                        seq: 1,
+                        at: unit_u64,
+                        end: 3 * unit_u64,
+                        copies: Vec::new(),
+                    }),
+                },
+                Item {
+                    at: 2,
+                    units: 1,
+                    kind: ItemKind::Other,
+                },
+                Item {
+                    at: 3,
+                    units: 1,
+                    kind: ItemKind::Other,
+                },
+                Item {
+                    at: 4,
+                    units: 2,
+                    kind: ItemKind::Zero,
+                },
+            ],
+        };
+        let classed_lost =
+            class_log_with(layout, seg_units, &[lost_open_seg], &anchor).expect("classed");
+        assert!(classed_lost.open);
+        assert_eq!(classed_lost.hash, None);
     }
 }

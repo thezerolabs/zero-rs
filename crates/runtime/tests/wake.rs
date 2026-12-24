@@ -212,6 +212,7 @@ fn held_runtime(disk: &SimDisk, hold: &Arc<AtomicBool>) -> Runtime<Ledger> {
     Runtime::builder(Ledger)
         .partitions(1)
         .configure(|cfg| {
+            cfg.spin = 200;
             cfg.max_sleep = SLEEP;
             cfg.shutdown_grace = Duration::from_millis(200);
         })

@@ -18,7 +18,7 @@
 //!    higher-generation manifest added), reopened, looked up, scanned, and
 //!    checked offline. Damage must yield [`StoreError::Corrupt`] carrying the
 //!    durable damage mark's text across reopens (or [`StoreError::Invalid`]
-//!    only on a forged identity/parameter mismatch), never a panic, hang, or
+//!    only on a forged identity/parameter/format-version mismatch), never a panic, hang, or
 //!    wrong value.
 //! 3. Arbitrary or checksum-repaired bytes placed directly as `MANIFEST-1` (and
 //!    optionally `MANIFEST-2`) in a fresh view directory, then opened through
@@ -268,8 +268,12 @@ fn raw_manifest_bytes(input: &mut Input<'_>, given: usize) {
         check_round_trip(&raw, expected_gen);
         if let Err(e) = read_manifest_header(&*dir, gen_num) {
             assert!(
-                matches!(e, StoreError::Corrupt(_)),
-                "read_manifest_header returned non-Corrupt error on sound disk: {e:?}"
+                matches!(e, StoreError::Corrupt(_))
+                    || matches!(
+                        e,
+                        StoreError::Invalid(ref msg) if msg.contains("has format version")
+                    ),
+                "read_manifest_header returned unexpected error on sound disk: {e:?}"
             );
         }
     });
@@ -879,5 +883,14 @@ mod tests {
         run(&[0]);
         run(&[3, 0]);
         run(&vec![0xa5; MAX_INPUT_BYTES + 1024]);
+    }
+
+    #[test]
+    fn raw_manifest_header_accepts_valid_crc_unsupported_version_refusal() {
+        // crash-67af7b3cf2c8c14c686d74fbd604450442ce596a (base64: ADsAWlJWTQ==):
+        // mode 0 with unit-padding and CRC repair (without stamping version 1)
+        // produces a valid-CRC version-0 header that read_manifest_header
+        // refuses with StoreError::Invalid per D-041-P2-2.
+        run(&[0, 59, 0, 90, 82, 86, 77]);
     }
 }

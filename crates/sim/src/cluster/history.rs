@@ -876,6 +876,15 @@ impl History {
         }
     }
 
+    /// Returns all resulting member lists authorized for `target_epoch`.
+    pub(crate) fn allowed_changes_for_epoch(&self, target_epoch: u32) -> Vec<Members> {
+        self.allowed_changes
+            .iter()
+            .filter(|(ep, _, _)| *ep == target_epoch)
+            .map(|(_, _, members)| members.clone())
+            .collect()
+    }
+
     /// Returns whether ground-truth durability state already records `(node_id, stint)`.
     pub fn has_stint(&self, node_id: u16, stint: u64) -> bool {
         let key = (node_id, stint);

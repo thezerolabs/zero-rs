@@ -15360,8 +15360,10 @@ fn boot_partition_store_counted(
             let _ = remove_learner_move(&*dirs.meta);
         }
     }
-    let durable_epoch = if boot.superblock.is_some() {
-        Some(boot_area.as_ref().map_or(0, |a| a.record.epoch))
+    let durable_epoch = if let Some(area) = &boot_area {
+        Some(area.record.epoch)
+    } else if boot.superblock.is_some() {
+        Some(0)
     } else {
         None
     };

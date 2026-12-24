@@ -109,7 +109,7 @@ faults   ZR_SIM_SEEDS="$fault_seeds" ZR_SIM_SKIP="$fault_skip" cargo test -p zer
 damage   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster_transfer_and_damage -- --nocapture
 state    ZR_SIM_SEEDS="$state_seeds" cargo test -p zero-rs-state --release --test state_store_diff -- --nocapture
 disk-store  ZR_SIM_SEEDS="$disk_store_seeds" cargo test -p zero-rs-sim --release --test disk_store_sim -- --nocapture
-dview    ZR_SIM_SEEDS="$dview_seeds" CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test -p zero-rs-store --test dview_faults
+dview    ZR_SIM_SEEDS="$dview_seeds" CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test -p zero-rs-store --features simulator --test dview_faults
 hops     ZR_GROUP_HOPS_REQUESTS="$hops_requests" cargo test -p zero-rs-server --test group_hops -- --nocapture
 conformance  scripts/conformance/run.sh selftest && CONFORMANCE_REQUIRE="${NIGHTLY_CONFORMANCE_REQUIRE:-all}" scripts/conformance/run.sh
 connections  scripts/connections.sh

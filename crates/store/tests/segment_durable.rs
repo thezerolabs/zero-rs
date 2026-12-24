@@ -2855,3 +2855,115 @@ fn what_a_start_after_a_failed_data_sync_reports_durable_survives_a_later_crash(
         "no start reported the write whose sync failed"
     );
 }
+
+#[test]
+fn case_b_two_frame_wave_with_only_second_frame_whole_stays_trusted() {
+    let (disk, _) = formatted_disk(0x22b2_0010);
+    let (log, meta) = (disk.dir(LOG), disk.dir(META));
+    let shape = shape_for(&*log, 16);
+    let u = shape.unit();
+    let cfg = SegmentConfig {
+        reuse_segments: 2,
+        data_sync_writes: true,
+        max_in_flight: 16,
+        max_group_batches: 8,
+        max_in_flight_bytes: 16 * u,
+    };
+    let (mut store, _, _) =
+        SegmentStore::boot_with_config(log.clone(), meta.clone(), shape, cfg).unwrap();
+    let all = make_frames(1, 0, 4, 64);
+    assert_eq!(
+        store.run_append_group(vec![all[0].clone()]).unwrap(),
+        vec![(1, DiskDone::Done)]
+    );
+    assert_eq!(
+        store
+            .run_append_group(vec![all[1].clone(), all[2].clone()])
+            .unwrap(),
+        vec![(2, DiskDone::Done), (3, DiskDone::Done)]
+    );
+    drop(store);
+
+    // Wipe M_next (unit 4), tear F_1 (unit 5), keep F_2 (unit 6) whole, and wipe M_after (unit 7).
+    let mut f = log.open(&segment_file(1)).unwrap();
+    f.write_at((4 * u) as u64, &vec![0u8; u]).unwrap();
+    f.write_at((5 * u) as u64, &vec![0x5cu8; u]).unwrap();
+    f.write_at((7 * u) as u64, &vec![0u8; u]).unwrap();
+    f.sync().unwrap();
+    drop(f);
+    meta.remove("tail.00000000000000000003").unwrap();
+    drop(meta.create("tail.00000000000000000001").unwrap());
+    meta.sync().unwrap();
+
+    let (mut reopened, boot, bstats) =
+        SegmentStore::boot_with_config(log, meta, shape, cfg).unwrap();
+    assert!(
+        boot.superblock.is_some(),
+        "2-frame wave with only F_2 whole must stay trusted"
+    );
+    assert_eq!(bstats.untrusted, 0);
+    assert_eq!(boot.batches.len(), 1);
+    assert_eq!(
+        reopened.run(DiskOp::Read { first: 1 }),
+        DiskDone::Read(Some(all[0].1.clone()))
+    );
+    assert_eq!(
+        reopened.run(DiskOp::Read { first: 2 }),
+        DiskDone::Read(None)
+    );
+    assert_eq!(
+        reopened.run(DiskOp::Read { first: 3 }),
+        DiskDone::Read(None)
+    );
+}
+
+#[test]
+fn unshown_tail_withholds_superblock_but_preserves_durable_group_area() {
+    let (disk, _) = formatted_disk(0x22b2_0011);
+    let (log, meta) = (disk.dir(LOG), disk.dir(META));
+    let shape = shape_for(&*log, 32);
+    let u = shape.unit();
+    let area = Arc::<[u8]>::from(vec![0x42u8; 64]);
+    let (mut store, _, _) = SegmentStore::boot(log.clone(), meta.clone(), shape).unwrap();
+    let all = make_frames(1, 0, 3, 64);
+    for (first, frame) in &all {
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: *first,
+                frame: frame.clone(),
+            }),
+            DiskDone::Done
+        );
+    }
+    let sb = *store.superblock_state();
+    assert_eq!(
+        store.run(DiskOp::SuperblockWithArea(sb, Arc::clone(&area))),
+        DiskDone::Done
+    );
+    drop(store);
+
+    // Wipe marks from batch 2 onward to force `!classed.shown` while keeping
+    // the superblock intact and trusted.
+    let bytes = disk.read_file(LOG, &segment_file(1)).unwrap();
+    let mut f = log.open(&segment_file(1)).unwrap();
+    for unit_idx in 4..bytes.len() / u {
+        let slice = &bytes[unit_idx * u..(unit_idx + 1) * u];
+        if slice.starts_with(b"ZRM4") {
+            f.write_at((unit_idx * u) as u64, &vec![0u8; u]).unwrap();
+        }
+    }
+    f.sync().unwrap();
+    drop(f);
+
+    let (_, boot, bstats) = SegmentStore::boot(log, meta, shape).unwrap();
+    assert!(
+        boot.superblock.is_none(),
+        "unshown tail must withhold superblock state"
+    );
+    assert_eq!(
+        boot.area.as_deref(),
+        Some(area.as_ref()),
+        "trusted superblock group area must be preserved when log tail is unshown"
+    );
+    assert!(bstats.untrusted > 0);
+}

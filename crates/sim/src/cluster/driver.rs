@@ -436,7 +436,7 @@ impl PeerLinks for SimPeerLinks {
 /// world invariants and [`PartitionBlobHub`] immediately after each turn.
 #[derive(Default)]
 struct StepEvents {
-    commits: Vec<Lsn>,
+    commits: Vec<(Lsn, bool)>,
     roles: Vec<(u32, u64, Role)>,
     members: Vec<(MemberRole, u64, u64, GroupRecord, Bytes)>,
     proposed: Vec<(u32, Option<Members>)>,
@@ -493,8 +493,8 @@ impl MemberStepSink for SimStepSink {
         self.events.installed = Some(self.events.installed.map_or(lsn, |cur| cur.max(lsn)));
     }
 
-    fn on_committed(&mut self, lsn: Lsn, _is_primary: bool) {
-        self.events.commits.push(lsn);
+    fn on_committed(&mut self, lsn: Lsn, is_primary: bool) {
+        self.events.commits.push((lsn, is_primary));
     }
 
     fn on_role(&mut self, epoch: u32, view: u64, role: Role) {
@@ -2240,6 +2240,12 @@ impl<A: App> ShippedClusterWorld<A> {
             cfg.max_batch_bytes = cfg.max_batch_bytes.min(max);
         }
         cfg.replicates_blobs = self.blob_cfg.is_some();
+        if usize::from(node_id) < usize::from(self.cfg.replicas) {
+            cfg.members = self
+                .epoch_records
+                .get(&0)
+                .map(|r| r.members.as_slice().to_vec());
+        }
         (self.cfg.tune)(&mut cfg);
         cfg
     }
@@ -2397,11 +2403,11 @@ impl<A: App> ShippedClusterWorld<A> {
                     );
                 }
                 self.nodes[slot].sb_relied = None;
-                self.nodes[slot].last_durable_epoch = None;
+                self.nodes[slot].last_durable_epoch = boot_area.as_ref().map(|a| a.record.epoch);
             }
             Some(_) if untrusted => {
                 self.nodes[slot].sb_relied = None;
-                self.nodes[slot].last_durable_epoch = None;
+                self.nodes[slot].last_durable_epoch = boot_area.as_ref().map(|a| a.record.epoch);
             }
             Some(sb) => {
                 let mut no_older_vote_msg: Vec<String> = Vec::new();
@@ -3205,13 +3211,15 @@ impl<A: App> ShippedClusterWorld<A> {
         }
 
         // Check `Agreement`, `OwnWrite` (primary self-count), and `QuorumHeld`.
-        for lsn in events.commits {
+        for (lsn, was_primary) in events.commits {
             self.report.commits += 1;
-            let is_primary = self.nodes[slot]
-                .running
-                .as_ref()
-                .is_some_and(|r| r.driver.replica().role() == Role::Primary);
-            if is_primary {
+            let check_own = self.nodes[slot].running.as_ref().is_some_and(|r| {
+                let rep = r.driver.replica();
+                (was_primary || rep.role() == Role::Primary)
+                    && rep.member_list().len() > 1
+                    && rep.held() >= lsn
+            });
+            if check_own {
                 self.check_own_write_up_to(slot, lsn.0, "committed");
             }
             let disk = self.nodes[slot].disk.clone();

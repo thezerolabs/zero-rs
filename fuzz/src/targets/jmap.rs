@@ -1311,9 +1311,10 @@ fn check_session(request: &HttpRequest, outcome: &Outcome) {
 }
 
 /// Checks the outcome of a request under the upload path: a POST to an
-/// account's URL, within the limit, stores its body as one blob with the
-/// request's credential and is answered with the blob's details or as the
-/// reply calls for; any other request stores nothing.
+/// account's URL sent as early data is refused at the head with 425 without
+/// judging or storing; otherwise, within the limit, it stores its body as one
+/// blob with the request's credential and is answered with the blob's details
+/// or as the reply calls for; any other request stores nothing.
 fn check_upload(request: &HttpRequest, outcome: &Outcome, max_upload: usize) {
     let response = &outcome.response;
     assert!(outcome.messages.is_empty() && outcome.loaded.is_empty());
@@ -1321,6 +1322,7 @@ fn check_upload(request: &HttpRequest, outcome: &Outcome, max_upload: usize) {
         // A POST to an account's URL: the caller is judged at the head, by
         // its token alone, before the body is read.
         assert_eq!(request.method_str(), "POST");
+        assert!(!request.early, "an upload judged from early data");
         assert_eq!(judged.kind, Kind::Query);
         assert_eq!(judged.name_str(), REQUEST_NAME);
         assert!(judged.key.is_empty() && judged.payload.is_empty());
@@ -1334,10 +1336,18 @@ fn check_upload(request: &HttpRequest, outcome: &Outcome, max_upload: usize) {
         }
     }
     let Some((data, credential)) = outcome.stored.first() else {
-        assert!(matches!(response.status, 400 | 404 | 405), "{response:?}");
+        if response.status == 425 {
+            assert!(
+                request.early && request.method_str() == "POST" && outcome.asked_nothing(),
+                "an upload answered 425 that was not early POST data: {response:?}"
+            );
+        } else {
+            assert!(matches!(response.status, 400 | 404 | 405), "{response:?}");
+        }
         problem(response);
         return;
     };
+    assert!(!request.early, "an upload stored from early data");
     assert_eq!(request.method_str(), "POST");
     assert!(
         request.body.len() <= max_upload,
@@ -1859,6 +1869,20 @@ mod tests {
     #[test]
     fn an_upload_stores_its_body_as_a_blob() {
         run(&upload_seed());
+    }
+
+    #[test]
+    fn an_upload_sent_as_early_data_is_answered_425() {
+        const INPUT: [u8; 86] = [
+            0x00, 0xcf, 0x01, 0x0f, 0x10, 0x2f, 0x6a, 0x6d, 0x61, 0x70, 0x2f, 0x75, 0x70, 0x6c,
+            0x6f, 0x61, 0x64, 0x2f, 0x41, 0x31, 0x2f, 0x05, 0x74, 0x30, 0x6b, 0x65, 0x6e, 0x00,
+            0x10, 0xf4, 0x68, 0x65, 0x20, 0x62, 0x6c, 0x6f, 0x62, 0x27, 0x73, 0x20, 0x62, 0x79,
+            0x74, 0x65, 0x73, 0x00, 0x11, 0x11, 0x11, 0x11, 0x11, 0x00, 0x00, 0x74, 0x00, 0x11,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0xe9, 0xee,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        run(&INPUT);
     }
 
     #[test]

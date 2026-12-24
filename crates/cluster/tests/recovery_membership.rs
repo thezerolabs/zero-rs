@@ -1557,6 +1557,361 @@ fn test26_mark_boundary_edges_limit_case_and_persistence_points() {
     assert_eq!(rb2.hash_at(Lsn(2)), Some(h_stale2));
 }
 
+/// Regression test for marked backup ack capping on an inherited Replace entry:
+/// when a backup carries `HealingMark(5, 2)` that fails `passes(4, 2)` for an
+/// inherited `Replace { old: (1, 0), new: (4, 1) }` at `q = 2` (`batch_view = 4`),
+/// it caps `PrepareOk.head` at `q - 1 = 1` so the primary waits until learner
+/// `(4, 1)` durably holds `q = 2`. Both the primary and the promoted learner then
+/// enter epoch 1 anchored via R4, giving the marked backup two anchored peers to
+/// complete its R10 recovery round.
+#[test]
+fn test26b_marked_backup_caps_ack_below_inherited_replace_until_learner_catches_up() {
+    let m0 = addressed_members(&[(0, 0), (1, 0), (2, 0)]);
+    let rec0 = GroupRecord::formation(m0.clone());
+    let m1 = Members::from_vec(vec![
+        addressed_member(0, 0),
+        addressed_member(4, 1),
+        addressed_member(2, 0),
+    ])
+    .expect("valid replaced member list");
+    let (b1, h1) = ord_batch(1, 4, 0, b"one");
+    let fv = compute_first_view(&m0, &m1, 1, 4).expect("valid first view");
+    let entry = EntryBody {
+        kind: ChangeKind::Replace,
+        epoch: 1,
+        first_view: fv,
+        members: m1,
+    };
+    let mut e_buf = Vec::new();
+    let h_e2 = encode_group_entry_batch(&mut e_buf, 2, 4, h1, Timestamp(202), &entry)
+        .expect("encode replace batch");
+    let e2 = Bytes::from(e_buf);
+    let rec1 = entry.into_record(2, h_e2);
+
+    let mark = HealingMark::from_round(5, 2, true);
+    assert!(!mark.passes(4, 2));
+
+    let mut s0 = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 5,
+            voted_view: 5,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(
+            0,
+            0,
+            MemberRole::Member,
+            AreaMark::Mark(mark),
+            &rec0,
+        )),
+        ..Store::default()
+    };
+    s0.batches.insert(1, b1.clone());
+    s0.batches.insert(2, e2.clone());
+
+    let mut s1 = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 4,
+            voted_view: 4,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(1, 0, MemberRole::Member, AreaMark::None, &rec0)),
+        ..Store::default()
+    };
+    s1.batches.insert(1, b1.clone());
+    s1.batches.insert(2, e2.clone());
+
+    let mut s2 = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 4,
+            voted_view: 4,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(2, 0, MemberRole::Member, AreaMark::None, &rec0)),
+        ..Store::default()
+    };
+    s2.batches.insert(1, b1.clone());
+    s2.batches.insert(2, e2.clone());
+
+    let mut s4 = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 4,
+            voted_view: 4,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(4, 1, MemberRole::Learner, AreaMark::None, &rec0)),
+        ..Store::default()
+    };
+    s4.batches.insert(1, b1.clone());
+
+    let make_cfg = |node, stint, seed| {
+        let mut cfg = Config::new(CLUSTER, 0, node, stint, seed);
+        quick(&mut cfg);
+        cfg
+    };
+    let mut out0 = Vec::new();
+    let mut out1 = Vec::new();
+    let mut out2 = Vec::new();
+    let mut out4 = Vec::new();
+    let mut r0 = Replica::new(make_cfg(0, 0, 261), s0.boot(), 0, &mut out0).expect("r0");
+    let mut r1 = Replica::new(make_cfg(1, 0, 262), s1.boot(), 0, &mut out1).expect("r1");
+    let mut r2 = Replica::new(make_cfg(2, 0, 263), s2.boot(), 0, &mut out2).expect("r2");
+    let mut r4 = Replica::new(make_cfg(4, 1, 264), s4.boot(), 0, &mut out4).expect("r4");
+    let _ = drain_disk(&mut r0, &mut s0, 0, &mut out0);
+    let _ = drain_disk(&mut r1, &mut s1, 0, &mut out1);
+    let _ = drain_disk(&mut r2, &mut s2, 0, &mut out2);
+    let _ = drain_disk(&mut r4, &mut s4, 0, &mut out4);
+
+    // Move node 2 (primary of view 5) into view 5 with inherited open entry at q = 2.
+    let mut wire: VecDeque<(u16, Message)> = VecDeque::new();
+    let enqueue = |wire: &mut VecDeque<(u16, Message)>, obs: Vec<Output>| {
+        for o in obs {
+            if let Output::Send { to, message } = o {
+                wire.push_back((to, message));
+            }
+        }
+    };
+    let mut dvc_out = Vec::new();
+    for (from, r, s) in [(1u16, &mut r2, &mut s2), (2u16, &mut r1, &mut s1)] {
+        r.receive(
+            MS,
+            Message::in_epoch(CLUSTER, 0, from, 0, 0, 5, Body::StartViewChange),
+            &mut dvc_out,
+        );
+        let obs = drain_disk(r, s, MS, &mut dvc_out);
+        enqueue(&mut wire, obs);
+    }
+    let mut now = 2 * MS;
+    let mut saw_capped_ack = false;
+    let step_node = |now: u64,
+                     id: u16,
+                     msg: Message,
+                     r: &mut Replica,
+                     s: &mut Store,
+                     out: &mut Vec<Output>,
+                     saw_capped_ack: &mut bool| {
+        r.receive(now, msg, out);
+        let obs = drain_disk(r, s, now, out);
+        for o in &obs {
+            if id == 0
+                && let Output::Send {
+                    to: 2,
+                    message:
+                        Message {
+                            body: Body::PrepareOk { head, .. },
+                            ..
+                        },
+                } = o
+            {
+                assert_eq!(
+                    *head, 1,
+                    "marked backup must cap PrepareOk.head below inherited q=2"
+                );
+                *saw_capped_ack = true;
+            }
+        }
+        obs
+    };
+    // Deliver view-5 messages while holding back all frames to learner 4.
+    let mut held_for_4: Vec<Message> = Vec::new();
+    while let Some((to, msg)) = wire.pop_front() {
+        now += 100;
+        let obs = match to {
+            0 => step_node(
+                now,
+                0,
+                msg,
+                &mut r0,
+                &mut s0,
+                &mut out0,
+                &mut saw_capped_ack,
+            ),
+            1 => step_node(
+                now,
+                1,
+                msg,
+                &mut r1,
+                &mut s1,
+                &mut out1,
+                &mut saw_capped_ack,
+            ),
+            2 => step_node(
+                now,
+                2,
+                msg,
+                &mut r2,
+                &mut s2,
+                &mut out2,
+                &mut saw_capped_ack,
+            ),
+            4 => {
+                held_for_4.push(msg);
+                continue;
+            }
+            _ => continue,
+        };
+        enqueue(&mut wire, obs);
+    }
+    assert!(
+        saw_capped_ack,
+        "expected marked backup 0 to send capped PrepareOk"
+    );
+    assert_eq!(r2.role(), Role::Primary);
+    assert_eq!(r2.view(), 5);
+    assert_eq!(
+        r2.epoch(),
+        0,
+        "primary must not commit inherited Replace before learner holds q=2"
+    );
+    assert_eq!(r0.role(), Role::Backup);
+    assert_eq!(r0.view(), 5);
+
+    // Release learner 4's queued frames; once it holds q = 2, both node 2 and
+    // node 4 adopt epoch 1 anchored via R4, and node 0 completes R10 from them.
+    for msg in held_for_4 {
+        now += 100;
+        let obs = step_node(
+            now,
+            4,
+            msg,
+            &mut r4,
+            &mut s4,
+            &mut out4,
+            &mut saw_capped_ack,
+        );
+        enqueue(&mut wire, obs);
+    }
+    while let Some((to, msg)) = wire.pop_front() {
+        now += 100;
+        let obs = match to {
+            0 => step_node(
+                now,
+                0,
+                msg,
+                &mut r0,
+                &mut s0,
+                &mut out0,
+                &mut saw_capped_ack,
+            ),
+            1 => step_node(
+                now,
+                1,
+                msg,
+                &mut r1,
+                &mut s1,
+                &mut out1,
+                &mut saw_capped_ack,
+            ),
+            2 => step_node(
+                now,
+                2,
+                msg,
+                &mut r2,
+                &mut s2,
+                &mut out2,
+                &mut saw_capped_ack,
+            ),
+            4 => step_node(
+                now,
+                4,
+                msg,
+                &mut r4,
+                &mut s4,
+                &mut out4,
+                &mut saw_capped_ack,
+            ),
+            _ => continue,
+        };
+        enqueue(&mut wire, obs);
+    }
+    for _ in 0..40 {
+        if r0.is_anchored() && r0.role() != Role::Recovering {
+            break;
+        }
+        now += 10 * MS;
+        for (r, s, out) in [
+            (&mut r0, &mut s0, &mut out0),
+            (&mut r2, &mut s2, &mut out2),
+            (&mut r4, &mut s4, &mut out4),
+        ] {
+            r.tick(now, out);
+            let obs = drain_disk(r, s, now, out);
+            enqueue(&mut wire, obs);
+        }
+        while let Some((to, msg)) = wire.pop_front() {
+            now += 100;
+            let obs = match to {
+                0 => step_node(
+                    now,
+                    0,
+                    msg,
+                    &mut r0,
+                    &mut s0,
+                    &mut out0,
+                    &mut saw_capped_ack,
+                ),
+                1 => step_node(
+                    now,
+                    1,
+                    msg,
+                    &mut r1,
+                    &mut s1,
+                    &mut out1,
+                    &mut saw_capped_ack,
+                ),
+                2 => step_node(
+                    now,
+                    2,
+                    msg,
+                    &mut r2,
+                    &mut s2,
+                    &mut out2,
+                    &mut saw_capped_ack,
+                ),
+                4 => step_node(
+                    now,
+                    4,
+                    msg,
+                    &mut r4,
+                    &mut s4,
+                    &mut out4,
+                    &mut saw_capped_ack,
+                ),
+                _ => continue,
+            };
+            enqueue(&mut wire, obs);
+        }
+    }
+    assert_eq!(r2.epoch(), 1);
+    assert!(
+        r2.is_anchored(),
+        "node 2 must adopt epoch 1 anchored via R4"
+    );
+    assert_eq!(r4.epoch(), 1);
+    assert!(r4.is_anchored(), "learner 4 must promote anchored via R4");
+    assert_eq!(r1.epoch(), 1);
+    assert_eq!(r1.member_role(), MemberRole::Retired);
+    assert_eq!(r0.epoch(), 1);
+    assert!(
+        r0.is_anchored(),
+        "node 0 must complete R10 recovery from anchored peers 2 and 4"
+    );
+    assert!(r0.view() >= rec1.first_view);
+    assert_ne!(r0.role(), Role::Recovering);
+}
+
 /// Binding safety3 N1: the recovery mark persisted at anchoring is ALWAYS the
 /// recovery round's `(W, h)`, even if the replica follows a later view after
 /// its round and is anchored there by `declare` without a new recovery round.

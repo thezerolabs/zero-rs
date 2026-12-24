@@ -271,6 +271,43 @@ impl ClusterWorld {
             .collect()
     }
 
+    /// Collects resulting member lists of all in-flight membership changes
+    /// above `self.active_record`.
+    pub(crate) fn in_flight_proposed_lists(&self) -> Vec<zr_cluster::Members> {
+        let Some(rec) = self.active_record.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(goal) = self.operator.goal.as_ref()
+            && goal.base_epoch == rec.epoch
+            && let Some((_, m)) = super::history::expected_change_result(&rec.members, &goal.change)
+        {
+            out.push(m);
+        }
+        let allowed = self
+            .history
+            .allowed_changes_for_epoch(rec.epoch.saturating_add(1));
+        if !allowed.is_empty()
+            && (!self.safe_to_drop_learner(rec)
+                || (0..self.n).any(|s| self.nodes[s].pending_hand_out.is_some()))
+        {
+            for m in allowed {
+                if !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns whether the active epoch record contains a change-placed member
+    /// whose superblock was lost (`LostChangePlaced`) or whose slot is `Empty`.
+    pub(crate) fn has_lost_change_placed_member(&self) -> bool {
+        self.active_record
+            .as_ref()
+            .is_some_and(|rec| self.lost_change_placed_member(rec).is_some())
+    }
+
     /// Finds an active member that lost its change-placed superblock (or sits
     /// in an `Empty` slot) and needs replacement by the operator.
     fn lost_change_placed_member(&self, rec: &GroupRecord) -> Option<Member> {
@@ -310,10 +347,29 @@ impl ClusterWorld {
                 .filter(|m| self.is_node_faulty_for_budget(m.node))
                 .count();
             if cur_bad == 0 && max_bad > 0 && self.rng.chance(1, 6) {
+                let proposed_lists = self.in_flight_proposed_lists();
                 let candidates: Vec<usize> = self
                     .active_slots()
                     .into_iter()
-                    .filter(|&slot| !self.nodes[slot].damaged)
+                    .filter(|&slot| {
+                        if self.nodes[slot].damaged {
+                            return false;
+                        }
+                        let cand_node = self.nodes[slot].node_id;
+                        std::iter::once(&rec.members)
+                            .chain(proposed_lists.iter())
+                            .all(|list| {
+                                let max_f = list.len().saturating_sub(quorum(list.len()));
+                                let bad = list
+                                    .iter()
+                                    .filter(|m| {
+                                        m.node == cand_node
+                                            || self.is_node_faulty_for_budget(m.node)
+                                    })
+                                    .count();
+                                bad <= max_f
+                            })
+                    })
                     .collect();
                 if let Some(slot) = self.pick(&candidates) {
                     self.nodes[slot].damaged = true;
@@ -611,6 +667,29 @@ impl ClusterWorld {
             self.operator.goal = Some(goal);
             return;
         };
+        let replacing_lost = matches!(
+            &goal.change,
+            MemberChange::Replace { old_node, .. }
+                if self.slot_of.get(old_node).is_some_and(|&s| {
+                    matches!(
+                        self.nodes[s].slot_state,
+                        PartitionSlot::LostChangePlaced | PartitionSlot::Empty
+                    )
+                })
+        );
+        if !settling
+            && !replacing_lost
+            && let Some((_, next)) =
+                super::history::expected_change_result(&rec.members, &goal.change)
+            && !self.within_fault_budget(next.as_slice())
+            && self.drop_change(leader).is_ok()
+        {
+            self.operator.goal = None;
+            if let Some(l) = goal.learner {
+                self.try_drop_learner(rec, l);
+            }
+            return;
+        }
         if let MemberChange::Remove { node, .. } = &goal.change
             && rec.members.len() == 2
             && *node == leader
@@ -656,6 +735,26 @@ impl ClusterWorld {
     /// configuration before final verification.
     pub(crate) fn drive_operator_to_settle(&mut self, plan: &ClusterPlan, within: Nanos) {
         self.calm_down();
+        if let Some(rec) = self.active_record.clone() {
+            for m in rec.members.iter() {
+                if let Some(&slot) = self.slot_of.get(&m.node)
+                    && !self.nodes[slot].is_formation
+                    && matches!(self.nodes[slot].slot_state, PartitionSlot::Running)
+                    && self.nodes[slot].sb_damaged
+                    && !self.nodes[slot].disk.undisturbed(|| {
+                        matches!(
+                            zr_wal::verify_superblock(
+                                &*self.nodes[slot].disk.dir(super::CLUSTER_META_DIR),
+                            ),
+                            Ok(report) if report.active.is_some_and(|(_, generation, _, _)| generation > 0)
+                        )
+                    })
+                {
+                    self.crash(slot);
+                    self.start(slot);
+                }
+            }
+        }
         let until = self.now.saturating_add(within);
         while self.now < until {
             self.sweep_retired_and_orphans(plan, true);
