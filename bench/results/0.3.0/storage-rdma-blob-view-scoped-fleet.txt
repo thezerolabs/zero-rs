@@ -1,0 +1,483 @@
+started 2026-12-24 04:35:22 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back
+/dev/sda1 ext4   rw,relatime,discard,errors=remount-ro,commit=30
+ulimit -n: 1048576
+ulimit -l: 6166320
+
+=== store-write-1: zr-bench-d7934849 store-write --backend all --path DIR
+time: 2026-12-24 04:35:22 UTC
+load before: 15.85 6.04 5.97
+store-write dsync: target=DIR detail=O_DIRECT+RWF_DSYNC unit=4096B size=4096B count=500 elapsed=0.045s rate=11140.7 writes/s throughput=43.5 MiB/s
+  latency (us): p50=92.16 p99=126.97 p99.9=160.77 max=160.77 mean=89.51
+  io:           direct=500 staged=0 paired=0 thread=0 direct_refused=0
+store-write iopoll: skipped (IORING_SETUP_IOPOLL requires --device /dev/ngXnY --i-understand-destructive and kernel nvme.poll_queues > 0 (nvme.poll_queues not present))
+store-write passthrough: skipped (no --device /dev/ngXnY supplied; pass --device and --i-understand-destructive to benchmark raw NVMe pass-through)
+load after: 15.85 6.04 5.97
+
+=== rdma-event-unsealed-1: zr-bench-d7934849 rdma-pingpong --software --mode event
+time: 2026-12-24 04:35:22 UTC
+load before: 15.85 6.04 5.97
+rdma-pingpong: device=zrrxe0 software=true mode=event sealed=false size=64B count=1000 elapsed=0.293s rate=3408.3 rtt/s
+  rtt (us):     p50=278.53 p99=557.05 p99.9=638.98 max=738.13 mean=293.00
+  one-way (us): p50=139.26 p99=278.53 p99.9=319.49 (half-rtt)
+  links:        sent=1101 rdma_sent=1100 direct_hits=1071 rdma_received=1100 switches=3 fallbacks=0 lost=0
+load after: 15.85 6.04 5.97
+
+=== rdma-event-sealed-1: zr-bench-d7934849 rdma-pingpong --software --mode event --sealed
+time: 2026-12-24 04:35:23 UTC
+load before: 15.85 6.04 5.97
+rdma-pingpong: device=zrrxe0 software=true mode=event sealed=true size=64B count=1000 elapsed=0.304s rate=3287.4 rtt/s
+  rtt (us):     p50=278.53 p99=557.05 p99.9=589.82 max=1039.37 mean=303.86
+  one-way (us): p50=139.26 p99=278.53 p99.9=294.91 (half-rtt)
+  links:        sent=1101 rdma_sent=1100 direct_hits=1083 rdma_received=1100 switches=3 fallbacks=0 lost=0
+load after: 15.85 6.04 5.97
+
+=== rdma-busy-unsealed-1: zr-bench-d7934849 rdma-pingpong --software --mode busy
+time: 2026-12-24 04:35:23 UTC
+load before: 15.85 6.04 5.97
+rdma-pingpong: device=zrrxe0 software=true mode=busy sealed=false size=64B count=1000 elapsed=0.030s rate=33673.0 rtt/s
+  rtt (us):     p50=25.09 p99=51.20 p99.9=819.20 max=987.75 mean=29.57
+  one-way (us): p50=12.54 p99=25.60 p99.9=409.60 (half-rtt)
+  links:        sent=1101 rdma_sent=1100 direct_hits=326 rdma_received=1100 switches=3 fallbacks=0 lost=0
+load after: 15.85 6.04 5.97
+
+=== rdma-busy-sealed-1: zr-bench-d7934849 rdma-pingpong --software --mode busy --sealed
+time: 2026-12-24 04:35:23 UTC
+load before: 15.85 6.04 5.97
+rdma-pingpong: device=zrrxe0 software=true mode=busy sealed=true size=64B count=1000 elapsed=0.022s rate=45306.0 rtt/s
+  rtt (us):     p50=22.53 p99=38.91 p99.9=53.25 max=61.38 mean=22.00
+  one-way (us): p50=11.26 p99=19.45 p99.9=26.62 (half-rtt)
+  links:        sent=1101 rdma_sent=1100 direct_hits=809 rdma_received=1100 switches=3 fallbacks=0 lost=0
+load after: 15.85 6.04 5.97
+
+=== rdma-seal-cpu-1: zr-bench-d7934849 rdma-pingpong --seal-cpu
+time: 2026-12-24 04:35:24 UTC
+load before: 15.85 6.04 5.97
+rdma-pingpong seal-cpu: size=64B count=1000 seal_mean=82.9ns/frag (736.6 MiB/s) open_mean=94.2ns/frag combined=177.1ns/frag recv_lock=9.5ns/op
+  seal (ns, sampled): p50=111 p99=121 p99.9=163 max=190
+  open (ns, sampled): p50=121 p99=121 p99.9=203 max=221
+load after: 15.85 6.04 5.97
+
+=== blob-matrix-1: zr-bench-d7934849 blob --matrix --path DIR
+time: 2026-12-24 04:35:24 UTC
+load before: 15.85 6.04 5.97
+=== blob matrix: read_back (write) ===
+[baseline: read_back=on]
+blob write: size=65536B count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.134s rate=1496.0 ops/s throughput=93.5 MiB/s
+  latency (us): p50=655.36 p99=884.74 p99.9=1540.84 max=1540.84 mean=668.25
+[candidate: read_back=off]
+blob write: size=65536B count=200 threads=1 read_back=off verify_on_read=off max_open_reads=4 elapsed=0.135s rate=1480.3 ops/s throughput=92.5 MiB/s
+  latency (us): p50=655.36 p99=950.27 p99.9=1631.87 max=1631.87 mean=675.41
+  compare write: p50 655.36us -> 655.36us (1.00x) rate 1496.0 -> 1480.3 ops/s (0.99x)
+=== blob matrix: max_open_reads (4-blob working set) ===
+[baseline: max_open_reads=1]
+blob read-interleaved: size=65536B blobs=4 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=1 elapsed=0.002s rate=91479.1 ops/s throughput=5717.4 MiB/s
+  latency (us): p50=10.75 p99=18.94 p99.9=20.42 max=20.42 mean=10.84
+blob read-random: size=65536B blobs=4 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=1 elapsed=0.002s rate=117640.3 ops/s throughput=7352.5 MiB/s
+  latency (us): p50=10.75 p99=21.50 p99.9=27.89 max=27.89 mean=8.42
+[candidate: max_open_reads=4]
+blob read-interleaved: size=65536B blobs=4 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.000s rate=1371469.3 ops/s throughput=85716.8 MiB/s
+  latency (us): p50=0.67 p99=0.69 p99.9=0.69 max=0.69 mean=0.67
+blob read-random: size=65536B blobs=4 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.000s rate=1087506.2 ops/s throughput=67969.1 MiB/s
+  latency (us): p50=0.67 p99=0.73 p99.9=45.48 max=45.48 mean=0.86
+  compare read-interleaved: p50 10.75us -> 0.67us (0.06x) rate 91479.1 -> 1371469.3 ops/s (14.99x)
+  compare read-random: p50 10.75us -> 0.67us (0.06x) rate 117640.3 -> 1087506.2 ops/s (9.24x)
+=== blob matrix: verify_on_read (SHA-256 on open) ===
+[baseline: verify_on_read=off]
+blob read-seq: size=65536B blobs=1 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.000s rate=1236904.3 ops/s throughput=77306.5 MiB/s
+  latency (us): p50=0.75 p99=1.02 p99.9=1.05 max=1.05 mean=0.74
+blob read-interleaved: size=65536B blobs=8 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.002s rate=89484.4 ops/s throughput=5592.8 MiB/s
+  latency (us): p50=10.75 p99=18.43 p99.9=22.58 max=22.58 mean=11.09
+blob read-random: size=65536B blobs=8 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.001s rate=152866.0 ops/s throughput=9554.1 MiB/s
+  latency (us): p50=10.75 p99=19.97 p99.9=27.43 max=27.43 mean=6.46
+[candidate: verify_on_read=on]
+blob read-seq: size=65536B blobs=1 count=200 threads=1 read_back=on verify_on_read=on max_open_reads=4 elapsed=0.000s rate=1188961.7 ops/s throughput=74310.1 MiB/s
+  latency (us): p50=0.67 p99=1.02 p99.9=9.52 max=9.52 mean=0.77
+blob read-interleaved: size=65536B blobs=8 count=200 threads=1 read_back=on verify_on_read=on max_open_reads=4 elapsed=0.008s rate=23756.0 ops/s throughput=1484.8 MiB/s
+  latency (us): p50=40.96 p99=51.20 p99.9=55.51 max=55.51 mean=41.99
+blob read-random: size=65536B blobs=8 count=200 threads=1 read_back=on verify_on_read=on max_open_reads=4 elapsed=0.005s rate=42009.4 ops/s throughput=2625.6 MiB/s
+  latency (us): p50=40.96 p99=55.30 p99.9=61.68 max=61.68 mean=23.73
+  compare read-seq: p50 0.75us -> 0.67us (0.89x) rate 1236904.3 -> 1188961.7 ops/s (0.96x)
+  compare read-interleaved: p50 10.75us -> 40.96us (3.81x) rate 89484.4 -> 23756.0 ops/s (0.27x)
+  compare read-random: p50 10.75us -> 40.96us (3.81x) rate 152866.0 -> 42009.4 ops/s (0.27x)
+load after: 15.85 6.04 5.97
+
+=== view-map-mem-1: zr-bench-d7934849 view --store map --log memory --dir DIR
+time: 2026-12-24 04:35:24 UTC
+load before: 15.85 6.04 5.97
+the map view: 1000000 records of 300 B in a log in memory (made), keys random, one for each record; fed from 0 on; files: DIR, sync full, direct I/O off
+disk: the run writes up to 258097152 B under DIR, where 158853410816 B were free
+take-in: 1000000 records in 1.688 s, 592257 a second; the last tenth 491240 a second
+steps: 977, each up to 1,024 records: p50 434.2 us, p99 8912.9 us, max 10881.2 us; 13 more that handed over no batch taken; 2 batches given back
+commits: 977: p50 0.7 us, p99 3145.7 us, max 3749.8 us; 0.154 s in all, 9% of take-in
+lookups: 100000 of keys held, p50 1087 ns, p99 1823 ns; 100000 of keys lacked, p50 1007 ns, p99 1727 ns; a read of the clock 23 ns
+lookups while the view was fed: none asked for
+scan: 1000000 entries in 0.079 s, 12614065 a second
+the view holds 1000000 entries of 240 B; resident memory 350 B an entry; open, warm, 0.962 s
+the log alone, read again, warm: 1000000 records in 0.038 s, 26294802 a second
+view store=map order=random log=memory sync=full direct_io=off records=1000000 from=0 keys=1000000 view_entries=1000000 entry_bytes=240 record_bytes=300 log_bytes=300000000 log_disk_bytes=none log_made=made take_in_s=1.688455 take_in_per_s=592257 last_tenth_per_s=491240 steps=977 step_p50_us=434.2 step_p99_us=8912.9 step_max_us=10881.2 commits=977 commit_p50_us=0.7 commit_p99_us=3145.7 commit_max_us=3749.8 commit_total_s=0.153720 lookups=100000 get_p50_ns=1087 get_p99_ns=1823 miss_p50_ns=1007 miss_p99_ns=1727 busy_lookups=none busy_get_p50_ns=none busy_get_p99_ns=none busy_get_max_ns=none busy_call_p50_ns=none busy_call_p99_ns=none busy_call_max_ns=none clock_ns=23 scanned=1000000 scan_s=0.079277 scan_per_s=12614065 open_warm_s=0.962128 rss_bytes_per_entry=350 source_warm_per_s=26294802
+load after: 14.74 5.97 5.94
+
+=== view-mem-mem-1: zr-bench-d7934849 view --store mem --log memory
+time: 2026-12-24 04:35:28 UTC
+load before: 14.74 5.97 5.94
+the mem view: 1000000 records of 300 B in a log in memory (made), keys random, one for each record; fed from 0 on; files: none
+take-in: 1000000 records in 1.181 s, 846598 a second; the last tenth 639104 a second
+steps: 977, each up to 1,024 records: p50 1278.0 us, p99 2031.6 us, max 2280.9 us; 0 more that handed over no batch taken; 0 batches given back
+commits: 977: p50 999.4 us, p99 1671.2 us, max 1938.2 us; 0.932 s in all, 79% of take-in
+lookups: 100000 of keys held, p50 1087 ns, p99 1791 ns; 100000 of keys lacked, p50 1007 ns, p99 1663 ns; a read of the clock 25 ns
+lookups while the view was fed: none asked for
+scan: 1000000 entries in 0.061 s, 16465227 a second
+the view holds 1000000 entries of 240 B; resident memory 334 B an entry; open, warm, none, kept in memory alone
+the log alone, read again, warm: 1000000 records in 0.039 s, 25490136 a second
+view store=mem order=random log=memory sync=none direct_io=off records=1000000 from=0 keys=1000000 view_entries=1000000 entry_bytes=240 record_bytes=300 log_bytes=300000000 log_disk_bytes=none log_made=made take_in_s=1.181199 take_in_per_s=846598 last_tenth_per_s=639104 steps=977 step_p50_us=1278.0 step_p99_us=2031.6 step_max_us=2280.9 commits=977 commit_p50_us=999.4 commit_p99_us=1671.2 commit_max_us=1938.2 commit_total_s=0.931599 lookups=100000 get_p50_ns=1087 get_p99_ns=1791 miss_p50_ns=1007 miss_p99_ns=1663 busy_lookups=none busy_get_p50_ns=none busy_get_p99_ns=none busy_get_max_ns=none busy_call_p50_ns=none busy_call_p99_ns=none busy_call_max_ns=none clock_ns=25 scanned=1000000 scan_s=0.060734 scan_per_s=16465227 open_warm_s=none rss_bytes_per_entry=334 source_warm_per_s=25490136
+load after: 14.74 5.97 5.94
+
+=== view-map-disk-1: zr-bench-d7934849 view --store map --log disk --dir DIR
+time: 2026-12-24 04:35:30 UTC
+load before: 14.74 5.97 5.94
+the map view: 1000000 records of 300 B in a log in disk (written), keys random, one for each record; fed from 0 on; files: DIR, sync full, direct I/O off
+disk: the run writes up to 696314880 B under DIR, where 158853406720 B were free
+log: wrote 1000000 records in 0.45 s; 402653184 B on disk
+take-in: 1000000 records in 1.791 s, 558373 a second; the last tenth 471855 a second
+steps: 977, each up to 1,024 records: p50 524.3 us, p99 8257.5 us, max 11521.6 us; 11 more that handed over no batch taken; 0 batches given back
+commits: 977: p50 0.7 us, p99 3080.2 us, max 3986.0 us; 0.155 s in all, 9% of take-in
+lookups: 100000 of keys held, p50 1247 ns, p99 2239 ns; 100000 of keys lacked, p50 1151 ns, p99 2111 ns; a read of the clock 24 ns
+lookups while the view was fed: none asked for
+scan: 1000000 entries in 0.078 s, 12794873 a second
+the view holds 1000000 entries of 240 B; resident memory 350 B an entry; open, warm, 0.984 s
+the log alone, read again, warm: 1000000 records in 0.081 s, 12402013 a second
+view store=map order=random log=disk sync=full direct_io=off records=1000000 from=0 keys=1000000 view_entries=1000000 entry_bytes=240 record_bytes=300 log_bytes=300000000 log_disk_bytes=402653184 log_made=written take_in_s=1.790917 take_in_per_s=558373 last_tenth_per_s=471855 steps=977 step_p50_us=524.3 step_p99_us=8257.5 step_max_us=11521.6 commits=977 commit_p50_us=0.7 commit_p99_us=3080.2 commit_max_us=3986.0 commit_total_s=0.155199 lookups=100000 get_p50_ns=1247 get_p99_ns=2239 miss_p50_ns=1151 miss_p99_ns=2111 busy_lookups=none busy_get_p50_ns=none busy_get_p99_ns=none busy_get_max_ns=none busy_call_p50_ns=none busy_call_p99_ns=none busy_call_max_ns=none clock_ns=24 scanned=1000000 scan_s=0.078156 scan_per_s=12794873 open_warm_s=0.984142 rss_bytes_per_entry=350 source_warm_per_s=12402013
+load after: 13.64 5.89 5.92
+
+=== scoped-all-1: zr-bench-d7934849 scoped --case all --seconds 1.0 --partitions 4
+time: 2026-12-24 04:35:34 UTC
+load before: 13.64 5.89 5.92
+zr-bench scoped: case All, seconds 1.00, partitions 4
+
+[1] partition rule latency & throughput (4 partitions, in-memory):
+  whole-key         98484 ops/s  ops    98628  p50    4.5 µs  p95   17.4 µs  p99   34.8 µs  max  5262.9 µs  mean   10.1 µs
+  prefix(:1)        97791 ops/s  ops    98179  p50    4.6 µs  p95   17.4 µs  p99   34.8 µs  max  4808.7 µs  mean   10.2 µs
+
+
+[2] publish default vs. off-key topic (partition-thread cost):
+  default-topic (0 subs)      8882328 facts/s     112.6 ns/fact    0.00 allocs/fact
+  off-key-topic (0 subs)      8916761 facts/s     112.1 ns/fact    0.00 allocs/fact
+  default-topic (1 sub)       3740030 facts/s     267.4 ns/fact    2.00 allocs/fact
+  off-key-topic (1 sub)       3804992 facts/s     262.8 ns/fact    2.00 allocs/fact
+
+
+[3] catch-up follower throughput (single thread, off-key topic):
+  unsealed              5439443 facts/s    664.0 MiB/s    183.8 ns/fact  facts 16383
+  sealed-aes256gcm      3197158 facts/s    390.3 MiB/s    312.8 ns/fact  facts 16383
+
+
+[4] archive ingest, lag, second-copy sync, and verification:
+  ingest      69.0 MiB/s      232397 rec/s  segments 20  bytes 5098064  lag 16384 -> 0
+  upload     273.5 MiB/s  (copy_and_verify to MemSecondCopy)
+  verify    1432.0 MiB/s  (full verify_archive SHA-256 chain scan)
+
+
+[5] erasure pass over durable timers (50% cancelled, 50% retained):
+     1000 timers      0.064 ms     64.4 ns/timer   cancelled    500   retained    500
+    10000 timers      0.609 ms     60.9 ns/timer   cancelled   5000   retained   5000
+   100000 timers      9.835 ms     98.3 ns/timer   cancelled  50000   retained  50000
+
+
+[6] subscribe admission check latency (App::admit):
+  admit         5447079 ops/s    183.6 ns/op  p50  0.18 µs  p99  0.26 µs  max  35.90 µs
+  refuse       10330182 ops/s     96.8 ns/op  p50  0.10 µs  p99  0.12 µs  max  40.45 µs
+
+
+[7] topic fan-out (partition-thread cost + commit-to-socket latency):
+       1 subs ( 1 conns)  part      0.3 µs/item (270.4 ns/sub)  socket p50    23.0 µs  p95    27.6 µs  p99    28.5 µs  max    28.5 µs
+     100 subs (32 conns)  part      5.1 µs/item ( 50.6 ns/sub)  socket p50   208.9 µs  p95   360.4 µs  p99   917.5 µs  max  2152.3 µs
+    1000 subs (32 conns)  part     50.2 µs/item ( 50.2 ns/sub)  socket p50   385.0 µs  p95   589.8 µs  p99   622.6 µs  max   644.6 µs
+   10000 subs (32 conns)  part    499.8 µs/item ( 50.0 ns/sub)  socket p50  2228.2 µs  p95  3080.2 µs  p99  3342.3 µs  max  3668.4 µs
+
+load after: 11.70 5.72 5.86
+
+=== store-write-2: zr-bench-d7934849 store-write --backend all --path DIR
+time: 2026-12-24 04:35:43 UTC
+load before: 11.70 5.72 5.86
+store-write dsync: target=DIR detail=O_DIRECT+RWF_DSYNC unit=4096B size=4096B count=500 elapsed=0.045s rate=11082.0 writes/s throughput=43.3 MiB/s
+  latency (us): p50=88.06 p99=126.97 p99.9=134.55 max=134.55 mean=90.17
+  io:           direct=500 staged=0 paired=0 thread=0 direct_refused=0
+store-write iopoll: skipped (IORING_SETUP_IOPOLL requires --device /dev/ngXnY --i-understand-destructive and kernel nvme.poll_queues > 0 (nvme.poll_queues not present))
+store-write passthrough: skipped (no --device /dev/ngXnY supplied; pass --device and --i-understand-destructive to benchmark raw NVMe pass-through)
+load after: 11.70 5.72 5.86
+
+=== rdma-event-unsealed-2: zr-bench-d7934849 rdma-pingpong --software --mode event
+time: 2026-12-24 04:35:43 UTC
+load before: 11.70 5.72 5.86
+rdma-pingpong: device=zrrxe0 software=true mode=event sealed=false size=64B count=1000 elapsed=0.298s rate=3354.3 rtt/s
+  rtt (us):     p50=278.53 p99=557.05 p99.9=557.05 max=942.89 mean=297.78
+  one-way (us): p50=139.26 p99=278.53 p99.9=278.53 (half-rtt)
+  links:        sent=1101 rdma_sent=1100 direct_hits=1063 rdma_received=1100 switches=3 fallbacks=0 lost=0
+load after: 11.70 5.72 5.86
+
+=== rdma-event-sealed-2: zr-bench-d7934849 rdma-pingpong --software --mode event --sealed
+time: 2026-12-24 04:35:43 UTC
+load before: 11.70 5.72 5.86
+rdma-pingpong: device=zrrxe0 software=true mode=event sealed=true size=64B count=1000 elapsed=0.299s rate=3341.3 rtt/s
+  rtt (us):     p50=278.53 p99=557.05 p99.9=557.05 max=563.80 mean=299.00
+  one-way (us): p50=139.26 p99=278.53 p99.9=278.53 (half-rtt)
+  links:        sent=1101 rdma_sent=1100 direct_hits=1079 rdma_received=1100 switches=3 fallbacks=0 lost=0
+load after: 11.70 5.72 5.86
+
+=== rdma-busy-unsealed-2: zr-bench-d7934849 rdma-pingpong --software --mode busy
+time: 2026-12-24 04:35:44 UTC
+load before: 11.70 5.72 5.86
+rdma-pingpong: device=zrrxe0 software=true mode=busy sealed=false size=64B count=1000 elapsed=0.028s rate=35485.7 rtt/s
+  rtt (us):     p50=29.18 p99=41.98 p99.9=50.17 max=1282.48 mean=28.10
+  one-way (us): p50=14.59 p99=20.99 p99.9=25.09 (half-rtt)
+  links:        sent=1101 rdma_sent=1100 direct_hits=386 rdma_received=1100 switches=3 fallbacks=0 lost=0
+load after: 11.70 5.72 5.86
+
+=== rdma-busy-sealed-2: zr-bench-d7934849 rdma-pingpong --software --mode busy --sealed
+time: 2026-12-24 04:35:44 UTC
+load before: 11.70 5.72 5.86
+rdma-pingpong: device=zrrxe0 software=true mode=busy sealed=true size=64B count=1000 elapsed=0.027s rate=37339.4 rtt/s
+  rtt (us):     p50=30.72 p99=43.01 p99.9=54.27 max=73.66 mean=26.68
+  one-way (us): p50=15.36 p99=21.50 p99.9=27.14 (half-rtt)
+  links:        sent=1101 rdma_sent=1100 direct_hits=419 rdma_received=1100 switches=3 fallbacks=0 lost=0
+load after: 11.70 5.72 5.86
+
+=== rdma-seal-cpu-2: zr-bench-d7934849 rdma-pingpong --seal-cpu
+time: 2026-12-24 04:35:44 UTC
+load before: 11.70 5.72 5.86
+rdma-pingpong seal-cpu: size=64B count=1000 seal_mean=82.8ns/frag (737.4 MiB/s) open_mean=96.2ns/frag combined=178.9ns/frag recv_lock=10.4ns/op
+  seal (ns, sampled): p50=111 p99=163 p99.9=211 max=5829
+  open (ns, sampled): p50=121 p99=171 p99.9=261 max=261
+load after: 11.70 5.72 5.86
+
+=== blob-matrix-2: zr-bench-d7934849 blob --matrix --path DIR
+time: 2026-12-24 04:35:44 UTC
+load before: 11.70 5.72 5.86
+=== blob matrix: read_back (write) ===
+[baseline: read_back=on]
+blob write: size=65536B count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.143s rate=1402.1 ops/s throughput=87.6 MiB/s
+  latency (us): p50=704.51 p99=1015.81 p99.9=1902.73 max=1902.73 mean=713.03
+[candidate: read_back=off]
+blob write: size=65536B count=200 threads=1 read_back=off verify_on_read=off max_open_reads=4 elapsed=0.139s rate=1442.7 ops/s throughput=90.2 MiB/s
+  latency (us): p50=688.13 p99=884.74 p99.9=1462.27 max=1462.27 mean=693.07
+  compare write: p50 704.51us -> 688.13us (0.98x) rate 1402.1 -> 1442.7 ops/s (1.03x)
+=== blob matrix: max_open_reads (4-blob working set) ===
+[baseline: max_open_reads=1]
+blob read-interleaved: size=65536B blobs=4 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=1 elapsed=0.002s rate=90726.4 ops/s throughput=5670.4 MiB/s
+  latency (us): p50=10.75 p99=16.38 p99.9=19.13 max=19.13 mean=10.94
+blob read-random: size=65536B blobs=4 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=1 elapsed=0.002s rate=119015.2 ops/s throughput=7438.5 MiB/s
+  latency (us): p50=11.01 p99=16.38 p99.9=22.25 max=22.25 mean=8.34
+[candidate: max_open_reads=4]
+blob read-interleaved: size=65536B blobs=4 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.000s rate=1395907.2 ops/s throughput=87244.2 MiB/s
+  latency (us): p50=0.67 p99=0.69 p99.9=0.69 max=0.69 mean=0.65
+blob read-random: size=65536B blobs=4 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.000s rate=906236.3 ops/s throughput=56639.8 MiB/s
+  latency (us): p50=0.73 p99=1.02 p99.9=57.71 max=57.71 mean=1.02
+  compare read-interleaved: p50 10.75us -> 0.67us (0.06x) rate 90726.4 -> 1395907.2 ops/s (15.39x)
+  compare read-random: p50 11.01us -> 0.73us (0.07x) rate 119015.2 -> 906236.3 ops/s (7.61x)
+=== blob matrix: verify_on_read (SHA-256 on open) ===
+[baseline: verify_on_read=off]
+blob read-seq: size=65536B blobs=1 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.000s rate=1347663.5 ops/s throughput=84229.0 MiB/s
+  latency (us): p50=0.67 p99=0.70 p99.9=0.70 max=0.70 mean=0.67
+blob read-interleaved: size=65536B blobs=8 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.002s rate=89778.5 ops/s throughput=5611.2 MiB/s
+  latency (us): p50=11.01 p99=15.87 p99.9=21.93 max=21.93 mean=11.06
+blob read-random: size=65536B blobs=8 count=200 threads=1 read_back=on verify_on_read=off max_open_reads=4 elapsed=0.001s rate=156917.5 ops/s throughput=9807.3 MiB/s
+  latency (us): p50=10.75 p99=13.05 p99.9=21.25 max=21.25 mean=6.30
+[candidate: verify_on_read=on]
+blob read-seq: size=65536B blobs=1 count=200 threads=1 read_back=on verify_on_read=on max_open_reads=4 elapsed=0.000s rate=1202559.0 ops/s throughput=75159.9 MiB/s
+  latency (us): p50=0.72 p99=0.99 p99.9=8.67 max=8.67 mean=0.76
+blob read-interleaved: size=65536B blobs=8 count=200 threads=1 read_back=on verify_on_read=on max_open_reads=4 elapsed=0.009s rate=23090.3 ops/s throughput=1443.1 MiB/s
+  latency (us): p50=41.98 p99=63.49 p99.9=72.75 max=72.75 mean=43.22
+blob read-random: size=65536B blobs=8 count=200 threads=1 read_back=on verify_on_read=on max_open_reads=4 elapsed=0.005s rate=42982.2 ops/s throughput=2686.4 MiB/s
+  latency (us): p50=40.96 p99=53.25 p99.9=54.75 max=54.75 mean=23.19
+  compare read-seq: p50 0.67us -> 0.72us (1.07x) rate 1347663.5 -> 1202559.0 ops/s (0.89x)
+  compare read-interleaved: p50 11.01us -> 41.98us (3.81x) rate 89778.5 -> 23090.3 ops/s (0.26x)
+  compare read-random: p50 10.75us -> 40.96us (3.81x) rate 156917.5 -> 42982.2 ops/s (0.27x)
+load after: 11.70 5.72 5.86
+
+=== view-map-mem-2: zr-bench-d7934849 view --store map --log memory --dir DIR
+time: 2026-12-24 04:35:44 UTC
+load before: 11.70 5.72 5.86
+the map view: 1000000 records of 300 B in a log in memory (made), keys random, one for each record; fed from 0 on; files: DIR, sync full, direct I/O off
+disk: the run writes up to 258097152 B under DIR, where 158853394432 B were free
+take-in: 1000000 records in 1.615 s, 619085 a second; the last tenth 511904 a second
+steps: 977, each up to 1,024 records: p50 442.4 us, p99 8257.5 us, max 10191.2 us; 15 more that handed over no batch taken; 15 batches given back
+commits: 977: p50 0.7 us, p99 3080.2 us, max 3240.6 us; 0.150 s in all, 9% of take-in
+lookups: 100000 of keys held, p50 1151 ns, p99 1951 ns; 100000 of keys lacked, p50 1055 ns, p99 1855 ns; a read of the clock 24 ns
+lookups while the view was fed: none asked for
+scan: 1000000 entries in 0.078 s, 12849748 a second
+the view holds 1000000 entries of 240 B; resident memory 351 B an entry; open, warm, 0.926 s
+the log alone, read again, warm: 1000000 records in 0.038 s, 26386694 a second
+view store=map order=random log=memory sync=full direct_io=off records=1000000 from=0 keys=1000000 view_entries=1000000 entry_bytes=240 record_bytes=300 log_bytes=300000000 log_disk_bytes=none log_made=made take_in_s=1.615287 take_in_per_s=619085 last_tenth_per_s=511904 steps=977 step_p50_us=442.4 step_p99_us=8257.5 step_max_us=10191.2 commits=977 commit_p50_us=0.7 commit_p99_us=3080.2 commit_max_us=3240.6 commit_total_s=0.149570 lookups=100000 get_p50_ns=1151 get_p99_ns=1951 miss_p50_ns=1055 miss_p99_ns=1855 busy_lookups=none busy_get_p50_ns=none busy_get_p99_ns=none busy_get_max_ns=none busy_call_p50_ns=none busy_call_p99_ns=none busy_call_max_ns=none clock_ns=24 scanned=1000000 scan_s=0.077823 scan_per_s=12849748 open_warm_s=0.925732 rss_bytes_per_entry=351 source_warm_per_s=26386694
+load after: 10.84 5.65 5.84
+
+=== view-mem-mem-2: zr-bench-d7934849 view --store mem --log memory
+time: 2026-12-24 04:35:48 UTC
+load before: 10.84 5.65 5.84
+the mem view: 1000000 records of 300 B in a log in memory (made), keys random, one for each record; fed from 0 on; files: none
+take-in: 1000000 records in 1.133 s, 882316 a second; the last tenth 722721 a second
+steps: 977, each up to 1,024 records: p50 1278.0 us, p99 1703.9 us, max 1817.6 us; 0 more that handed over no batch taken; 0 batches given back
+commits: 977: p50 983.0 us, p99 1409.0 us, max 1481.8 us; 0.882 s in all, 78% of take-in
+lookups: 100000 of keys held, p50 1119 ns, p99 1855 ns; 100000 of keys lacked, p50 1055 ns, p99 1727 ns; a read of the clock 24 ns
+lookups while the view was fed: none asked for
+scan: 1000000 entries in 0.062 s, 16151978 a second
+the view holds 1000000 entries of 240 B; resident memory 334 B an entry; open, warm, none, kept in memory alone
+the log alone, read again, warm: 1000000 records in 0.040 s, 25316078 a second
+view store=mem order=random log=memory sync=none direct_io=off records=1000000 from=0 keys=1000000 view_entries=1000000 entry_bytes=240 record_bytes=300 log_bytes=300000000 log_disk_bytes=none log_made=made take_in_s=1.133381 take_in_per_s=882316 last_tenth_per_s=722721 steps=977 step_p50_us=1278.0 step_p99_us=1703.9 step_max_us=1817.6 commits=977 commit_p50_us=983.0 commit_p99_us=1409.0 commit_max_us=1481.8 commit_total_s=0.881627 lookups=100000 get_p50_ns=1119 get_p99_ns=1855 miss_p50_ns=1055 miss_p99_ns=1727 busy_lookups=none busy_get_p50_ns=none busy_get_p99_ns=none busy_get_max_ns=none busy_call_p50_ns=none busy_call_p99_ns=none busy_call_max_ns=none clock_ns=24 scanned=1000000 scan_s=0.061912 scan_per_s=16151978 open_warm_s=none rss_bytes_per_entry=334 source_warm_per_s=25316078
+load after: 10.84 5.65 5.84
+
+=== view-map-disk-2: zr-bench-d7934849 view --store map --log disk --dir DIR
+time: 2026-12-24 04:35:50 UTC
+load before: 10.84 5.65 5.84
+the map view: 1000000 records of 300 B in a log in disk (written), keys random, one for each record; fed from 0 on; files: DIR, sync full, direct I/O off
+disk: the run writes up to 696314880 B under DIR, where 158853390336 B were free
+log: wrote 1000000 records in 0.40 s; 401489920 B on disk
+take-in: 1000000 records in 1.750 s, 571471 a second; the last tenth 473631 a second
+steps: 977, each up to 1,024 records: p50 516.1 us, p99 7995.4 us, max 11505.9 us; 11 more that handed over no batch taken; 0 batches given back
+commits: 977: p50 0.7 us, p99 3145.7 us, max 4114.9 us; 0.157 s in all, 9% of take-in
+lookups: 100000 of keys held, p50 1087 ns, p99 1823 ns; 100000 of keys lacked, p50 991 ns, p99 1695 ns; a read of the clock 24 ns
+lookups while the view was fed: none asked for
+scan: 1000000 entries in 0.078 s, 12895450 a second
+the view holds 1000000 entries of 240 B; resident memory 351 B an entry; open, warm, 0.916 s
+the log alone, read again, warm: 1000000 records in 0.083 s, 11978830 a second
+view store=map order=random log=disk sync=full direct_io=off records=1000000 from=0 keys=1000000 view_entries=1000000 entry_bytes=240 record_bytes=300 log_bytes=300000000 log_disk_bytes=401489920 log_made=written take_in_s=1.749869 take_in_per_s=571471 last_tenth_per_s=473631 steps=977 step_p50_us=516.1 step_p99_us=7995.4 step_max_us=11505.9 commits=977 commit_p50_us=0.7 commit_p99_us=3145.7 commit_max_us=4114.9 commit_total_s=0.157384 lookups=100000 get_p50_ns=1087 get_p99_ns=1823 miss_p50_ns=991 miss_p99_ns=1695 busy_lookups=none busy_get_p50_ns=none busy_get_p99_ns=none busy_get_max_ns=none busy_call_p50_ns=none busy_call_p99_ns=none busy_call_max_ns=none clock_ns=24 scanned=1000000 scan_s=0.077547 scan_per_s=12895450 open_warm_s=0.916323 rss_bytes_per_entry=351 source_warm_per_s=11978830
+load after: 10.05 5.57 5.81
+
+=== scoped-all-2: zr-bench-d7934849 scoped --case all --seconds 1.0 --partitions 4
+time: 2026-12-24 04:35:54 UTC
+load before: 10.05 5.57 5.81
+zr-bench scoped: case All, seconds 1.00, partitions 4
+
+[1] partition rule latency & throughput (4 partitions, in-memory):
+  whole-key        123930 ops/s  ops   124041  p50    3.3 µs  p95    6.7 µs  p99   29.7 µs  max  5134.9 µs  mean    8.0 µs
+  prefix(:1)       108684 ops/s  ops   109102  p50    3.9 µs  p95   16.1 µs  p99   31.7 µs  max  5290.6 µs  mean    9.1 µs
+
+
+[2] publish default vs. off-key topic (partition-thread cost):
+  default-topic (0 subs)      8999916 facts/s     111.1 ns/fact    0.00 allocs/fact
+  off-key-topic (0 subs)      8948756 facts/s     111.7 ns/fact    0.00 allocs/fact
+  default-topic (1 sub)       3718193 facts/s     268.9 ns/fact    2.00 allocs/fact
+  off-key-topic (1 sub)       3798137 facts/s     263.3 ns/fact    2.00 allocs/fact
+
+
+[3] catch-up follower throughput (single thread, off-key topic):
+  unsealed              6381870 facts/s    779.0 MiB/s    156.7 ns/fact  facts 16383
+  sealed-aes256gcm      3231925 facts/s    394.5 MiB/s    309.4 ns/fact  facts 16383
+
+
+[4] archive ingest, lag, second-copy sync, and verification:
+  ingest      72.7 MiB/s      244869 rec/s  segments 20  bytes 5098064  lag 16384 -> 0
+  upload     272.2 MiB/s  (copy_and_verify to MemSecondCopy)
+  verify    1391.2 MiB/s  (full verify_archive SHA-256 chain scan)
+
+
+[5] erasure pass over durable timers (50% cancelled, 50% retained):
+     1000 timers      0.055 ms     54.8 ns/timer   cancelled    500   retained    500
+    10000 timers      7.419 ms    741.9 ns/timer   cancelled   5000   retained   5000
+   100000 timers     10.447 ms    104.5 ns/timer   cancelled  50000   retained  50000
+
+
+[6] subscribe admission check latency (App::admit):
+  admit         5471477 ops/s    182.8 ns/op  p50  0.18 µs  p99  0.27 µs  max 306.81 µs
+  refuse       10122759 ops/s     98.8 ns/op  p50  0.10 µs  p99  0.13 µs  max  28.34 µs
+
+
+[7] topic fan-out (partition-thread cost + commit-to-socket latency):
+       1 subs ( 1 conns)  part      0.3 µs/item (272.4 ns/sub)  socket p50    41.0 µs  p95    77.8 µs  p99   167.1 µs  max   167.1 µs
+     100 subs (32 conns)  part      5.0 µs/item ( 50.4 ns/sub)  socket p50   204.8 µs  p95   352.3 µs  p99   368.6 µs  max   836.3 µs
+    1000 subs (32 conns)  part     49.6 µs/item ( 49.6 ns/sub)  socket p50   483.3 µs  p95   737.3 µs  p99   786.4 µs  max   839.1 µs
+   10000 subs (32 conns)  part    500.7 µs/item ( 50.1 ns/sub)  socket p50  2687.0 µs  p95  3801.1 µs  p99  4456.4 µs  max  5128.0 µs
+
+load after: 8.73 5.43 5.77
+
+=== fleet-n3-p4-r1 ===
+load before: 8.73 5.43 5.77
+zero-rs 0.2.0: a group of 3 in separate processes, 4 partitions, callers in this process over the native protocol to 127.0.0.1:44060, 127.0.0.1:44061, 127.0.0.1:44062
+primaries of the partitions, by node: [2, 2, 0, 2]
+cluster: a group of 3 in separate processes, callers over the native protocol, 16 threads x 1024 on their way, 10000 keys
+  6323445 commands in 5.01 s: 1262550/s, 8128 failed (NotLeader 8128)
+  latency µs: min 2917.0  p50 12845.1  p90 16777.2  p99 20971.5  p99.9 23593.0  p99.99 26214.4  max 27590.6  mean 12959.6  samples 6323445
+  mean latency x rate: 16362.087 commands on their way at a time, of at most 16384
+cluster: a group of 3 in separate processes, callers over the native protocol, 1 threads x 1 on their way, 10000 keys
+  27170 commands in 5.00 s: 5434/s, 2 failed (NotLeader 2)
+  latency µs: min 72.4  p50 151.6  p90 229.4  p99 852.0  p99.9 1278.0  p99.99 3080.2  max 9125.6  mean 183.7  samples 27170
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+load after: 8.37 5.51 5.79
+
+=== fleet-n3-p4-r2 ===
+load before: 8.37 5.51 5.79
+zero-rs 0.2.0: a group of 3 in separate processes, 4 partitions, callers in this process over the native protocol to 127.0.0.1:44110, 127.0.0.1:44111, 127.0.0.1:44112
+primaries of the partitions, by node: [1, 0, 0, 1]
+cluster: a group of 3 in separate processes, callers over the native protocol, 16 threads x 1024 on their way, 10000 keys
+  4378433 commands in 5.01 s: 874498/s, 8145 failed (NotLeader 8145)
+  latency µs: min 2242.8  p50 18350.1  p90 25165.8  p99 31981.6  p99.9 40894.5  p99.99 48234.5  max 51516.8  mean 18702.5  samples 4378433
+  mean latency x rate: 16355.318 commands on their way at a time, of at most 16384
+cluster: a group of 3 in separate processes, callers over the native protocol, 1 threads x 1 on their way, 10000 keys
+  25014 commands in 5.00 s: 5003/s, 5444 failed (NotLeader 5444)
+  latency µs: min 30.0  p50 155.6  p90 417.8  p99 868.4  p99.9 1441.8  p99.99 1933.3  max 9172.3  mean 198.9  samples 25014
+  mean latency x rate: 0.995 commands on their way at a time, of at most 1
+load after: 10.07 5.99 5.94
+
+=== fleet-n6-p8-r1 ===
+load before: 10.07 5.99 5.94
+zero-rs 0.2.0: a group of 6 in separate processes, 8 partitions, callers in this process over the native protocol to 127.0.0.1:44160, 127.0.0.1:44161, 127.0.0.1:44162, 127.0.0.1:44163, 127.0.0.1:44164, 127.0.0.1:44165
+primaries of the partitions, by node: [0, 2, 3, 4, 5, 0, 0, 4]
+cluster: a group of 6 in separate processes, callers over the native protocol, 16 threads x 1024 on their way, 10000 keys
+  3253757 commands in 5.01 s: 649292/s, 6290 failed (NotLeader 6290)
+  latency µs: min 3241.9  p50 24641.5  p90 34603.0  p99 45088.8  p99.9 53477.4  p99.99 60817.4  max 65720.6  mean 25152.3  samples 3253757
+  mean latency x rate: 16331.207 commands on their way at a time, of at most 16384
+cluster: a group of 6 in separate processes, callers over the native protocol, 1 threads x 1 on their way, 10000 keys
+  19004 commands in 5.00 s: 3801/s, 4154 failed (NotLeader 4154)
+  latency µs: min 26.7  p50 213.0  p90 540.7  p99 950.3  p99.9 1540.1  p99.99 2031.6  max 2113.5  mean 261.8  samples 19004
+  mean latency x rate: 0.995 commands on their way at a time, of at most 1
+load after: 11.49 6.50 6.10
+
+=== fleet-n6-p8-r2 ===
+load before: 11.49 6.50 6.10
+zero-rs 0.2.0: a group of 6 in separate processes, 8 partitions, callers in this process over the native protocol to 127.0.0.1:44210, 127.0.0.1:44211, 127.0.0.1:44212, 127.0.0.1:44213, 127.0.0.1:44214, 127.0.0.1:44215
+primaries of the partitions, by node: [1, 2, 3, 4, 0, 0, 1, 4]
+cluster: a group of 6 in separate processes, callers over the native protocol, 16 threads x 1024 on their way, 10000 keys
+  3268336 commands in 5.01 s: 652474/s, 401158 failed (NotLeader 401158)
+  latency µs: min 2806.8  p50 24641.5  p90 33554.4  p99 45088.8  p99.9 54526.0  p99.99 65011.7  max 74523.8  mean 25064.4  samples 3268336
+  mean latency x rate: 16353.903 commands on their way at a time, of at most 16384
+cluster: a group of 6 in separate processes, callers over the native protocol, 1 threads x 1 on their way, 10000 keys
+  16711 commands in 5.00 s: 3342/s, 1893 failed (NotLeader 1893)
+  latency µs: min 29.4  p50 241.7  p90 589.8  p99 983.0  p99.9 1638.4  p99.99 2621.4  max 4310.0  mean 298.0  samples 16711
+  mean latency x rate: 0.996 commands on their way at a time, of at most 1
+load after: 12.84 7.03 6.29
+
+=== fleet-n9-p12-r1 ===
+load before: 12.84 7.03 6.29
+zero-rs 0.2.0: a group of 9 in separate processes, 12 partitions, callers in this process over the native protocol to 127.0.0.1:44260, 127.0.0.1:44261, 127.0.0.1:44262, 127.0.0.1:44263, 127.0.0.1:44264, 127.0.0.1:44265, 127.0.0.1:44266, 127.0.0.1:44267, 127.0.0.1:44268
+primaries of the partitions, by node: [1, 0, 3, 0, 5, 6, 0, 8, 0, 1, 0, 0]
+cluster: a group of 9 in separate processes, callers over the native protocol, 16 threads x 1024 on their way, 10000 keys
+  2555777 commands in 5.01 s: 509990/s, 1032449 failed (NotLeader 1032449)
+  latency µs: min 5578.1  p50 30933.0  p90 44040.2  p99 58720.3  p99.9 73400.3  p99.99 81788.9  max 84688.1  mean 32043.1  samples 2555777
+  mean latency x rate: 16341.638 commands on their way at a time, of at most 16384
+cluster: a group of 9 in separate processes, callers over the native protocol, 1 threads x 1 on their way, 10000 keys
+  19577 commands in 5.00 s: 3915/s, 7826 failed (NotLeader 7826)
+  latency µs: min 26.6  p50 208.9  p90 573.4  p99 983.0  p99.9 1605.6  p99.99 2424.8  max 3046.2  mean 253.7  samples 19577
+  mean latency x rate: 0.993 commands on their way at a time, of at most 1
+load after: 15.39 7.79 6.54
+
+=== fleet-n9-p12-r2 ===
+load before: 15.39 7.79 6.54
+zero-rs 0.2.0: a group of 9 in separate processes, 12 partitions, callers in this process over the native protocol to 127.0.0.1:44310, 127.0.0.1:44311, 127.0.0.1:44312, 127.0.0.1:44313, 127.0.0.1:44314, 127.0.0.1:44315, 127.0.0.1:44316, 127.0.0.1:44317, 127.0.0.1:44318
+primaries of the partitions, by node: [0, 2, 3, 4, 5, 6, 7, 0, 0, 0, 4, 7]
+cluster: a group of 9 in separate processes, callers over the native protocol, 16 threads x 1024 on their way, 10000 keys
+  2402425 commands in 5.01 s: 479067/s, 11671 failed (NotLeader 11671)
+  latency µs: min 3717.3  p50 32505.9  p90 48234.5  p99 67108.9  p99.9 90177.5  p99.99 98566.1  max 106832.4  mean 34055.1  samples 2402425
+  mean latency x rate: 16314.642 commands on their way at a time, of at most 16384
+cluster: a group of 9 in separate processes, callers over the native protocol, 1 threads x 1 on their way, 10000 keys
+  14223 commands in 5.00 s: 2844/s, 1124 failed (NotLeader 1124)
+  latency µs: min 33.9  p50 286.7  p90 639.0  p99 1048.6  p99.9 1540.1  p99.99 2162.7  max 2881.8  mean 350.3  samples 14223
+  mean latency x rate: 0.996 commands on their way at a time, of at most 1
+load after: 17.04 8.52 6.80
+
+finished 2026-12-24 04:37:23 UTC

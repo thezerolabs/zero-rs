@@ -1,0 +1,42 @@
+=== p2b5-217-rss: 10M-key --release (zero-rs-sim sched_timers_idem) ===
+=== 1. #217 10M-key --release RSS measurement ===
+    Finished `release` profile [optimized + debuginfo] target(s) in 3m 53s
+     Running tests/sched_timers_idem.rs (target/release/build/zero-rs-sim/25303e59234e62ac/out/sched_timers_idem-25303e59234e62ac)
+
+running 1 test
+test ttl_idempotency_10m_keys_recorded_process_rss_including_disk_store has been running for over 60 seconds
+idem-rss[10m-rss]: keys=10000000 ram_cap=4096 spilled=9995904 est_idem_ram_mib=64.47 runs=733 (13814.19 MiB on disk) rss_before_mib=4.15 rss_0_mib=5.80 rss_20pct_mib=238.72 rss_end_mib=517.72 hwm_mib=536.89 bloom_neg_1k=956
+test ttl_idempotency_10m_keys_recorded_process_rss_including_disk_store ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 324.84s
+
+10M-key --release RSS elapsed: 558s
+=== 2. #217 1M-key CI test speed check (test profile opt-level=1) ===
+    Finished `test` profile [unoptimized] target(s) in 44.57s
+     Running tests/sched_timers_idem.rs (target/debug/build/zero-rs-sim/cabd01cd2c72383b/out/sched_timers_idem-cabd01cd2c72383b)
+
+running 1 test
+idem-rss[1m-ci]: keys=1000000 ram_cap=2048 spilled=997952 est_idem_ram_mib=4.23 runs=95 (878.36 MiB on disk) rss_before_mib=7.00 rss_0_mib=9.33 rss_20pct_mib=78.23 rss_end_mib=108.56 hwm_mib=111.60 bloom_neg_1k=843
+test ttl_idempotency_1m_keys_ci_bounded_process_rss_including_disk_store ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 23.83s
+
+1M-key CI test elapsed: 69s
+
+=== p2b5_verify_313: Engine 1M CI & 10M --release (zero-rs-engine ttl_idem) ===
+Finished `test` profile [unoptimized] target(s) in 9.86s
+test idem_ttl::tests::engine_ttl_idem_enforces_namespace_and_scope_isolation_and_ttl ... ok
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 0.07s
+    Finished `test` profile [unoptimized] target(s) in 7.31s
+     Running tests/ttl_idem.rs (target/debug/build/zero-rs-engine/87e6be58ca7dd2ee/out/ttl_idem-87e6be58ca7dd2ee)
+test engine_remembers_10m_keys_on_one_partition_with_bounded_ram_and_detects_first_key_duplicate ... ignored, 10M-key 13.5 GiB DiskStore Engine test run in --release and recorded in docs/BENCHMARKS.md (#313)
+engine-ttl-idem[1m-engine-ci]: keys=1000000 ram_cap=2048 spilled=997952 runs=95 (877.70 MiB on disk) rss_20pct_mib=72.34 rss_end_mib=102.33 hwm_mib=105.41 elapsed_s=17.50
+test engine_remembers_1m_keys_ci_with_bounded_ram_and_detects_first_key_duplicate_inside_ttl ... ok
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 17.84s
+    Finished `release` profile [optimized + debuginfo] target(s) in 1m 10s
+     Running tests/ttl_idem.rs (target/release/build/zero-rs-engine/7687f142c7b4a6b4/out/ttl_idem-7687f142c7b4a6b4)
+test engine_remembers_10m_keys_on_one_partition_with_bounded_ram_and_detects_first_key_duplicate has been running for over 60 seconds
+engine-ttl-idem[10m-engine]: keys=10000000 ram_cap=4096 spilled=9995904 runs=733 (13813.27 MiB on disk) rss_20pct_mib=240.32 rss_end_mib=515.85 hwm_mib=535.00 elapsed_s=411.08
+test engine_remembers_10m_keys_on_one_partition_with_bounded_ram_and_detects_first_key_duplicate ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 416.48s
+    Finished `dev` profile [unoptimized] target(s) in 15.46s

@@ -1,0 +1,30 @@
+=== p2b5-cluster1: state-restart --tail-records 0 ===
+--- #321 state-restart --ratio 10 --tail-records 0 (2 runs) ---
+state-restart: ratio=10.00x state_mib=160.00 cache_mib=16.00 checkpoint_items=163840 tail_records=0 runs=11 (185.88 MiB)
+  open_and_replay_ms=108.09 restart_to_serving_ms=121.61 target_ms=2000.00 status=within_target
+  vm_rss_mib=151.12 vm_hwm_mib=168.68
+state-restart: ratio=10.00x state_mib=160.00 cache_mib=16.00 checkpoint_items=163840 tail_records=0 runs=11 (185.88 MiB)
+  open_and_replay_ms=106.37 restart_to_serving_ms=116.27 target_ms=2000.00 status=within_target
+  vm_rss_mib=152.63 vm_hwm_mib=169.12
+
+=== p2b5-cluster1-bench: state-restart --tail-records 99999 & promotion ===
+--- #321 state-restart --ratio 10 --tail-records 99999 (2 runs) ---
+state-restart: ratio=12.21x state_mib=195.31 cache_mib=16.00 checkpoint_items=200000 tail_records=99999 runs=20 (336.81 MiB)
+  open_and_replay_ms=623.27 restart_to_serving_ms=629.11 target_ms=2000.00 status=within_target
+  vm_rss_mib=182.73 vm_hwm_mib=182.79
+state-restart: ratio=12.21x state_mib=195.31 cache_mib=16.00 checkpoint_items=200000 tail_records=99999 runs=20 (336.81 MiB)
+  open_and_replay_ms=641.73 restart_to_serving_ms=649.03 target_ms=2000.00 status=within_target
+  vm_rss_mib=184.15 vm_hwm_mib=184.23
+--- #263 promotion --state-mib 1, 100, 500 (2 runs each) ---
+promotion: state_mib=1 old_primary=1 new_primary=2 view_before=1 view_after=2 view_changes=1 time_to_first_answer_ms=669.67
+  vm_rss_before_mib=28.26 vm_rss_after_mib=26.12 vm_hwm_peak_mib=27.88
+promotion: state_mib=1 old_primary=1 new_primary=2 view_before=1 view_after=2 view_changes=1 time_to_first_answer_ms=527.17
+  vm_rss_before_mib=28.35 vm_rss_after_mib=25.96 vm_hwm_peak_mib=27.75
+promotion: state_mib=100 old_primary=1 new_primary=2 view_before=1 view_after=2 view_changes=1 time_to_first_answer_ms=1054.27
+  vm_rss_before_mib=423.82 vm_rss_after_mib=321.51 vm_hwm_peak_mib=423.12
+promotion: state_mib=100 old_primary=1 new_primary=2 view_before=1 view_after=2 view_changes=1 time_to_first_answer_ms=864.85
+  vm_rss_before_mib=424.23 vm_rss_after_mib=321.91 vm_hwm_peak_mib=423.50
+promotion: state_mib=500 old_primary=1 new_primary=2 view_before=1 view_after=2 view_changes=1 time_to_first_answer_ms=1562.20
+  vm_rss_before_mib=2024.12 vm_rss_after_mib=1521.87 vm_hwm_peak_mib=2023.62
+promotion: state_mib=500 old_primary=1 new_primary=2 view_before=1 view_after=2 view_changes=1 time_to_first_answer_ms=1875.79
+  vm_rss_before_mib=2024.18 vm_rss_after_mib=1521.88 vm_hwm_peak_mib=2023.75

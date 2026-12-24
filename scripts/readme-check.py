@@ -466,6 +466,64 @@ def license_problems(root):
     return sorted(found)
 
 
+def benchmarks_problems(root):
+    bm_path = os.path.join(root, "docs", "BENCHMARKS.md")
+    if not os.path.isfile(bm_path):
+        return []
+    text = open(bm_path, encoding="utf-8").read()
+    found = []
+    for stale in (
+        "was kept outside the repository",
+        "which is not reproduced here",
+    ):
+        if stale in text:
+            found.append(f'docs/BENCHMARKS.md still contains stale omission statement "{stale}"')
+
+    cite_re = re.compile(r"bench/results/[A-Za-z0-9_./-]+\.txt")
+    lines = text.splitlines()
+    tables = []
+    in_table = False
+    start = 0
+    for idx, line in enumerate(lines):
+        is_row = line.strip().startswith("|")
+        if is_row and not in_table:
+            in_table = True
+            start = idx
+        elif not is_row and in_table:
+            in_table = False
+            tables.append((start, idx - 1))
+    if in_table:
+        tables.append((start, len(lines) - 1))
+
+    for t_idx, (t_start, t_end) in enumerate(tables):
+        ctx_start = t_start
+        prev_end = tables[t_idx - 1][1] if t_idx > 0 else -1
+        while ctx_start - 1 > prev_end:
+            ctx_start -= 1
+            if lines[ctx_start].startswith("#"):
+                break
+        ctx_end = t_end
+        next_start = tables[t_idx + 1][0] if t_idx + 1 < len(tables) else len(lines)
+        while ctx_end + 1 < next_start:
+            if lines[ctx_end + 1].startswith("#"):
+                break
+            ctx_end += 1
+        context = "\n".join(lines[ctx_start:t_start] + lines[t_end + 1 : ctx_end + 1])
+        if not cite_re.search(context):
+            found.append(
+                f"docs/BENCHMARKS.md:{t_start + 1}: table does not cite a raw output file under `bench/results/*.txt`"
+            )
+
+    cited = sorted(set(cite_re.findall(text)))
+    for rel in cited:
+        full = os.path.join(root, rel)
+        if not os.path.isfile(full):
+            found.append(f"docs/BENCHMARKS.md cites missing raw output file `{rel}`")
+        elif os.path.getsize(full) == 0:
+            found.append(f"docs/BENCHMARKS.md cites empty raw output file `{rel}`")
+    return found
+
+
 def todo_problems(root):
     todo_path = os.path.join(root, "TODO.md")
     if not os.path.isfile(todo_path):
@@ -540,6 +598,7 @@ def problems(root, require_fresh_bench=False):
     found.extend(fuzz_doc_problems(root, text))
     found.extend(decisions_problems(root))
     found.extend(license_problems(root))
+    found.extend(benchmarks_problems(root))
     found.extend(todo_problems(root))
     return found
 
@@ -695,6 +754,33 @@ def self_test():
             "| DX15015 | fourth | ok |\n"
         )
         assert decisions_problems(tmp) == [], f"got {decisions_problems(tmp)}"
+
+        # Verify benchmarks_problems requires raw output citations and existing non-empty files.
+        open(os.path.join(tmp, "docs", "BENCHMARKS.md"), "w", encoding="utf-8").write(
+            "# Benchmarks\n\n## Run\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+        )
+        b_errs = benchmarks_problems(tmp)
+        assert any("does not cite a raw output file" in e for e in b_errs), f"got {b_errs}"
+        open(os.path.join(tmp, "docs", "BENCHMARKS.md"), "w", encoding="utf-8").write(
+            "# Benchmarks\n\nRaw output: `bench/results/run/out.txt`.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+            "The raw output was kept outside the repository.\n"
+        )
+        b_errs = benchmarks_problems(tmp)
+        assert any("missing raw output file" in e for e in b_errs), f"got {b_errs}"
+        assert any("stale omission statement" in e for e in b_errs), f"got {b_errs}"
+        os.makedirs(os.path.join(tmp, "bench", "results", "run"), exist_ok=True)
+        open(os.path.join(tmp, "bench", "results", "run", "out.txt"), "w", encoding="utf-8").write(
+            ""
+        )
+        b_errs = benchmarks_problems(tmp)
+        assert any("empty raw output file" in e for e in b_errs), f"got {b_errs}"
+        open(os.path.join(tmp, "bench", "results", "run", "out.txt"), "w", encoding="utf-8").write(
+            "ok\n"
+        )
+        open(os.path.join(tmp, "docs", "BENCHMARKS.md"), "w", encoding="utf-8").write(
+            "# Benchmarks\n\nRaw output: `bench/results/run/out.txt`.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+        )
+        assert benchmarks_problems(tmp) == [], f"got {benchmarks_problems(tmp)}"
 
         # Verify todo_problems requires every numbered bold item to link #<issue>.
         open(os.path.join(tmp, "TODO.md"), "w", encoding="utf-8").write(

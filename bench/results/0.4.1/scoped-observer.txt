@@ -1,0 +1,16 @@
+zr-bench scoped: case Observer, seconds 3.00, partitions 4
+[8] observer: Runtime commit latency across WalObserver modes (1 partition)
+  mem/none           38338 cmd/s  p50    4.99 us  p99  327.68 us  max  7180.62 us  (19251 ops, 0 dropped)
+  mem/active         32072 cmd/s  p50    5.50 us  p99  352.25 us  max 10067.89 us  (16036 ops, 0 dropped)
+  mem/stalled        55022 cmd/s  p50    4.86 us  p99  172.03 us  max  9256.54 us  (27585 ops, 27633 dropped)
+  disk/none           1585 cmd/s  p50  483.33 us  p99 3014.66 us  max  3711.90 us  (793 ops, 0 dropped)
+  disk/active          838 cmd/s  p50  901.12 us  p99 5636.10 us  max  9626.24 us  (420 ops, 0 dropped)
+  disk/stalled         888 cmd/s  p50  835.58 us  p99 5242.88 us  max 11011.95 us  (444 ops, 492 dropped)
+zr-bench scoped: case Observer, seconds 3.00, partitions 4
+[8] observer: Runtime commit latency across WalObserver modes (1 partition)
+  mem/none           54878 cmd/s  p50    4.61 us  p99  204.80 us  max  7947.86 us  (27585 ops, 0 dropped)
+  mem/active         38147 cmd/s  p50    5.63 us  p99  319.49 us  max  7001.25 us  (19106 ops, 0 dropped)
+  mem/stalled        65318 cmd/s  p50    4.86 us  p99  167.94 us  max  9695.16 us  (32663 ops, 32711 dropped)
+  disk/none           1246 cmd/s  p50  638.98 us  p99 3342.34 us  max  8117.65 us  (627 ops, 0 dropped)
+  disk/active          994 cmd/s  p50  770.05 us  p99 4718.59 us  max 10227.01 us  (498 ops, 0 dropped)
+  disk/stalled         959 cmd/s  p50  835.58 us  p99 4849.66 us  max  8480.17 us  (480 ops, 528 dropped)

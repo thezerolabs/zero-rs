@@ -1,0 +1,117 @@
+started 2026-12-24 03:08:15 UTC
+ProductName:		macOS
+ProductVersion:		26.6.2
+BuildVersion:		25G83
+CPU: Apple M1 (8 cores)
+Memory bytes: 17179869184
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+sha256:
+3e5e2d464278352a40ee37cf89fa70f6762fb11446fb7eca580a3628018e4ff2  bins/zr-bench-975ab37
+b3643fec5fde9a82210879b676877e966503f68a08fd8522e17363df92c6bb60  bins/zr-bench-46f3cf3
+1a1e418dea002e9d39354dc0d654552b8b8a3407eb3cefe51474c1e13e125c9c  bins/zr-bench-eab2d4b
+
+=== allocs-46f3cf3-memory-1: zr-bench-46f3cf3 allocs
+load before: 43.44 18.62 12.05
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+allocations: one caller x 64 on their way, 10000 keys
+  939 allocations for 1579839 commands: 0.00 per command
+sleeps: 7377 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 40.52 18.43 12.02
+
+=== allocs-46f3cf3-full-1: zr-bench-46f3cf3 allocs --dir DIR --sync full
+load before: 40.52 18.43 12.02
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  54 allocations for 6249 commands: 0.01 per command
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 2362 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 298644 parked, 12702 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 37.36 18.14 11.95
+
+=== allocs-46f3cf3-os-1: zr-bench-46f3cf3 allocs --dir DIR --sync os
+load before: 37.36 18.14 11.95
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  7572 allocations for 787277 commands: 0.01 per command
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 161018 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 8236 parked, 759 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 35.09 17.99 11.94
+
+=== allocs-46f3cf3-memory-2: zr-bench-46f3cf3 allocs
+load before: 35.09 17.99 11.94
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+allocations: one caller x 64 on their way, 10000 keys
+  901 allocations for 1575439 commands: 0.00 per command
+sleeps: 7859 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 35.09 17.99 11.94
+
+=== allocs-46f3cf3-full-2: zr-bench-46f3cf3 allocs --dir DIR --sync full
+load before: 35.09 17.99 11.94
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  49 allocations for 5769 commands: 0.01 per command
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 2269 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 277694 parked, 9333 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 29.99 17.46 11.82
+
+=== allocs-46f3cf3-os-2: zr-bench-46f3cf3 allocs --dir DIR --sync os
+load before: 29.99 17.46 11.82
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  6595 allocations for 686253 commands: 0.01 per command
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 130286 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 13237 parked, 1692 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 29.99 17.46 11.82
+
+=== allocs-eab2d4b-memory-1: zr-bench-eab2d4b allocs
+load before: 29.99 17.46 11.82
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+allocations: one caller x 64 on their way, 10000 keys
+  908 allocations for 1536470 commands: 0.00 per command
+sleeps: 8658 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 28.55 17.37 11.82
+
+=== allocs-eab2d4b-full-1: zr-bench-eab2d4b allocs --dir DIR --sync full
+load before: 28.55 17.37 11.82
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  0 allocations for 6534 commands: 0.00 per command
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 2418 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 287831 parked, 7254 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 26.43 17.11 11.76
+
+=== allocs-eab2d4b-os-1: zr-bench-eab2d4b allocs --dir DIR --sync os
+load before: 26.43 17.11 11.76
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  156 allocations for 780550 commands: 0.00 per command
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 158433 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 6496 parked, 791 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 24.95 16.96 11.74
+
+=== allocs-eab2d4b-memory-2: zr-bench-eab2d4b allocs
+load before: 24.95 16.96 11.74
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+allocations: one caller x 64 on their way, 10000 keys
+  897 allocations for 1600134 commands: 0.00 per command
+sleeps: 6364 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 24.95 16.96 11.74
+
+=== allocs-eab2d4b-full-2: zr-bench-eab2d4b allocs --dir DIR --sync full
+load before: 24.95 16.96 11.74
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  0 allocations for 6542 commands: 0.00 per command
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 2394 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 287211 parked, 7558 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 21.27 16.44 11.61
+
+=== allocs-eab2d4b-os-2: zr-bench-eab2d4b allocs --dir DIR --sync os
+load before: 21.27 16.44 11.61
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+allocations: one caller x 64 on their way, 10000 keys
+  157 allocations for 720474 commands: 0.00 per command
+storage: 0 writes past the page cache, 0 as a write and a sync on a ring, 142562 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 0; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out
+sleeps: 9444 parked, 1149 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 21.27 16.44 11.61
+
+finished 2026-12-24 03:09:05 UTC

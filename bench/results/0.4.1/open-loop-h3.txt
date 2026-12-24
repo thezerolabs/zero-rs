@@ -1,0 +1,68 @@
+started 2026-12-24 03:14:23 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back
+ulimit -n: 1048576
+commit: bceef336fffa594a40646ec88106087e7e0bfab9
+
+=== h3-closed: zr-bench h3 --partitions 4 --edges 4 --clients 16 --seconds 5
+load before: 8.15 4.03 2.02
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+h3: 1 HTTP/3 clients, one request each on its way, 10000 keys
+  78068 commands in 5.00 s: 15613/s, 0 failed
+  latency µs: min 33.1  p50 57.3  p90 77.8  p99 116.7  p99.9 1081.3  p99.99 4325.4  max 5001.0  mean 63.9  samples 78068
+  mean latency x rate: 0.997 commands on their way at a time, of at most 1
+h3: 16 HTTP/3 clients, one request each on its way, 10000 keys
+  430641 commands in 5.00 s: 86088/s, 0 failed
+  latency µs: min 27.8  p50 106.5  p90 241.7  p99 3801.1  p99.9 4587.5  p99.99 8126.5  max 9372.5  mean 185.4  samples 430641
+  mean latency x rate: 15.962 commands on their way at a time, of at most 16
+sleeps: 45216 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 7.35 4.06 2.06
+
+=== h3-open-300: zr-bench h3 --partitions 4 --edges 4 --clients 16 --seconds 5 --rate 300
+load before: 7.35 4.06 2.06
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+h3 open loop: 300/s across 1 HTTP/3 clients, 10000 keys
+  1500 commands in 5.00 s: 300/s, 0 failed
+  latency µs: min 58.2  p50 122.9  p90 204.8  p99 409.6  p99.9 1572.9  p99.99 3876.4  max 3876.4  mean 141.6  samples 1500
+  mean latency x rate: 0.042 commands on their way at a time
+h3 open loop: 300/s across 16 HTTP/3 clients, 10000 keys
+  1500 commands in 5.00 s: 300/s, 0 failed
+  latency µs: min 71.7  p50 167.9  p90 262.1  p99 426.0  p99.9 2097.2  p99.99 3192.9  max 3192.9  mean 183.6  samples 1500
+  mean latency x rate: 0.055 commands on their way at a time
+sleeps: 5827 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.81 3.88 2.03
+
+=== h3-open-600: zr-bench h3 --partitions 4 --edges 4 --clients 16 --seconds 5 --rate 600
+load before: 5.81 3.88 2.03
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+h3 open loop: 600/s across 1 HTTP/3 clients, 10000 keys
+  3000 commands in 5.00 s: 600/s, 0 failed
+  latency µs: min 52.7  p50 116.7  p90 180.2  p99 557.1  p99.9 4063.2  p99.99 4438.3  max 4438.3  mean 141.8  samples 3000
+  mean latency x rate: 0.085 commands on their way at a time
+h3 open loop: 600/s across 16 HTTP/3 clients, 10000 keys
+  3000 commands in 5.00 s: 600/s, 0 failed
+  latency µs: min 64.0  p50 143.4  p90 208.9  p99 393.2  p99.9 2687.0  p99.99 4373.9  max 4373.9  mean 157.9  samples 3000
+  mean latency x rate: 0.095 commands on their way at a time
+sleeps: 8424 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.67 3.72 2.01
+
+=== h3-open-900: zr-bench h3 --partitions 4 --edges 4 --clients 16 --seconds 5 --rate 900
+load before: 4.67 3.72 2.01
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+h3 open loop: 900/s across 1 HTTP/3 clients, 10000 keys
+  4500 commands in 5.00 s: 900/s, 0 failed
+  latency µs: min 53.4  p50 110.6  p90 172.0  p99 704.5  p99.9 4456.4  p99.99 6845.8  max 6845.8  mean 140.6  samples 4500
+  mean latency x rate: 0.127 commands on their way at a time
+h3 open loop: 900/s across 16 HTTP/3 clients, 10000 keys
+  4500 commands in 5.00 s: 900/s, 0 failed
+  latency µs: min 58.9  p50 143.4  p90 225.3  p99 483.3  p99.9 4325.4  p99.99 4613.8  max 4613.8  mean 167.5  samples 4500
+  mean latency x rate: 0.151 commands on their way at a time
+sleeps: 11424 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 3.95 3.60 1.99
+
+finished 2026-12-24 03:15:19 UTC

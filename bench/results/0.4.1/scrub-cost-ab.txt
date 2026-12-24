@@ -1,0 +1,92 @@
+=== uptime before scrub-3way ===
+ 22:36:22 up 25 days,  6:15, 19 users,  load average: 8.95, 6.21, 3.94
+--- calibration probe ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 84.240279ms, outlasting the interval false; 21029 commands in 2.000076234s, 10514 a second; p50 91.0 us, p99 145.9 us, p99.9 421.1 us, max 1124.8 us; the scrub read 67502080 bytes in the loop
+using INTERVAL_MS=1500
+--- [scrub] r0 arm=absent ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 73.992082ms, outlasting the interval false; 21322 commands in 2.0000955s, 10660 a second; p50 87.7 us, p99 170.4 us, p99.9 483.5 us, max 1416.9 us; the scrub read 0 bytes in the loop
+--- [scrub] r0 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 86.894742ms, outlasting the interval false; 21200 commands in 2.000015594s, 10600 a second; p50 90.0 us, p99 163.7 us, p99.9 467.3 us, max 4001.7 us; the scrub read 0 bytes in the loop
+--- [scrub] r0 arm=on ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 82.222235ms, outlasting the interval false; 21171 commands in 2.000001224s, 10585 a second; p50 92.7 us, p99 146.5 us, p99.9 377.1 us, max 1264.4 us; the scrub read 67493888 bytes in the loop
+--- [scrub] r1 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 81.511628ms, outlasting the interval false; 19816 commands in 2.000059611s, 9908 a second; p50 97.2 us, p99 153.0 us, p99.9 464.5 us, max 1065.0 us; the scrub read 0 bytes in the loop
+--- [scrub] r1 arm=on ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 87.565381ms, outlasting the interval false; 20232 commands in 2.00006094s, 10116 a second; p50 94.8 us, p99 166.6 us, p99.9 584.3 us, max 2965.0 us; the scrub read 67489792 bytes in the loop
+--- [scrub] r1 arm=absent ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 89.855062ms, outlasting the interval false; 22720 commands in 2.000022306s, 11360 a second; p50 85.0 us, p99 137.1 us, p99.9 365.5 us, max 1395.3 us; the scrub read 0 bytes in the loop
+--- [scrub] r2 arm=on ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 85.113812ms, outlasting the interval false; 20415 commands in 2.000000314s, 10207 a second; p50 95.4 us, p99 140.2 us, p99.9 428.7 us, max 1290.4 us; the scrub read 67534848 bytes in the loop
+--- [scrub] r2 arm=absent ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 85.739576ms, outlasting the interval false; 21162 commands in 2.00003458s, 10581 a second; p50 90.5 us, p99 157.7 us, p99.9 482.2 us, max 4741.2 us; the scrub read 0 bytes in the loop
+--- [scrub] r2 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 83.34437ms, outlasting the interval false; 21854 commands in 2.000081389s, 10927 a second; p50 88.9 us, p99 145.9 us, p99.9 452.8 us, max 1596.6 us; the scrub read 0 bytes in the loop
+--- [scrub] r3 arm=absent ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 87.102644ms, outlasting the interval false; 19876 commands in 2.000036432s, 9938 a second; p50 96.5 us, p99 164.7 us, p99.9 572.9 us, max 2968.4 us; the scrub read 0 bytes in the loop
+--- [scrub] r3 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 92.014497ms, outlasting the interval false; 19994 commands in 2.000006767s, 9997 a second; p50 96.0 us, p99 189.6 us, p99.9 540.9 us, max 1637.1 us; the scrub read 0 bytes in the loop
+--- [scrub] r3 arm=on ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 88.166593ms, outlasting the interval false; 20048 commands in 2.000092098s, 10024 a second; p50 96.8 us, p99 149.9 us, p99.9 430.2 us, max 1280.0 us; the scrub read 67543040 bytes in the loop
+--- [scrub] r4 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 84.492328ms, outlasting the interval false; 20830 commands in 2.000087372s, 10415 a second; p50 92.8 us, p99 155.8 us, p99.9 466.8 us, max 1209.5 us; the scrub read 0 bytes in the loop
+--- [scrub] r4 arm=on ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 88.045984ms, outlasting the interval false; 20646 commands in 2.000081197s, 10323 a second; p50 93.1 us, p99 173.0 us, p99.9 616.4 us, max 3245.6 us; the scrub read 67506176 bytes in the loop
+--- [scrub] r4 arm=absent ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 82.601341ms, outlasting the interval false; 19949 commands in 2.000038728s, 9974 a second; p50 96.3 us, p99 161.7 us, p99.9 598.7 us, max 3197.1 us; the scrub read 0 bytes in the loop
+--- [scrub] r5 arm=on ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 88.160821ms, outlasting the interval false; 19802 commands in 2.000038275s, 9901 a second; p50 97.6 us, p99 156.0 us, p99.9 502.7 us, max 2591.4 us; the scrub read 67481600 bytes in the loop
+--- [scrub] r5 arm=absent ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 83.980434ms, outlasting the interval false; 20789 commands in 2.000098123s, 10394 a second; p50 92.8 us, p99 162.8 us, p99.9 524.8 us, max 2293.0 us; the scrub read 0 bytes in the loop
+--- [scrub] r5 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 90.867345ms, outlasting the interval false; 20210 commands in 2.000026126s, 10105 a second; p50 94.4 us, p99 159.4 us, p99.9 573.9 us, max 3984.6 us; the scrub read 0 bytes in the loop
+--- [scrub] r6 arm=absent ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 84.197095ms, outlasting the interval false; 21059 commands in 2.00007101s, 10529 a second; p50 92.6 us, p99 146.8 us, p99.9 491.2 us, max 942.3 us; the scrub read 0 bytes in the loop
+--- [scrub] r6 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 74.627315ms, outlasting the interval false; 20632 commands in 2.000069243s, 10316 a second; p50 93.8 us, p99 145.2 us, p99.9 484.4 us, max 1036.0 us; the scrub read 0 bytes in the loop
+--- [scrub] r6 arm=on ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 80.801321ms, outlasting the interval false; 20165 commands in 2.00003532s, 10082 a second; p50 95.2 us, p99 165.4 us, p99.9 511.1 us, max 4016.5 us; the scrub read 67485696 bytes in the loop
+--- [scrub] r7 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 87.460149ms, outlasting the interval false; 22766 commands in 2.00007618s, 11383 a second; p50 83.4 us, p99 144.9 us, p99.9 473.7 us, max 2169.8 us; the scrub read 0 bytes in the loop
+--- [scrub] r7 arm=on ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 79.453744ms, outlasting the interval false; 20541 commands in 2.000212912s, 10269 a second; p50 94.0 us, p99 148.9 us, p99.9 476.5 us, max 1799.2 us; the scrub read 67481600 bytes in the loop
+--- [scrub] r7 arm=absent ---
+scrub cost: rate 33554432, direct writes true, interval 1.5s: 64 MiB written in 79.15739ms, outlasting the interval false; 20621 commands in 2.0000412s, 10310 a second; p50 93.7 us, p99 161.7 us, p99.9 582.6 us, max 2905.4 us; the scrub read 0 bytes in the loop
+=== uptime after scrub-3way ===
+ 22:37:49 up 25 days,  6:17, 19 users,  load average: 3.42, 5.07, 3.73
+
+=== uptime before scrub-16m ===
+ 22:50:08 up 25 days,  6:29, 19 users,  load average: 1.67, 1.27, 2.24
+--- [scrub16] r0 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 84.317665ms, outlasting the interval false; 19518 commands in 2.000016819s, 9759 a second; p50 98.4 us, p99 159.8 us, p99.9 558.3 us, max 1494.5 us; the scrub read 0 bytes in the loop
+--- [scrub16] r0 arm=on16 ---
+scrub cost: rate 16777216, direct writes true, interval 1.5s: 64 MiB written in 92.659999ms, outlasting the interval false; 19551 commands in 2.000012333s, 9775 a second; p50 96.9 us, p99 176.9 us, p99.9 634.6 us, max 4394.6 us; the scrub read 33583104 bytes in the loop
+--- [scrub16] r1 arm=on16 ---
+scrub cost: rate 16777216, direct writes true, interval 1.5s: 64 MiB written in 86.693532ms, outlasting the interval false; 20979 commands in 2.000053906s, 10489 a second; p50 91.7 us, p99 143.8 us, p99.9 417.7 us, max 2589.0 us; the scrub read 34377728 bytes in the loop
+--- [scrub16] r1 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 87.331717ms, outlasting the interval false; 21788 commands in 2.000039835s, 10894 a second; p50 88.5 us, p99 149.0 us, p99.9 504.5 us, max 2141.9 us; the scrub read 0 bytes in the loop
+--- [scrub16] r2 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 75.727698ms, outlasting the interval false; 21387 commands in 2.000063851s, 10693 a second; p50 89.3 us, p99 165.8 us, p99.9 602.1 us, max 6793.7 us; the scrub read 0 bytes in the loop
+--- [scrub16] r2 arm=on16 ---
+scrub cost: rate 16777216, direct writes true, interval 1.5s: 64 MiB written in 80.732735ms, outlasting the interval false; 21652 commands in 2.00002964s, 10826 a second; p50 89.3 us, p99 136.6 us, p99.9 421.8 us, max 1125.6 us; the scrub read 33583104 bytes in the loop
+--- [scrub16] r3 arm=on16 ---
+scrub cost: rate 16777216, direct writes true, interval 1.5s: 64 MiB written in 78.869473ms, outlasting the interval false; 20246 commands in 2.000018444s, 10123 a second; p50 94.6 us, p99 154.8 us, p99.9 492.6 us, max 2288.2 us; the scrub read 33587200 bytes in the loop
+--- [scrub16] r3 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 83.37128ms, outlasting the interval false; 19682 commands in 2.000041249s, 9841 a second; p50 97.4 us, p99 168.4 us, p99.9 553.9 us, max 2669.0 us; the scrub read 0 bytes in the loop
+--- [scrub16] r4 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 88.695699ms, outlasting the interval false; 19504 commands in 2.00008184s, 9752 a second; p50 98.6 us, p99 164.6 us, p99.9 433.4 us, max 1620.0 us; the scrub read 0 bytes in the loop
+--- [scrub16] r4 arm=on16 ---
+scrub cost: rate 16777216, direct writes true, interval 1.5s: 64 MiB written in 109.621711ms, outlasting the interval false; 20421 commands in 2.000072046s, 10210 a second; p50 95.4 us, p99 149.5 us, p99.9 472.0 us, max 1277.7 us; the scrub read 33583104 bytes in the loop
+--- [scrub16] r5 arm=on16 ---
+scrub cost: rate 16777216, direct writes true, interval 1.5s: 64 MiB written in 84.356389ms, outlasting the interval false; 19167 commands in 2.000049052s, 9583 a second; p50 99.8 us, p99 170.7 us, p99.9 498.1 us, max 4859.3 us; the scrub read 34123776 bytes in the loop
+--- [scrub16] r5 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 84.68837ms, outlasting the interval false; 19313 commands in 2.000042942s, 9656 a second; p50 98.5 us, p99 174.3 us, p99.9 613.6 us, max 1852.7 us; the scrub read 0 bytes in the loop
+--- [scrub16] r6 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 93.257818ms, outlasting the interval false; 20087 commands in 2.000089562s, 10043 a second; p50 96.1 us, p99 151.6 us, p99.9 484.4 us, max 2198.7 us; the scrub read 0 bytes in the loop
+--- [scrub16] r6 arm=on16 ---
+scrub cost: rate 16777216, direct writes true, interval 1.5s: 64 MiB written in 83.286644ms, outlasting the interval false; 20346 commands in 2.000056343s, 10173 a second; p50 95.5 us, p99 160.4 us, p99.9 380.8 us, max 1125.7 us; the scrub read 33345536 bytes in the loop
+--- [scrub16] r7 arm=on16 ---
+scrub cost: rate 16777216, direct writes true, interval 1.5s: 64 MiB written in 87.088725ms, outlasting the interval false; 21617 commands in 2.000044745s, 10808 a second; p50 87.8 us, p99 166.6 us, p99.9 572.1 us, max 4896.7 us; the scrub read 33619968 bytes in the loop
+--- [scrub16] r7 arm=off ---
+scrub cost: rate 0, direct writes true, interval 1.5s: 64 MiB written in 86.850525ms, outlasting the interval false; 20608 commands in 2.000018426s, 10304 a second; p50 94.6 us, p99 148.9 us, p99.9 428.6 us, max 1427.8 us; the scrub read 0 bytes in the loop
+=== uptime after scrub-16m ===
+ 22:51:04 up 25 days,  6:30, 19 users,  load average: 1.65, 1.33, 2.21

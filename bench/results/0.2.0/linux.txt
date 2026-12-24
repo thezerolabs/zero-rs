@@ -1,0 +1,237 @@
+=== memory-1: zr-bench all
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  7451506 commands in 5.00 s: 1490014/s, 0 failed
+  latency µs: min 27.1  p50 135.2  p90 188.4  p99 983.0  p99.9 5767.2  max 10311.5
+closed loop: 1 threads x 1 on their way, 10000 keys
+  923948 commands in 5.00 s: 184787/s, 0 failed
+  latency µs: min 0.1  p50 1.8  p90 3.3  p99 22.5  p99.9 147.5  max 5975.2
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 0.8  p50 3.3  p90 5.1  p99 524.3  p99.9 4587.5  max 6140.2
+allocations: one caller x 64 on their way, 10000 keys
+  12224891 allocations for 1464152 commands: 8.35 per command
+network: 1 native clients, one command each on its way, 10000 keys
+  60753 commands in 5.00 s: 12147/s, 0 failed
+  latency µs: min 28.8  p50 55.3  p90 127.0  p99 557.1  p99.9 1114.1  max 4840.2
+network: 16 native clients, one command each on its way, 10000 keys
+  291254 commands in 5.00 s: 58243/s, 0 failed
+  latency µs: min 29.6  p50 229.4  p90 376.8  p99 1179.6  p99.9 3407.9  max 11359.4
+
+=== memory-2: zr-bench all
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  9726656 commands in 5.00 s: 1945198/s, 0 failed
+  latency µs: min 24.5  p50 112.6  p90 147.5  p99 352.3  p99.9 4980.7  max 10782.1
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1234970 commands in 5.00 s: 246989/s, 0 failed
+  latency µs: min 0.1  p50 1.3  p90 2.8  p99 20.5  p99.9 38.9  max 6456.0
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 0.8  p50 3.3  p90 5.2  p99 950.3  p99.9 4980.7  max 6307.5
+allocations: one caller x 64 on their way, 10000 keys
+  9566170 allocations for 1134561 commands: 8.43 per command
+network: 1 native clients, one command each on its way, 10000 keys
+  85956 commands in 5.00 s: 17191/s, 0 failed
+  latency µs: min 28.4  p50 48.1  p90 84.0  p99 196.6  p99.9 753.7  max 5409.0
+network: 16 native clients, one command each on its way, 10000 keys
+  379462 commands in 5.00 s: 75881/s, 0 failed
+  latency µs: min 29.9  p50 200.7  p90 258.0  p99 368.6  p99.9 1310.7  max 5516.2
+
+=== full-1: zr-bench all --dir DIR --sync full
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  3768686 commands in 5.00 s: 753612/s, 0 failed
+  latency µs: min 55.3  p50 294.9  p90 450.6  p99 1278.0  p99.9 3407.9  max 11115.4
+closed loop: 1 threads x 1 on their way, 10000 keys
+  23065 commands in 5.00 s: 4613/s, 0 failed
+  latency µs: min 75.5  p50 188.4  p90 311.3  p99 688.1  p99.9 2621.4  max 7100.7
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 99993/s, 0 failed
+  latency µs: min 71.6  p50 229.4  p90 622.6  p99 2818.0  p99.9 9961.5  max 16505.5
+allocations: one caller x 64 on their way, 10000 keys
+  3182743 allocations for 454758 commands: 7.00 per command
+network: 1 native clients, one command each on its way, 10000 keys
+  18713 commands in 5.00 s: 3742/s, 0 failed
+  latency µs: min 113.2  p50 258.0  p90 368.6  p99 540.7  p99.9 1146.9  max 7269.3
+network: 16 native clients, one command each on its way, 10000 keys
+  165038 commands in 5.00 s: 32996/s, 0 failed
+  latency µs: min 108.1  p50 311.3  p90 1409.0  p99 1966.1  p99.9 2818.0  max 10071.9
+
+=== os-1: zr-bench all --dir DIR --sync os
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Os
+closed loop: 4 threads x 64 on their way, 10000 keys
+  826737 commands in 5.00 s: 165270/s, 0 failed
+  latency µs: min 152.7  p50 1507.3  p90 2228.2  p99 3276.8  p99.9 6029.3  max 14240.3
+closed loop: 1 threads x 1 on their way, 10000 keys
+  23175 commands in 5.00 s: 4635/s, 0 failed
+  latency µs: min 76.0  p50 196.6  p90 303.1  p99 540.7  p99.9 1507.3  max 3899.4
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 99963/s, 0 failed
+  latency µs: min 69.7  p50 933.9  p90 1572.9  p99 3604.5  p99.9 10485.8  max 20413.9
+allocations: one caller x 64 on their way, 10000 keys
+  617747 allocations for 88262 commands: 7.00 per command
+network: 1 native clients, one command each on its way, 10000 keys
+  14211 commands in 5.00 s: 2842/s, 0 failed
+  latency µs: min 120.1  p50 319.5  p90 507.9  p99 1114.1  p99.9 2621.4  max 12314.2
+network: 16 native clients, one command each on its way, 10000 keys
+  96884 commands in 5.00 s: 19369/s, 0 failed
+  latency µs: min 138.6  p50 639.0  p90 1638.4  p99 2949.1  p99.9 4849.7  max 9850.7
+
+=== full-2: zr-bench all --dir DIR --sync full
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  837874 commands in 5.00 s: 167520/s, 0 failed
+  latency µs: min 105.8  p50 1540.1  p90 2031.6  p99 2818.0  p99.9 6160.4  max 10354.4
+closed loop: 1 threads x 1 on their way, 10000 keys
+  23713 commands in 5.00 s: 4742/s, 0 failed
+  latency µs: min 83.0  p50 192.5  p90 294.9  p99 516.1  p99.9 1376.3  max 4131.7
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 99985/s, 0 failed
+  latency µs: min 82.8  p50 983.0  p90 1736.7  p99 3276.8  p99.9 5898.2  max 9223.8
+allocations: one caller x 64 on their way, 10000 keys
+  615274 allocations for 87884 commands: 7.00 per command
+network: 1 native clients, one command each on its way, 10000 keys
+  14009 commands in 5.00 s: 2802/s, 0 failed
+  latency µs: min 120.8  p50 327.7  p90 483.3  p99 1081.3  p99.9 3538.9  max 10619.3
+network: 16 native clients, one command each on its way, 10000 keys
+  98235 commands in 5.00 s: 19642/s, 0 failed
+  latency µs: min 120.5  p50 639.0  p90 1605.6  p99 2490.4  p99.9 5242.9  max 15551.5
+
+=== os-2: zr-bench all --dir DIR --sync os
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Os
+closed loop: 4 threads x 64 on their way, 10000 keys
+  866822 commands in 5.00 s: 173197/s, 0 failed
+  latency µs: min 83.4  p50 1441.8  p90 2228.2  p99 4194.3  p99.9 11010.0  max 14694.5
+closed loop: 1 threads x 1 on their way, 10000 keys
+  16660 commands in 5.00 s: 3332/s, 0 failed
+  latency µs: min 84.2  p50 237.6  p90 491.5  p99 1179.6  p99.9 2555.9  max 9482.5
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 99954/s, 0 failed
+  latency µs: min 71.4  p50 884.7  p90 1540.1  p99 3080.2  p99.9 9699.3  max 12625.4
+allocations: one caller x 64 on their way, 10000 keys
+  612866 allocations for 87560 commands: 7.00 per command
+network: 1 native clients, one command each on its way, 10000 keys
+  14266 commands in 5.00 s: 2853/s, 0 failed
+  latency µs: min 115.2  p50 327.7  p90 491.5  p99 999.4  p99.9 2490.4  max 8932.5
+network: 16 native clients, one command each on its way, 10000 keys
+  96677 commands in 5.00 s: 19328/s, 0 failed
+  latency µs: min 125.5  p50 606.2  p90 1671.2  p99 2555.9  p99.9 7864.3  max 16917.5
+
+=== full-partitions-1: zr-bench closed --partitions 1 --dir DIR --sync full
+zero-rs 0.2.0: 1 partitions, storage DIR, sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4074255 commands in 5.00 s: 814774/s, 0 failed
+  latency µs: min 144.6  p50 286.7  p90 426.0  p99 835.6  p99.9 2818.0  max 6404.9
+closed loop: 1 threads x 1 on their way, 10000 keys
+  29763 commands in 5.00 s: 5952/s, 0 failed
+  latency µs: min 72.1  p50 135.2  p90 233.5  p99 1179.6  p99.9 1409.0  max 6691.9
+
+=== full-partitions-2: zr-bench closed --partitions 2 --dir DIR --sync full
+zero-rs 0.2.0: 2 partitions, storage DIR, sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2232892 commands in 5.00 s: 446504/s, 0 failed
+  latency µs: min 108.7  p50 376.8  p90 1376.3  p99 2424.8  p99.9 4456.4  max 12308.8
+closed loop: 1 threads x 1 on their way, 10000 keys
+  29961 commands in 5.00 s: 5992/s, 0 failed
+  latency µs: min 76.3  p50 147.5  p90 233.5  p99 393.2  p99.9 1278.0  max 5302.7
+
+=== full-rate-300k: zr-bench open --rate 300000 --dir DIR --sync full
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+open loop: 300000/s from 2 threads, 10000 keys
+  1500000 commands in 5.00 s: 299912/s, 0 failed
+  latency µs: min 95.5  p50 1048.6  p90 1769.5  p99 3473.4  p99.9 7077.9  max 10989.5
+
+=== full-rate-1m: zr-bench open --rate 1000000 --dir DIR --sync full
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999574/s, 0 failed
+  latency µs: min 95.8  p50 1146.9  p90 1802.2  p99 3932.2  p99.9 9961.5  max 14839.6
+
+=== memory-rate-1m: zr-bench open --rate 1000000
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999992/s, 2426 failed (Overloaded 2426)
+  latency µs: min 0.4  p50 254.0  p90 20447.2  p99 55574.5  p99.9 77594.6  max 96088.1
+
+=== memory-rate-1m-1sender: zr-bench open --rate 1000000 --senders 1
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s, 10000 keys
+  5000000 commands in 6.96 s: 718261/s, 2691 failed (Overloaded 2691)
+  latency µs: min 1.3  p50 989855.7  p90 2550136.8  p99 3019898.9  p99.9 3087007.7  max 3094350.1
+
+=== network-edges-4: zr-bench network --edges 4 --clients 16
+zero-rs 0.2.0: 4 partitions, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  90984 commands in 5.00 s: 18196/s, 0 failed
+  latency µs: min 28.0  p50 46.1  p90 79.9  p99 172.0  p99.9 655.4  max 4928.2
+network: 16 native clients, one command each on its way, 10000 keys
+  793689 commands in 5.00 s: 158721/s, 0 failed
+  latency µs: min 21.6  p50 81.9  p90 143.4  p99 466.9  p99.9 2162.7  max 19048.9
+
+=== h3-edges-1: zr-bench h3 --edges 1 --clients 16
+zero-rs 0.2.0: 4 partitions, storage memory
+h3: 1 HTTP/3 clients, one request each on its way, 10000 keys
+  77451 commands in 5.00 s: 15489/s, 0 failed
+  latency µs: min 31.4  p50 54.3  p90 94.2  p99 200.7  p99.9 639.0  max 5652.9
+h3: 16 HTTP/3 clients, one request each on its way, 10000 keys
+  285477 commands in 5.00 s: 57082/s, 0 failed
+  latency µs: min 36.3  p50 270.3  p90 360.4  p99 589.8  p99.9 1736.7  max 8657.5
+
+=== h3-edges-4: zr-bench h3 --edges 4 --clients 16
+zero-rs 0.2.0: 4 partitions, storage memory
+h3: 1 HTTP/3 clients, one request each on its way, 10000 keys
+  74677 commands in 5.00 s: 14935/s, 0 failed
+  latency µs: min 31.5  p50 56.3  p90 100.4  p99 196.6  p99.9 540.7  max 4588.9
+h3: 16 HTTP/3 clients, one request each on its way, 10000 keys
+  754202 commands in 5.00 s: 150785/s, 0 failed
+  latency µs: min 25.9  p50 90.1  p90 151.6  p99 368.6  p99.9 1933.3  max 11677.3
+
+=== again-memory-1m-senders-1-1: zr-bench open --rate 1000000 --senders 1
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s, 10000 keys
+  5000000 commands in 5.50 s: 909229/s, 0 failed
+  latency µs: min 0.9  p50 369098.8  p90 822083.6  p99 1056964.6  p99.9 1140850.7  max 1149659.8
+
+=== again-memory-1m-senders-2-1: zr-bench open --rate 1000000
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999998/s, 0 failed
+  latency µs: min 0.7  p50 17.4  p90 1703.9  p99 6553.6  p99.9 11010.0  max 15774.8
+
+=== again-memory-1m-senders-1-2: zr-bench open --rate 1000000 --senders 1
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s, 10000 keys
+  5000000 commands in 6.89 s: 725253/s, 0 failed
+  latency µs: min 424.6  p50 1778384.9  p90 2550136.8  p99 2885681.2  p99.9 2976575.5  max 2976575.5
+
+=== again-memory-1m-senders-2-2: zr-bench open --rate 1000000
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999999/s, 0 failed
+  latency µs: min 0.7  p50 12.8  p90 1146.9  p99 5767.2  p99.9 10747.9  max 14845.3
+
+=== again-memory-1m-senders-1-3: zr-bench open --rate 1000000 --senders 1
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s, 10000 keys
+  5000000 commands in 5.57 s: 897491/s, 0 failed
+  latency µs: min 0.7  p50 10223.6  p90 452984.8  p99 805306.4  p99.9 855638.0  max 874333.2
+
+=== again-memory-1m-senders-2-3: zr-bench open --rate 1000000
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999991/s, 0 failed
+  latency µs: min 0.8  p50 17.4  p90 1310.7  p99 6029.3  p99.9 9175.0  max 12300.0
+
+=== again-full-1m-1: zr-bench open --rate 1000000 --dir DIR --sync full
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999915/s, 0 failed
+  latency µs: min 84.8  p50 426.0  p90 2293.8  p99 15728.6  p99.9 24641.5  max 35280.7
+
+=== again-full-1m-2: zr-bench open --rate 1000000 --dir DIR --sync full
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999966/s, 0 failed
+  latency µs: min 85.4  p50 241.7  p90 499.7  p99 2621.4  p99.9 6291.5  max 16670.2
+finished 2026-11-30 13:56:42 UTC

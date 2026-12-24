@@ -1,0 +1,82 @@
+=== uptime before rsa2048 ===
+ 22:25:10 up 25 days,  6:04, 19 users,  load average: 1.62, 2.36, 1.97
+--- round 0 key rsa-2048 port 45821 ---
+[full] rsa-2048 r0:
+zero-rs 0.4.0: connections: 2000 handshakes of TLS with 127.0.0.1:45821, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, so that none resumes
+no handshake: server resident 45180 kB, 30548 kB of it anonymous, processor time 100 ms user and 20 ms system, 8 open files; holder resident 5888 kB; machine: 35553 MB available, Slab 1133940 kB, SUnreclaim 563908 kB, TCP sockets 7 in use and 10 allocated with 0 pages, load 1.57 2.33 1.97
+handshakes made: server resident 46416 kB, 30696 kB of it anonymous, processor time 1210 ms user and 200 ms system, 8 open files; holder resident 8848 kB; machine: 35571 MB available, Slab 1134336 kB, SUnreclaim 564304 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.57 2.33 1.97
+handshakes: made 2000 of 2000 in 1.31 s, 1532 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519MLKEM768
+server processor time, over the handshakes, each with its connection made and ended: 1110 ms user and 180 ms system in 1.31 s: 645.0 microseconds a handshake (555.0 user, 90.0 system)
+[resumed] rsa-2048 r0:
+zero-rs 0.4.0: connections: 5000 handshakes of TLS with 127.0.0.1:45821, from 4 threads, each on a connection that is ended when the handshake is over; they share one fast-resume store of sessions (initial X25519MLKEM768, then X25519 + 256-bit PSK)
+no handshake: server resident 46416 kB, 30696 kB of it anonymous, processor time 1210 ms user and 200 ms system, 8 open files; holder resident 6468 kB; machine: 35573 MB available, Slab 1134336 kB, SUnreclaim 564304 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.57 2.33 1.97
+handshakes made: server resident 46432 kB, 30712 kB of it anonymous, processor time 1600 ms user and 620 ms system, 8 open files; holder resident 8880 kB; machine: 35582 MB available, Slab 1135232 kB, SUnreclaim 565424 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.57 2.33 1.97
+handshakes: made 5000 of 5000 in 0.83 s, 5993 a second; 4996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 390 ms user and 420 ms system in 0.83 s: 162.0 microseconds a handshake (78.0 user, 84.0 system)
+--- round 0 key ecdsa-p256 port 45822 ---
+[full] ecdsa-p256 r0:
+zero-rs 0.4.0: connections: 2000 handshakes of TLS with 127.0.0.1:45822, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, so that none resumes
+no handshake: server resident 45688 kB, 30532 kB of it anonymous, processor time 20 ms user and 10 ms system, 8 open files; holder resident 6096 kB; machine: 35605 MB available, Slab 1135288 kB, SUnreclaim 565480 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.57 2.33 1.97
+handshakes made: server resident 46476 kB, 30680 kB of it anonymous, processor time 220 ms user and 180 ms system, 8 open files; holder resident 9276 kB; machine: 35607 MB available, Slab 1135976 kB, SUnreclaim 566232 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.57 2.33 1.97
+handshakes: made 2000 of 2000 in 0.39 s, 5072 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519MLKEM768
+server processor time, over the handshakes, each with its connection made and ended: 200 ms user and 170 ms system in 0.39 s: 185.0 microseconds a handshake (100.0 user, 85.0 system)
+[resumed] ecdsa-p256 r0:
+zero-rs 0.4.0: connections: 5000 handshakes of TLS with 127.0.0.1:45822, from 4 threads, each on a connection that is ended when the handshake is over; they share one fast-resume store of sessions (initial X25519MLKEM768, then X25519 + 256-bit PSK)
+no handshake: server resident 46476 kB, 30680 kB of it anonymous, processor time 220 ms user and 180 ms system, 8 open files; holder resident 6568 kB; machine: 35609 MB available, Slab 1135976 kB, SUnreclaim 566232 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.57 2.33 1.97
+handshakes made: server resident 46476 kB, 30680 kB of it anonymous, processor time 620 ms user and 600 ms system, 8 open files; holder resident 9320 kB; machine: 35599 MB available, Slab 1136624 kB, SUnreclaim 567040 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.57 2.33 1.97
+handshakes: made 5000 of 5000 in 0.85 s, 5901 a second; 4996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 400 ms user and 420 ms system in 0.85 s: 164.0 microseconds a handshake (80.0 user, 84.0 system)
+--- round 1 key ecdsa-p256 port 45826 ---
+[full] ecdsa-p256 r1:
+zero-rs 0.4.0: connections: 2000 handshakes of TLS with 127.0.0.1:45826, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, so that none resumes
+no handshake: server resident 45380 kB, 30532 kB of it anonymous, processor time 20 ms user and 10 ms system, 8 open files; holder resident 6096 kB; machine: 35613 MB available, Slab 1137024 kB, SUnreclaim 567440 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.57 2.33 1.97
+handshakes made: server resident 46488 kB, 30680 kB of it anonymous, processor time 240 ms user and 180 ms system, 8 open files; holder resident 9268 kB; machine: 35610 MB available, Slab 1137244 kB, SUnreclaim 567660 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.76 2.36 1.98
+handshakes: made 2000 of 2000 in 0.41 s, 4911 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519MLKEM768
+server processor time, over the handshakes, each with its connection made and ended: 220 ms user and 170 ms system in 0.41 s: 195.0 microseconds a handshake (110.0 user, 85.0 system)
+[resumed] ecdsa-p256 r1:
+zero-rs 0.4.0: connections: 5000 handshakes of TLS with 127.0.0.1:45826, from 4 threads, each on a connection that is ended when the handshake is over; they share one fast-resume store of sessions (initial X25519MLKEM768, then X25519 + 256-bit PSK)
+no handshake: server resident 46488 kB, 30680 kB of it anonymous, processor time 240 ms user and 180 ms system, 8 open files; holder resident 6512 kB; machine: 35610 MB available, Slab 1137244 kB, SUnreclaim 567660 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.76 2.36 1.98
+handshakes made: server resident 46488 kB, 30680 kB of it anonymous, processor time 640 ms user and 590 ms system, 8 open files; holder resident 9128 kB; machine: 35627 MB available, Slab 1138516 kB, SUnreclaim 568964 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.76 2.36 1.98
+handshakes: made 5000 of 5000 in 0.85 s, 5872 a second; 4996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 400 ms user and 410 ms system in 0.85 s: 162.0 microseconds a handshake (80.0 user, 82.0 system)
+--- round 1 key rsa-2048 port 45825 ---
+[full] rsa-2048 r1:
+zero-rs 0.4.0: connections: 2000 handshakes of TLS with 127.0.0.1:45825, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, so that none resumes
+no handshake: server resident 45444 kB, 30548 kB of it anonymous, processor time 70 ms user and 10 ms system, 8 open files; holder resident 5884 kB; machine: 35626 MB available, Slab 1138556 kB, SUnreclaim 569004 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.76 2.36 1.98
+handshakes made: server resident 46432 kB, 30704 kB of it anonymous, processor time 1170 ms user and 210 ms system, 8 open files; holder resident 8832 kB; machine: 35676 MB available, Slab 1138700 kB, SUnreclaim 569148 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.76 2.36 1.98
+handshakes: made 2000 of 2000 in 1.31 s, 1523 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519MLKEM768
+server processor time, over the handshakes, each with its connection made and ended: 1100 ms user and 200 ms system in 1.31 s: 650.0 microseconds a handshake (550.0 user, 100.0 system)
+[resumed] rsa-2048 r1:
+zero-rs 0.4.0: connections: 5000 handshakes of TLS with 127.0.0.1:45825, from 4 threads, each on a connection that is ended when the handshake is over; they share one fast-resume store of sessions (initial X25519MLKEM768, then X25519 + 256-bit PSK)
+no handshake: server resident 46432 kB, 30704 kB of it anonymous, processor time 1170 ms user and 210 ms system, 8 open files; holder resident 6532 kB; machine: 35675 MB available, Slab 1138700 kB, SUnreclaim 569148 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.76 2.36 1.98
+handshakes made: server resident 46452 kB, 30724 kB of it anonymous, processor time 1570 ms user and 640 ms system, 8 open files; holder resident 8940 kB; machine: 35702 MB available, Slab 1139556 kB, SUnreclaim 570004 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.76 2.36 1.98
+handshakes: made 5000 of 5000 in 0.87 s, 5745 a second; 4996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 400 ms user and 430 ms system in 0.87 s: 166.0 microseconds a handshake (80.0 user, 86.0 system)
+--- round 2 key rsa-2048 port 45829 ---
+[full] rsa-2048 r2:
+zero-rs 0.4.0: connections: 2000 handshakes of TLS with 127.0.0.1:45829, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, so that none resumes
+no handshake: server resident 45264 kB, 30548 kB of it anonymous, processor time 40 ms user and 10 ms system, 8 open files; holder resident 5940 kB; machine: 35716 MB available, Slab 1139596 kB, SUnreclaim 570044 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.76 2.36 1.98
+handshakes made: server resident 46372 kB, 30696 kB of it anonymous, processor time 1180 ms user and 210 ms system, 8 open files; holder resident 8888 kB; machine: 35721 MB available, Slab 1140052 kB, SUnreclaim 570500 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.70 2.34 1.97
+handshakes: made 2000 of 2000 in 1.34 s, 1489 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519MLKEM768
+server processor time, over the handshakes, each with its connection made and ended: 1140 ms user and 200 ms system in 1.34 s: 670.0 microseconds a handshake (570.0 user, 100.0 system)
+[resumed] rsa-2048 r2:
+zero-rs 0.4.0: connections: 5000 handshakes of TLS with 127.0.0.1:45829, from 4 threads, each on a connection that is ended when the handshake is over; they share one fast-resume store of sessions (initial X25519MLKEM768, then X25519 + 256-bit PSK)
+no handshake: server resident 46372 kB, 30696 kB of it anonymous, processor time 1180 ms user and 210 ms system, 8 open files; holder resident 6412 kB; machine: 35721 MB available, Slab 1140052 kB, SUnreclaim 570500 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.70 2.34 1.97
+handshakes made: server resident 46392 kB, 30716 kB of it anonymous, processor time 1600 ms user and 660 ms system, 8 open files; holder resident 8884 kB; machine: 35724 MB available, Slab 1140832 kB, SUnreclaim 571312 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.70 2.34 1.97
+handshakes: made 5000 of 5000 in 0.91 s, 5477 a second; 4996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 420 ms user and 450 ms system in 0.91 s: 174.0 microseconds a handshake (84.0 user, 90.0 system)
+--- round 2 key ecdsa-p256 port 45830 ---
+[full] ecdsa-p256 r2:
+zero-rs 0.4.0: connections: 2000 handshakes of TLS with 127.0.0.1:45830, from 4 threads, each on a connection that is ended when the handshake is over; each has settings and a store of sessions of its own, so that none resumes
+no handshake: server resident 46120 kB, 30536 kB of it anonymous, processor time 20 ms user and 20 ms system, 8 open files; holder resident 5972 kB; machine: 35734 MB available, Slab 1141164 kB, SUnreclaim 571644 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.70 2.34 1.97
+handshakes made: server resident 47164 kB, 30684 kB of it anonymous, processor time 230 ms user and 200 ms system, 8 open files; holder resident 9136 kB; machine: 35734 MB available, Slab 1141444 kB, SUnreclaim 571924 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.70 2.34 1.97
+handshakes: made 2000 of 2000 in 0.41 s, 4825 a second; 0 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519MLKEM768
+server processor time, over the handshakes, each with its connection made and ended: 210 ms user and 180 ms system in 0.41 s: 195.0 microseconds a handshake (105.0 user, 90.0 system)
+[resumed] ecdsa-p256 r2:
+zero-rs 0.4.0: connections: 5000 handshakes of TLS with 127.0.0.1:45830, from 4 threads, each on a connection that is ended when the handshake is over; they share one fast-resume store of sessions (initial X25519MLKEM768, then X25519 + 256-bit PSK)
+no handshake: server resident 47164 kB, 30684 kB of it anonymous, processor time 240 ms user and 200 ms system, 8 open files; holder resident 6288 kB; machine: 35734 MB available, Slab 1141444 kB, SUnreclaim 571924 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.70 2.34 1.97
+handshakes made: server resident 47176 kB, 30696 kB of it anonymous, processor time 660 ms user and 580 ms system, 8 open files; holder resident 9096 kB; machine: 35741 MB available, Slab 1142356 kB, SUnreclaim 572868 kB, TCP sockets 6 in use and 9 allocated with 0 pages, load 1.70 2.34 1.97
+handshakes: made 5000 of 5000 in 0.83 s, 6015 a second; 4996 of them resumed a session; 0 failed; the first: TLSv1_3, TLS13_AES_256_GCM_SHA384, key exchange X25519
+server processor time, over the handshakes, each with its connection made and ended: 420 ms user and 380 ms system in 0.83 s: 160.0 microseconds a handshake (84.0 user, 76.0 system)
+=== uptime after rsa2048 ===
+ 22:25:23 up 25 days,  6:04, 19 users,  load average: 1.70, 2.34, 1.97

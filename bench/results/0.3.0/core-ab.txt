@@ -1,0 +1,697 @@
+started 2026-12-24 03:37:37 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back
+/dev/sda1 ext4   rw,relatime,discard,errors=remount-ro,commit=30
+ulimit -n: 1048576
+ulimit -l: 6166320
+
+=== mem-old-1: zr-bench-975ab37 closed
+time: 2026-12-24 03:37:37 UTC
+load before: 5.77 3.15 2.53
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  10142689 commands in 5.00 s: 2028462/s, 0 failed
+  latency µs: min 29.3  p50 112.6  p90 139.3  p99 241.7  p99.9 4128.8  max 5300.7
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1150292 commands in 5.00 s: 230054/s, 0 failed
+  latency µs: min 0.1  p50 1.6  p90 2.8  p99 18.9  p99.9 27.6  max 5155.2
+load after: 5.87 3.26 2.57
+
+=== open1m-old-1: zr-bench-975ab37 open --rate 1000000 --senders 2
+time: 2026-12-24 03:37:48 UTC
+load before: 5.87 3.26 2.57
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999995/s, 0 failed
+  latency µs: min 0.7  p50 8.7  p90 671.7  p99 4849.7  p99.9 6815.7  max 11388.3
+load after: 5.72 3.27 2.58
+
+=== open100k-old-1: zr-bench-975ab37 open --rate 100000 --senders 2
+time: 2026-12-24 03:37:53 UTC
+load before: 5.72 3.27 2.58
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 0.7  p50 3.1  p90 4.7  p99 26.1  p99.9 3538.9  max 4355.3
+load after: 5.74 3.32 2.60
+
+=== net4e16c-old-1: zr-bench-975ab37 network --edges 4 --clients 16
+time: 2026-12-24 03:37:59 UTC
+load before: 5.74 3.32 2.60
+zero-rs 0.2.0: 4 partitions, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  100369 commands in 5.00 s: 20073/s, 0 failed
+  latency µs: min 29.0  p50 49.2  p90 64.5  p99 84.0  p99.9 188.4  max 4532.4
+network: 16 native clients, one command each on its way, 10000 keys
+  1062627 commands in 5.00 s: 212502/s, 0 failed
+  latency µs: min 21.4  p50 67.6  p90 104.4  p99 192.5  p99.9 966.7  max 4755.1
+load after: 6.20 3.49 2.66
+
+=== full-old-1: zr-bench-975ab37 closed --dir DIR --sync full
+time: 2026-12-24 03:38:09 UTC
+load before: 6.20 3.49 2.66
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4700534 commands in 5.00 s: 940036/s, 0 failed
+  latency µs: min 66.3  p50 254.0  p90 344.1  p99 704.5  p99.9 1605.6  max 4545.8
+closed loop: 1 threads x 1 on their way, 10000 keys
+  38857 commands in 5.00 s: 7771/s, 0 failed
+  latency µs: min 71.1  p50 118.8  p90 163.8  p99 233.5  p99.9 573.4  max 5027.2
+load after: 5.64 3.50 2.68
+
+=== os-old-1: zr-bench-975ab37 closed --dir DIR --sync os
+time: 2026-12-24 03:38:20 UTC
+load before: 5.64 3.50 2.68
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Os
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1857277 commands in 5.00 s: 371422/s, 0 failed
+  latency µs: min 70.7  p50 335.9  p90 1572.9  p99 2359.3  p99.9 3276.8  max 14727.4
+closed loop: 1 threads x 1 on their way, 10000 keys
+  29987 commands in 5.00 s: 5997/s, 0 failed
+  latency µs: min 71.2  p50 135.2  p90 192.5  p99 1179.6  p99.9 1245.2  max 3298.2
+load after: 5.31 3.50 2.69
+
+=== mem-tip-1: zr-bench-d7934849 closed
+time: 2026-12-24 03:38:31 UTC
+load before: 5.31 3.50 2.69
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  6861312 commands in 5.00 s: 1371580/s, 0 failed
+  latency µs: min 18.0  p50 106.5  p90 167.9  p99 4325.4  p99.9 5505.0  p99.99 8912.9  max 8986.8  mean 186.5  samples 6861312
+  mean latency x rate: 255.824 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  308708 commands in 5.00 s: 61702/s, 0 failed
+  latency µs: min 2.4  p50 4.5  p90 9.5  p99 36.9  p99.9 417.8  p99.99 14680.1  max 16522.6  mean 16.1  samples 308708
+  mean latency x rate: 0.996 commands on their way at a time, of at most 1
+sleeps: 3971 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.72 3.43 2.68
+
+=== open1m-tip-1: zr-bench-d7934849 open --rate 1000000 --senders 2
+time: 2026-12-24 03:38:42 UTC
+load before: 4.72 3.43 2.68
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999676/s, 0 failed
+  latency µs: min 2.8  p50 147.5  p90 3735.6  p99 6684.7  p99.9 12058.6  p99.99 14942.2  max 15437.9  mean 1198.5  samples 5000000
+  mean latency x rate: 1198.134 commands on their way at a time
+sleeps: 294 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.82 3.47 2.69
+
+=== open100k-tip-1: zr-bench-d7934849 open --rate 100000 --senders 2
+time: 2026-12-24 03:38:48 UTC
+load before: 4.82 3.47 2.69
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 2.6  p50 5.5  p90 2687.0  p99 4063.2  p99.9 6553.6  p99.99 8650.8  max 9562.2  mean 604.0  samples 500000
+  mean latency x rate: 60.396 commands on their way at a time
+sleeps: 6220 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.91 3.52 2.71
+
+=== net4e16c-tip-1: zr-bench-d7934849 network --edges 4 --clients 16
+time: 2026-12-24 03:38:53 UTC
+load before: 4.91 3.52 2.71
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  86953 commands in 5.00 s: 17390/s, 0 failed
+  latency µs: min 30.5  p50 52.2  p90 69.6  p99 102.4  p99.9 1310.7  p99.99 4587.5  max 5078.2  mean 57.4  samples 86953
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  path counts: 173906 hand-offs (86953 req, 86953 ans; 2.000/cmd), 127993 wake-ups (41076 partition, 86917 edge; 1.472/cmd)
+  partition sleeps: 41076 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.472 sleeps/cmd)
+  server thread cpu: partitions 10924.75 ms (10220 ms user, 690 ms sys, 4 threads), edges 2049.96 ms (340 ms user, 1700 ms sys, 4 threads), total 12974.71 ms (149.22 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  485378 commands in 5.00 s: 97060/s, 0 failed
+  latency µs: min 23.8  p50 88.1  p90 208.9  p99 3801.1  p99.9 4718.6  p99.99 5636.1  max 9063.7  mean 164.7  samples 485378
+  mean latency x rate: 15.982 commands on their way at a time, of at most 16
+  path counts: 970756 hand-offs (485378 req, 485378 ans; 2.000/cmd), 154371 wake-ups (6074 partition, 148297 edge; 0.318/cmd)
+  partition sleeps: 3004 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.006 sleeps/cmd)
+  server thread cpu: partitions 12254.05 ms (9660 ms user, 2610 ms sys, 4 threads), edges 8485.90 ms (1570 ms user, 6890 ms sys, 4 threads), total 20739.95 ms (42.73 µs/cmd) [schedstat]
+sleeps: 46673 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.79 3.53 2.73
+
+=== full-tip-1: zr-bench-d7934849 closed --dir DIR --sync full
+time: 2026-12-24 03:39:05 UTC
+load before: 4.79 3.53 2.73
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4440214 commands in 5.00 s: 887935/s, 0 failed
+  latency µs: min 85.4  p50 270.3  p90 344.1  p99 835.6  p99.9 2228.2  p99.99 5111.8  max 8385.2  mean 288.2  samples 4440214
+  mean latency x rate: 255.917 commands on their way at a time, of at most 256
+  storage in this loop: 162608 write-and-syncs; 490002424 bytes of padding, 110.4 a record for 4440214 records in 162608 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  44091 commands in 5.00 s: 8818/s, 0 failed
+  latency µs: min 71.1  p50 106.5  p90 143.4  p99 254.0  p99.9 557.1  p99.99 1605.6  max 4343.5  mean 113.3  samples 44091
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 44091 write-and-syncs; 176810201 bytes of padding, 4010.1 a record for 44091 records in 44091 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 700436458 bytes of padding in all; 215177 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 16; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 4502649 records in 215177 batches since the start
+sleeps: 27166 parked, 0 naps while a write was on its way, 2332 in the log, 0 in poller, 478 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.76 3.59 2.76
+
+=== os-tip-1: zr-bench-d7934849 closed --dir DIR --sync os
+time: 2026-12-24 03:39:15 UTC
+load before: 4.76 3.59 2.76
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2034315 commands in 5.00 s: 406788/s, 0 failed
+  latency µs: min 83.8  p50 303.1  p90 1409.0  p99 1966.1  p99.9 6815.7  p99.99 17825.8  max 18535.1  mean 629.2  samples 2034315
+  mean latency x rate: 255.947 commands on their way at a time, of at most 256
+  storage in this loop: 71306 write-and-syncs; 211568836 bytes of padding, 104.0 a record for 2034315 records in 71306 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  29936 commands in 5.00 s: 5987/s, 0 failed
+  latency µs: min 75.7  p50 122.9  p90 163.8  p99 1179.6  p99.9 1245.2  p99.99 2949.1  max 5539.0  mean 166.9  samples 29936
+  mean latency x rate: 1.000 commands on their way at a time, of at most 1
+  storage in this loop: 29936 write-and-syncs; 120046687 bytes of padding, 4010.1 a record for 29936 records in 29936 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 368586495 bytes of padding in all; 110566 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 2084647 records in 110566 batches since the start
+sleeps: 18990 parked, 0 naps while a write was on its way, 12210 in the log, 0 in poller, 1115 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.56 3.59 2.77
+
+=== mem-tip-2: zr-bench-d7934849 closed
+time: 2026-12-24 03:39:26 UTC
+load before: 4.56 3.59 2.77
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  7532382 commands in 5.00 s: 1506295/s, 0 failed
+  latency µs: min 18.7  p50 98.3  p90 151.6  p99 4063.2  p99.9 4849.7  p99.99 7602.2  max 10786.3  mean 169.9  samples 7532382
+  mean latency x rate: 255.881 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  369842 commands in 5.01 s: 73871/s, 0 failed
+  latency µs: min 2.3  p50 4.5  p90 16.1  p99 39.9  p99.9 786.4  p99.99 14680.1  max 18925.5  mean 13.5  samples 369842
+  mean latency x rate: 0.995 commands on their way at a time, of at most 1
+sleeps: 5010 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 6.10 3.96 2.90
+
+=== open1m-tip-2: zr-bench-d7934849 open --rate 1000000 --senders 2
+time: 2026-12-24 03:39:37 UTC
+load before: 6.10 3.96 2.90
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999993/s, 0 failed
+  latency µs: min 2.6  p50 163.8  p90 3670.0  p99 6029.3  p99.9 9175.0  p99.99 12058.6  max 12779.9  mean 1199.4  samples 5000000
+  mean latency x rate: 1199.378 commands on their way at a time
+sleeps: 345 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 6.25 4.03 2.93
+
+=== open100k-tip-2: zr-bench-d7934849 open --rate 100000 --senders 2
+time: 2026-12-24 03:39:43 UTC
+load before: 6.25 4.03 2.93
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 2.5  p50 5.8  p90 2752.5  p99 4194.3  p99.9 6946.8  p99.99 8912.9  max 9285.8  mean 618.1  samples 500000
+  mean latency x rate: 61.811 commands on their way at a time
+sleeps: 5504 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 6.23 4.06 2.94
+
+=== net4e16c-tip-2: zr-bench-d7934849 network --edges 4 --clients 16
+time: 2026-12-24 03:39:49 UTC
+load before: 6.23 4.06 2.94
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  105606 commands in 5.00 s: 21121/s, 0 failed
+  latency µs: min 28.8  p50 41.0  p90 55.3  p99 81.9  p99.9 933.9  p99.99 4325.4  max 4726.4  mean 47.3  samples 105606
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 211212 hand-offs (105606 req, 105606 ans; 2.000/cmd), 147885 wake-ups (42320 partition, 105565 edge; 1.400/cmd)
+  partition sleeps: 42320 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.401 sleeps/cmd)
+  server thread cpu: partitions 12117.39 ms (11410 ms user, 690 ms sys, 4 threads), edges 2159.70 ms (370 ms user, 1780 ms sys, 4 threads), total 14277.08 ms (135.19 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  519385 commands in 5.00 s: 103823/s, 0 failed
+  latency µs: min 23.1  p50 81.9  p90 180.2  p99 3801.1  p99.9 4456.4  p99.99 5505.0  max 8610.0  mean 154.0  samples 519385
+  mean latency x rate: 15.984 commands on their way at a time, of at most 16
+  path counts: 1038770 hand-offs (519385 req, 519385 ans; 2.000/cmd), 148655 wake-ups (5435 partition, 143220 edge; 0.286/cmd)
+  partition sleeps: 2602 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.005 sleeps/cmd)
+  server thread cpu: partitions 12328.68 ms (9740 ms user, 2580 ms sys, 4 threads), edges 8447.78 ms (1540 ms user, 6890 ms sys, 4 threads), total 20776.46 ms (40.00 µs/cmd) [schedstat]
+sleeps: 47393 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.87 4.09 2.97
+
+=== full-tip-2: zr-bench-d7934849 closed --dir DIR --sync full
+time: 2026-12-24 03:40:00 UTC
+load before: 5.87 4.09 2.97
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4240638 commands in 5.00 s: 848019/s, 0 failed
+  latency µs: min 78.3  p50 286.7  p90 368.6  p99 868.4  p99.9 2162.7  p99.99 6422.5  max 10159.6  mean 301.8  samples 4240638
+  mean latency x rate: 255.922 commands on their way at a time, of at most 256
+  storage in this loop: 154536 write-and-syncs; 464889838 bytes of padding, 109.6 a record for 4240638 records in 154536 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  42150 commands in 5.00 s: 8429/s, 0 failed
+  latency µs: min 70.9  p50 112.6  p90 151.6  p99 245.8  p99.9 540.7  p99.99 1212.4  max 2482.1  mean 118.5  samples 42150
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 42150 write-and-syncs; 169026791 bytes of padding, 4010.1 a record for 42150 records in 42150 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 665805610 bytes of padding in all; 204727 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 16; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 4300234 records in 204727 batches since the start
+sleeps: 26402 parked, 0 naps while a write was on its way, 2827 in the log, 0 in poller, 613 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 6.09 4.20 3.02
+
+=== os-tip-2: zr-bench-d7934849 closed --dir DIR --sync os
+time: 2026-12-24 03:40:11 UTC
+load before: 6.09 4.20 3.02
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2326940 commands in 5.00 s: 465174/s, 0 failed
+  latency µs: min 84.8  p50 286.7  p90 1376.3  p99 1703.9  p99.9 2949.1  p99.99 17301.5  max 32375.9  mean 550.1  samples 2326940
+  mean latency x rate: 255.912 commands on their way at a time, of at most 256
+  storage in this loop: 82838 write-and-syncs; 247165628 bytes of padding, 106.2 a record for 2326940 records in 82838 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  29914 commands in 5.00 s: 5983/s, 0 failed
+  latency µs: min 73.2  p50 118.8  p90 163.8  p99 1179.6  p99.9 1245.2  p99.99 2555.9  max 8924.5  mean 167.1  samples 29914
+  mean latency x rate: 1.000 commands on their way at a time, of at most 1
+  storage in this loop: 29914 write-and-syncs; 119958467 bytes of padding, 4010.1 a record for 29914 records in 29914 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 405605105 bytes of padding in all; 122453 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 2377684 records in 122453 batches since the start
+sleeps: 18997 parked, 0 naps while a write was on its way, 12227 in the log, 0 in poller, 1119 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.99 4.24 3.05
+
+=== mem-old-2: zr-bench-975ab37 closed
+time: 2026-12-24 03:40:22 UTC
+load before: 5.99 4.24 3.05
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  10808663 commands in 5.00 s: 2161587/s, 0 failed
+  latency µs: min 27.6  p50 104.4  p90 129.0  p99 254.0  p99.9 4128.8  max 5637.8
+closed loop: 1 threads x 1 on their way, 10000 keys
+  953503 commands in 5.00 s: 190697/s, 0 failed
+  latency µs: min 0.1  p50 1.8  p90 3.2  p99 19.5  p99.9 28.7  max 4780.2
+load after: 5.99 4.30 3.08
+
+=== open1m-old-2: zr-bench-975ab37 open --rate 1000000 --senders 2
+time: 2026-12-24 03:40:32 UTC
+load before: 5.99 4.30 3.08
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999910/s, 0 failed
+  latency µs: min 0.7  p50 11.0  p90 1048.6  p99 5898.2  p99.9 10485.8  max 13925.2
+load after: 6.07 4.34 3.10
+
+=== open100k-old-2: zr-bench-975ab37 open --rate 100000 --senders 2
+time: 2026-12-24 03:40:37 UTC
+load before: 6.07 4.34 3.10
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 0.8  p50 3.1  p90 4.7  p99 23.6  p99.9 3473.4  max 4345.0
+load after: 6.07 4.37 3.12
+
+=== net4e16c-old-2: zr-bench-975ab37 network --edges 4 --clients 16
+time: 2026-12-24 03:40:43 UTC
+load before: 6.07 4.37 3.12
+zero-rs 0.2.0: 4 partitions, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  93837 commands in 5.00 s: 18767/s, 0 failed
+  latency µs: min 28.9  p50 50.2  p90 73.7  p99 104.4  p99.9 221.2  max 5261.2
+network: 16 native clients, one command each on its way, 10000 keys
+  1027866 commands in 5.00 s: 205548/s, 0 failed
+  latency µs: min 21.1  p50 69.6  p90 110.6  p99 192.5  p99.9 1081.3  max 4641.5
+load after: 6.63 4.54 3.18
+
+=== full-old-2: zr-bench-975ab37 closed --dir DIR --sync full
+time: 2026-12-24 03:40:54 UTC
+load before: 6.63 4.54 3.18
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4883594 commands in 5.00 s: 976661/s, 0 failed
+  latency µs: min 49.5  p50 241.7  p90 327.7  p99 770.0  p99.9 1638.4  max 5866.2
+closed loop: 1 threads x 1 on their way, 10000 keys
+  43471 commands in 5.00 s: 8694/s, 0 failed
+  latency µs: min 70.7  p50 108.5  p90 139.3  p99 213.0  p99.9 450.6  max 2030.4
+load after: 6.66 4.62 3.22
+
+=== os-old-2: zr-bench-975ab37 closed --dir DIR --sync os
+time: 2026-12-24 03:41:04 UTC
+load before: 6.66 4.62 3.22
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Os
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1327755 commands in 5.00 s: 265513/s, 0 failed
+  latency µs: min 73.8  p50 1343.5  p90 1441.8  p99 2555.9  p99.9 3080.2  max 20244.6
+closed loop: 1 threads x 1 on their way, 10000 keys
+  30002 commands in 5.00 s: 5999/s, 0 failed
+  latency µs: min 0.1  p50 106.5  p90 159.7  p99 1179.6  p99.9 1212.4  max 2663.0
+load after: 6.46 4.69 3.27
+
+=== mem-old-3: zr-bench-975ab37 closed
+time: 2026-12-24 03:41:15 UTC
+load before: 6.46 4.69 3.27
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  10628807 commands in 5.00 s: 2125639/s, 0 failed
+  latency µs: min 28.6  p50 106.5  p90 135.2  p99 225.3  p99.9 4128.8  max 5750.0
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1222034 commands in 5.00 s: 244403/s, 0 failed
+  latency µs: min 0.1  p50 1.4  p90 2.8  p99 18.9  p99.9 28.2  max 4496.1
+load after: 6.46 4.75 3.30
+
+=== open1m-old-3: zr-bench-975ab37 open --rate 1000000 --senders 2
+time: 2026-12-24 03:41:25 UTC
+load before: 6.46 4.75 3.30
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999715/s, 0 failed
+  latency µs: min 0.7  p50 10.2  p90 868.4  p99 5505.0  p99.9 9437.2  max 12569.6
+load after: 6.18 4.72 3.30
+
+=== open100k-old-3: zr-bench-975ab37 open --rate 100000 --senders 2
+time: 2026-12-24 03:41:31 UTC
+load before: 6.18 4.72 3.30
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 0.8  p50 3.3  p90 4.9  p99 29.2  p99.9 3604.5  max 4634.2
+load after: 6.08 4.72 3.31
+
+=== net4e16c-old-3: zr-bench-975ab37 network --edges 4 --clients 16
+time: 2026-12-24 03:41:36 UTC
+load before: 6.08 4.72 3.31
+zero-rs 0.2.0: 4 partitions, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  102753 commands in 5.00 s: 20550/s, 0 failed
+  latency µs: min 26.6  p50 46.1  p90 65.5  p99 90.1  p99.9 254.0  max 4038.7
+network: 16 native clients, one command each on its way, 10000 keys
+  1093211 commands in 5.00 s: 218618/s, 0 failed
+  latency µs: min 20.4  p50 64.5  p90 102.4  p99 192.5  p99.9 999.4  max 6980.1
+load after: 6.49 4.85 3.37
+
+=== full-old-3: zr-bench-975ab37 closed --dir DIR --sync full
+time: 2026-12-24 03:41:47 UTC
+load before: 6.49 4.85 3.37
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4917236 commands in 5.00 s: 983396/s, 0 failed
+  latency µs: min 75.0  p50 241.7  p90 319.5  p99 720.9  p99.9 1802.2  max 8573.3
+closed loop: 1 threads x 1 on their way, 10000 keys
+  43188 commands in 5.00 s: 8637/s, 0 failed
+  latency µs: min 70.6  p50 108.5  p90 143.4  p99 217.1  p99.9 622.6  max 3140.0
+load after: 6.47 4.90 3.40
+
+=== os-old-3: zr-bench-975ab37 closed --dir DIR --sync os
+time: 2026-12-24 03:41:58 UTC
+load before: 6.47 4.90 3.40
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Os
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1353353 commands in 5.00 s: 270617/s, 0 failed
+  latency µs: min 102.7  p50 1343.5  p90 1507.3  p99 2555.9  p99.9 4456.4  max 30131.5
+closed loop: 1 threads x 1 on their way, 10000 keys
+  29997 commands in 5.00 s: 5999/s, 0 failed
+  latency µs: min 71.5  p50 114.7  p90 167.9  p99 1179.6  p99.9 1245.2  max 4473.3
+load after: 6.22 4.90 3.42
+
+=== mem-tip-3: zr-bench-d7934849 closed
+time: 2026-12-24 03:42:08 UTC
+load before: 6.22 4.90 3.42
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  7485820 commands in 5.00 s: 1497001/s, 0 failed
+  latency µs: min 17.0  p50 98.3  p90 159.7  p99 3997.7  p99.9 4718.6  p99.99 7602.2  max 8864.3  mean 170.9  samples 7485820
+  mean latency x rate: 255.886 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  465395 commands in 5.00 s: 93004/s, 0 failed
+  latency µs: min 2.3  p50 3.9  p90 5.8  p99 33.8  p99.9 704.5  p99.99 11534.3  max 21377.7  mean 10.7  samples 465395
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 5480 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.34 4.76 3.39
+
+=== open1m-tip-3: zr-bench-d7934849 open --rate 1000000 --senders 2
+time: 2026-12-24 03:42:20 UTC
+load before: 5.34 4.76 3.39
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999994/s, 0 failed
+  latency µs: min 2.7  p50 147.5  p90 3604.5  p99 6160.4  p99.9 9699.3  p99.99 11796.5  max 12609.4  mean 1177.0  samples 5000000
+  mean latency x rate: 1177.008 commands on their way at a time
+sleeps: 107 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.13 4.73 3.39
+
+=== open100k-tip-3: zr-bench-d7934849 open --rate 100000 --senders 2
+time: 2026-12-24 03:42:25 UTC
+load before: 5.13 4.73 3.39
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 2.5  p50 5.2  p90 2621.4  p99 3932.2  p99.9 4718.6  p99.99 7340.0  max 8022.8  mean 573.9  samples 500000
+  mean latency x rate: 57.387 commands on their way at a time
+sleeps: 6152 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.96 4.71 3.39
+
+=== net4e16c-tip-3: zr-bench-d7934849 network --edges 4 --clients 16
+time: 2026-12-24 03:42:31 UTC
+load before: 4.96 4.71 3.39
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  104792 commands in 5.00 s: 20954/s, 0 failed
+  latency µs: min 28.9  p50 41.0  p90 55.3  p99 86.0  p99.9 1605.6  p99.99 4456.4  max 9497.2  mean 47.6  samples 104792
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 209584 hand-offs (104792 req, 104792 ans; 2.000/cmd), 145908 wake-ups (41154 partition, 104754 edge; 1.392/cmd)
+  partition sleeps: 41154 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.393 sleeps/cmd)
+  server thread cpu: partitions 12188.13 ms (11440 ms user, 770 ms sys, 4 threads), edges 2137.01 ms (370 ms user, 1750 ms sys, 4 threads), total 14325.13 ms (136.70 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  505497 commands in 5.00 s: 101048/s, 0 failed
+  latency µs: min 22.9  p50 77.8  p90 204.8  p99 3801.1  p99.9 4456.4  p99.99 5242.9  max 8738.0  mean 158.2  samples 505497
+  mean latency x rate: 15.984 commands on their way at a time, of at most 16
+  path counts: 1010994 hand-offs (505497 req, 505497 ans; 2.000/cmd), 163682 wake-ups (8500 partition, 155182 edge; 0.324/cmd)
+  partition sleeps: 3510 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 12126.77 ms (9590 ms user, 2530 ms sys, 4 threads), edges 8347.47 ms (1500 ms user, 6820 ms sys, 4 threads), total 20474.24 ms (40.50 µs/cmd) [schedstat]
+sleeps: 47354 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.64 4.65 3.39
+
+=== full-tip-3: zr-bench-d7934849 closed --dir DIR --sync full
+time: 2026-12-24 03:42:42 UTC
+load before: 4.64 4.65 3.39
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4402349 commands in 5.00 s: 880351/s, 0 failed
+  latency µs: min 78.6  p50 270.3  p90 344.1  p99 950.3  p99.9 2097.2  p99.99 8650.8  max 14028.1  mean 290.7  samples 4402349
+  mean latency x rate: 255.914 commands on their way at a time, of at most 256
+  storage in this loop: 159759 write-and-syncs; 479905362 bytes of padding, 109.0 a record for 4402349 records in 159759 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  36341 commands in 5.00 s: 7268/s, 0 failed
+  latency µs: min 75.5  p50 129.0  p90 176.1  p99 270.3  p99.9 852.0  p99.99 2752.5  max 11094.2  mean 137.5  samples 36341
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 36341 write-and-syncs; 145731591 bytes of padding, 4010.1 a record for 36341 records in 36341 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 663360587 bytes of padding in all; 205612 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 16; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 4459312 records in 205612 batches since the start
+sleeps: 24691 parked, 0 naps while a write was on its way, 3382 in the log, 0 in poller, 641 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.91 4.71 3.42
+
+=== os-tip-3: zr-bench-d7934849 closed --dir DIR --sync os
+time: 2026-12-24 03:42:53 UTC
+load before: 4.91 4.71 3.42
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2361536 commands in 5.00 s: 472157/s, 0 failed
+  latency µs: min 91.5  p50 286.7  p90 1441.8  p99 1835.0  p99.9 3080.2  p99.99 7864.3  max 8612.1  mean 542.1  samples 2361536
+  mean latency x rate: 255.934 commands on their way at a time, of at most 256
+  storage in this loop: 83244 write-and-syncs; 247497963 bytes of padding, 104.8 a record for 2361536 records in 83244 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  29935 commands in 5.00 s: 5987/s, 0 failed
+  latency µs: min 76.7  p50 124.9  p90 180.2  p99 1179.6  p99.9 1278.0  p99.99 3145.7  max 7909.1  mean 166.9  samples 29935
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 29935 write-and-syncs; 120042677 bytes of padding, 4010.1 a record for 29935 records in 29935 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 401133381 bytes of padding in all; 121649 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 2409781 records in 121649 batches since the start
+sleeps: 19388 parked, 0 naps while a write was on its way, 11546 in the log, 0 in poller, 1274 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.28 4.80 3.46
+
+=== mem-tip-4: zr-bench-d7934849 closed
+time: 2026-12-24 03:43:04 UTC
+load before: 5.28 4.80 3.46
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  8721537 commands in 5.00 s: 1742740/s, 0 failed
+  latency µs: min 15.7  p50 79.9  p90 129.0  p99 3997.7  p99.9 4718.6  p99.99 7995.4  max 8350.2  mean 146.8  samples 8721537
+  mean latency x rate: 255.807 commands on their way at a time, of at most 256
+closed loop: 1 threads x 1 on their way, 10000 keys
+  509495 commands in 5.00 s: 101824/s, 0 failed
+  latency µs: min 2.3  p50 4.0  p90 5.9  p99 32.3  p99.9 639.0  p99.99 9699.3  max 10789.1  mean 9.8  samples 509495
+  mean latency x rate: 0.994 commands on their way at a time, of at most 1
+sleeps: 4908 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.54 4.66 3.44
+
+=== open1m-tip-4: zr-bench-d7934849 open --rate 1000000 --senders 2
+time: 2026-12-24 03:43:15 UTC
+load before: 4.54 4.66 3.44
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999990/s, 0 failed
+  latency µs: min 2.7  p50 143.4  p90 3604.5  p99 5636.1  p99.9 8650.8  p99.99 12058.6  max 12655.8  mean 1162.3  samples 5000000
+  mean latency x rate: 1162.264 commands on their way at a time
+sleeps: 179 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.65 4.68 3.45
+
+=== open100k-tip-4: zr-bench-d7934849 open --rate 100000 --senders 2
+time: 2026-12-24 03:43:21 UTC
+load before: 4.65 4.68 3.45
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 2.5  p50 5.5  p90 2687.0  p99 4063.2  p99.9 6422.5  p99.99 8257.5  max 8613.6  mean 594.4  samples 500000
+  mean latency x rate: 59.440 commands on their way at a time
+sleeps: 6132 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.76 4.70 3.47
+
+=== net4e16c-tip-4: zr-bench-d7934849 network --edges 4 --clients 16
+time: 2026-12-24 03:43:27 UTC
+load before: 4.76 4.70 3.47
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  98172 commands in 5.00 s: 19634/s, 0 failed
+  latency µs: min 30.8  p50 43.0  p90 62.5  p99 94.2  p99.9 1081.3  p99.99 4456.4  max 5561.2  mean 50.8  samples 98172
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 196344 hand-offs (98172 req, 98172 ans; 2.000/cmd), 139920 wake-ups (41788 partition, 98132 edge; 1.425/cmd)
+  partition sleeps: 41788 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.426 sleeps/cmd)
+  server thread cpu: partitions 11595.29 ms (10870 ms user, 710 ms sys, 4 threads), edges 2125.00 ms (380 ms user, 1730 ms sys, 4 threads), total 13720.29 ms (139.76 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  502865 commands in 5.00 s: 100558/s, 0 failed
+  latency µs: min 23.4  p50 84.0  p90 196.6  p99 3801.1  p99.9 4456.4  p99.99 5374.0  max 8130.3  mean 159.0  samples 502865
+  mean latency x rate: 15.984 commands on their way at a time, of at most 16
+  path counts: 1005730 hand-offs (502865 req, 502865 ans; 2.000/cmd), 158890 wake-ups (7719 partition, 151171 edge; 0.316/cmd)
+  partition sleeps: 3423 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.007 sleeps/cmd)
+  server thread cpu: partitions 12183.27 ms (9650 ms user, 2540 ms sys, 4 threads), edges 8154.80 ms (1530 ms user, 6610 ms sys, 4 threads), total 20338.07 ms (40.44 µs/cmd) [schedstat]
+sleeps: 47885 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.72 4.70 3.48
+
+=== full-tip-4: zr-bench-d7934849 closed --dir DIR --sync full
+time: 2026-12-24 03:43:38 UTC
+load before: 4.72 4.70 3.48
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Full, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4294740 commands in 5.00 s: 858829/s, 0 failed
+  latency µs: min 92.0  p50 278.5  p90 360.4  p99 835.6  p99.9 2228.2  p99.99 13893.6  max 22894.1  mean 298.0  samples 4294740
+  mean latency x rate: 255.913 commands on their way at a time, of at most 256
+  storage in this loop: 158044 write-and-syncs; 477040934 bytes of padding, 111.1 a record for 4294740 records in 158044 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  41652 commands in 5.00 s: 8330/s, 0 failed
+  latency µs: min 72.9  p50 112.6  p90 151.6  p99 241.7  p99.9 688.1  p99.99 2359.3  max 3928.9  mean 120.0  samples 41652
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 41652 write-and-syncs; 167029811 bytes of padding, 4010.1 a record for 41652 records in 41652 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 678597096 bytes of padding in all; 208401 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 16; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 4355167 records in 208401 batches since the start
+sleeps: 26461 parked, 0 naps while a write was on its way, 2357 in the log, 0 in poller, 409 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 4.97 4.76 3.51
+
+=== os-tip-4: zr-bench-d7934849 closed --dir DIR --sync os
+time: 2026-12-24 03:43:49 UTC
+load before: 4.97 4.76 3.51
+zero-rs 0.2.0: 4 partitions, bells on, storage DIR, sync Os, io_uring on, ring Deferred, direct I/O off, shared full flushes off
+closed loop: 4 threads x 64 on their way, 10000 keys
+  2299213 commands in 5.00 s: 459758/s, 0 failed
+  latency µs: min 89.7  p50 278.5  p90 1409.0  p99 1835.0  p99.9 3145.7  p99.99 4980.7  max 6051.6  mean 556.7  samples 2299213
+  mean latency x rate: 255.942 commands on their way at a time, of at most 256
+  storage in this loop: 81307 write-and-syncs; 242017840 bytes of padding, 105.3 a record for 2299213 records in 81307 batches; 0 held back for more commands, 0 of them until the wait ran out
+closed loop: 1 threads x 1 on their way, 10000 keys
+  29971 commands in 5.00 s: 5994/s, 0 failed
+  latency µs: min 71.3  p50 124.9  p90 176.1  p99 1179.6  p99.9 1245.2  p99.99 2424.8  max 4875.2  mean 166.7  samples 29971
+  mean latency x rate: 0.999 commands on their way at a time, of at most 1
+  storage in this loop: 29971 write-and-syncs; 120187037 bytes of padding, 4010.1 a record for 29971 records in 29971 batches; 0 held back for more commands, 0 of them until the wait ran out
+storage: 0 writes past the page cache, 0 of them from a copy, with 392891790 bytes of padding in all; 119020 as a write and a sync on a ring, 0 by helper threads; 0 files asked to write past the page cache wrote through it; rings set up plain 0, cooperative 0, single issuer 0, deferred 8; 0 shared full flushes for 0 write-and-syncs, 0 of them after waiting for others, 0 until the wait ran out; rings whose kernel threads were kept where asked 0, refused 0; the log: 2346412 records in 119020 batches since the start
+sleeps: 19934 parked, 0 naps while a write was on its way, 12316 in the log, 0 in poller, 1224 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.40 4.86 3.56
+
+=== mem-old-4: zr-bench-975ab37 closed
+time: 2026-12-24 03:43:59 UTC
+load before: 5.40 4.86 3.56
+zero-rs 0.2.0: 4 partitions, storage memory
+closed loop: 4 threads x 64 on their way, 10000 keys
+  10266167 commands in 5.00 s: 2053103/s, 0 failed
+  latency µs: min 21.3  p50 112.6  p90 143.4  p99 294.9  p99.9 4194.3  max 8209.6
+closed loop: 1 threads x 1 on their way, 10000 keys
+  1397630 commands in 5.00 s: 279522/s, 0 failed
+  latency µs: min 0.1  p50 1.1  p90 2.6  p99 18.9  p99.9 27.6  max 4465.4
+load after: 5.78 4.97 3.61
+
+=== open1m-old-4: zr-bench-975ab37 open --rate 1000000 --senders 2
+time: 2026-12-24 03:44:10 UTC
+load before: 5.48 4.92 3.60
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999804/s, 0 failed
+  latency µs: min 0.8  p50 11.8  p90 901.1  p99 5374.0  p99.9 7864.3  max 12112.3
+load after: 5.36 4.90 3.60
+
+=== open100k-old-4: zr-bench-975ab37 open --rate 100000 --senders 2
+time: 2026-12-24 03:44:15 UTC
+load before: 5.36 4.90 3.60
+zero-rs 0.2.0: 4 partitions, storage memory
+open loop: 100000/s from 2 threads, 10000 keys
+  500000 commands in 5.00 s: 100000/s, 0 failed
+  latency µs: min 0.8  p50 3.2  p90 4.7  p99 25.1  p99.9 3473.4  max 4344.1
+load after: 5.41 4.92 3.61
+
+=== net4e16c-old-4: zr-bench-975ab37 network --edges 4 --clients 16
+time: 2026-12-24 03:44:21 UTC
+load before: 5.41 4.92 3.61
+zero-rs 0.2.0: 4 partitions, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  112555 commands in 5.00 s: 22511/s, 0 failed
+  latency µs: min 26.8  p50 41.0  p90 59.4  p99 81.9  p99.9 176.1  max 4499.8
+network: 16 native clients, one command each on its way, 10000 keys
+  1034057 commands in 5.00 s: 206775/s, 0 failed
+  latency µs: min 21.9  p50 69.6  p90 110.6  p99 180.2  p99.9 1015.8  max 4624.8
+load after: 5.92 5.04 3.67
+
+=== full-old-4: zr-bench-975ab37 closed --dir DIR --sync full
+time: 2026-12-24 03:44:31 UTC
+load before: 5.92 5.04 3.67
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Full
+closed loop: 4 threads x 64 on their way, 10000 keys
+  4945036 commands in 5.00 s: 988946/s, 0 failed
+  latency µs: min 48.3  p50 241.7  p90 319.5  p99 688.1  p99.9 1540.1  max 9408.4
+closed loop: 1 threads x 1 on their way, 10000 keys
+  43743 commands in 5.00 s: 8748/s, 0 failed
+  latency µs: min 68.2  p50 106.5  p90 143.4  p99 213.0  p99.9 573.4  max 9213.1
+load after: 6.13 5.12 3.71
+
+=== os-old-4: zr-bench-975ab37 closed --dir DIR --sync os
+time: 2026-12-24 03:44:42 UTC
+load before: 6.13 5.12 3.71
+zero-rs 0.2.0: 4 partitions, storage DIR, sync Os
+closed loop: 4 threads x 64 on their way, 10000 keys
+  1178873 commands in 5.00 s: 235743/s, 0 failed
+  latency µs: min 91.0  p50 1376.3  p90 1540.1  p99 2555.9  p99.9 3276.8  max 15157.8
+closed loop: 1 threads x 1 on their way, 10000 keys
+  29987 commands in 5.00 s: 5996/s, 0 failed
+  latency µs: min 67.2  p50 122.9  p90 184.3  p99 1179.6  p99.9 1278.0  max 5085.3
+load after: 5.87 5.10 3.72
+
+=== open1m-accepted-only-041-1: zr-bench-bceef336 open --rate 1000000 --senders 2
+time: 2026-12-24 03:44:53 UTC
+load before: 5.87 5.10 3.72
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999533/s, 0 failed
+  latency µs: min 2.9  p50 135.2  p90 3604.5  p99 5898.2  p99.9 8650.8  p99.99 12582.9  max 13209.2  mean 1113.6  samples 5000000
+  mean latency x rate: 1113.054 commands on their way at a time
+sleeps: 210 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.88 5.11 3.73
+
+=== open1m-accepted-only-041-2: zr-bench-bceef336 open --rate 1000000 --senders 2
+time: 2026-12-24 03:44:59 UTC
+load before: 5.88 5.11 3.73
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999058/s, 0 failed
+  latency µs: min 2.7  p50 143.4  p90 3735.6  p99 6422.5  p99.9 9175.0  p99.99 12058.6  max 12789.4  mean 1166.1  samples 5000000
+  mean latency x rate: 1165.021 commands on their way at a time
+sleeps: 251 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.97 5.14 3.75
+
+=== open1m-accepted-only-041-3: zr-bench-bceef336 open --rate 1000000 --senders 2
+time: 2026-12-24 03:45:04 UTC
+load before: 5.97 5.14 3.75
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999995/s, 0 failed
+  latency µs: min 2.8  p50 135.2  p90 3604.5  p99 6160.4  p99.9 8912.9  p99.99 9961.5  max 10261.8  mean 1121.2  samples 5000000
+  mean latency x rate: 1121.152 commands on their way at a time
+sleeps: 111 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.35 5.04 3.73
+
+=== open1m-accepted-only-041-4: zr-bench-bceef336 open --rate 1000000 --senders 2
+time: 2026-12-24 03:45:10 UTC
+load before: 5.35 5.04 3.73
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+open loop: 1000000/s from 2 threads, 10000 keys
+  5000000 commands in 5.00 s: 999991/s, 0 failed
+  latency µs: min 2.8  p50 139.3  p90 3604.5  p99 6291.5  p99.9 8650.8  p99.99 9699.3  max 10398.1  mean 1120.7  samples 5000000
+  mean latency x rate: 1120.707 commands on their way at a time
+sleeps: 155 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+load after: 5.16 5.01 3.72
+
+finished 2026-12-24 03:45:16 UTC

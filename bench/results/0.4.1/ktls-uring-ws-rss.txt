@@ -1,0 +1,17 @@
+Finished `test` profile [unoptimized] target(s) in 10.42s
+     Running tests/ktls_uring_ws.rs (target/debug/build/zero-rs-server/7660ea8304335fe5/out/ktls_uring_ws-7660ea8304335fe5)
+
+running 1 test
+idle_tls_ws_1000: heap_before=31077236 heap_after=34008340 heap_delta_bytes=2931104 heap_per_conn_bytes=2931 rss_before_kib=50696 rss_after_kib=53892 rss_delta_kib=3196 rss_per_conn_bytes=3272 ktls_active=1000 uring_armed=1000
+test edge_serves_tls_websockets_via_ktls_and_uring_and_measures_idle_memory ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.82s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 2m 55s
+     Running tests/ktls_uring_ws.rs (target/release/build/zero-rs-server/3cd697d6fd1d21ef/out/ktls_uring_ws-3cd697d6fd1d21ef)
+
+running 1 test
+idle_tls_ws_1000: heap_before=31077022 heap_after=33999966 heap_delta_bytes=2922944 heap_per_conn_bytes=2922 rss_before_kib=43264 rss_after_kib=46452 rss_delta_kib=3188 rss_per_conn_bytes=3264 ktls_active=1000 uring_armed=1000
+test edge_serves_tls_websockets_via_ktls_and_uring_and_measures_idle_memory ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.72s

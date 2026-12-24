@@ -268,11 +268,11 @@ None is on by default.
 `0.3.x` and `0.4.x` have not yet been measured on quiet reference hardware.**
 Timed runs on the shared Linux build server are suspended until dedicated
 reference hardware is available (see
-[TODO.md](https://github.com/thezerolabs/zero-rs/blob/develop/TODO.md)); on that
-contended shared host (1-minute load `5.83–11.44`, 8 December 2026, commit
-`d7934849`), an A/B comparison against `0.2.0` (`975ab37`) recorded `25–39%`
-lower in-memory `closed` and `network` medians whose cause (keyed SipHash-1-3
-routing versus hypervisor contention) has not yet been separated.
+[TODO.md](https://github.com/thezerolabs/zero-rs/blob/develop/TODO.md)); on that shared host (1-minute load `4.54–6.66`, 24 December 2026, commit
+`d7934849`), an A/B comparison against `0.2.0` (`975ab37`) recorded `28–65%`
+lower in-memory `closed` medians and a `52%` lower 16-client `network` median
+(`0` failed across all runs) whose cause (keyed SipHash-1-3 routing versus
+hypervisor contention and clock placement) has not yet been separated.
 
 **Clock placement:** current `zr-bench` (since commit `49e76129`, 2 December
 2026) starts its closed-loop clock *before* `handle.command` is handed over, and
@@ -283,7 +283,7 @@ at commit `46f3cf3` (1 December 2026), the closed-loop clock started *after*
 rows already timed from due time or client send). At `46f3cf3` (1 December
 2026; `eab2d4b` on macOS), in-memory closed-loop means reached `3,085,266/s`
 (`4 × 64`) and `451,280/s` (`1 × 1`, `4.05 µs` median p99) on the Linux server,
-`2,110,859/s` and `308,396/s` on the Mac, `1,885,464–2,385,708/s` for 16 native
+`1,963,538/s` and `291,903/s` on the Mac, `1,885,464–2,385,708/s` for 16 native
 clients (`depth 64, batch 64`, 4 edges) on Linux, and `0.00` heap allocations
 per command in memory and on disk.
 

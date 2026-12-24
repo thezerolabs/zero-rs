@@ -5,7 +5,7 @@ time for a zero-rs deployment, given a connection count and workload mix.
 
 > **Maximum held to date:** **100,000** concurrent connections on one node over
 > loopback, in [BENCHMARKS.md](BENCHMARKS.md) ("Connections held", commit
-> `b3ad0f2`). zero-rs claims no more connections than have actually been held.
+> `9506dc51`). zero-rs claims no more connections than have actually been held.
 > Every example in this guide above 100,000 connections — including the
 > 250,000-, 1,000,000-, and 10,000,000-connection entries — is an arithmetic
 > extrapolation to size candidate hardware before measuring on it, not a proven
@@ -15,17 +15,18 @@ time for a zero-rs deployment, given a connection count and workload mix.
 
 - Binary prefixes (`KiB` = 1,024 B, `MiB` = 1,024², `GiB` = 1,024³,
   `TiB` = 1,024⁴) are used throughout the formulas and worked examples. Linux
-  `/proc/meminfo` labels 1,024-byte kibibytes as `kB`, so its reported ~8.5 kB
-  pair slab growth equals 8.5 KiB (4.25 KiB = 4,352 B per socket end).
+  `/proc/meminfo` labels 1,024-byte kibibytes as `kB`, so its reported ~8.2 kB
+  pair slab growth at 100,000 connections equals ~8.22 KiB (~4.11 KiB =
+  4,211 B per socket end).
 - Every `measured` input below comes verbatim from the Linux server recorded in
   [BENCHMARKS.md](BENCHMARKS.md): **AMD EPYC, 12 virtual CPUs of a KVM guest,
   47 GiB RAM, Linux 6.8, ext4 on a KVM virtual disk with write-back cache
   (`fdatasync` / `fsync` host cache flush and power-loss semantics unknown),
   Rust 1.100.0, release profile (`opt-level = 3`, thin LTO, 1 codegen unit)**.
   Connection measurements ran over loopback with server and holder sharing that
-  host (2 Dec 2026 at `b3ad0f2`, and 8 Dec 2026 at `6c7ab3cd` / `d7934849` for
-  0.3.0 per-protocol RSS and post-exchange buffer give-back); throughput
-  measurements ran on 1 Dec 2026.
+  host (24 Dec 2026 archived runs at `9506dc51` and `d7934849` for 0.3.0
+  per-protocol RSS and post-exchange buffer give-back); throughput
+  measurements ran on 1 Dec 2026 (`linux-roadmap.txt`).
 - Every input tagged `estimated` has not yet been measured in a committed
   benchmark run on current `HEAD`. Replace it with measurements from your own
   hardware and workload using the commands at the end of this guide.
@@ -34,38 +35,38 @@ time for a zero-rs deployment, given a connection count and workload mix.
 
 | Symbol | Quantity | Value / range | Status | Source |
 | :--- | :--- | :--- | :--- | :--- |
-| `m_native` | Fresh idle native plain TCP connection (user RSS) | `1,603 B` at 100k (`1,608 B` at 50k, `1,639 B` at 10k; `1,878 B` at 100k on `d7934849`) | `measured` | `BENCHMARKS.md`, commits `b3ad0f2` & `d7934849`, Linux server (loopback) |
-| `m_tls` | Fresh idle native TLS 1.3 connection (user RSS; `TLS13_AES_256_GCM_SHA384`, X25519, ECDSA P-256) | `10,163 B` at 100k (`10,186–10,189 B` at 50k, `10,343–10,362 B` at 10k; `9,893 B` at 20k on `6c7ab3cd`) | `measured` | `BENCHMARKS.md`, commits `b3ad0f2` & `6c7ab3cd`, Linux server (loopback) |
-| `m_native_pre` | Native plain TCP post-exchange RSS **before** 1 KiB buffer give-back (unchanged 20 s later) | `241,847 B` after 60,000 B (10k); `261,874 B` after 65,000 B (10k) / `261,773 B` (50k); `133,162–133,368 B` after 65,536 B (10k–100k; `133,238 B` at 100k) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server (loopback) |
-| `m_tls_pre` | Native TLS 1.3 post-exchange RSS **before** TLS internal buffer give-back | `192,644–192,985 B` after 60,000 B (10k–50k); `227,496–228,729 B` after 65,536 B (10k–50k; 100k not held) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server (loopback) |
-| `m_native_post` | Native plain TCP idle RSS 10 s after a 60–65 KiB exchange with 1 KiB give-back (`buffer_pool = 0`) | `1,962 B` after 60,000 B (`-9 B` vs fresh `1,971 B`); `2,038 B` after 65,536 B (`+72 B` vs fresh `1,966 B`), 10k held | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
-| `m_tls_post` | Native TLS 1.3 idle RSS 10 s after a 60–65 KiB exchange with idle TLS buffer reclaim (`buffer_pool = 0`) | `16,367 B` after 60,000 B (`+6,329 B` vs fresh `10,038 B`); `16,848 B` after 65,536 B (`+6,810 B` vs fresh `10,038 B`), 10k held | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
-| `m_http1` | Fresh idle HTTP/1.1 connection (user RSS) | `6,855 B` at 20k | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
-| `m_ws` | Fresh idle WebSocket connection (user RSS) | `7,422 B` at 20k | `measured` | `BENCHMARKS.md`, commit `6c7ab3cd`, Linux server (loopback) |
-| `m_mqtt` | Fresh idle MQTT 3.1.1 connection (user RSS) | `1,911 B` at 20k | `measured` | `BENCHMARKS.md`, commit `6c7ab3cd`, Linux server (loopback) |
-| `m_sub` | Fresh idle native connection with 1 subscription (user RSS) | `3,508 B` at 20k | `measured` | `BENCHMARKS.md`, commit `6c7ab3cd`, Linux server (loopback) |
-| `m_kern` | Kernel slab per TCP socket end (half of ~`8.5 KiB` loopback pair growth in `/proc/meminfo` `Slab`) | `~4,352 B` (`4.25 KiB`) | `measured` (pair) / `estimated` (single end) | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
+| `m_native` | Fresh idle native plain TCP connection (user RSS) | `1,598 B` at 100k (`1,601 B` at 50k, `1,617 B` at 10k; `1,877 B` at 100k on `d7934849`) | `measured` | `BENCHMARKS.md`, commits `9506dc51` & `d7934849`, Linux server (loopback) |
+| `m_tls` | Fresh idle native TLS 1.3 connection (user RSS; `TLS13_AES_256_GCM_SHA384`, X25519, ECDSA P-256) | `10,162 B` at 100k (`10,184–10,186 B` at 50k, `10,329–10,331 B` at 10k; `9,890 B` at 20k on `d7934849`) | `measured` | `BENCHMARKS.md`, commits `9506dc51` & `d7934849`, Linux server (loopback) |
+| `m_native_pre` | Native plain TCP post-exchange RSS **before** 1 KiB buffer give-back (unchanged 20 s later) | `241,797 B` after 60,000 B (10k); `261,829 B` after 65,000 B (10k) / `261,784 B` (50k); `132,811–132,966 B` after 65,536 B (10k–100k; `132,966 B` at 100k) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server (loopback) |
+| `m_tls_pre` | Native TLS 1.3 post-exchange RSS **before** TLS internal buffer give-back | `192,876–193,052 B` after 60,000 B (10k–50k); `227,328–227,540 B` after 65,536 B (10k–50k; 100k not held) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server (loopback) |
+| `m_native_post` | Native plain TCP idle RSS 10 s after a 60–65 KiB exchange with 1 KiB give-back (`buffer_pool = 0`) | `1,888 B` after 60,000 B (`-1 B` vs fresh `1,889 B`); `1,962 B` after 65,536 B (`+64 B` vs fresh `1,898 B`), 10k held | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
+| `m_tls_post` | Native TLS 1.3 idle RSS 10 s after a 60–65 KiB exchange with idle TLS buffer reclaim (`buffer_pool = 0`) | `15,636 B` after 60,000 B (`+5,616 B` vs fresh `10,020 B`); `17,011 B` after 65,536 B (`+7,002 B` vs fresh `10,009 B`), 10k held | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
+| `m_http1` | Fresh idle HTTP/1.1 connection (user RSS) | `6,852 B` at 20k | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
+| `m_ws` | Fresh idle WebSocket connection (user RSS) | `7,420 B` at 20k | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
+| `m_mqtt` | Fresh idle MQTT 3.1.1 connection (user RSS) | `1,909 B` at 20k | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
+| `m_sub` | Fresh idle native connection with 1 subscription (user RSS) | `3,511 B` at 20k | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
+| `m_kern` | Kernel slab per TCP socket end (half of `8.22 KiB` loopback pair growth in `/proc/meminfo` `Slab` at 100k plain) | `~4,211 B` (`4.11 KiB`) | `measured` (pair) / `estimated` (single end) | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
 | `M_base` | Base server process RSS before connections or app state (4 partitions in memory) | `~85 MiB` (`Frugal`) / `~102 MiB` (`Latency` with `prefault`) | `measured` | `TUNING.md`, Linux server (`zr-bench closed`) |
 | `M_budget` | Default shared inbound/outbound buffer budget (`ServerConfig::memory_budget`) | `1 GiB` (`1 << 30` B) | `code default` | `crates/server/src/config.rs` |
 | `M_reserve` | Default part of the budget that input still arriving may not take (`ServerConfig::memory_reserve`) | `None` → `M_budget / 4` (`256 MiB`) | `code default` | `crates/server/src/config.rs` |
 | `M_share` | Default per-connection buffer share (`ServerConfig::connection_share`) | `None` → `largest_frame()` (~`64 MiB` with `64 MiB` blob frame) | `code default` | `crates/server/src/config.rs` |
 | `M_pool` | Default per-edge fixed `16 KiB` block buffer pool (`ServerConfig::buffer_pool`) | `0` (disabled; when set, charged as a whole to `memory_budget`) | `code default` | `crates/server/src/config.rs` |
-| `t_accept_plain` | Server CPU to accept a plain TCP native connection and answer one 4 B query | `98–151 µs` (19 runs; 4-thread holder rate `9,758–18,690/s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
-| `t_accept_tls` | Server CPU to accept a TLS 1.3 connection (full ECDSA P-256) and answer one 4 B query | `314–347 µs` (7 runs; 4-thread holder rate `3,435–4,167/s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
-| `t_hs_full` | TLS 1.3 full ECDSA P-256 handshake CPU alone | `178–217 µs`, mean `194 µs` (6 × 20,000) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
-| `t_hs_resumed` | TLS 1.3 resumed handshake CPU alone | `175–207 µs`, mean `188 µs` (6 × 20,000) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
+| `t_accept_plain` | Server CPU to accept a plain TCP native connection and answer one 4 B query | `78.8–97.0 µs` (21 runs; 4-thread holder rate `17,622–27,485/s`) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
+| `t_accept_tls` | Server CPU to accept a TLS 1.3 connection (full ECDSA P-256) and answer one 4 B query | `243.0–299.8 µs` (9 runs; 4-thread holder rate `4,966–7,202/s`) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
+| `t_hs_full` | TLS 1.3 full ECDSA P-256 handshake CPU alone | `150.0–180.5 µs`, mean `158.2 µs` (6 × 20,000) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
+| `t_hs_resumed` | TLS 1.3 resumed handshake CPU alone | `145.0–157.0 µs`, mean `150.9 µs` (6 × 20,000) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
 | `t_hs_rsa` | TLS 1.3 full RSA-2048 handshake CPU | `645–670 µs`, median `650 µs` full (`X25519MLKEM768`, 3 × 2,000); `162–174 µs`, median `166 µs` resumed (`3.9×` reduction, 3 × 5,000) | `measured` | `BENCHMARKS.md` (`D904`), Linux server (`#404`) |
-| `t_ping` | Server CPU to answer one native plain TCP keep-alive ping | `19.6–21.5 µs` (10k), `22.4–23.5 µs` (50k), `21.2–22.9 µs` (99,996 held, 7 clean runs; `25.4–29.8 µs` on 4 busy/slow runs); use `22 µs` baseline | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
-| `t_ping_tls` | Server CPU per keep-alive ping over TLS / WebSocket / MQTT | Use `t_ping` (`22 µs`) as a lower bound; TLS record framing adds overhead | `estimated` | Not yet measured |
-| `c_idle` | Silent idle server CPU per edge (flat at 10k and 100k held) | `0.015–0.020` cores (`15–20 ms/s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
-| `t_storm_plain` | Server CPU per connection in a 50k plain TCP storm (32 threads ≤ 128 backlog) | `78.0–80.6 µs` (1 edge, wall `3.52–3.59 s`); `112.0–133.0 µs` (4 edges, wall `1.61–2.05 s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
-| `t_storm_tls` | Server CPU per connection in a 50k TLS 1.3 storm (full ECDSA P-256, 32 threads ≤ 128 backlog) | `251.8–275.8 µs` (1 edge, wall `10.87–13.15 s`); `304.2–360.8 µs` (4 edges, wall `4.49–5.42 s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
+| `t_ping` | Server CPU to answer one native plain TCP keep-alive ping | `18.5–19.2 µs` (10k), `18.8–19.1 µs` (50k), `17.3–18.9 µs` (99,996 held, 7 runs); use `18.5 µs` baseline | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
+| `t_ping_tls` | Server CPU per keep-alive ping over TLS / WebSocket / MQTT | Use `t_ping` (`18.5 µs`) as a lower bound; TLS record framing adds overhead | `estimated` | Not yet measured |
+| `c_idle` | Silent idle server CPU per edge (flat at 10k and 99,996 held) | `0.010–0.016` cores (`10–16 ms/s`) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
+| `t_storm_plain` | Server CPU per connection in a 50k plain TCP storm (32 threads ≤ 128 backlog) | `72.2–73.2 µs` (1 edge, wall `3.25–3.28 s`); `86.6–89.4 µs` (4 edges, wall `1.42–1.44 s`) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
+| `t_storm_tls` | Server CPU per connection in a 50k TLS 1.3 storm (full ECDSA P-256, 32 threads ≤ 128 backlog) | `209.0–209.6 µs` (1 edge, wall `9.01–9.05 s`); `265.6–287.4 µs` (4 edges, wall `3.71–4.00 s`) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
 | `r_part_mem` | 4-partition closed-loop command rate, in memory (`4 × 64`, sample ledger) | `2,976,722–3,274,480 cmd/s`, mean `3,085,266/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
 | `r_part_dur` | 4-partition closed-loop command rate, durable (`--sync full` / `fdatasync`, KVM virtual disk w/ write-back cache, host flush & power-loss semantics unknown, 16 rounds) | `185,171–607,886 cmd/s`, mean `354,454/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
 | `r_net_d1` | Network native rate, depth 1, 16 clients, 4 edges, in memory | `185,373–202,558 cmd/s`, mean `194,138/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
 | `r_net_batch` | Network native rate, depth 64 batch 64, 16 clients, 4 edges, in memory | `1,885,464–2,385,708 cmd/s`, mean `2,092,737/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
 | `t_req` | Edge-thread CPU per active native request (`schedstat`, 4 edges × 4 partitions, in memory) | `20.10 µs/req` at depth 1 (`16` clients, `90,315/s`, `82%` sys); `1.79 µs/req` at depth 64 unbatched (`1,303,631/s`); `1.52 µs/req` at depth 64 batch 64 (`1,369,932/s`) | `measured` | `BENCHMARKS.md` (`D901`), Linux server |
-| `r_busy_4` | 4 busy plain TCP connections (4 B queries, 1 edge, 10 s) | `34,768–66,836 req/s` (0 held, p50 `53.1–59.1 µs`, p99 `152.7–948.4 µs`); `54,551–67,316 req/s` (99,996 held, p50 `51.7–55.0 µs`, p99 `161.5–432.1 µs`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
+| `r_busy_4` | 4 busy plain TCP connections (4 B queries, 1 edge, 10 s) | `80,527–83,974 req/s` (0 held, p50 `45.4–47.5 µs`, p99 `73.0–76.6 µs`); `71,360–80,863 req/s` (99,996 held, p50 `47.4–51.6 µs`, p99 `75.7–113.3 µs`) | `measured` | `BENCHMARKS.md`, commit `9506dc51`, Linux server |
 | `t_delivery` | Edge CPU per delivered subscription push | `~15 µs` (range `5–25 µs`) | `estimated` | Not yet measured |
 | `t_sweep` | Idle-sweep latency effect on active traffic closing 100k sockets | Unmeasured; keep timeouts staggered when clients connect in bulk | `estimated` | Not yet measured |
 | `B_listen` | Default listen backlog per socket (`ServerConfig::listen_backlog`, range `1..=65,535`) | `128` (`128 × E` aggregate across `E` edges via `SO_REUSEPORT` on Linux) | `code default` | `crates/server/src/config.rs` |
@@ -75,10 +76,9 @@ time for a zero-rs deployment, given a connection count and workload mix.
 Internal connection table entry sizes are verified on 64-bit builds to stay at
 or below `440 B` (`Conn` and table `Entry`) and `296 B` (`QConn`).
 
-> **Note on the slow kind of run:** In `BENCHMARKS.md`, occasional single-edge
-> busy runs dropped to `27,376–40,816 req/s` (and a few ping runs rose to
-> `25.4–29.8 µs`) whether 0, 1,000, or 99,996 connections were held. Until
-> characterized on dedicated hardware, reserve CPU headroom for variance.
+> **Note on variance:** On the shared Linux build host, reserve CPU headroom
+> for run-to-run variance and noisy neighbors until figures are re-verified on
+> dedicated hardware.
 
 ---
 
@@ -110,10 +110,10 @@ Where:
   - **`f_snap = 2`** when `RuntimeConfig::snapshot_every > 0` (the default is
     `100,000`). A background follower maintains a second copy of `App::State`
     and applies every fact a second time so partitions never pause to serialize
-    a snapshot. Measured at 2.01 at steady state (docs/BENCHMARKS.md,
+    a snapshot. Measured at `2.00–2.01` at steady state (docs/BENCHMARKS.md,
     "Snapshot memory"). While the follower writes a snapshot it also holds
-    the encoded state, which took the peak to about 2.65 there, so leave
-    room for one encoded copy of the largest partition's state on top.
+    the encoded state, which took the peak to `2.65–2.67×` off's peak there,
+    so leave room for one encoded copy of the largest partition's state on top.
   - **`f_snap = 1`** when `RuntimeConfig::snapshot_every = 0` (snapshots
     disabled). Applications declaring kernel tables require
     `snapshot_every > 0`, so they always pay `f_snap = 2`.
@@ -143,7 +143,7 @@ Where:
 - `sum_p( N_p * m_p )`: idle userspace connection memory across protocol kinds
   `p ∈ {native, tls, http1, ws, mqtt, sub}`.
 - `N_total * m_kern`: kernel socket slab (`N_total = sum_p N_p`,
-  `m_kern ≈ 4,352 B` per single socket end; multiply by 2 on loopback tests
+  `m_kern ≈ 4,211 B` per single socket end; multiply by 2 on loopback tests
   where both server and client live on one machine).
 - `M_sock_buf`: extra kernel TCP receive/send memory for **active** (non-empty)
   socket queues. Truly idle sockets with empty queues sit near `m_kern`, while
@@ -155,21 +155,21 @@ Where:
 ### Idle retention caveat (plain TCP vs TLS)
 
 Before buffer give-back, touching each connection with a single 60–65 KiB
-exchange inflated idle RSS by more than 20×–160× (`261,874 B` plain after
-65,000 B; `228,729 B` TLS after 65,536 B).
+exchange inflated idle RSS by more than 20×–160× (`261,829 B` plain after
+65,000 B; `227,540 B` TLS after 65,536 B).
 
 - For **plain TCP**, current code shrinks emptied buffers back to `1 KiB`
   (or `0` when pooled via `ServerConfig::buffer_pool`). Measured at 10,000
   connections (`d7934849`, `buffer_pool = 0`), RSS 10 s after a 60,000 B or
-  65,536 B exchange returned to `1,962 B` and `2,038 B` per connection (within
-  `72 B` of fresh, down more than 98% from pre-give-back).
+  65,536 B exchange returned to `1,888 B` and `1,962 B` per connection (within
+  `64 B` of fresh, down more than 98% from pre-give-back).
 - For **TLS 1.3**, `rustls` internal read/write buffers are capped by
   `LinkLimits::DEFAULT` (`256 KiB` recv and send) and current code enables idle
   TLS buffer reclaim once buffers drain. Measured at 10,000 connections
   (`d7934849`, `buffer_pool = 0`), RSS 10 s after a 60,000 B or 65,536 B
-  exchange dropped by more than 91% (from `192,985–228,729 B` to
-  `16,367–16,848 B`), leaving `+6,329 B` to `+6,810 B` residual above fresh
-  `10,038 B`. Budget at least `m_tls_post ≈ 16.5 KiB` per TLS socket for
+  exchange dropped by `91.9–92.5%` (from `193,052–227,328 B` to
+  `15,636–17,011 B`), leaving `+5,616 B` to `+7,002 B` residual above fresh
+  `10,009–10,020 B`. Budget at least `m_tls_post ≈ 16.6 KiB` per TLS socket for
   workloads with 64 KiB exchanges, and measure larger payload sizes on your
   target hardware.
 
@@ -567,10 +567,10 @@ storm (`u_avail = 1.0` for an otherwise idle server, or `1 - u_steady` while
 serving normal traffic).
 
 - **Multi-edge scaling is sub-linear on a shared host.** At 50,000 connections
-  (`b3ad0f2`), moving from 1 edge to 4 edges raised per-connection server CPU
-  from `78.0–80.6 µs` to `112.0–133.0 µs` (plain) and from `251.8–275.8 µs` to
-  `304.2–360.8 µs` (TLS), cutting wall time from `3.52–3.59 s` to
-  `1.61–2.05 s` (plain) and `10.87–13.15 s` to `4.49–5.42 s` (TLS). Always plug
+  (`9506dc51`), moving from 1 edge to 4 edges raised per-connection server CPU
+  from `72.2–73.2 µs` to `86.6–89.4 µs` (plain) and from `209.0–209.6 µs` to
+  `265.6–287.4 µs` (TLS), cutting wall time from `3.25–3.28 s` to
+  `1.42–1.44 s` (plain) and `9.01–9.05 s` to `3.71–4.00 s` (TLS). Always plug
   the multi-edge `t_storm` range into multi-edge estimates.
 - **Backlog overflow past `128 × E`.** Simultaneous SYN bursts larger than
   `128 × E` trigger drops or refusals and wait on client retry timers or TCP
@@ -582,9 +582,9 @@ serving normal traffic).
   `128` backlog has not yet been timed on the reference server.
 - **TLS 1.3 resumption limits.** `TlsSettings::session_cache_size` defaults to
   `4,096` entries (`crates/transport/src/tls.rs`) and can be raised for larger
-  fleets, though on ECDSA P-256 measured resumed handshakes (`188 µs` mean) were
-  nearly identical to full handshakes (`194 µs` mean) because key exchange
-  dominates. Furthermore, `zr_client` currently creates a fresh
+  fleets, though on ECDSA P-256 measured resumed handshakes (`150.9 µs` mean)
+  were nearly identical to full handshakes (`158.2 µs` mean) because key
+  exchange dominates. Furthermore, `zr_client` currently creates a fresh
   `rustls::ClientConfig` per connection and does not reuse sessions across
   reconnects, and losing a node invalidates any in-memory-only session cache on
   that node. Plan TLS storms using **full** handshake cost (`t_storm_tls`). If
@@ -617,34 +617,34 @@ NIC / auxiliary.
 
 **Connection tiers:**
 
-| Tier | Status | User RSS | Kernel slab (`4.25 KiB`/sock) | Combined | Ping CPU @ `20 s` / `60 s` (`22 µs`) |
+| Tier | Status | User RSS | Kernel slab (`4.11 KiB`/sock) | Combined | Ping CPU @ `20 s` / `60 s` (`18.5 µs`) |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| 100,000 plain native | **measured rung** | `152.9 MiB` (`0.15 GiB`) | `415.0 MiB` (`0.41 GiB`) | `567.9 MiB` (`0.55 GiB`) | `0.11` / `0.04` cores |
-| 100,000 TLS native (fresh) | **measured rung** | `969.2 MiB` (`0.95 GiB`) | `415.0 MiB` (`0.41 GiB`) | `1,384.3 MiB` (`1.35 GiB`) | `>= 0.11` / `>= 0.04` cores (`estimated` TLS framing) |
-| 250,000 plain native (fresh) | *extrapolation* | `382.2 MiB` (`0.37 GiB`) | `1,037.6 MiB` (`1.01 GiB`) | `1,419.8 MiB` (`1.39 GiB`) | `0.28` / `0.09` cores |
+| 100,000 plain native | **measured rung** | `152.4 MiB` (`0.15 GiB`) | `401.6 MiB` (`0.39 GiB`) | `554.0 MiB` (`0.54 GiB`) | `0.09` / `0.03` cores |
+| 100,000 TLS native (fresh) | **measured rung** | `969.1 MiB` (`0.95 GiB`) | `401.6 MiB` (`0.39 GiB`) | `1,370.7 MiB` (`1.34 GiB`) | `>= 0.09` / `>= 0.03` cores (`estimated` TLS framing) |
+| 250,000 plain native (fresh) | *extrapolation* | `381.0 MiB` (`0.37 GiB`) | `1,004.0 MiB` (`0.98 GiB`) | `1,385.0 MiB` (`1.35 GiB`) | `0.23` / `0.08` cores |
 
 - **Post-exchange note (100k rung):**
-  - Pre-give-back plain TCP at `261,874 B/conn` would have needed **`24.39 GiB`**
-    user RSS alone — exhausting this host. With 1 KiB give-back (`2,038 B/conn`
+  - Pre-give-back plain TCP at `261,784 B/conn` would have needed **`24.38 GiB`**
+    user RSS alone — exhausting this host. With 1 KiB give-back (`1,962 B/conn`
     measured at 10k after 65,536 B on `d7934849`), 100k plain fits in
-    **`194.4 MiB` (`0.19 GiB`)** user RSS.
-  - Pre-TLS-give-back TLS at `228,729 B/conn` would have needed **`21.30 GiB`**
-    user RSS alone. With idle TLS buffer reclaim (`16,848 B/conn` measured at
-    10k after 65,536 B on `d7934849`), 100k TLS fits in **`1,606.8 MiB`
-    (`1.57 GiB`)** user RSS.
+    **`187.1 MiB` (`0.18 GiB`)** user RSS.
+  - Pre-TLS-give-back TLS at `227,540 B/conn` would have needed **`21.19 GiB`**
+    user RSS alone. With idle TLS buffer reclaim (`17,011 B/conn` measured at
+    10k after 65,536 B on `d7934849`), 100k TLS fits in **`1,622.3 MiB`
+    (`1.58 GiB`)** user RSS.
 - **Arithmetic RAM ceiling (fresh, unmeasured extrapolation):** dividing
-  `12.10 GiB` by `1,603 + 4,352 = 5,955 B` yields `~2,181,742` plain sockets;
-  dividing by `10,163 + 4,352 = 14,515 B` yields `~895,093` TLS sockets. Raise
+  `12.10 GiB` by `1,598 + 4,211 = 5,809 B` yields `~2,236,577` plain sockets;
+  dividing by `10,162 + 4,211 = 14,373 B` yields `~903,936` TLS sockets. Raise
   `ServerConfig::max_connections` above `100,000` per edge (currently `400,000`
   total across 4 edges) before attempting above 400k, and do not rely on these
   ceilings without testing post-exchange steady state.
 - **Reconnect storm (3-node cluster, 100k/node, 1 node lost):** each of the 2
   survivors absorbs `N_absorb = 50,000` connections onto `E = 4` edges:
-  - Plain TCP (`112.0–133.0 µs/conn`, `u_avail = 1.0`): **`1.40–1.66 s`** CPU
-    floor (matches measured 50k / 4-edge loopback wall time of `1.61–2.05 s`).
-  - TLS 1.3 full ECDSA P-256 (`304.2–360.8 µs/conn`, `u_avail = 1.0`):
-    **`3.80–4.51 s`** CPU floor (matches measured 50k / 4-edge loopback wall
-    time of `4.49–5.42 s`).
+  - Plain TCP (`86.6–89.4 µs/conn`, `u_avail = 1.0`): **`1.08–1.12 s`** CPU
+    floor (against measured 50k / 4-edge loopback wall time of `1.42–1.44 s`).
+  - TLS 1.3 full ECDSA P-256 (`265.6–287.4 µs/conn`, `u_avail = 1.0`):
+    **`3.32–3.59 s`** CPU floor (against measured 50k / 4-edge loopback wall
+    time of `3.71–4.00 s`).
   - Raise `ulimit -n` to at least `160,000` per server (for 150k surviving
     connections + overhead) and size the listen backlog / client retry jitter
     around `128 × 4 = 512` concurrent pending accepts.
@@ -662,40 +662,40 @@ NIC / auxiliary. With default `max_connections = 100,000` per edge, capacity is
 
 | Protocol kind | Count | Per-conn RSS | Status | User RSS |
 | :--- | ---: | ---: | :--- | ---: |
-| Native plain TCP | `400,000` | `1,603 B` | `measured` (`b3ad0f2`) | `611.5 MiB` (`0.60 GiB`) |
-| Native TLS 1.3 (fresh) | `200,000` | `10,163 B` | `measured` (`b3ad0f2`) | `1,938.4 MiB` (`1.89 GiB`) |
-| HTTP/1.1 | `150,000` | `6,855 B` | `measured` (`d7934849`) | `980.6 MiB` (`0.96 GiB`) |
-| WebSocket | `100,000` | `7,422 B` | `measured` (`6c7ab3cd`) | `707.8 MiB` (`0.69 GiB`) |
-| MQTT | `50,000` | `1,911 B` | `measured` (`6c7ab3cd`) | `91.1 MiB` (`0.09 GiB`) |
-| Native `sub` (1 subscription) | `100,000` | `3,508 B` | `measured` (`6c7ab3cd`) | `334.5 MiB` (`0.33 GiB`) |
+| Native plain TCP | `400,000` | `1,598 B` | `measured` (`9506dc51`) | `609.6 MiB` (`0.60 GiB`) |
+| Native TLS 1.3 (fresh) | `200,000` | `10,162 B` | `measured` (`9506dc51`) | `1,938.2 MiB` (`1.89 GiB`) |
+| HTTP/1.1 | `150,000` | `6,852 B` | `measured` (`d7934849`) | `980.2 MiB` (`0.96 GiB`) |
+| WebSocket | `100,000` | `7,420 B` | `measured` (`d7934849`) | `707.6 MiB` (`0.69 GiB`) |
+| MQTT | `50,000` | `1,909 B` | `measured` (`d7934849`) | `91.0 MiB` (`0.09 GiB`) |
+| Native `sub` (1 subscription) | `100,000` | `3,511 B` | `measured` (`d7934849`) | `334.8 MiB` (`0.33 GiB`) |
 | **User RSS subtotal** | **`1,000,000`** | | | **`4.55 GiB`** |
-| **Kernel slab subtotal** | **`1,000,000`** | `4,352 B` | `estimated` (from pair) | **`4.05 GiB`** |
-| **Combined connection RAM** | | | | **`8.61 GiB`** |
+| **Kernel slab subtotal** | **`1,000,000`** | `4,211 B` | `estimated` (from pair) | **`3.92 GiB`** |
+| **Combined connection RAM** | | | | **`8.47 GiB`** |
 
 Adding fixed node allocations (`M_os = 4.0 GiB`, `M_base = 0.2 GiB`,
 `S_app = 16.0 GiB`, `M_budget = 4.0 GiB`):
 
-- **Snapshots ON (`f_snap = 2`, `32.0 GiB` state):** **`48.81 GiB`** used,
-  **`79.19 GiB`** headroom (61.9% free).
-- **Snapshots OFF (`f_snap = 1`, `16.0 GiB` state):** **`32.81 GiB`** used,
-  **`95.19 GiB`** headroom (74.4% free).
+- **Snapshots ON (`f_snap = 2`, `32.0 GiB` state):** **`48.67 GiB`** used,
+  **`79.33 GiB`** headroom (62.0% free).
+- **Snapshots OFF (`f_snap = 1`, `16.0 GiB` state):** **`32.67 GiB`** used,
+  **`95.33 GiB`** headroom (74.5% free).
 - **TLS post-exchange margin:** At the measured `d7934849` post-65 KiB reclaim
-  figure (`16,848 B/conn`), those 200,000 TLS sockets consume **`3.14 GiB`**
-  user RSS (`+1.25 GiB` above fresh, snapshots-ON usage **`50.06 GiB`**). By
-  contrast, without TLS idle reclaim (`228,729 B` pre-give-back), those 200k
-  sockets would have consumed **`42.60 GiB`** (`+40.71 GiB` above fresh,
-  pushing snapshots-ON usage to **`89.52 GiB`**, `38.48 GiB` headroom).
+  figure (`17,011 B/conn`), those 200,000 TLS sockets consume **`3.17 GiB`**
+  user RSS (`+1.28 GiB` above fresh, snapshots-ON usage **`49.95 GiB`**). By
+  contrast, without TLS idle reclaim (`227,540 B` pre-give-back), those 200k
+  sockets would have consumed **`42.38 GiB`** (`+40.49 GiB` above fresh,
+  pushing snapshots-ON usage to **`89.16 GiB`**, `38.84 GiB` headroom).
 
 **Edge CPU budget (`E = 18` cores):**
 
 | Load component | Calculation | Cores | Status |
 | :--- | :--- | ---: | :--- |
-| Keep-alive pings | `(700k / 20 s + 100k / 15 s + 50k / 60 s) = 42,500/s × 22 µs` | `0.94` | `measured` plain base / `estimated` for TLS, WS, MQTT |
-| Steady accepts | `5,000/s × 125 µs` plain + `1,000/s × 330 µs` TLS | `0.96` | `measured` (`b3ad0f2` midpoints) |
+| Keep-alive pings | `(700k / 20 s + 100k / 15 s + 50k / 60 s) = 42,500/s × 18.5 µs` | `0.79` | `measured` plain base / `estimated` for TLS, WS, MQTT |
+| Steady accepts | `5,000/s × 88 µs` plain + `1,000/s × 271 µs` TLS | `0.71` | `measured` (`9506dc51` midpoints) |
 | Active requests | `200,000 req/s × 20.10 µs` (measured `schedstat` unbatched depth-1 native edge CPU) | `4.02` | `measured` (`D901`) |
 | Fan-out delivery | `1,000 pub/s × 50 subs = 50,000 push/s × 15 µs` | `0.75` | `estimated` |
-| Silent edge baseline | `18 × 0.02` cores | `0.36` | `measured` (`b3ad0f2`) |
-| **Total edge CPU** | | **`7.03`** | **`39.1%` of 18 edges** (`<= 65%` target) |
+| Silent edge baseline | `18 × 0.016` cores | `0.29` | `measured` (`9506dc51`) |
+| **Total edge CPU** | | **`6.56`** | **`36.4%` of 18 edges** (`<= 65%` target) |
 
 **Host limits:** `LimitNOFILE >= 1,002,048` (set `1,200,000` with failover
 margin), aggregate listen backlog `128 × 18 = 2,304`, and `EngineConfig`
@@ -713,35 +713,35 @@ connections unless more than `65,536` share one key (raise
 
 | Memory component | Plain TCP native | TLS 1.3 native | Status |
 | :--- | ---: | ---: | :--- |
-| Fresh user RSS | `14.93 GiB` (`1,603 B`) | `94.65 GiB` (`10,163 B`) | `measured` unit (`b3ad0f2`), extrapolated count |
-| Post-exchange user RSS (65 KiB, 10 s idle) | `18.98 GiB` (`2,038 B` w/ 1 KiB give-back) | `156.91 GiB` (`16,848 B` w/ TLS reclaim; `2.08 TiB` pre-give-back) | `measured` unit (`d7934849`), extrapolated count |
-| Kernel slab (`4.25 KiB`/sock) | `40.53 GiB` | `40.53 GiB` | `estimated` from loopback pair |
-| **Fresh user + kernel** | **`55.46 GiB`** | **`135.18 GiB`** | |
+| Fresh user RSS | `14.88 GiB` (`1,598 B`) | `94.64 GiB` (`10,162 B`) | `measured` unit (`9506dc51`), extrapolated count |
+| Post-exchange user RSS (65 KiB, 10 s idle) | `18.27 GiB` (`1,962 B` w/ 1 KiB give-back) | `158.43 GiB` (`17,011 B` w/ TLS reclaim; `2.07 TiB` pre-give-back) | `measured` unit (`d7934849`), extrapolated count |
+| Kernel slab (`4.11 KiB`/sock) | `39.22 GiB` | `39.22 GiB` | `estimated` from loopback pair |
+| **Fresh user + kernel** | **`54.10 GiB`** | **`133.86 GiB`** | |
 
-**Aggregate keep-alive ping CPU (`22 µs` plain base):**
+**Aggregate keep-alive ping CPU (`18.5 µs` plain base):**
 
 | Ping interval (`I`) | Aggregate pings/s | Plain ping cores | Note |
 | :--- | ---: | ---: | :--- |
-| `20 s` (`idle_timeout = 60 s`) | `500,000/s` | **`11.00`** | Default `zr_client` interval |
-| `60 s` (`idle_timeout = 180 s`) | `166,667/s` | **`3.67`** | Recommended floor for large idle fleets |
-| `180 s` (`idle_timeout = 540 s`) | `55,556/s` | **`1.22`** | Check NAT/firewall idle-timeout compatibility |
+| `20 s` (`idle_timeout = 60 s`) | `500,000/s` | **`9.25`** | Default `zr_client` interval |
+| `60 s` (`idle_timeout = 180 s`) | `166,667/s` | **`3.08`** | Recommended floor for large idle fleets |
+| `180 s` (`idle_timeout = 540 s`) | `55,556/s` | **`1.03`** | Check NAT/firewall idle-timeout compatibility |
 
 **Recommended topology — 11-node (`10 + 1`) fleet of 32 cores / 128 GiB nodes:**
 
-- Steady state: **`~909,091` connections/node** (`1.36 GiB` plain / `8.60 GiB`
-  TLS fresh user RSS + `3.68 GiB` kernel slab per node).
+- Steady state: **`~909,091` connections/node** (`1.35 GiB` plain / `8.60 GiB`
+  TLS fresh user RSS + `3.57 GiB` kernel slab per node).
 - After losing **1 node**, each of the `10` survivors climbs to `1,000,000`
   connections (`N_absorb = 90,909` onto `E = 18` edges):
-  - Plain TCP (`112.0–133.0 µs/conn`, 4-edge measured range, `u_avail = 1.0`):
-    **`0.57–0.67 s`** CPU floor per survivor.
-  - TLS 1.3 full ECDSA P-256 (`304.2–360.8 µs/conn`, 4-edge measured range,
-    `u_avail = 1.0`): **`1.54–1.82 s`** CPU floor per survivor.
+  - Plain TCP (`86.6–89.4 µs/conn`, 4-edge measured range, `u_avail = 1.0`):
+    **`0.44–0.45 s`** CPU floor per survivor.
+  - TLS 1.3 full ECDSA P-256 (`265.6–287.4 µs/conn`, 4-edge measured range,
+    `u_avail = 1.0`): **`1.34–1.45 s`** CPU floor per survivor.
 - **Full fleet cold rebuild** (all 10,000,000 onto `10 × 18 = 180` surviving
-  edges, `u_avail = 1.0`): **`7.39 s`** plain (`133.0 µs`), **`20.04 s`** TLS
-  (`360.8 µs`).
+  edges, `u_avail = 1.0`): **`4.97 s`** plain (`89.4 µs`), **`15.97 s`** TLS
+  (`287.4 µs`).
 - **Hypothetical single-node cold rebuild** (10,000,000 onto `E = 64` edges,
-  ignoring backlog drops and NIC limits): **`20.78 s`** plain (`133.0 µs`),
-  **`56.38 s`** TLS (`360.8 µs`).
+  ignoring backlog drops and NIC limits): **`13.97 s`** plain (`89.4 µs`),
+  **`44.91 s`** TLS (`287.4 µs`).
 - **Ephemeral ports to test 10,000,000 against one `(dst_ip, dst_port)`:**
   - At Linux default `28,232` ports/IP: **`355`** source IP addresses.
   - At widened `60,000` usable ports/IP: **`167`** source IP addresses (or split

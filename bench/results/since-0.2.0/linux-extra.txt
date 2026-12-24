@@ -1,0 +1,96 @@
+started 2026-12-01 18:40:42 UTC
+Linux 6.8.0-151-generic
+CPU(s):                                  12
+Model name:                              AMD EPYC Processor (with IBPB)
+Hypervisor vendor:                       KVM
+Memory: 47 GiB
+sda  QEMU HARDDISK  400G
+write cache: write back; scheduler: [none] mq-deadline 
+/dev/sda1 ext4   rw,relatime,discard,errors=remount-ro,commit=30
+1fccc084c380824351ecddb701bdf0261dce69dbb5a7a2ceaa0a3f2a0f40adf1  bins/zr-bench-975ab37
+f8f60ac8b23c097eddc7742d901f4fbdb445a9fd7b75a7b0464798d98aef5ff4  bins/zr-bench-46f3cf3
+
+=== netd8-new-1: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 8 --batch 8
+load before: 2.48 3.65 3.81
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 8 commands each on their way in batches of 8, 10000 keys
+  592264 commands in 5.00 s: 118450/s, 0 failed
+  latency µs: min 26.3  p50 53.2  p90 79.9  p99 241.7  p99.9 737.3  max 6014.9
+network: 16 native clients, 8 commands each on their way in batches of 8, 10000 keys
+  2738272 commands in 5.00 s: 547576/s, 0 failed
+  latency µs: min 24.8  p50 139.3  p90 286.7  p99 770.0  p99.9 4849.7  max 7283.0
+sleeps: 18539 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+exit 0; load after: 3.51 3.83 3.86
+rest of the machine, cores busy: mean 0.30, max 0.48; steal: mean 0.00 (10 samples)
+
+=== netd16-new-1: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 16 --batch 16
+load before: 3.51 3.83 3.86
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 16 commands each on their way in batches of 16, 10000 keys
+  1026672 commands in 5.00 s: 205328/s, 0 failed
+  latency µs: min 28.3  p50 58.4  p90 88.1  p99 286.7  p99.9 917.5  max 5846.5
+network: 16 native clients, 16 commands each on their way in batches of 16, 10000 keys
+  3616832 commands in 5.00 s: 723113/s, 0 failed
+  latency µs: min 28.1  p50 159.7  p90 442.4  p99 1146.9  p99.9 5636.1  max 8541.5
+sleeps: 18310 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+exit 0; load after: 4.56 4.04 3.93
+rest of the machine, cores busy: mean 0.25, max 0.43; steal: mean 0.00 (10 samples)
+
+=== netd32-new-1: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 32 --batch 32
+load before: 3.69 3.87 3.88
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 32 commands each on their way in batches of 32, 10000 keys
+  1683904 commands in 5.00 s: 336774/s, 0 failed
+  latency µs: min 31.7  p50 63.5  p90 104.4  p99 458.8  p99.9 1343.5  max 6812.0
+network: 16 native clients, 32 commands each on their way in batches of 32, 10000 keys
+  5667200 commands in 5.00 s: 1132992/s, 0 failed
+  latency µs: min 29.4  p50 208.9  p90 524.3  p99 1278.0  p99.9 5898.2  max 25666.3
+sleeps: 22859 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+exit 0; load after: 4.60 4.06 3.94
+rest of the machine, cores busy: mean 0.25, max 0.58; steal: mean 0.00 (10 samples)
+
+=== netd8-new-2: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 8 --batch 8
+load before: 3.89 3.92 3.89
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 8 commands each on their way in batches of 8, 10000 keys
+  642552 commands in 5.00 s: 128501/s, 0 failed
+  latency µs: min 25.1  p50 50.2  p90 73.7  p99 208.9  p99.9 753.7  max 6390.2
+network: 16 native clients, 8 commands each on their way in batches of 8, 10000 keys
+  2548856 commands in 5.00 s: 509688/s, 0 failed
+  latency µs: min 22.9  p50 120.8  p90 311.3  p99 933.9  p99.9 4849.7  max 7996.5
+sleeps: 18271 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+exit 0; load after: 4.78 4.11 3.96
+rest of the machine, cores busy: mean 0.28, max 0.51; steal: mean 0.00 (10 samples)
+
+=== netd16-new-2: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 16 --batch 16
+load before: 3.80 3.92 3.90
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 16 commands each on their way in batches of 16, 10000 keys
+  1013536 commands in 5.00 s: 202697/s, 0 failed
+  latency µs: min 28.5  p50 57.3  p90 86.0  p99 344.1  p99.9 901.1  max 5891.5
+network: 16 native clients, 16 commands each on their way in batches of 16, 10000 keys
+  4347904 commands in 5.00 s: 869317/s, 0 failed
+  latency µs: min 25.5  p50 131.1  p90 352.3  p99 901.1  p99.9 5374.0  max 7727.7
+sleeps: 20661 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+exit 0; load after: 4.22 4.01 3.93
+rest of the machine, cores busy: mean 0.26, max 0.63; steal: mean 0.00 (10 samples)
+
+=== netd32-new-2: zr-bench-46f3cf3 network --edges 4 --clients 16 --depth 32 --batch 32
+load before: 3.88 3.94 3.90
+zero-rs 0.2.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 32 commands each on their way in batches of 32, 10000 keys
+  1796064 commands in 5.00 s: 359148/s, 0 failed
+  latency µs: min 32.0  p50 65.5  p90 96.3  p99 270.3  p99.9 966.7  max 6188.6
+network: 16 native clients, 32 commands each on their way in batches of 32, 10000 keys
+  6652608 commands in 5.00 s: 1329975/s, 0 failed
+  latency µs: min 30.7  p50 213.0  p90 434.2  p99 1015.8  p99.9 5505.0  max 7458.8
+sleeps: 16352 parked, 0 naps while a write was on its way, 0 in the log, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+exit 0; load after: 3.74 3.91 3.89
+rest of the machine, cores busy: mean 0.22, max 0.38; steal: mean 0.00 (10 samples)
+
+=== waits
+netd32-new-1: waiting (load 4.56)
+netd8-new-2: waiting (load 4.60)
+netd16-new-2: waiting (load 4.78)
+netd32-new-2: waiting (load 4.22)
+finished 2026-12-01 18:42:54 UTC

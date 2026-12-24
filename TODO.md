@@ -19,10 +19,10 @@ by the owner until the owner runs them on such machines.
 
 Timed runs on the shared Linux build server are suspended. The speed
 figures of `0.4.x` are to be measured on the owner's reference hardware
-(item 1, tracked in #102, #103, #161, and #400) and recorded through the
+(item 1, tracked in #102, #103, and #161) and recorded through the
 timing ledger with committed raw outputs, not on the build server.
 
-1. **A reference machine, and the baseline on it** (#10, #102, #103, #161, #400). Run the published
+1. **A reference machine, and the baseline on it** (#10, #102, #103, #161). Run the published
    benchmark rows on one named machine that stays the same from release to
    release, commit the raw output files beside `docs/BENCHMARKS.md`, and
    publish them beside the present ones with the machine's description.

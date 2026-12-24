@@ -1,0 +1,229 @@
+=== uptime before network ===
+ 22:17:12 up 25 days,  5:56, 19 users,  load average: 1.05, 1.95, 1.49
+--- std depth 1 idle 3 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  87702 commands in 5.00 s: 17540/s, 0 failed
+  latency µs: min 31.7  p50 47.1  p90 69.6  p99 108.5  p99.9 1310.7  p99.99 12845.1  max 18704.2  mean 56.9  samples 87702
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 175404 hand-offs (87702 req, 87702 ans; 2.000/cmd), 125594 wake-ups (37973 partition, 87621 edge; 1.432/cmd)
+  partition sleeps: 37973 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.433 sleeps/cmd)
+  server thread cpu: partitions 11239.04 ms (10390 ms user, 840 ms sys, 4 threads, 128.15 µs/cmd), edges 2146.15 ms (360 ms user, 1780 ms sys, 4 threads, 24.47 µs/cmd), total 13385.19 ms (152.62 µs/cmd) [schedstat]
+network: 16 native clients, one command each on its way, 10000 keys
+  451893 commands in 5.00 s: 90315/s, 0 failed
+  latency µs: min 29.4  p50 98.3  p90 208.9  p99 4063.2  p99.9 5242.9  p99.99 7733.2  max 9074.4  mean 177.0  samples 451893
+  mean latency x rate: 15.984 commands on their way at a time, of at most 16
+  path counts: 903786 hand-offs (451893 req, 451893 ans; 2.000/cmd), 112928 wake-ups (5350 partition, 107578 edge; 0.250/cmd)
+  partition sleeps: 2753 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.006 sleeps/cmd)
+  server thread cpu: partitions 12511.31 ms (10020 ms user, 2480 ms sys, 4 threads, 27.69 µs/cmd), edges 9083.05 ms (1580 ms user, 7470 ms sys, 4 threads, 20.10 µs/cmd), total 21594.36 ms (47.79 µs/cmd) [schedstat]
+network idle: 16 silent connections held for 3.00 s
+  server thread cpu (idle): partitions 7.93 ms (0 ms user, 10 ms sys, 4 threads), edges 5.19 ms (10 ms user, 0 ms sys, 4 threads), total 13.12 ms (0.437% of wall) [schedstat]
+  partition sleeps (idle): 236 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung
+sleeps: 42971 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- std depth 64 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way, 10000 keys
+  1595388 commands in 5.00 s: 319070/s, 0 failed
+  latency µs: min 30.5  p50 114.7  p90 176.1  p99 4063.2  p99.9 4980.7  p99.99 5898.2  max 8328.2  mean 200.5  samples 1595388
+  mean latency x rate: 63.976 commands on their way at a time, of at most 64
+  path counts: 3190776 hand-offs (1595388 req, 1595388 ans; 2.000/cmd), 11304 wake-ups (717 partition, 10587 edge; 0.007/cmd)
+  partition sleeps: 572 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.000 sleeps/cmd)
+  server thread cpu: partitions 10243.21 ms (6940 ms user, 3300 ms sys, 4 threads, 6.42 µs/cmd), edges 2906.24 ms (1240 ms user, 1650 ms sys, 4 threads, 1.82 µs/cmd), total 13149.45 ms (8.24 µs/cmd) [schedstat]
+network: 16 native clients, 64 commands each on their way, 10000 keys
+  6519084 commands in 5.00 s: 1303631/s, 0 failed
+  latency µs: min 32.5  p50 499.7  p90 1146.9  p99 4849.7  p99.9 6029.3  p99.99 9175.0  max 11875.5  mean 785.3  samples 6519084
+  mean latency x rate: 1023.740 commands on their way at a time, of at most 1024
+  path counts: 13038168 hand-offs (6519084 req, 6519084 ans; 2.000/cmd), 26916 wake-ups (305 partition, 26611 edge; 0.004/cmd)
+  partition sleeps: 64 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.000 sleeps/cmd)
+  server thread cpu: partitions 9525.44 ms (7100 ms user, 2440 ms sys, 4 threads, 1.46 µs/cmd), edges 11656.52 ms (6250 ms user, 5390 ms sys, 4 threads, 1.79 µs/cmd), total 21181.97 ms (3.25 µs/cmd) [schedstat]
+sleeps: 723 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- std depth 64 batch 64 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  1778240 commands in 5.00 s: 355641/s, 0 failed
+  latency µs: min 46.4  p50 110.6  p90 147.5  p99 294.9  p99.9 4456.4  p99.99 5242.9  max 6106.9  mean 137.4  samples 1778240
+  mean latency x rate: 48.873 commands on their way at a time, of at most 64
+  path counts: 3556480 hand-offs (1778240 req, 1778240 ans; 2.000/cmd), 24291 wake-ups (3114 partition, 21177 edge; 0.014/cmd)
+  partition sleeps: 3114 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.002 sleeps/cmd)
+  server thread cpu: partitions 14213.36 ms (12230 ms user, 1990 ms sys, 4 threads, 7.99 µs/cmd), edges 2531.84 ms (1330 ms user, 1190 ms sys, 4 threads, 1.42 µs/cmd), total 16745.20 ms (9.42 µs/cmd) [schedstat]
+network: 16 native clients, 64 commands each on their way in batches of 64, 10000 keys
+  6854464 commands in 5.00 s: 1369932/s, 0 failed
+  latency µs: min 51.9  p50 352.3  p90 688.1  p99 4587.5  p99.9 5374.0  p99.99 7995.4  max 8299.9  mean 547.0  samples 6854464
+  mean latency x rate: 749.329 commands on their way at a time, of at most 1024
+  path counts: 13708928 hand-offs (6854464 req, 6854464 ans; 2.000/cmd), 36745 wake-ups (8210 partition, 28535 edge; 0.005/cmd)
+  partition sleeps: 3447 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.001 sleeps/cmd)
+  server thread cpu: partitions 10655.61 ms (8410 ms user, 2260 ms sys, 4 threads, 1.55 µs/cmd), edges 10409.86 ms (6450 ms user, 3930 ms sys, 4 threads, 1.52 µs/cmd), total 21065.47 ms (3.07 µs/cmd) [schedstat]
+sleeps: 7037 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- std rate 50000 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network open loop: 50000/s across 1 native clients, 10000 keys
+  250000 commands in 5.00 s: 49999/s, 0 failed
+  latency µs: min 22.6  p50 52.2  p90 1835.0  p99 4194.3  p99.9 5374.0  p99.99 6946.8  max 7819.0  mean 433.5  samples 250000
+  mean latency x rate: 21.674 commands on their way at a time
+  path counts: 500000 hand-offs (250000 req, 250000 ans; 2.000/cmd), 103211 wake-ups (23106 partition, 80105 edge; 0.413/cmd)
+  partition sleeps: 21194 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.085 sleeps/cmd)
+  server thread cpu: partitions 15562.42 ms (14640 ms user, 920 ms sys, 4 threads, 62.25 µs/cmd), edges 3831.50 ms (490 ms user, 3330 ms sys, 4 threads, 15.33 µs/cmd), total 19393.92 ms (77.58 µs/cmd) [schedstat]
+network open loop: 50000/s across 16 native clients, 10000 keys
+  250000 commands in 5.01 s: 49928/s, 0 failed
+  latency µs: min 26.9  p50 1605.6  p90 6553.6  p99 13893.6  p99.9 20447.2  p99.99 26214.4  max 29488.6  mean 2630.8  samples 250000
+  mean latency x rate: 131.352 commands on their way at a time
+  path counts: 500000 hand-offs (250000 req, 250000 ans; 2.000/cmd), 112388 wake-ups (55013 partition, 57375 edge; 0.450/cmd)
+  partition sleeps: 14065 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.056 sleeps/cmd)
+  server thread cpu: partitions 5244.27 ms (4540 ms user, 710 ms sys, 4 threads, 20.98 µs/cmd), edges 3126.86 ms (740 ms user, 2370 ms sys, 4 threads, 12.51 µs/cmd), total 8371.13 ms (33.48 µs/cmd) [schedstat]
+sleeps: 37514 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- std rate 100000 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network open loop: 100000/s across 1 native clients, 10000 keys
+  500000 commands in 5.00 s: 99999/s, 0 failed
+  latency µs: min 28.1  p50 77.8  p90 3080.2  p99 4718.6  p99.9 6553.6  p99.99 8912.9  max 9115.9  mean 747.5  samples 500000
+  mean latency x rate: 74.746 commands on their way at a time
+  path counts: 1000000 hand-offs (500000 req, 500000 ans; 2.000/cmd), 17350 wake-ups (5601 partition, 11749 edge; 0.035/cmd)
+  partition sleeps: 5018 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.010 sleeps/cmd)
+  server thread cpu: partitions 14862.28 ms (13200 ms user, 1660 ms sys, 4 threads, 29.72 µs/cmd), edges 4591.16 ms (940 ms user, 3630 ms sys, 4 threads, 9.18 µs/cmd), total 19453.44 ms (38.91 µs/cmd) [schedstat]
+network open loop: 100000/s across 16 native clients, 10000 keys
+  500000 commands in 5.00 s: 99942/s, 0 failed
+  latency µs: min 25.8  p50 2883.6  p90 10485.8  p99 20447.2  p99.9 29360.1  p99.99 37748.7  max 41959.9  mean 4261.3  samples 500000
+  mean latency x rate: 425.888 commands on their way at a time
+  path counts: 1000000 hand-offs (500000 req, 500000 ans; 2.000/cmd), 124558 wake-ups (76373 partition, 48185 edge; 0.249/cmd)
+  partition sleeps: 8594 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.017 sleeps/cmd)
+  server thread cpu: partitions 4377.21 ms (3720 ms user, 640 ms sys, 4 threads, 8.75 µs/cmd), edges 3823.72 ms (730 ms user, 3060 ms sys, 4 threads, 7.65 µs/cmd), total 8200.94 ms (16.40 µs/cmd) [schedstat]
+sleeps: 16037 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- std rate 150000 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network open loop: 150000/s across 1 native clients, 10000 keys
+  750000 commands in 5.00 s: 149968/s, 0 failed
+  latency µs: min 29.4  p50 100.4  p90 3604.5  p99 5242.9  p99.9 8257.5  p99.99 9961.5  max 11617.6  mean 997.7  samples 750000
+  mean latency x rate: 149.622 commands on their way at a time
+  path counts: 1500000 hand-offs (750000 req, 750000 ans; 2.000/cmd), 9747 wake-ups (2585 partition, 7162 edge; 0.013/cmd)
+  partition sleeps: 2400 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.003 sleeps/cmd)
+  server thread cpu: partitions 12998.03 ms (10800 ms user, 2190 ms sys, 4 threads, 17.33 µs/cmd), edges 4619.66 ms (1020 ms user, 3590 ms sys, 4 threads, 6.16 µs/cmd), total 17617.70 ms (23.49 µs/cmd) [schedstat]
+network open loop: 150000/s across 16 native clients, 10000 keys
+  750000 commands in 5.00 s: 149883/s, 0 failed
+  latency µs: min 25.3  p50 3604.5  p90 12320.8  p99 23593.0  p99.9 33030.1  p99.99 39845.9  max 45202.5  mean 5161.8  samples 750000
+  mean latency x rate: 773.672 commands on their way at a time
+  path counts: 1500000 hand-offs (750000 req, 750000 ans; 2.000/cmd), 123257 wake-ups (79390 partition, 43867 edge; 0.164/cmd)
+  partition sleeps: 7075 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.009 sleeps/cmd)
+  server thread cpu: partitions 4174.64 ms (3560 ms user, 620 ms sys, 4 threads, 5.57 µs/cmd), edges 4407.77 ms (920 ms user, 3460 ms sys, 4 threads, 5.88 µs/cmd), total 8582.41 ms (11.44 µs/cmd) [schedstat]
+sleeps: 11840 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- bd depth 1 ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network: 1 native clients, one command each on its way, 10000 keys
+  78746 commands in 5.00 s: 15749/s, 0 failed
+  latency µs: min 34.8  p50 57.3  p90 75.8  p99 108.5  p99.9 1703.9  p99.99 4980.7  max 5616.1  mean 63.4  samples 78746
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 157492 hand-offs (78746 req, 78746 ans; 2.000/cmd), 116133 wake-ups (37430 partition, 78703 edge; 1.475/cmd)
+  partition sleeps: 37430 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.475 sleeps/cmd)
+  server thread cpu: partitions 10854.33 ms (10140 ms user, 710 ms sys, 4 threads, 137.84 µs/cmd), edges 2142.52 ms (430 ms user, 1700 ms sys, 4 threads, 27.21 µs/cmd), total 12996.85 ms (165.05 µs/cmd) [schedstat]
+latency breakdown (tcp, 1 client):
+  step                          p50 (us)  p95 (us)  p99 (us) mean (us)  % total
+  read->decode                      1.44      2.17      4.74      1.64     4.2%
+  decode->enqueue                   0.20      0.29      0.46      0.20     0.5%
+  enqueue->dequeue_part             1.38     17.41     24.57      6.70    17.2%
+  dequeue_part->engine              4.48      8.70     15.62      9.12    23.4%
+  engine->reply_enqueue             0.20      0.42      0.53      0.23     0.6%
+  reply_enqueue->dequeue_edge      10.75     13.82     20.48     10.36    26.5%
+  dequeue_edge->encode              0.57      0.86      1.18      0.59     1.5%
+  encode->write                    10.24     14.08     20.48     10.20    26.1%
+  total (n=78746)                  31.74     52.22     71.68     39.04   100.0%
+network: 16 native clients, one command each on its way, 10000 keys
+  429363 commands in 5.00 s: 85859/s, 0 failed
+  latency µs: min 31.9  p50 106.5  p90 237.6  p99 3997.7  p99.9 5111.8  p99.99 5898.2  max 9376.0  mean 186.1  samples 429363
+  mean latency x rate: 15.981 commands on their way at a time, of at most 16
+  path counts: 858726 hand-offs (429363 req, 429363 ans; 2.000/cmd), 122361 wake-ups (5015 partition, 117346 edge; 0.285/cmd)
+  partition sleeps: 2751 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.006 sleeps/cmd)
+  server thread cpu: partitions 12557.03 ms (10080 ms user, 2490 ms sys, 4 threads, 29.25 µs/cmd), edges 9650.90 ms (2180 ms user, 7470 ms sys, 4 threads, 22.48 µs/cmd), total 22207.93 ms (51.72 µs/cmd) [schedstat]
+latency breakdown (tcp, 16 clients):
+  step                          p50 (us)  p95 (us)  p99 (us) mean (us)  % total
+  read->decode                      2.81      9.21     16.89      3.74     2.7%
+  decode->enqueue                   0.18      0.29      0.59      0.19     0.1%
+  enqueue->dequeue_part             1.57     96.25    606.21     50.80    36.0%
+  dequeue_part->engine             12.54     86.02    245.76     42.78    30.3%
+  engine->reply_enqueue             0.20      0.39      0.53      0.21     0.2%
+  reply_enqueue->dequeue_edge      12.03     46.08    167.94     19.03    13.5%
+  dequeue_edge->encode              0.57      1.05      3.46      0.66     0.5%
+  encode->write                    19.45     52.22     79.87     23.64    16.8%
+  total (n=429363)                 67.58    278.53   3932.16    141.05   100.0%
+sleeps: 42591 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- bd depth 1 affine on ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network mode: affine (attach_to_partitions on, warmed AffineClient)
+network (affine): 1 native clients, one command each on its way, 10000 keys
+  120844 commands in 5.00 s: 24169/s, 0 failed
+  latency µs: min 23.1  p50 32.8  p90 43.0  p99 79.9  p99.9 1736.7  p99.99 4456.4  max 5364.1  mean 41.3  samples 120844
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 0 hand-offs (0 req, 0 ans; 0.000/cmd), 0 wake-ups (0 partition, 0 edge; 0.000/cmd)
+  partition sleeps: 0 parked, 0 naps, 0 in log, 1637 in poller, 0 bells rung (0.014 sleeps/cmd)
+  resident: 4 attached, 0 foreign (0.000%), take_in 120844 turns (434.899 ms sum, 3.60 µs/turn, 397.16 µs max since start), hand_out 241688 turns (1438.915 ms sum, 5.95 µs/turn, 1488.03 µs max since start)
+  server thread cpu: partitions 18057.55 ms (15870 ms user, 2180 ms sys, 4 threads, 149.43 µs/cmd), edges 4.77 ms (0 ms user, 0 ms sys, 4 threads, 0.04 µs/cmd), total 18062.32 ms (149.47 µs/cmd) [schedstat]
+latency breakdown (affine, 1 client):
+  step                          p50 (us)  p95 (us)  p99 (us) mean (us)  % total
+  read->decode                      1.85      3.13      6.91      2.04     8.7%
+  decode->enqueue                   0.06      0.21      0.37      0.09     0.4%
+  enqueue->dequeue_part             0.54      1.18      2.56      0.68     2.9%
+  dequeue_part->engine              4.35      7.68     13.57      8.76    37.5%
+  engine->reply_enqueue             0.08      0.34      0.43      0.12     0.5%
+  reply_enqueue->dequeue_edge       0.29      0.47      0.59      0.31     1.3%
+  dequeue_edge->encode              0.24      0.46      1.05      0.28     1.2%
+  encode->write                    10.24     21.50     34.81     11.05    47.4%
+  total (n=120844)                 17.92     33.79     54.27     23.33   100.0%
+network (affine): 16 native clients, one command each on its way, 10000 keys
+  581143 commands in 5.00 s: 116219/s, 0 failed
+  latency µs: min 23.9  p50 88.1  p90 167.9  p99 1310.7  p99.9 4587.5  p99.99 5374.0  max 7882.9  mean 137.5  samples 581143
+  mean latency x rate: 15.979 commands on their way at a time, of at most 16
+  path counts: 0 hand-offs (0 req, 0 ans; 0.000/cmd), 0 wake-ups (0 partition, 0 edge; 0.000/cmd)
+  partition sleeps: 0 parked, 0 naps, 0 in log, 150 in poller, 0 bells rung (0.000 sleeps/cmd)
+  resident: 64 attached, 0 foreign (0.000%), take_in 359034 turns (2027.071 ms sum, 5.65 µs/turn, 1153.75 µs max since start), hand_out 506528 turns (6927.156 ms sum, 13.68 µs/turn, 1488.03 µs max since start)
+  server thread cpu: partitions 15086.19 ms (6260 ms user, 8830 ms sys, 4 threads, 25.96 µs/cmd), edges 4.51 ms (0 ms user, 0 ms sys, 4 threads, 0.01 µs/cmd), total 15090.71 ms (25.97 µs/cmd) [schedstat]
+latency breakdown (affine, 16 clients):
+  step                          p50 (us)  p95 (us)  p99 (us) mean (us)  % total
+  read->decode                      1.98      3.07      4.35      2.17     2.5%
+  decode->enqueue                   0.06      0.12      0.25      0.08     0.1%
+  enqueue->dequeue_part             1.22      8.70     14.85      2.67     3.1%
+  dequeue_part->engine             29.70     92.16    155.65     61.12    71.2%
+  engine->reply_enqueue             0.08      0.29      0.38      0.09     0.1%
+  reply_enqueue->dequeue_edge       0.54      1.57      2.62      0.67     0.8%
+  dequeue_edge->encode              0.30      0.54      0.81      0.32     0.4%
+  encode->write                    13.05     44.03     65.53     18.72    21.8%
+  total (n=581143)                 53.25    135.17    208.90     85.84   100.0%
+sleeps: 66 parked, 0 naps while a write was on its way, 0 in the log, 1843 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+--- bd depth 1 link shm ---
+zero-rs 0.4.0: 4 partitions, bells on, storage memory
+network (shm): 1 native clients, one command each on its way, 10000 keys
+  106995 commands in 5.00 s: 21399/s, 0 failed
+  latency µs: min 23.4  p50 39.9  p90 58.4  p99 88.1  p99.9 1376.3  p99.99 4718.6  max 5489.8  mean 46.6  samples 106995
+  mean latency x rate: 0.998 commands on their way at a time, of at most 1
+  path counts: 213990 hand-offs (106995 req, 106995 ans; 2.000/cmd), 144046 wake-ups (37100 partition, 106946 edge; 1.346/cmd)
+  partition sleeps: 37100 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.347 sleeps/cmd)
+  server thread cpu: partitions 12635.49 ms (11770 ms user, 870 ms sys, 4 threads, 118.09 µs/cmd), edges 1949.78 ms (640 ms user, 1300 ms sys, 4 threads, 18.22 µs/cmd), total 14585.28 ms (136.32 µs/cmd) [schedstat]
+latency breakdown (shm, 1 client):
+  step                          p50 (us)  p95 (us)  p99 (us) mean (us)  % total
+  read->decode                      0.67      1.05      2.24      0.73     2.5%
+  decode->enqueue                   0.19      0.29      0.46      0.18     0.6%
+  enqueue->dequeue_part             1.09     15.87     23.55      4.96    16.7%
+  dequeue_part->engine              4.09      8.06     15.62      8.68    29.3%
+  engine->reply_enqueue             0.20      0.41      0.53      0.23     0.8%
+  reply_enqueue->dequeue_edge      10.49     13.57     20.48     10.19    34.4%
+  dequeue_edge->encode              0.54      0.85      1.31      0.56     1.9%
+  encode->write                     3.65      6.01      9.98      4.10    13.8%
+  total (n=106995)                 23.04     41.98     60.41     29.63   100.0%
+network (shm): 16 native clients, one command each on its way, 10000 keys
+  542736 commands in 5.00 s: 108540/s, 0 failed
+  latency µs: min 14.8  p50 75.8  p90 188.4  p99 3801.1  p99.9 4718.6  p99.99 5505.0  max 9444.6  mean 147.2  samples 542736
+  mean latency x rate: 15.979 commands on their way at a time, of at most 16
+  path counts: 1085472 hand-offs (542736 req, 542736 ans; 2.000/cmd), 207947 wake-ups (7586 partition, 200361 edge; 0.383/cmd)
+  partition sleeps: 3083 parked, 0 naps, 0 in log, 0 in poller, 0 bells rung (0.006 sleeps/cmd)
+  server thread cpu: partitions 11614.73 ms (8540 ms user, 3070 ms sys, 4 threads, 21.40 µs/cmd), edges 6909.35 ms (2990 ms user, 3910 ms sys, 4 threads, 12.73 µs/cmd), total 18524.09 ms (34.13 µs/cmd) [schedstat]
+latency breakdown (shm, 16 clients):
+  step                          p50 (us)  p95 (us)  p99 (us) mean (us)  % total
+  read->decode                      0.69      1.70      4.35      0.86     0.7%
+  decode->enqueue                   0.18      0.29      0.47      0.16     0.1%
+  enqueue->dequeue_part             3.33     94.21    516.10     47.23    40.3%
+  dequeue_part->engine             14.08     86.02    233.47     44.50    38.0%
+  engine->reply_enqueue             0.20      0.38      0.50      0.21     0.2%
+  reply_enqueue->dequeue_edge       7.93     27.65    124.93     12.84    11.0%
+  dequeue_edge->encode              0.57      1.18      2.24      0.65     0.6%
+  encode->write                     8.70     23.55     36.86     10.66     9.1%
+  total (n=542736)                 49.15    237.57   3735.55    117.11   100.0%
+sleeps: 42359 parked, 0 naps while a write was on its way, 0 in the log, 0 in poller, 0 bells rung; 0 writes held back for more commands, 0 of them until the wait ran out
+=== uptime after network ===
+ 22:18:55 up 25 days,  5:58, 19 users,  load average: 5.62, 3.31, 2.03

@@ -1,0 +1,32 @@
+=== uptime before segment-seek ===
+ 22:16:19 up 25 days,  5:55, 19 users,  load average: 1.68, 2.18, 1.53
+zr-bench scoped: case SegmentSeek, seconds 1.00, partitions 4
+segment-reader random seek latency (StdDir, SyncMode::Os fixture):
+     batches  segments    seeks    mean µs     p50 µs     p99 µs dir_lists
+        1000         3    10000       2.27       1.85       7.93         0
+      100000       106    10000       8.42       8.06      17.41         0
+     1000000      1043    10000       9.15       9.21      17.41         0
+
+=== uptime after segment-seek ===
+ 22:16:37 up 25 days,  5:55, 19 users,  load average: 1.88, 2.20, 1.55
+TMPDIR remaining:
+total 637212
+drwxrwxr-x  2 build build      4096 Dec 23 22:16 .
+drwxr-xr-x 69 build build    176128 Dec 23 22:16 ..
+-rwxrwxr-x  1 build build  79103544 Dec 23 22:16 scrub-absent
+-rw-rw-r--  1 build build     40706 Dec 23 22:16 scrub-absent.json
+-rwxrwxr-x  1 build build  79337280 Dec 23 22:14 scrub-present
+-rw-rw-r--  1 build build     40722 Dec 23 22:14 scrub-present.json
+-rwxrwxr-x  1 build build 246606496 Dec 23 22:08 zr-bench
+-rwxrwxr-x  1 build build 247232544 Dec 23 22:13 zr-bench-bd
+
+=== uptime before log-limit ===
+ 22:42:51 up 25 days,  6:22, 19 users,  load average: 2.12, 3.32, 3.30
+zr-bench scoped: case LogLimit, seconds 1.00, partitions 4
+3-node log-limit & replica restart benchmark:
+  3-node default max_batches=1048576: committed 1100000 batches in 2.02 s, refusals=0
+  restart depth A (100000 released, 4096 retained): p50 19.31 ms, p99 19.73 ms
+  restart depth B (1100000 released, 4096 retained): p50 18.28 ms, p99 18.69 ms
+
+=== uptime after log-limit ===
+ 22:43:13 up 25 days,  6:22, 19 users,  load average: 2.08, 3.23, 3.27
