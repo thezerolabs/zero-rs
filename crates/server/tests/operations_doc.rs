@@ -1156,8 +1156,8 @@ fn protocols_doc_matches_conformance_results_files() {
         );
     }
     assert!(
-        doc.contains("/healthz"),
-        "docs/PROTOCOLS.md must mention /healthz for HTTP/2 h2spec"
+        doc.contains("/q/balance?key=h2spec"),
+        "docs/PROTOCOLS.md must mention /q/balance?key=h2spec for HTTP/2 h2spec"
     );
     assert!(
         doc.contains("/echo"),

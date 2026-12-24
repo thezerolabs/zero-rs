@@ -1,9 +1,9 @@
 protocol: http2
-date: 2026-12-07T01:56:43Z
-commit: 744b1191
+date: 2026-12-23T23:18:51Z
+commit: 2b8f6f4a
 tool: h2spec 2.6.0
 result: passed 291, failed 0
-note: run over TLS: h2spec -t -k -P /healthz against the HTTPS listener; run over cleartext: HTTP/2 with prior knowledge (-P /healthz) against the plain HTTP listener
+note: run over TLS: GODEBUG=tls13=1 h2spec -t -k -P '/q/balance?key=h2spec' against the HTTPS listener; run over cleartext: HTTP/2 with prior knowledge (-P '/q/balance?key=h2spec') against the plain HTTP listener (seeded via POST /c/deposit?key=h2spec)
 note: the failure of http2/3.5 over cleartext is expected and counts as neither passed nor failed
 pass: over TLS: the cases that passed [146 cases]
 pass: over cleartext: the cases that passed [145 cases]

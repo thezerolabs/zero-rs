@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -2909,29 +2909,91 @@ fn backup_replica_partition(
             })
         }
         StoreKind::Segments => {
-            let lr = verify_segments(&*bdir, Some(&sb_state))?;
-            if !live && !lr.is_clean() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{pname}/replica/batches/{} is damaged: {}",
-                        lr.findings[0].file, lr.findings[0].detail
-                    ),
-                ));
-            }
-            let mut segs: Vec<(u64, String)> = bdir
-                .list()?
-                .into_iter()
-                .filter_map(|n| segment_of(&n).map(|s| (s, n)))
-                .collect();
-            segs.sort_unstable();
-            if live && !segs.is_empty() {
-                segs = filter_live_segments(&*bdir, segs, &sb_state)?;
-            }
-            for (_, name) in segs {
-                let rel = format!("{pname}/replica/batches/{name}");
-                files.push(copy_file_hashed(src, &rel, dst, &rel, buf)?);
-            }
+            let (kept_seg_entries, mut log_first, mut log_last) = if !live {
+                let lr = verify_segments(&*bdir, Some(&sb_state))?;
+                if !lr.is_clean() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{pname}/replica/batches/{} is damaged: {}",
+                            lr.findings[0].file, lr.findings[0].detail
+                        ),
+                    ));
+                }
+                let mut segs: Vec<(u64, String)> = bdir
+                    .list()?
+                    .into_iter()
+                    .filter_map(|n| segment_of(&n).map(|s| (s, n)))
+                    .collect();
+                segs.sort_unstable();
+                let mut entries = Vec::with_capacity(segs.len());
+                for (_, name) in segs {
+                    let rel = format!("{pname}/replica/batches/{name}");
+                    entries.push(copy_file_hashed(src, &rel, dst, &rel, buf)?);
+                }
+                (entries, lr.first_lsn, lr.last_lsn)
+            } else {
+                let mut verified_segs = None;
+                let mut last_err = None;
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        for entry in fs::read_dir(&dst_batches_path)? {
+                            let entry = entry?;
+                            if entry.file_type()?.is_file() {
+                                let _ = fs::remove_file(entry.path());
+                            }
+                        }
+                    }
+                    let mut segs: Vec<(u64, String)> = bdir
+                        .list()?
+                        .into_iter()
+                        .filter_map(|n| segment_of(&n).map(|s| (s, n)))
+                        .collect();
+                    segs.sort_unstable();
+                    if !segs.is_empty() {
+                        segs = filter_live_segments(&*bdir, segs, &sb_state)?;
+                    }
+                    let mut copied = Vec::with_capacity(segs.len());
+                    for (seq, name) in segs {
+                        let rel = format!("{pname}/replica/batches/{name}");
+                        match copy_file_hashed(src, &rel, dst, &rel, buf) {
+                            Ok(entry) => copied.push((seq, name, entry)),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    let sanitized = sanitize_live_segments(
+                        dst,
+                        &dst_batches_path,
+                        pname,
+                        copied,
+                        &sb_state,
+                        buf,
+                    )?;
+                    let dst_batches_ro = ReadOnlyDir::open(&dst_batches_path)?;
+                    let dst_lr = verify_segments(&*dst_batches_ro, Some(&sb_state))?;
+                    if dst_lr.is_clean() {
+                        verified_segs = Some((sanitized, dst_lr.first_lsn, dst_lr.last_lsn));
+                        break;
+                    }
+                    last_err = Some(format!(
+                        "{pname}/replica/batches/{} failed live backup verification: {}",
+                        dst_lr.findings[0].file, dst_lr.findings[0].detail
+                    ));
+                    if attempt + 1 < 3 {
+                        std::thread::yield_now();
+                    }
+                }
+                verified_segs.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        last_err.unwrap_or_else(|| {
+                            format!("{pname}/replica/batches failed live backup verification")
+                        }),
+                    )
+                })?
+            };
+            files.extend(kept_seg_entries);
             if let Some(park_dir) = bdir.open_subdir(PARK_DIR)? {
                 let mut park_entries = park_dir.list()?;
                 park_entries.sort_unstable();
@@ -2970,11 +3032,29 @@ fn backup_replica_partition(
                             }
                         };
                         let copied_file = ro.open(&name)?;
-                        if let Err((_, why)) = inspect_batch_file(&*copied_file, first)? {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("copied parked batch {rel} failed verification: {why}"),
-                            ));
+                        match inspect_batch_file(&*copied_file, first)? {
+                            Ok(h) => {
+                                if h.count > 0
+                                    && let Some(last) = h
+                                        .count
+                                        .checked_sub(1)
+                                        .and_then(|d| h.first.0.checked_add(u64::from(d)))
+                                        .map(Lsn)
+                                {
+                                    if log_first.is_none_or(|f| h.first < f) {
+                                        log_first = Some(h.first);
+                                    }
+                                    if log_last.is_none_or(|l| last > l) {
+                                        log_last = Some(last);
+                                    }
+                                }
+                            }
+                            Err((_, why)) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("copied parked batch {rel} failed verification: {why}"),
+                                ));
+                            }
                         }
                         files.push(entry);
                     }
@@ -2984,8 +3064,8 @@ fn backup_replica_partition(
                 partition,
                 kind: PartitionKind::Replica,
                 snapshot: snap_lsn,
-                log_first: lr.first_lsn.unwrap_or(Lsn::ZERO),
-                log_last: lr.last_lsn.unwrap_or(sb_state.base),
+                log_first: log_first.unwrap_or(Lsn::ZERO),
+                log_last: log_last.unwrap_or(sb_state.base),
                 base: sb_state.base,
                 base_chain_hash: sb_state.base_chain_hash,
                 store: StoreKind::Segments,
@@ -3135,6 +3215,227 @@ fn filter_live_segments(
         }
     }
     Ok(segs.into_iter().skip(drop_prefix).collect())
+}
+
+/// Sanitizes copied live `.rseg` files in `dst_batches_path` so uncommitted
+/// tail tearing (for example, a zeroed unit followed by a later batch frame
+/// observed across non-atomic page copies) is trimmed back to the last intact
+/// contiguous prefix before `verify_segments` checks the backup.
+fn sanitize_live_segments(
+    dst: &TargetDir,
+    dst_batches_path: &Path,
+    pname: &str,
+    copied: Vec<(u64, String, ManifestFile)>,
+    sb: &SuperblockState,
+    buf: &mut [u8],
+) -> io::Result<Vec<ManifestFile>> {
+    use zr_wal::segments::{ItemKind, Layout, MIN_SEGMENT_UNITS, ReplicaSegment, scan_segment};
+
+    if copied.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dst_ro = ReadOnlyDir::open(dst_batches_path)?;
+    let mut layout_info: Option<(Layout, u32, u64)> = None;
+    for &(seq, ref name, _) in &copied {
+        let file = dst_ro.open(name)?;
+        let len = file.len()?;
+        if len < 64 {
+            continue;
+        }
+        let mut head = [0u8; 64];
+        if !read_exact_file(&*file, 0, &mut head)? || head.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let Some((hdr, unit, secret)) = ReplicaSegment::inspect(&head) else {
+            continue;
+        };
+        if hdr.seq != seq || len < u64::from(unit) || !hdr.size.is_multiple_of(u64::from(unit)) {
+            continue;
+        }
+        let Some(layout) = Layout::new(unit, secret) else {
+            continue;
+        };
+        let Ok(seg_units) = u32::try_from(hdr.size / u64::from(unit)) else {
+            continue;
+        };
+        if seg_units < MIN_SEGMENT_UNITS {
+            continue;
+        }
+        let mut first_unit = vec![0u8; unit as usize];
+        if !read_exact_file(&*file, 0, &mut first_unit)? {
+            continue;
+        }
+        if ReplicaSegment::decode(&first_unit, layout).is_some_and(|d| d.seq == seq) {
+            layout_info = Some((layout, seg_units, hdr.size));
+            break;
+        }
+    }
+
+    let Some((layout, seg_units, seg_bytes)) = layout_info else {
+        let mut kept = Vec::new();
+        for (_, name, entry) in copied {
+            let full = dst_batches_path.join(&name);
+            if kept.is_empty() && file_is_all_zero(&*dst_ro.open(&name)?, buf)? {
+                kept.push(entry);
+            } else {
+                let _ = fs::remove_file(&full);
+            }
+        }
+        return Ok(kept);
+    };
+
+    let mut kept = Vec::with_capacity(copied.len());
+    let mut prev_seq: Option<u64> = None;
+    let mut want_first: u64 = sb.base.0.saturating_add(1);
+    let mut want_parent: u64 = sb.base_chain_hash;
+    let mut seg_frames: BTreeMap<u64, (zr_wal::BatchHeader, zr_wal::batch::BatchMark)> =
+        BTreeMap::new();
+    let mut cut_remaining = false;
+
+    for (seq, name, mut entry) in copied {
+        let full = dst_batches_path.join(&name);
+        if cut_remaining || prev_seq.is_some_and(|ps| ps.checked_add(1) != Some(seq)) {
+            let _ = fs::remove_file(&full);
+            cut_remaining = true;
+            continue;
+        }
+        let file = dst_ro.open(&name)?;
+        if file.len()? != seg_bytes {
+            let _ = fs::remove_file(&full);
+            cut_remaining = true;
+            continue;
+        }
+        let Ok(scan) = scan_segment(layout, seg_units, seq, seg_bytes, 0, |at, out| {
+            if !read_exact_file(&*file, at, out)? {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            Ok(())
+        }) else {
+            let _ = fs::remove_file(&full);
+            cut_remaining = true;
+            continue;
+        };
+        drop(file);
+        if scan.is_zero() {
+            if prev_seq.is_none() {
+                kept.push(entry);
+            } else {
+                let _ = fs::remove_file(&full);
+            }
+            cut_remaining = true;
+            continue;
+        }
+        if scan
+            .header
+            .as_ref()
+            .is_none_or(|h| h.cluster_id != sb.cluster_id)
+        {
+            let _ = fs::remove_file(&full);
+            cut_remaining = true;
+            continue;
+        }
+        prev_seq = Some(seq);
+        let mut keep_end_unit: u32 = 1;
+        let mut saw_zero_gap = false;
+        let mut cut_in_seg = false;
+        for item in &scan.items {
+            match &item.kind {
+                ItemKind::Zero => saw_zero_gap = true,
+                ItemKind::Other => {
+                    cut_in_seg = true;
+                    break;
+                }
+                ItemKind::Mark(m) => {
+                    let covered = want_first.saturating_sub(1);
+                    if saw_zero_gap || m.through > covered {
+                        cut_in_seg = true;
+                        break;
+                    }
+                    keep_end_unit = item.at.saturating_add(item.units);
+                }
+                ItemKind::Frame {
+                    header,
+                    mark,
+                    whole,
+                } => {
+                    if !whole || header.count == 0 {
+                        cut_in_seg = true;
+                        break;
+                    }
+                    let Some(last) = header.first.0.checked_add(u64::from(header.count - 1)) else {
+                        cut_in_seg = true;
+                        break;
+                    };
+                    let first = header.first.0;
+                    let hash = zr_wal::batch::batch_header_hash_for(header, *mark);
+                    if first <= sb.base.0 {
+                        if last > sb.base.0
+                            || (sb.base.0 > 0 && last == sb.base.0 && hash != sb.base_chain_hash)
+                            || seg_frames
+                                .get(&first)
+                                .is_some_and(|(eh, em)| eh != header || em != mark)
+                        {
+                            cut_in_seg = true;
+                            break;
+                        }
+                        seg_frames.insert(first, (*header, *mark));
+                        keep_end_unit = item.at.saturating_add(item.units);
+                        saw_zero_gap = false;
+                    } else {
+                        if first != want_first || header.parent != want_parent {
+                            cut_in_seg = true;
+                            break;
+                        }
+                        seg_frames.insert(first, (*header, *mark));
+                        want_first = last.saturating_add(1);
+                        want_parent = hash;
+                        keep_end_unit = item.at.saturating_add(item.units);
+                        saw_zero_gap = false;
+                    }
+                }
+            }
+        }
+        if cut_in_seg {
+            let from = u64::from(keep_end_unit) * layout.unit() as u64;
+            if from < seg_bytes {
+                zero_fill_file(&full, from, seg_bytes, buf)?;
+            }
+            let rel = format!("{pname}/replica/batches/{name}");
+            entry = hash_file(&dst.root, &rel, buf)?;
+            cut_remaining = true;
+        }
+        kept.push(entry);
+    }
+    Ok(kept)
+}
+
+fn file_is_all_zero(file: &dyn zr_io::File, buf: &mut [u8]) -> io::Result<bool> {
+    let len = file.len()?;
+    let mut at = 0u64;
+    while at < len {
+        let want = (len - at).min(buf.len() as u64) as usize;
+        if !read_exact_file(file, at, &mut buf[..want])? {
+            return Ok(false);
+        }
+        if buf[..want].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        at += want as u64;
+    }
+    Ok(true)
+}
+
+fn zero_fill_file(path: &Path, from: u64, to: u64, buf: &mut [u8]) -> io::Result<()> {
+    buf.fill(0);
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut at = from;
+    while at < to {
+        let want = (to - at).min(buf.len() as u64) as usize;
+        file.write_all(&buf[..want])?;
+        at += want as u64;
+    }
+    file.sync_all()
 }
 
 fn read_exact_file(file: &dyn zr_io::File, offset: u64, buf: &mut [u8]) -> io::Result<bool> {

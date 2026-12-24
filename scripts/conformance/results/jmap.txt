@@ -1,6 +1,6 @@
 protocol: jmap
-date: 2026-12-21T07:04:53Z
-commit: a97c3f90
+date: 2026-12-23T23:20:02Z
+commit: 2b8f6f4a
 tool: curl 8.2.1-DEV, python3 3.12.3
 result: passed 12, failed 0
 pass: curl: GET /.well-known/jmap

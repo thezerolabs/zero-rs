@@ -136,7 +136,7 @@ multiplexing over TLS and `h2c`.
 
 | What | Checked by |
 |---|---|
-| HTTP/2 over TLS (ALPN `h2`) and over cleartext by prior knowledge. `scripts/conformance/http2.sh` runs h2spec against `-P /healthz` over TLS (all 146 cases, including `6.9.2/2`) and over cleartext (`http2/3.5` expected), with results recorded in `scripts/conformance/results/http2.txt`. | `protocols/h2/tests/carrier/framing.rs`, `states.rs`, `settings.rs`, `wire.rs`; `scripts/conformance/http2.sh` |
+| HTTP/2 over TLS (ALPN `h2`) and over cleartext by prior knowledge. Because `/healthz` refuses bodies with 413 at head, `scripts/conformance/http2.sh` seeds `key=h2spec` and runs h2spec against `-P '/q/balance?key=h2spec'` on the plain binding over TLS (all 146 cases, including `6.9.2/2`) and over cleartext (`http2/3.5` expected), with results recorded in `scripts/conformance/results/http2.txt`. | `protocols/h2/tests/carrier/framing.rs`, `states.rs`, `settings.rs`, `wire.rs`; `scripts/conformance/http2.sh` |
 | Every frame type, checked as section 6 asks; errors answered as section 5.4 asks. Frames of unknown types are ignored. | `protocols/h2/tests/carrier/framing.rs`, `robustness.rs` |
 | Up to 128 streams at once (`max_concurrent_streams`), flow control both ways, a 1 MiB stream window and a 4 MiB connection window. | `protocols/h2/tests/carrier/flow.rs`, `session.rs` |
 | HPACK decoding with the dynamic table; responses encoded with the static table and Huffman coding only. Differential header-codec fuzzing (`fuzz_hcodec_diff`) holds zero open discrepancies (`D898`). | `protocols/h2/tests/carrier/compression.rs`, `vectors.rs`, `fuzz/src/targets/hcodec_diff.rs` |

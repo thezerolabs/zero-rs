@@ -1,6 +1,6 @@
 protocol: http3
-date: 2026-12-21T07:04:51Z
-commit: a97c3f90
+date: 2026-12-23T23:19:01Z
+commit: 2b8f6f4a
 tool: curl 8.2.1-DEV quiche-client unknown aioquic 1.9.3
 result: passed 51, failed 0
 pass: curl: GET /healthz

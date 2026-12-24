@@ -2900,3 +2900,106 @@ fn live_runtime_backup_during_group_commits_and_snapshot_install_verifies() {
         rt.shutdown();
     }
 }
+
+#[test]
+fn live_segment_backup_trims_torn_uncommitted_tail_gap() {
+    let tmp = TempDir::new("replica-seg-torn-tail");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("p0000/replica/meta")).unwrap();
+    fs::create_dir_all(src.join("p0000/replica/batches")).unwrap();
+    fs::create_dir_all(src.join("p0000/replica/snap")).unwrap();
+    fs::write(src.join("partitions"), b"1\n").unwrap();
+
+    let meta = StdDir::open(src.join("p0000/replica/meta"), StdOptions::default()).unwrap();
+    let log = StdDir::open(src.join("p0000/replica/batches"), StdOptions::default()).unwrap();
+    let unit = Shape::unit_for(log.write_unit());
+    let shape = Shape::new(unit, 16, LogSecret::new(0x1122_3344_5566_7799), 56).unwrap();
+    SegmentStore::format(&*log, meta.clone(), 56, 0).unwrap();
+    let (mut store, _, _) = SegmentStore::boot(log, meta, shape).unwrap();
+
+    let mut parent = 0u64;
+    let mut hash_at_2 = 0u64;
+    for first in 1..=4u64 {
+        let mut recs = Records::new();
+        recs.push(format!("seg-{first}").as_bytes());
+        let mut frame = Vec::new();
+        parent = encode_batch(&mut frame, Lsn(first), 1, parent, &recs);
+        if first == 2 {
+            hash_at_2 = parent;
+        }
+        assert_eq!(
+            store.run(zr_cluster::DiskOp::Append {
+                first,
+                frame: bytes::Bytes::from(frame),
+            }),
+            zr_cluster::DiskDone::Done
+        );
+    }
+    let sb = SuperblockState {
+        cluster_id: 56,
+        partition: 0,
+        commit_lsn: Lsn(2),
+        commit_chain_hash: hash_at_2,
+        ..SuperblockState::default()
+    };
+    assert_eq!(
+        store.run(zr_cluster::DiskOp::Superblock(sb)),
+        zr_cluster::DiskDone::Done
+    );
+    drop(store);
+
+    // Simulate non-atomic page copy tearing on an uncommitted batch: locate
+    // batch 3's unit in `00000000000000000001.rseg` and zero it out while
+    // leaving batch 4 intact after it.
+    let seg_path = src.join("p0000/replica/batches/00000000000000000001.rseg");
+    let seg_bytes = fs::read(&seg_path).unwrap();
+    let layout =
+        zr_wal::segments::Layout::new(unit, LogSecret::new(0x1122_3344_5566_7799)).unwrap();
+    let scanned =
+        zr_wal::segments::scan_segment(layout, 16, 1, seg_bytes.len() as u64, 0, |at, dst| {
+            let start = at as usize;
+            dst.copy_from_slice(&seg_bytes[start..start + dst.len()]);
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+    let b3 = scanned
+        .items
+        .iter()
+        .find(|it| matches!(it.kind, zr_wal::segments::ItemKind::Frame { header, .. } if header.first == Lsn(3)))
+        .expect("batch 3 frame in segment 1");
+    let mut f = OpenOptions::new().write(true).open(&seg_path).unwrap();
+    f.seek(SeekFrom::Start(u64::from(b3.at) * u64::from(unit)))
+        .unwrap();
+    f.write_all(&vec![0u8; b3.units as usize * unit as usize])
+        .unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    let vr_src = verify_dir(&src, &VerifyOptions::default()).unwrap();
+    assert!(
+        vr_src
+            .findings
+            .iter()
+            .any(|f| f.detail.contains("batch starts at 4, expected 3")),
+        "{}",
+        vr_src.render_text()
+    );
+
+    let bak = tmp.path().join("bak-torn");
+    backup_dir(
+        &src,
+        &bak,
+        &BackupOptions {
+            allow_live: true,
+            ..BackupOptions::default()
+        },
+    )
+    .unwrap();
+    let vr_bak = verify_dir(&bak, &VerifyOptions::default()).unwrap();
+    assert!(vr_bak.is_clean(), "{}", vr_bak.render_text());
+    assert!(
+        vr_bak.render_text().contains("positions 1..=2"),
+        "{}",
+        vr_bak.render_text()
+    );
+}

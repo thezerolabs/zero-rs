@@ -1,6 +1,6 @@
 protocol: mqtt
-date: 2026-12-23T11:39:22Z
-commit: ddafe7d7
+date: 2026-12-23T23:19:58Z
+commit: 2b8f6f4a
 tool: paho.mqtt.testing fdab9d2 mqtt.clients.V311 (python3 3.12.3)
 result: passed 10, failed 0
 note: only MQTT 3.1.1 is run
