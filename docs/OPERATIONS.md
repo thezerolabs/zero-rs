@@ -1046,8 +1046,10 @@ marks `local = true` creates archive damage.
 4. **If only this replica's archive is full or stopped** while peer voting
    members still have archive headroom (`archive_full: false` in
    `GET /admin/placement`), transfer leadership to an eligible peer
-   (`POST /admin/members/{p}/transfer` or `zr-ctl rebalance`) to restore write
-   availability immediately while expanding or repairing the affected node, and
+   (`POST /admin/members/transfer-leadership` with the body
+   `{"partition":<p>,"target":<node>}`, or `zr-ctl drain <node>` to move every
+   partition the affected node leads) to restore write availability
+   immediately while expanding or repairing the affected node, and
    run `zr-ctl archive verify --dir <ARCHIVE_DIR> [--second-copy <PATH>]` before
    returning a stopped node to service (or `zr-ctl archive rebuild
    --second-copy <PATH> --dir <NEW_DIR> --partition <N> [--hydrate]` to
