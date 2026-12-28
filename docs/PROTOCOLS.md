@@ -625,6 +625,7 @@ gate run. The last recorded result is in
 | The API endpoint | `POST /jmap/api`. A request is checked as a whole before any call is made; calls are made in order, with result references | `binding.rs`, `robustness.rs` |
 | Core/echo | Answered by the binding | `binding.rs` |
 | Upload and download | `POST /jmap/upload/{accountId}/` and `GET /jmap/download/{accountId}/{blobId}/{name}`, through the gateway's blob store. An upload may have any content type, which becomes the blob's type | `blobs.rs` |
+| The event source | `GET /jmap/eventsource/`, with the three parameters `types`, `closeafter` and `ping`. It subscribes, with the caller's bearer token, to the topic `jmap.state/<accountId>` of each account the caller can see, and the gateway's checks judge each subscribe. The application publishes a StateChange object on an account's topic for each change to it, and the client is sent the types it asked for as `state` events. `ping` events are sent when nothing else has been for the interval asked for, kept within 5 and 300 seconds; 0 asks for none. A client that sends the id of its last event back as `Last-Event-ID` is sent at once what it missed, as far as the log still holds it. The accounts are fixed when the stream opens: when who may see an account changes, the application must publish `{"@type":"AccessChanged"}` on that account's topic, as the last item of the record that makes the change. Each stream that follows the account then ends, and its client reconnects and is given the accounts it may see now; without it, an open stream goes on sending that account's changes. The setting `state_topic`, `jmap.state` by default, is where the topics begin; left empty, it turns the event source off. | `event_source.rs` |
 | A request sent again | With an `Idempotency-Key` header field, each command gets a key the gateway derives from the id and its place in the request, and is carried out once | `repeat.rs` |
 
 ### Refused, and how the client is told
@@ -638,13 +639,12 @@ gate run. The last recorded result is in
 | The Session for a caller the checks refuse as unauthorized, such as one with no token where the checks need one | 401 with `www-authenticate: Bearer`; other refusals get their own status (403, 429, 503, …) |
 | The Session where the application answers `jmap.session` with an error other than unsupported, such as a plain codec error for a name it does not know | 400; with `session_per_caller` off the application is not asked |
 | A call the gateway refuses | an `error` response in its place: `serverUnavailable`, `forbidden`, `requestTooLarge`, `unknownMethod`, `invalidArguments` or `serverFail`; the calls after it go on |
-| The event source | 501 |
+| A request for the event source without `types`, `closeafter` or `ping`, or with one it cannot read | 400; nothing is subscribed to |
+| The event source for a caller who can see more than 1,024 accounts | 400 with a problem of the type `limit`, which names `maxEventSourceAccounts` |
+| The event source where `state_topic` is empty | 501 |
 
 ### Left out, and why
 
-- **The event source.** The HTTP layer's event streams are not JMAP's
-  `state` events, so a client is told plainly there are none rather than
-  given a stream it cannot read.
 - **Blobs kept apart by account.** The blob store is per tenant and
   content-addressed; the gateway judges each store and load by the
   credential.
@@ -664,6 +664,9 @@ gate run. The last recorded result is in
   twice.
 - Send a request answered 425 again after the handshake.
 - Send API requests with `content-type: application/json`.
-- Find what changed with the `/changes` methods: there is no event source.
+- Learn that something changed from the event source, and find what changed
+  with the `/changes` methods. When the stream ends, open it again with the
+  id of the last event as `Last-Event-ID`. Where the server answers 501, it
+  has no event source, and the `/changes` methods are the only way.
 - Fetch the Session again when `sessionState` in a response differs from
   the one it holds.
