@@ -448,7 +448,7 @@ recorded result is in `scripts/conformance/results/mqtt.txt`.
 | Topic layout | PUBLISH to `c/<name>/<key>` is a command, to `c/<name>/<key>/<idem>` a command with an idempotency key (32 hex digits are the key; the gateway derives the key of any other level), to `s/<name>/<key>` a signal. SUBSCRIBE to `t/<key>` follows the routing key. | `protocols/mqtt/tests/carrier.rs` |
 | QoS 0 and QoS 1 publishes | A QoS 1 PUBLISH gets its PUBACK once the gateway has handled it: accepted, or rejected by the application (3.1.1 cannot say rejected). A repeat of a publish still in flight is answered by the one PUBACK. | `carrier.rs`, `sessions.rs` |
 | QoS 0 and QoS 1 pushes | A subscription asked for at QoS 0 is pushed at QoS 0; one asked for at 1 or 2 is granted 1 and pushed at QoS 1, each push waiting for its PUBACK. Subscribing again to a filter changes its QoS. | `sessions.rs`, `carrier.rs` |
-| Sessions (CleanSession 0) | The client's subscriptions are kept under its caller and its client identifier, each with the position up to which the client has had everything: that of the last record whose pushes it acknowledged, once a push from a later record shows the record was whole. The caller is the password itself, not an identity the gateway's checks establish: two passwords are two callers, and every client without a password is the same caller; the table holds a keyed digest of the password, never the password. A session is kept, ended or taken over only for a client whose CONNECT the checks have judged and accepted. CONNACK says truthfully whether a session was present. On reconnect each subscription is made again without a SUBSCRIBE, and a QoS 1 one is sent what the log holds after that position. A kept session counts against the server's memory budget from the moment it is kept, and against the bounds of `SessionLimits`: 65,536 sessions and 64 MiB in all, and 1,024 sessions and 4 MiB for one caller. One no connection has held for `max_idle`, a day, is ended at the next CONNECT that names a session, and is charged until then. | `sessions.rs` |
+| Sessions (CleanSession 0) | The client's subscriptions are kept under its caller and its client identifier, each with the position up to which the client has had everything: that of the last record whose pushes it acknowledged, once a push from a later record shows the record was whole. The caller is the principal the gateway's checks established when they judged the CONNECT, within its tenant: the passwords of one principal are one caller, a client the checks know by its connection, as by a certificate, is a caller of its own, and one principal in two tenants is two callers. Where the checks establish no principal, the caller is the password, within the tenant the checks gave, if they gave one: two passwords are two callers, and every such client of one tenant, or of none, without a password is the same caller. The table holds keyed digests of principals, tenants and passwords, never one of them itself. A session is kept, ended or taken over only for a client whose CONNECT the checks have judged and accepted. CONNACK says truthfully whether a session was present. On reconnect each subscription is made again without a SUBSCRIBE, and a QoS 1 one is sent what the log holds after that position. A kept session counts against the server's memory budget from the moment it is kept, and against the bounds of `SessionLimits`: 65,536 sessions and 64 MiB in all, and 1,024 sessions and 4 MiB for one caller. One no connection has held for `max_idle`, a day, is ended at the next drive of any MQTT connection whose settings share the table, at most 32 in one drive, or at the next CONNECT that names a session, whichever comes first, and is charged until then. | `sessions.rs` |
 | Takeover | A CONNECT with the client identifier of an open connection, from the same caller, takes the session over once the checks accept it. The older connection is closed at its next turn: when its client next sends something, when the gateway next answers or pushes to it, or at its deadline for silence, one and a half keep-alives after it last heard from its client, or `idle_timeout` (60 s by default) if the client asked for no keep-alive. Until then nothing more is read from it and nothing is pushed to it; what it had queued and not sent is dropped, though bytes it had already written may still reach its client, and it can no longer change the session. A publish it had already handed to the gateway is still carried out, but not acknowledged: the client sends it again on the new connection. | `sessions.rs` |
 | Keep-alive, PINGREQ, DISCONNECT | Silence for one and a half keep-alives closes the connection; keep-alive values above `max_keep_alive` (300 s by default) are capped there (at most 450 s silence). | `carrier.rs`, `pace.rs` |
 | Credential | The password is the credential of every message, judged by the gateway's checks; with `require_credential` (enabled automatically by `Server` when its checks require a credential, unless overridden with `ServerBuilder::mqtt_require_credential`) it is judged at CONNECT too. A CONNECT that would keep, end or take over a session is judged even without it, as the query `zr.mqtt.connect`, so checks that refuse names they do not know turn every kept session away, with CONNACK return code 5 (4 if they refuse it as a bad message). | `connect.rs`, `sessions.rs` |
@@ -489,8 +489,9 @@ recorded result is in `scripts/conformance/results/mqtt.txt`.
 - **Durable sessions.** Sessions are held in memory, per server: a server
   that restarts, or another node, has none, and says session present = 0.
 - **Sessions kept for ever.** A session no connection has held for
-  `max_idle` (a day) is ended at the next CONNECT that names a session;
-  3.1.1 leaves this to the server.
+  `max_idle` (a day) is ended at the next drive of any MQTT connection, or
+  at the next CONNECT that names a session; 3.1.1 leaves this to the
+  server.
 - **Signals in a session.** Signals are not in the log, so a session does
   not catch up on them.
 - **Original packet identifiers on resume.** Pushes sent again after a
@@ -501,23 +502,30 @@ recorded result is in `scripts/conformance/results/mqtt.txt`.
 - Connect with CleanSession 0 and a client identifier to have publishes and
   pushes survive a lost connection. With CleanSession 1 the specification
   has the client drop what it had not had acknowledged.
-- Connect again with the same password: a session belongs to the caller
-  and the client identifier together, and the caller is the password
-  itself, not an identity the checks establish. A client that comes back
-  with another password finds none, so a client whose password is a token
-  that rotates finds no session after the rotation.
-- Where clients connect without a password, every client is the same
-  caller. Sessions are then told apart by client identifier alone, as the
+- Connect again as the same caller: a session belongs to the caller and the
+  client identifier together. Where the checks establish a principal, that
+  is the caller, within its tenant, so a client whose password is a token
+  that rotates finds its session after the rotation. Where they establish
+  none, the caller is the password, and a client that comes back with
+  another password finds no session.
+- Give each device of one principal a client identifier of its own: they are
+  one caller, whatever their passwords, so two that use the same identifier
+  take over, or end, each other's session. They also share one caller's
+  share of kept sessions.
+- Where clients connect without a password and the checks establish no
+  principal, every client of one tenant, or of none, is the same caller.
+  Sessions are then told apart by client identifier alone, as the
   specification has it: a client that names another's identifier takes
   that session over, or ends it with CleanSession 1. The caller's share
   bounds all such clients together, so a flood of kept sessions makes
   later ones wait, answered CONNACK return code 3, until those sessions
   have been idle for `max_idle`; it ends none. Such a client picks an
   identifier no other client uses.
-- Expect, on a server whose checks accept any password, that each password
-  is a caller with a share of its own, so only the table's totals bound a
-  flood of kept sessions: a full table answers a new kept session CONNACK
-  return code 3 until old ones have been idle for `max_idle`.
+- Expect, on a server whose checks accept any password and establish no
+  principal, that each password is a caller with a share of its own, so
+  only the table's totals bound a flood of kept sessions: a full table
+  answers a new kept session CONNACK return code 3 until old ones have been
+  idle for `max_idle`.
 - Send again, when it reconnects, every QoS 1 PUBLISH that has no PUBACK.
   The server closes the connection after a publish it could not take for
   now, so that this happens.
