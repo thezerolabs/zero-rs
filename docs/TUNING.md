@@ -419,12 +419,22 @@ per turn.
 Admission limits at the shared intake queue run before requests reach a
 partition:
 
-- `edge_share` caps how many slots of `request_queue` a single edge port may
-  occupy at once, reserving headroom so one busy edge cannot lock out other
-  edges.
-- `tenant_share` caps how many slots of `request_queue` a single tenant may
-  occupy at once, preventing one flooding tenant from exhausting the intake
-  ring before the partition drains it.
+- `edge_share` caps how many slots of a partition's `request_queue` a single
+  edge port may occupy at once, reserving headroom so one busy edge cannot
+  lock out other edges. Unset, each port gets an even part of the queue:
+  `7_168` slots with one port and `4_778` with two, at the default
+  `request_queue`.
+- `tenant_share` caps how many of those slots one tenant's requests from a
+  single edge port may occupy at once. It is counted per edge port, not over
+  the whole queue: with `E` ports, a tenant may have `E` times as many. Unset
+  (the default), one tenant alone may hold half of the port's share: `3_584`
+  slots with one port, and `2_389` on each port with two. A value below that
+  half lowers the bound.
+
+A request past either bound is refused as `Overloaded`. A service whose checks
+give every request the same tenant therefore has only half of each port's
+share. To give it the whole share, set `tenant_share` at or above the share,
+for example to `request_queue`.
 
 Once a partition pulls requests from its intake ring, optional staging queues
 govern fair ordering and burst capacity:
@@ -436,10 +446,11 @@ govern fair ordering and burst capacity:
   `request_queue` exceeds it, the runtime raises `per_namespace_cap` to
   `request_queue` and sizes the shared item slab to
   `request_queue + max(request_queue / 4, 256)` (`20_480` at the default
-  `16_384`). A single active tenant can therefore buffer a full `request_queue`
-  burst with zero `Overloaded` refusals, while a flooding tenant beyond
-  `request_queue` hits `per_namespace_cap` and leaves reserved slab slots for
-  quiet tenants. Setting an explicit non-default `per_namespace_cap` preserves
+  `16_384`). Of the requests that `edge_share` and `tenant_share` let into the
+  intake ring, a single active tenant can therefore stage a full
+  `request_queue` with zero `Overloaded` refusals from the staging queues,
+  while a flooding tenant beyond `request_queue` hits `per_namespace_cap` and
+  leaves reserved slab slots for quiet tenants. Setting an explicit non-default `per_namespace_cap` preserves
   that exact cap and bounds the slab to
   `min(max_namespaces * per_namespace_cap, max(request_queue, per_namespace_cap))`.
 - **`RuntimeConfig::priority_admission` (`PriorityAdmissionConfig`).** Separates
